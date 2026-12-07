@@ -89,3 +89,101 @@ completion = ["Hardware-accelerated Metal WindowServer desktop on Adreno X1-85."
 limits = ["Deferred until Stage 2 userland boots."]
 next_action = ["Enable Adreno740 + NativeMetal after Stage 2 reaches launchd."]
 evidence = []
+
+[[area]]
+id = "memory"
+status = "planned"
+components = []
+paths = ["dts/**"]
+inputs = ["16 GiB LPDDR5X RAM reported by stock ARM64 UEFI GetMemoryMap()."]
+configuration = ["Base memory node in dts/yoga_slim7x.dts updated at boot by DarwinBoot."]
+procedure = ["Verify full physical RAM visibility under EL1 4 KiB XNU."]
+findings = ["Eliminates Snapintosh EL2 memory window restriction."]
+completion = ["Full physical RAM reported by sysctl hw.memsize."]
+limits = ["Pending Stage 1 hardware boot."]
+next_action = ["Verify memory map handoff in DarwinBoot."]
+evidence = []
+
+[[area]]
+id = "input"
+status = "planned"
+components = []
+paths = ["board.toml"]
+inputs = ["Built-in I2C-HID keyboard and precision touchpad on Yoga Slim 7x."]
+configuration = ["Staged for Stage 4 after Stage 2 userland bring-up."]
+procedure = ["Port I2C-HID keyboard and touchpad driver to UniXNU."]
+findings = ["External USB HID works through prelinked AppleUSBXHCI / IOUSBHostHIDDevice once QcomDwc3 is active."]
+completion = ["Built-in keyboard and trackpad input work in macOS."]
+limits = ["Not yet implemented."]
+next_action = ["Enable USB HID in Stage 2, then port I2C-HID in Stage 4."]
+evidence = []
+
+[[area]]
+id = "network"
+status = "planned"
+components = []
+paths = ["board.toml"]
+inputs = ["Qualcomm WCN7850 Wi-Fi 7 (17cb:1107) and Bluetooth."]
+configuration = ["Target UniXNU/Ath12kWifi and UniXNU/QcaBluetooth in Stage 4."]
+procedure = ["Bring up X1E PCIe + SMMU, then integrate Ath12kWifi and QcaBluetooth."]
+findings = ["Upstream UniXNU already ships Ath12kWifi and QcaBluetooth for WCN7850."]
+completion = ["Native macOS Wi-Fi 7 and Bluetooth working."]
+limits = ["Deferred to Stage 4."]
+next_action = ["Enable after Stage 3 GPU bring-up."]
+evidence = []
+
+[[area]]
+id = "audio"
+status = "planned"
+components = []
+paths = ["board.toml"]
+inputs = ["Qualcomm X1E ADSP / SoundWire audio subsystem."]
+configuration = ["Deferred until core desktop bring-up is complete."]
+procedure = ["Inventory X1E audio codecs and ADSP routing."]
+findings = ["Not yet investigated."]
+completion = ["Internal speakers and microphone work in macOS."]
+limits = ["Planned for post-Stage 4."]
+next_action = ["Defer until Stage 1-4 milestones pass."]
+evidence = []
+
+[[area]]
+id = "power"
+status = "planned"
+components = []
+paths = ["board.toml"]
+inputs = ["Qualcomm PMIC / ADSP GLINK battery and thermal telemetry."]
+configuration = ["Deferred to Stage 4."]
+procedure = ["Integrate battery telemetry and CPU DVFS/thermal limits."]
+findings = ["Not yet implemented."]
+completion = ["Accurate battery status and thermal management."]
+limits = ["Deferred to Stage 4."]
+next_action = ["Implement after Stage 2 userland boot."]
+evidence = []
+
+[[area]]
+id = "diagnostics"
+status = "planned"
+components = []
+paths = ["board.toml", ".github/workflows/stage1-kernel.yml"]
+inputs = ["GOP vc-text=1 framebuffer console and USB CDC serial logging."]
+configuration = ["Enabled -v serial=3 vc-text=1 boot-progress=2 in board.toml."]
+procedure = ["Capture early DarwinBoot and XNU console output on screen and serial."]
+findings = ["vc-text=1 gives immediate visual feedback on Yoga's eDP panel."]
+completion = ["Early boot logs captured cleanly for every stage."]
+limits = ["Pending first hardware boot."]
+next_action = ["Capture Stage 1 boot output from Yoga Slim 7x."]
+evidence = []
+
+[[area]]
+id = "packaging"
+status = "in_progress"
+components = ["XnuPrelink"]
+paths = ["scripts/package.sh", ".github/workflows/package.yml", ".github/workflows/stage1-kernel.yml"]
+inputs = ["UniXNU Format 2 packaging and macos-26 GitHub Actions CI."]
+configuration = ["stage1-kernel.yml validates porting record, compiles DTB, and resolves UniXNU tree on macos-26."]
+procedure = ["Run stage1-kernel.yml and porting-record.yml on every push to main."]
+findings = ["macos-26 hosted runner starts immediately without queue delay."]
+completion = ["CI produces verified DTB, DarwinBoot.efi, and macOS 27.3 kernelcache."]
+limits = ["Kernel compilation step to be added once Stage 1 resolve passes."]
+next_action = ["Verify Stage 1 resolve workflow passes on macos-26."]
+evidence = []
