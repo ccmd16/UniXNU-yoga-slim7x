@@ -1,14 +1,9 @@
-name: Yoga Slim 7x Stage 1 (Resolve & Kernel Bring-up)
+name: Yoga Slim 7x Stage 1 (Build macOS 27.3 EL1 4KB Kernel)
 
 on:
   push:
     branches: [main]
   workflow_dispatch:
-    inputs:
-      build_kernel:
-        description: "Run Stage 1 macOS 27.3 kernel configure & fetch check"
-        type: boolean
-        default: true
 
 permissions:
   contents: read
@@ -19,9 +14,9 @@ env:
   HOMEBREW_NO_ENV_HINTS: 1
 
 jobs:
-  validate-and-resolve:
+  build-stage1-kernel:
     runs-on: macos-26
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - name: Check out device repository
         uses: actions/checkout@v4
@@ -37,15 +32,16 @@ jobs:
           path: UniXNU
           persist-credentials: false
 
-      - name: Install host tools (dtc, llvm, lld, mtools, unifdef)
+      - name: Install host tools (llvm, lld, mtools, dtc, unifdef)
         run: |
           set -euo pipefail
-          brew install dtc mtools
+          brew install llvm lld mtools dtc
           if ! command -v unifdef >/dev/null; then
             brew install unifdef
             echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
           fi
           xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version || true
           xcrun --sdk macosx --show-sdk-version
 
       - name: Check Format 2 porting record
@@ -59,20 +55,35 @@ jobs:
           dtc -I dts -O dtb -o build/yoga_slim7x.dtb UniXNU-yoga-slim7x/dts/yoga_slim7x.dts
           ls -lh build/yoga_slim7x.dtb
 
-      - name: Resolve UniXNU defconfig & fetch pinned Stage 1 components
+      - name: Resolve defconfig, fetch components & IPSW members, assemble tree
         working-directory: UniXNU
         run: |
           set -euo pipefail
           ./unixnu defconfig yoga_slim7x_macos_defconfig -D ../UniXNU-yoga-slim7x
-          ./unixnu status --json -D ../UniXNU-yoga-slim7x
-          ./unixnu fetch -D ../UniXNU-yoga-slim7x
-          ./unixnu tree -D ../UniXNU-yoga-slim7x
+          ./unixnu status --json
+          ./unixnu fetch
+          ./unixnu ipsw info
+          ./unixnu ipsw fetch
+          ./unixnu tree
 
-      - name: Upload Stage 1 DTB & resolved lockfile
+      - name: Build Stage 1 macOS 27.3 EL1 4KB Kernel
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          ./unixnu build kernel
+
+      - name: Stage artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p stage1-out
+          cp build/yoga_slim7x.dtb stage1-out/
+          cp UniXNU-yoga-slim7x/unixnu.lock stage1-out/ 2>/dev/null || true
+          find UniXNU/out -maxdepth 6 \( -name 'mach.development*' -o -name 'kernelcache*' -o -name '*.macho' \) -exec cp {} stage1-out/ \; || true
+          ls -lh stage1-out/
+
+      - name: Upload Stage 1 Kernel & DTB
         uses: actions/upload-artifact@v4
         with:
-          name: yoga-slim7x-stage1-resolve
-          path: |
-            build/yoga_slim7x.dtb
-            UniXNU-yoga-slim7x/unixnu.lock
+          name: yoga-slim7x-stage1-macos27-kernel
+          path: stage1-out/
           if-no-files-found: warn

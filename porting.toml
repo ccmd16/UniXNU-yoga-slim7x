@@ -8,7 +8,7 @@ summary = "Lenovo Yoga Slim 7x (X1E-78-100, Adreno X1-85): Stage 1 Format 2 macO
 
 [[area]]
 id = "configuration"
-status = "in_progress"
+status = "planned"
 components = ["ArmDTPlatform", "ArmCpu", "GopFramebuffer", "SoftwareAES", "AppleKeyStoreState", "RamBlock", "XnuPrelink", "DarwinBoot"]
 paths = ["board.toml", "feeds.toml", "configs/**", ".github/**", ".gitignore"]
 inputs = ["Lenovo Yoga Slim 7x (Qualcomm Snapdragon X Elite X1E-78-100, 12x Oryon, Adreno X1-85 0x43050c01, 16 GiB RAM, stock ARM64 UEFI + GOP)."]
@@ -176,7 +176,7 @@ evidence = []
 
 [[area]]
 id = "packaging"
-status = "in_progress"
+status = "planned"
 components = ["XnuPrelink"]
 paths = ["scripts/package.sh", ".github/workflows/package.yml", ".github/workflows/stage1-kernel.yml"]
 inputs = ["UniXNU Format 2 packaging and macos-26 GitHub Actions CI."]
