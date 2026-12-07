@@ -1,0 +1,78 @@
+name: Yoga Slim 7x Stage 1 (Resolve & Kernel Bring-up)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      build_kernel:
+        description: "Run Stage 1 macOS 27.3 kernel configure & fetch check"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+
+jobs:
+  validate-and-resolve:
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - name: Check out device repository
+        uses: actions/checkout@v4
+        with:
+          path: UniXNU-yoga-slim7x
+          persist-credentials: false
+
+      - name: Check out ccmd16/UniXNU
+        uses: actions/checkout@v4
+        with:
+          repository: ccmd16/UniXNU
+          ref: main
+          path: UniXNU
+          persist-credentials: false
+
+      - name: Install host tools (dtc, llvm, lld, mtools, unifdef)
+        run: |
+          set -euo pipefail
+          brew install dtc mtools
+          if ! command -v unifdef >/dev/null; then
+            brew install unifdef
+            echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+          fi
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version
+
+      - name: Check Format 2 porting record
+        working-directory: UniXNU
+        run: python3 scripts/porting-record.py check --device ../UniXNU-yoga-slim7x
+
+      - name: Compile Stage 1 Device Tree (yoga_slim7x.dts -> yoga_slim7x.dtb)
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          dtc -I dts -O dtb -o build/yoga_slim7x.dtb UniXNU-yoga-slim7x/dts/yoga_slim7x.dts
+          ls -lh build/yoga_slim7x.dtb
+
+      - name: Resolve UniXNU defconfig & fetch pinned Stage 1 components
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          ./unixnu defconfig yoga_slim7x_macos_defconfig -D ../UniXNU-yoga-slim7x
+          ./unixnu status --json -D ../UniXNU-yoga-slim7x
+          ./unixnu fetch -D ../UniXNU-yoga-slim7x
+          ./unixnu tree -D ../UniXNU-yoga-slim7x
+
+      - name: Upload Stage 1 DTB & resolved lockfile
+        uses: actions/upload-artifact@v4
+        with:
+          name: yoga-slim7x-stage1-resolve
+          path: |
+            build/yoga_slim7x.dtb
+            UniXNU-yoga-slim7x/unixnu.lock
+          if-no-files-found: warn

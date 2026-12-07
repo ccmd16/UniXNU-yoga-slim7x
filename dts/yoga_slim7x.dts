@@ -1,0 +1,134 @@
+/dts-v1/;
+
+/*
+ * Stage 1 bring-up Device Tree for Lenovo Yoga Slim 7x (Qualcomm Snapdragon X Elite X1E-78-100).
+ * Hardware addresses follow mainline Linux arch/arm64/boot/dts/qcom/x1e80100.dtsi
+ * and x1e80100-lenovo-yoga-slim7x.dts.
+ */
+/ {
+    model = "Lenovo Yoga Slim 7x (Snapdragon X Elite X1E-78-100)";
+    compatible = "lenovo,yoga-slim7x", "qcom,x1e80100";
+    #address-cells = <2>;
+    #size-cells = <2>;
+    interrupt-parent = <&intc>;
+
+    chosen {
+        stdout-path = "serial0:115200n8";
+    };
+
+    cpus {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        cpu0: cpu@0 {
+            device_type = "cpu";
+            compatible = "qcom,oryon";
+            reg = <0x00000000>;
+            enable-method = "psci";
+        };
+        cpu1: cpu@100 {
+            device_type = "cpu";
+            compatible = "qcom,oryon";
+            reg = <0x00000100>;
+            enable-method = "psci";
+        };
+        cpu2: cpu@200 {
+            device_type = "cpu";
+            compatible = "qcom,oryon";
+            reg = <0x00000200>;
+            enable-method = "psci";
+        };
+        cpu3: cpu@300 {
+            device_type = "cpu";
+            compatible = "qcom,oryon";
+            reg = <0x00000300>;
+            enable-method = "psci";
+        };
+        cpu4: cpu@10000 {
+            device_type = "cpu";
+            compatible = "qcom,oryon";
+            reg = <0x00010000>;
+            enable-method = "psci";
+        };
+        cpu5: cpu@10100 {
+            device_type = "cpu";
+            compatible = "qcom,oryon";
+            reg = <0x00010100>;
+            enable-method = "psci";
+        };
+        cpu6: cpu@10200 {
+            device_type = "cpu";
+            compatible = "qcom,oryon";
+            reg = <0x00010200>;
+            enable-method = "psci";
+        };
+        cpu7: cpu@10300 {
+            device_type = "cpu";
+            compatible = "qcom,oryon";
+            reg = <0x00010300>;
+            enable-method = "psci";
+        };
+        cpu8: cpu@20000 {
+            device_type = "cpu";
+            compatible = "qcom,oryon";
+            reg = <0x00020000>;
+            enable-method = "psci";
+        };
+        cpu9: cpu@20100 {
+            device_type = "cpu";
+            compatible = "qcom,oryon";
+            reg = <0x00020100>;
+            enable-method = "psci";
+        };
+        cpu10: cpu@20200 {
+            device_type = "cpu";
+            compatible = "qcom,oryon";
+            reg = <0x00020200>;
+            enable-method = "psci";
+        };
+        cpu11: cpu@20300 {
+            device_type = "cpu";
+            compatible = "qcom,oryon";
+            reg = <0x00020300>;
+            enable-method = "psci";
+        };
+    };
+
+    psci {
+        compatible = "arm,psci-1.0";
+        method = "smc";
+    };
+
+    timer {
+        compatible = "arm,armv8-timer";
+        interrupts = <1 13 0xf08>,
+                     <1 14 0xf08>,
+                     <1 11 0xf08>,
+                     <1 10 0xf08>;
+        clock-frequency = <19200000>;
+    };
+
+    /* Base 16 GiB RAM placeholder; DarwinBoot updates final memory map from UEFI GetMemoryMap() */
+    memory@80000000 {
+        device_type = "memory";
+        reg = <0x0 0x80000000 0x4 0x00000000>;
+    };
+
+    soc@0 {
+        compatible = "simple-bus";
+        #address-cells = <2>;
+        #size-cells = <2>;
+        ranges;
+
+        intc: interrupt-controller@17a00000 {
+            compatible = "arm,gic-v3";
+            #interrupt-cells = <3>;
+            interrupt-controller;
+            #redistributor-regions = <1>;
+            redistributor-stride = <0x0 0x20000>;
+            reg = <0x0 0x17a00000 0x0 0x10000>,
+                  <0x0 0x17a60000 0x0 0x180000>;
+            interrupts = <1 9 0x4>;
+        };
+    };
+};

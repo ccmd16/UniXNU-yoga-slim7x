@@ -1,0 +1,2 @@
+# X1E-78-100 currently brings its board/SoC DTS directly in device:dts/yoga_slim7x.dts.
+# Shared SoC common feeds (e.g. UniXNU-x1e80100-common) will be pinned here once split out.

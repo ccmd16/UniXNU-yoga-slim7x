@@ -1,0 +1,91 @@
+schema_version = 1
+
+[device]
+name = "yoga-slim7x"
+soc = "X1E-78-100"
+os_profile = "macos-27.3-26C5035r"
+summary = "Lenovo Yoga Slim 7x (X1E-78-100, Adreno X1-85): Stage 1 Format 2 macOS 27.3 bring-up repository via native ARM64 UEFI."
+
+[[area]]
+id = "configuration"
+status = "in_progress"
+components = ["ArmDTPlatform", "ArmCpu", "GopFramebuffer", "SoftwareAES", "AppleKeyStoreState", "RamBlock", "XnuPrelink", "DarwinBoot"]
+paths = ["board.toml", "feeds.toml", "configs/**", ".github/**", ".gitignore"]
+inputs = ["Lenovo Yoga Slim 7x (Qualcomm Snapdragon X Elite X1E-78-100, 12x Oryon, Adreno X1-85 0x43050c01, 16 GiB RAM, stock ARM64 UEFI + GOP)."]
+configuration = ["Format 2 board.toml targeting macos-27.3-26C5035r with yoga_slim7x_macos_defconfig and Stage 1 minimal components."]
+procedure = ["Validate configuration with ./unixnu defconfig yoga_slim7x_macos_defconfig -D ../UniXNU-yoga-slim7x and porting-record.py check."]
+findings = ["Yoga Slim 7x ships standard ARM64 UEFI with GOP framebuffer, removing the need for a Mu-Silicium UEFI port."]
+completion = ["Source pins resolve cleanly, porting-record check passes, and Stage 1 macOS 27.3 kernel builds in CI."]
+limits = ["Initial Stage 1 bring-up; storage, GPU, Wi-Fi/BT, and I2C-HID are staged for subsequent milestones."]
+next_action = ["Run Stage 1 GitHub Actions workflow on macos-26 to build DarwinBoot + 4 KiB EL1 macOS 27.3 kernel."]
+evidence = []
+
+[[area]]
+id = "firmware"
+status = "planned"
+components = ["DarwinBoot"]
+paths = ["proprietary-files.txt", "dts/**"]
+inputs = ["Stock Lenovo ARM64 UEFI firmware with GOP 2944x1840 eDP scanout and external USB ESP (Disk 1 Partition 2)."]
+configuration = ["Boot UniXNU.efi / DarwinBoot.efi directly from external USB ESP without modifying internal NVMe."]
+procedure = ["Build DarwinBoot.efi and verify UEFI handoff to EL1 kernel entry."]
+findings = ["Stock UEFI provides GOP and GetMemoryMap() directly."]
+completion = ["DarwinBoot validates kernel/ADT/trustcache and hands off at EL1 with GOP framebuffer active."]
+limits = ["Not yet tested on Yoga Slim 7x hardware."]
+next_action = ["Deploy Stage 1 EFI payload to external USB ESP and capture GOP console output."]
+evidence = []
+
+[[area]]
+id = "cpu"
+status = "planned"
+components = ["ArmCpu", "ArmDTPlatform"]
+paths = ["dts/yoga_slim7x.dts", "configs/yoga_slim7x_macos_defconfig"]
+inputs = ["12x Qualcomm Oryon v1 cores (3 clusters x 4), GICv3 at 0x17a00000 / 0x17a60000, ARM Generic Timer @ 19.2 MHz, PSCI 1.0 SMC."]
+configuration = ["ArmCpu + ArmDTPlatform with timebase-hz=24000000 boot-arg for macOS userland."]
+procedure = ["Verify single-core and SMP bring-up at EL1 with native 4 KiB translation tables."]
+findings = ["Hardware Oryon v1 supports 4 KiB / 64 KiB granules natively at EL1."]
+completion = ["All 12 Oryon cores initialize and timer/IPI delivery is stable."]
+limits = ["Pending Stage 1 hardware boot."]
+next_action = ["Verify XNU entry and ArmCpu timer/GICv3 init on Yoga Slim 7x."]
+evidence = []
+
+[[area]]
+id = "display"
+status = "planned"
+components = ["GopFramebuffer"]
+paths = ["dts/yoga_slim7x.dts", "board.toml"]
+inputs = ["UEFI GOP framebuffer for 14.5-inch 2944x1840 OLED eDP panel."]
+configuration = ["GopFramebuffer with vc-text=1 for early kernel console text output."]
+procedure = ["Confirm vc-text=1 kernel console renders on panel during Stage 1 boot."]
+findings = ["Stock UEFI leaves GOP framebuffer active across ExitBootServices."]
+completion = ["Kernel console and macOS WindowServer scanout present cleanly."]
+limits = ["Pending Stage 1 hardware boot."]
+next_action = ["Verify vc-text=1 console output on Stage 1 boot."]
+evidence = []
+
+[[area]]
+id = "storage"
+status = "planned"
+components = ["RamBlock"]
+paths = ["board.toml", "configs/**"]
+inputs = ["Stage 1 RamBlock / external USB (QcomDwc3) root, followed by PCIe NVMe bring-up."]
+configuration = ["RamBlock enabled for Stage 1; QcomDwc3 and NVMe staged for Stage 2."]
+procedure = ["Boot Stage 1 kernel to platform expert, then attach external USB / NVMe root volume."]
+findings = ["UniXNU macos-27.3-26C5035r prelinks IOUSBHostFamily and IOUSBMassStorageDriver."]
+completion = ["APFS System + Data volumes mount and launchd starts."]
+limits = ["No native NVMe driver integrated yet."]
+next_action = ["Bring up QcomDwc3 USB storage first, then integrate PCIe NVMe."]
+evidence = []
+
+[[area]]
+id = "gpu"
+status = "planned"
+components = []
+paths = ["board.toml"]
+inputs = ["Qualcomm Adreno X1-85 (chip_id 0x43050c01, A7xx architecture)."]
+configuration = ["Target UniXNU/Adreno740 + UniXNU/NativeMetal (A740/A750 lineage) in Stage 3."]
+procedure = ["Adapt Adreno740 GMU/HFI/SMMU and NativeMetal to X1-85 register/firmware layout."]
+findings = ["Prior hardware testing confirmed X1-85 requires A7xx sysmem buffers_location and disabled FS tex prefetch."]
+completion = ["Hardware-accelerated Metal WindowServer desktop on Adreno X1-85."]
+limits = ["Deferred until Stage 2 userland boots."]
+next_action = ["Enable Adreno740 + NativeMetal after Stage 2 reaches launchd."]
+evidence = []
