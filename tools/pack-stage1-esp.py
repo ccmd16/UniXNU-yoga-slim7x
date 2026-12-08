@@ -78,7 +78,7 @@ def main():
     sys.path.insert(0, str(unixnu_root / 'scripts'))
     from unixnu import devicetree  # noqa: E402
 
-    adt_bytes = devicetree.generate(dtb_path.read_bytes(), board_config, unique_chip_id=args.unique_chip_id)
+    adt_bytes = devicetree.generate(dtb_path, board_config, unique_chip_id=args.unique_chip_id)
     (payloads_dir / 'kernel.macho.adt').write_bytes(adt_bytes)
 
     shutil.copy2(args.unixnu_efi, boot_dir / 'BOOTAA64.EFI')
