@@ -165,7 +165,10 @@ def main():
     (esp_dir / 'EFI/UniXNU/unixnu.toml').write_text(unixnu_toml)
     (out_dir / 'deploy-usb.ps1').write_text(DEPLOY_PS1)
 
-    files = sorted(p for p in [out_dir / 'deploy-usb.ps1', *esp_dir.rglob('*')] if p.is_file())
+    font_notice = out_dir / 'FONT-NOTICE.txt'
+    notice = font.read_text(encoding='utf-8').split('**/', 1)[0].removeprefix('/**')
+    font_notice.write_text(notice.strip('\n') + '\n', encoding='utf-8')
+    files = sorted(p for p in [out_dir / 'deploy-usb.ps1', font_notice, *esp_dir.rglob('*')] if p.is_file())
     hashes = {}
     for path in files:
         with path.open('rb') as stream:

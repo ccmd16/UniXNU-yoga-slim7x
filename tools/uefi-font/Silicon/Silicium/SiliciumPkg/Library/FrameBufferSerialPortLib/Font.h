@@ -35,7 +35,7 @@
 #define FONT_HEIGHT 16
 
 //
-// 5x12 Font
+// 5x12 font for the panic renderer's printable ASCII range (32 through 126).
 //
 #define GLYPH_FONT                        \
 {                                         \
@@ -86,7 +86,7 @@
   0x151000000008A884, 0x231000001D185B31, \
   0x11F00000000F8444, 0x0642109801821084, \
   0x0842108000021084, 0x3042108300321084, \
-  0x0004D64000000000, 0x0000000000000000  \
+  0x0004D64000000000                     \
 };
 
 #endif /* _FONT_H_ */

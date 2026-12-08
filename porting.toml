@@ -75,6 +75,7 @@ findings = [
   "Stage 1 kernel uses built-in vc-text=1 without GopFramebuffer C++ kext dependency.",
   "Retained verified GOP framebuffer ADT compatibility alongside Hamoa GIC/CPU updates in dts/yoga_slim7x.dts.",
   "Green marks entry into DarwinEnter after ExitBootServices. Yellow marks the last EL2 handoff instructions before ERET. Blue marks XNU entry. Magenta marks the XNU MMU-enable site. The instrumented source kernel also includes the panic screen.",
+  "The panic font stores the 95 printable ASCII glyphs used by the renderer so it fits the Stage 1 entry padding without changing the kernel layout.",
 ]
 completion = ["Kernel console and macOS WindowServer scanout present cleanly."]
 limits = ["Pending Stage 1 hardware boot."]
