@@ -19,6 +19,7 @@ findings = [
   "Format 2 schema requires [board] soc_source; pinned UniXNU-sm8550-common (2dc650ca) in feeds.toml while keeping standalone X1E-78-100 DTS and macOS 27.3 Stage 1 kernel workflow.",
   "Stage 1 macos-27.3 build uses soc:patches/xnu-12377/series (for zzz-boot-progress bsd_init.c context and cluster-aware MPIDR secondary boot), CONFIG_XNU_CRYPTO_BOOTSTRAP=source, and minimal components (ArmDTPlatform, ArmCpu).",
   "Added scripts/build-yoga-stage1-stubs.py (libYogaStage1Stubs.a) via CONFIG_XNU_EXTRA_LD_ARCHIVES to resolve _arm64_platform_sleep_hook, _native_exit_trace, _native_owner_root_accepted, and _native_owner_root_mount_device for Stage 1 standalone kernel linking, and fixed board.toml kernel_args timebase-hz=19200000.",
+  "Updated .github/workflows/stage1-kernel.yml to query Format 2 output path via unixnu status --json after Stage 1 kernel link verification.",
 ]
 completion = ["Source pins resolve cleanly, porting-record check passes, and Stage 1 macOS 27.3 kernel builds in CI."]
 limits = ["Initial Stage 1 bring-up; storage, GPU, Wi-Fi/BT, and I2C-HID are staged for subsequent milestones."]
@@ -205,7 +206,9 @@ procedure = ["Run stage1-kernel.yml and porting-record.yml on every push to main
 findings = [
   "macos-26 hosted runner starts immediately without queue delay.",
   "Added --skip-prelink native Stage 1 kernel build followed by best-effort prelink verification in stage1-kernel.yml.",
+  "Resolved exact Format 2 output directory (out/yoga-slim7x/macos-27.3-26C5035r/yoga_slim7x_macos/) dynamically from unixnu status --json after Stage 1 kernel.macho linked cleanly.",
   "Added tools/pack-stage1-esp.py to emit kernel.macho.adt, unixnu.toml, EFI/BOOT/BOOTAA64.EFI (UniXNU.efi), Payloads/DarwinBoot.efi, sealed kernel.macho, deploy-usb.ps1, and yoga-slim7x-stage1-esp.zip.",
+  "Verified Stage 1 native EL1 4 KiB macOS 27.3 kernel.macho builds and links cleanly with libYogaStage1Stubs.a (sha256 415714ad3dfa...).",
 ]
 completion = ["CI produces verified DTB, DarwinBoot.efi, and macOS 27.3 kernelcache."]
 limits = ["DarwinBoot/UniXNU EFI build step to be added alongside Stage 1 kernel artifact."]

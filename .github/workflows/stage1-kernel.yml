@@ -69,7 +69,9 @@ jobs:
         run: |
           set -euo pipefail
           ./unixnu build kernel --skip-prelink
-          ls -lh out/yoga_slim7x/kernel/kernel.macho
+          OUT_DIR="$(./unixnu status --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["output"])')"
+          echo "UNIXNU_OUT_DIR=$OUT_DIR" >> "$GITHUB_ENV"
+          ls -lh "$OUT_DIR/kernel/kernel.macho"
 
       - name: Build UniXNU.efi and EL2-capable DarwinBoot.efi
         run: |
@@ -79,15 +81,15 @@ jobs:
             ./unixnu build package --target RELEASE
           )
           python3 UniXNU-yoga-slim7x/tools/patch-darwinboot-el2.py \
-            --driver-dir UniXNU/out/yoga_slim7x/tree/drivers/DarwinBoot
+            --driver-dir "$UNIXNU_OUT_DIR/tree/drivers/DarwinBoot"
           TARGET=RELEASE \
-          UNIXNU_EDK2="$PWD/UniXNU/out/yoga_slim7x/tree/refer/edk2" \
-          CONF_PATH="$PWD/UniXNU/out/yoga_slim7x/package/Build/Conf" \
-          CLANG_BIN="$PWD/UniXNU/out/yoga_slim7x/toolchain/" \
+          UNIXNU_EDK2="$UNIXNU_OUT_DIR/tree/refer/edk2" \
+          CONF_PATH="$UNIXNU_OUT_DIR/package/Build/Conf" \
+          CLANG_BIN="$UNIXNU_OUT_DIR/toolchain/" \
           JOBS="$(sysctl -n hw.ncpu)" \
-          bash UniXNU/out/yoga_slim7x/tree/scripts/build-darwinboot.sh
-          ls -lh UniXNU/out/yoga_slim7x/package/Build/Out/AARCH64-RELEASE/UniXNU.efi \
-                 UniXNU/out/yoga_slim7x/tree/build/DarwinBoot/RELEASE_CLANGPDB/AARCH64/DarwinBoot.efi
+          bash "$UNIXNU_OUT_DIR/tree/scripts/build-darwinboot.sh"
+          ls -lh "$UNIXNU_OUT_DIR/package/Build/Out/AARCH64-RELEASE/UniXNU.efi" \
+                 "$UNIXNU_OUT_DIR/tree/build/DarwinBoot/RELEASE_CLANGPDB/AARCH64/DarwinBoot.efi"
 
       - name: Pack Stage 1 ESP Bundle (DTB -> ADT, unixnu.toml, zip, deploy-usb.ps1)
         run: |
@@ -95,12 +97,12 @@ jobs:
           python3 UniXNU-yoga-slim7x/tools/pack-stage1-esp.py \
             --unixnu-root UniXNU \
             --device-root UniXNU-yoga-slim7x \
-            --unixnu-efi UniXNU/out/yoga_slim7x/package/Build/Out/AARCH64-RELEASE/UniXNU.efi \
-            --darwinboot-efi UniXNU/out/yoga_slim7x/tree/build/DarwinBoot/RELEASE_CLANGPDB/AARCH64/DarwinBoot.efi \
-            --kernel UniXNU/out/yoga_slim7x/kernel/kernel.macho \
+            --unixnu-efi "$UNIXNU_OUT_DIR/package/Build/Out/AARCH64-RELEASE/UniXNU.efi" \
+            --darwinboot-efi "$UNIXNU_OUT_DIR/tree/build/DarwinBoot/RELEASE_CLANGPDB/AARCH64/DarwinBoot.efi" \
+            --kernel "$UNIXNU_OUT_DIR/kernel/kernel.macho" \
             --output-dir stage1-out
           mkdir -p stage1-out/logs
-          find UniXNU/out -path '*/logs/*.log' -exec cp {} stage1-out/logs/ \; || true
+          find "$UNIXNU_OUT_DIR/logs" -maxdepth 2 -name '*.log' -exec cp {} stage1-out/logs/ \; || true
 
       - name: Attempt full macOS 27.3 prelink (best-effort diagnostic in Stage 1)
         continue-on-error: true
@@ -108,7 +110,7 @@ jobs:
         run: |
           set -euo pipefail
           ./unixnu build prelink
-          cp out/yoga_slim7x/kernel/kernel.macho ../stage1-out/kernel.prelinked.macho || true
+          cp "$UNIXNU_OUT_DIR/kernel/kernel.macho" ../stage1-out/kernel.prelinked.macho || true
 
       - name: Collect failure logs if anything failed
         if: failure()
