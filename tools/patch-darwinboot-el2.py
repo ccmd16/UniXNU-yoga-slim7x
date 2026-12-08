@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
-"""Patch DarwinBoot so stock ARM64 UEFI handoff at EL2 drops cleanly to EL1h before XNU entry."""
+"""Add the Yoga watchdog and EL2-to-EL1 handoff to the pinned DarwinBoot source."""
 import argparse
-import subprocess
 from pathlib import Path
 
 DARWINBOOT_C_OLD = """  if ((Request->KextCount != 0) || (Request->DeviceTree != NULL) || (Request->DeviceTreeSize != 0) ||
@@ -12,6 +11,94 @@ DARWINBOOT_C_NEW = """  if ((Request->KextCount != 0) || (Request->DeviceTree !=
       ((DarwinCurrentEl () != 4) && (DarwinCurrentEl () != 8))) {
     Print (L"DARWINBOOT: unsupported inputs or exception level EL%u; firmware retained\\n",
            (UINT32)(DarwinCurrentEl () >> 2));"""
+
+ENTER_DECL = "VOID EFIAPI DarwinEnter (UINT64 Args, UINT64 Entry, UINT64 Memory, UINT64 Size, UINT64 VideoBase, UINT64 VideoBytes);"
+ENTER_DECL_YOGA = """BOOLEAN EFIAPI DarwinYogaArmWatchdog (UINT64 Ticks);
+VOID EFIAPI DarwinEnter (UINT64 Args, UINT64 Entry, UINT64 Memory, UINT64 Size,
+                         UINT64 VideoBase, UINT64 VideoBytes, UINT64 Yellow, UINT64 RowBytes);"""
+
+BOOT_ARGS_END = """  Root = NULL;
+  Image = NULL;"""
+WATCHDOG_TEST = """  // The menu's watchdog check stays in UEFI, where a timed firmware reset is available.
+  if (AsciiStrCmp (CommandLine, "yoga-watchdog-check=1") == 0) {
+    if (DarwinCurrentEl () != 8) { return EFI_UNSUPPORTED; }
+    Status = gBS->SetWatchdogTimer (45, 0x10000, 0, NULL);
+    if (EFI_ERROR (Status)) { return Status; }
+    Print (L"YOGA: checking APSS watchdog (8 s); firmware fallback at 20 s\\n");
+    if (DarwinYogaArmWatchdog (8 * 32764)) {
+      gBS->Stall (18000000);
+      Print (L"YOGA: APSS did not reset; using firmware fallback\\n");
+    } else {
+      Print (L"YOGA: APSS mapping or register readback failed\\n");
+    }
+    gBS->Stall (2000000);
+    gST->RuntimeServices->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
+    return EFI_DEVICE_ERROR;
+  }
+  Root = NULL;
+  Image = NULL;"""
+
+ENTRY_LOG = '  Print (L"DARWINBOOT: inputs validated; exiting boot services\\n");'
+ARM_WATCHDOG = """  // Keep the firmware fallback until ExitBootServices. Arm after lengthy payload
+  // preparation so the next 28 seconds cover handoff and early XNU.
+  if (DarwinCurrentEl () == 8) {
+    Status = gBS->SetWatchdogTimer (45, 0x10000, 0, NULL);
+    if (EFI_ERROR (Status) || !DarwinYogaArmWatchdog (28 * 32764)) {
+      Print (L"YOGA: watchdog unavailable; retaining UEFI\\n");
+      Status = EFI_DEVICE_ERROR;
+      goto Fail;
+    }
+    Print (L"YOGA: APSS armed, enable and bite read back (28 s)\\n");
+  }
+  Print (L"DARWINBOOT: inputs validated; exiting boot services\\n");"""
+
+WATCHDOG_ASM = """// x0=ticks. Firmware must map the APSS registers as identity-mapped Device memory.
+// x16/x17 are scratch registers for the common programming sequence.
+.macro yoga_arm_watchdog ticks
+  mov x16, #0x17410000
+  str wzr, [x16, #8]
+  mov w17, #1
+  str w17, [x16, #4]
+  str \\ticks, [x16, #16]
+  str \\ticks, [x16, #20]
+  dsb sy
+  str w17, [x16, #8]
+  dsb sy
+.endm
+
+ASM_FUNC(DarwinYogaArmWatchdog)
+  mov x1, #0x17410000
+  mrs x2, sctlr_el2
+  tbz x2, #0, 2f
+  mrs x2, par_el1
+  at s1e2w, x1
+  isb
+  mrs x3, par_el1
+  msr par_el1, x2
+  tbnz x3, #0, 1f
+  tst x3, #0xf000000000000000
+  b.ne 1f
+  and x3, x3, #0x0000fffffffff000
+  cmp x3, x1
+  b.ne 1f
+2:
+  ldr w1, [x1, #8]
+  cbnz w1, 1f
+  yoga_arm_watchdog w0
+  ldr w1, [x16, #8]
+  tbz w1, #0, 1f
+  ldr w1, [x16, #16]
+  cmp w1, w0
+  b.ne 1f
+  ldr w1, [x16, #20]
+  cmp w1, w0
+  cset w0, eq
+  ret
+1:
+  mov w0, wzr
+  ret
+
+"""
 
 ENTRY_S_OLD = """  ic iallu
   dsb sy
@@ -42,6 +129,19 @@ ENTRY_S_NEW = """  ic iallu
   tlbi alle2
   dsb sy
   isb
+  // Confirm the counter survived ExitBootServices with its original budget.
+  // Some firmware watchdog drivers stop the timer during that transition.
+  mov x16, #0x17410000
+  movz w5, #0xff90
+  movk w5, #0x000d, lsl #16 // 28 * 32764
+  ldr w4, [x16, #8]
+  tbz w4, #0, 11f
+  ldr w4, [x16, #20]
+  cmp w4, w5
+  b.eq 10f
+11:
+  yoga_arm_watchdog w5
+10:
   mov x4, #(1 << 31)
   msr hcr_el2, x4
   msr hstr_el2, xzr
@@ -73,6 +173,24 @@ ENTRY_S_NEW = """  ic iallu
   tlbi vmalle1
   dsb sy
   isb
+  // The loader validated this rectangle against the GOP dimensions.
+  // Yellow means EL2 setup reached the last instructions before ERET.
+  mov x4, x14
+  cbz x4, 7f
+  movz w6, #0xFF00
+  movk w6, #0xFFFF, lsl #16
+  mov x7, #24
+8:
+  mov x9, #96
+9:
+  subs x9, x9, #4
+  str w6, [x4, x9]
+  b.ne 9b
+  add x4, x4, x15
+  subs x7, x7, #1
+  b.ne 8b
+  dsb sy
+7:
   mov x4, sp
   msr sp_el1, x4
   msr elr_el2, x1
@@ -92,12 +210,13 @@ ENTRY_S_NEW = """  ic iallu
   br x1"""
 
 
-def replace_once(path: Path, old: str, new: str):
-    text = path.read_text()
+def replace_once(path: Path, text: str, old: str, new: str) -> str:
+    if new in text:
+        return text
     count = text.count(old)
     if count != 1:
         raise SystemExit(f'{path}: expected 1 match for patch block, found {count}')
-    path.write_text(text.replace(old, new, 1))
+    return text.replace(old, new, 1)
 
 
 def main():
@@ -105,13 +224,43 @@ def main():
     parser.add_argument('--driver-dir', required=True, type=Path)
     args = parser.parse_args()
 
-    driver_dir = args.driver_dir.resolve()
-    if (driver_dir / '.git').exists():
-        subprocess.run(['git', '-C', str(driver_dir), 'checkout', '--', '.'], check=True)
+    driver_dir = args.driver_dir.resolve() / 'DarwinBootPkg/Driver'
+    c_path = driver_dir / 'DarwinBoot.c'
+    entry_path = driver_dir / 'Entry.S'
+    c_source = c_path.read_text(encoding='utf-8')
+    entry_source = entry_path.read_text(encoding='utf-8')
 
-    replace_once(driver_dir / 'DarwinBootPkg/Driver/DarwinBoot.c', DARWINBOOT_C_OLD, DARWINBOOT_C_NEW)
-    replace_once(driver_dir / 'DarwinBootPkg/Driver/Entry.S', ENTRY_S_OLD, ENTRY_S_NEW)
-    print(f'Patched DarwinBoot in {driver_dir} for EL2/EL1 handoff')
+    for old, new in (
+        (ENTER_DECL, ENTER_DECL_YOGA),
+        (DARWINBOOT_C_OLD, DARWINBOOT_C_NEW),
+        (BOOT_ARGS_END, WATCHDOG_TEST),
+        (ENTRY_LOG, ARM_WATCHDOG),
+        ('  UINT64                          VideoBytes;',
+         '  UINT64                          VideoBytes;\n  UINT64                          Yellow;'),
+        ('  for (Attempt = 0; Attempt < 3; Attempt++) {\n    MapSize = Capacity;',
+         '  Yellow = 0;\n'
+         '  if ((VideoBytes != 0) && (Video[3] >= 156) && (Video[4] >= 48) &&\n'
+         '      (Video[5] == 32) && (Video[3] <= Video[2] / 4) &&\n'
+         '      (Video[0] <= MAX_UINT64 - VideoBytes)) {\n'
+         '    Yellow = Video[0] + (Video[4] - 48) * Video[2] + (Video[3] - 156) * 4;\n'
+         '  }\n'
+         '  for (Attempt = 0; Attempt < 3; Attempt++) {\n    MapSize = Capacity;'),
+        ('WindowSize, Video[0], Video[2] * Video[4]);',
+         'WindowSize, Video[0], VideoBytes, Yellow, Video[2]);'),
+        ('HeadSize, Video[0], Video[2] * Video[4]);',
+         'HeadSize, Video[0], VideoBytes, Yellow, Video[2]);'),
+    ):
+        c_source = replace_once(c_path, c_source, old, new)
+
+    handoff = 'ASM_FUNC(DarwinEnter)\n  msr daifset, #15'
+    entry_source = replace_once(entry_path, entry_source, handoff,
+                                handoff + '\n  mov x14, x6\n  mov x15, x7')
+    entry_source = replace_once(entry_path, entry_source, 'ASM_FUNC(DarwinCurrentEl)',
+                                WATCHDOG_ASM + 'ASM_FUNC(DarwinCurrentEl)')
+    entry_source = replace_once(entry_path, entry_source, ENTRY_S_OLD, ENTRY_S_NEW)
+    c_path.write_text(c_source, encoding='utf-8')
+    entry_path.write_text(entry_source, encoding='utf-8')
+    print(f'Patched DarwinBoot in {driver_dir} for APSS watchdog and EL2 handoff')
 
 
 if __name__ == '__main__':

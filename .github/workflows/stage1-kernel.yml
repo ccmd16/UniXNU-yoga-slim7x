@@ -28,7 +28,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: ccmd16/UniXNU
-          ref: main
+          ref: 0ae5817064e64896e2bdb1b73ec5bbce6d7d68ff
           path: UniXNU
           persist-credentials: false
 
@@ -91,7 +91,7 @@ jobs:
           ls -lh "$UNIXNU_OUT_DIR/package/Build/Out/AARCH64-RELEASE/UniXNU.efi" \
                  "$UNIXNU_OUT_DIR/tree/build/DarwinBoot/RELEASE_CLANGPDB/AARCH64/DarwinBoot.efi"
 
-      - name: Pack Stage 1 ESP Bundle (DTB -> ADT, unixnu.toml, zip, deploy-usb.ps1)
+      - name: Add entry probes, seal kernel, and verify Stage 1 ESP archive
         run: |
           set -euo pipefail
           python3 UniXNU-yoga-slim7x/tools/pack-stage1-esp.py \

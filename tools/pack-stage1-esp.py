@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Assemble a Stage 1 FAT32 ESP bundle (UniXNU.efi, DarwinBoot.efi, kernel.macho, ADT, unixnu.toml)."""
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -21,21 +22,38 @@ if (-not (Test-Path -Path (Join-Path $SourceEsp 'EFI\BOOT\BOOTAA64.EFI'))) {
     throw "Missing EFI\BOOT\BOOTAA64.EFI under $SourceEsp"
 }
 
-$part = Get-Partition -DriveLetter $DriveLetter -ErrorAction Stop
-$disk = Get-Disk -Number $part.DiskNumber -ErrorAction Stop
-if ($part.DiskNumber -eq 0 -or $disk.IsBoot -or $disk.IsSystem) {
-    throw "Refusing to write to internal/system Disk $($part.DiskNumber) ($($disk.FriendlyName)). Target the external USB drive."
+$part = Get-Partition -DriveLetter $DriveLetter -ErrorAction SilentlyContinue
+if (-not $part) {
+    $vol = (mountvol "${DriveLetter}:\" /L 2>$null | Out-String).Trim()
+    if ($vol) {
+        $part = Get-Partition | Where-Object { $_.AccessPaths -contains $vol } | Select-Object -First 1
+    }
+}
+if (-not $part) {
+    throw "Cannot resolve partition for drive ${DriveLetter}:"
+}
+$disk = Get-Disk -Number $part.DiskNumber
+$volume = Get-Volume -DriveLetter $DriveLetter
+if ($disk.BusType -ne 'USB' -or $disk.IsBoot -or $disk.IsSystem -or
+    $part.IsBoot -or $part.IsSystem -or $volume.FileSystem -ne 'FAT32' -or
+    $part.GptType -ne '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}') {
+    throw "Target ${DriveLetter}: must be a FAT32 EFI System Partition on an external USB drive."
 }
 
 $targetRoot = "${DriveLetter}:\"
-$efiTarget = Join-Path $targetRoot 'EFI'
 Write-Host "Deploying Yoga Slim 7x Stage 1 ESP to $targetRoot (Disk $($part.DiskNumber): $($disk.FriendlyName), Bus=$($disk.BusType))..."
-if (Test-Path $efiTarget) {
-    Remove-Item -Path $efiTarget -Recurse -Force
+$sourceRoot = (Resolve-Path -LiteralPath $SourceEsp).ProviderPath.TrimEnd('\')
+foreach ($source in Get-ChildItem -LiteralPath (Join-Path $sourceRoot 'EFI') -Recurse -File) {
+    $relative = $source.FullName.Substring($sourceRoot.Length + 1)
+    $target = Join-Path $targetRoot $relative
+    $null = New-Item -ItemType Directory -Path (Split-Path -Parent $target) -Force
+    Copy-Item -LiteralPath $source.FullName -Destination $target -Force
+    if ((Get-FileHash -LiteralPath $source.FullName).Hash -ne (Get-FileHash -LiteralPath $target).Hash) {
+        throw "Readback hash mismatch for $relative"
+    }
+    Write-Host "Verified $relative"
 }
-Copy-Item -Path (Join-Path $SourceEsp 'EFI') -Destination $targetRoot -Recurse -Force
-Get-ChildItem -Path $efiTarget -Recurse -File | Format-Table FullName, Length -AutoSize
-Write-Host "Done. Safely eject ${DriveLetter}: and boot Yoga Slim 7x from USB (Fn+F12 / Novo menu)."
+Write-Host "Safely eject ${DriveLetter}: after verifying the bundle manifest."
 '''
 
 
@@ -88,18 +106,29 @@ def main():
 
     payload_cfg = board_config.get('payload', {})
     kernel_args = ' '.join(str(x) for x in payload_cfg.get('kernel_args', ['-v', 'serial=3', 'vc-text=1', 'timebase-hz=19200000', 'debug=0x14e']))
+    probe_script = unixnu_root / 'scripts/patch-xnu-entry-probe.py'
+    font_root = device_root / 'tools/uefi-font'
+    font = font_root / 'Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib/Font.h'
+    if not font.is_file():
+        raise SystemExit(f'Missing panic-screen font: {font}')
+    probe_env = dict(os.environ, UNIXNU_UEFI=str(font_root))
+    subprocess.run(
+        [sys.executable, str(probe_script), str(kernel_dst), '--panic-screen', '--no-reset'],
+        env=probe_env,
+        cwd=unixnu_root,
+        check=True,
+    )
     seal_script = unixnu_root / 'scripts/seal-source-crypto-kernel.py'
-    if seal_script.is_file():
-        seal_env = dict(
-            os.environ,
-            UNIXNU_XNU_ARCH='arm64e',
-            UNIXNU_IOS_VERSION=str(board_config.get('os', {}).get('ios_version', '27.0')),
-        )
-        subprocess.run(
-            [sys.executable, str(seal_script), str(kernel_dst), '--kernel-args', kernel_args],
-            env=seal_env,
-            check=True,
-        )
+    seal_env = dict(
+        os.environ,
+        UNIXNU_XNU_ARCH='arm64e',
+        UNIXNU_IOS_VERSION=str(board_config.get('os', {}).get('ios_version', '27.0')),
+    )
+    subprocess.run(
+        [sys.executable, str(seal_script), str(kernel_dst), '--kernel-args', kernel_args],
+        env=seal_env,
+        check=True,
+    )
     title = payload_cfg.get('title', 'UniXNU macOS 27.3 (Yoga Slim 7x)')
     unixnu_toml = (
         'version = 1\n'
@@ -117,6 +146,12 @@ def main():
         'path = "Payloads/kernel.macho"\n'
         f'args = {json.dumps(kernel_args)}\n'
         '[[entry]]\n'
+        'id = "watchdog-check"\n'
+        'title = "Verify APSS watchdog (returns to firmware)"\n'
+        'type = "xnu"\n'
+        'path = "Payloads/kernel.macho"\n'
+        'args = "yoga-watchdog-check=1"\n'
+        '[[entry]]\n'
         'id = "reset"\n'
         'title = "Restart"\n'
         'type = "action"\n'
@@ -130,23 +165,34 @@ def main():
     (esp_dir / 'EFI/UniXNU/unixnu.toml').write_text(unixnu_toml)
     (out_dir / 'deploy-usb.ps1').write_text(DEPLOY_PS1)
 
-    zip_path = out_dir / 'yoga-slim7x-stage1-esp.zip'
-    with zipfile.ZipFile(zip_path, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
-        for file_path in sorted([out_dir / 'deploy-usb.ps1', *esp_dir.rglob('*')]):
-            if file_path.is_file():
-                zf.write(file_path, file_path.relative_to(out_dir))
-
+    files = sorted(p for p in [out_dir / 'deploy-usb.ps1', *esp_dir.rglob('*')] if p.is_file())
+    hashes = {}
+    for path in files:
+        with path.open('rb') as stream:
+            hashes[path.relative_to(out_dir).as_posix()] = hashlib.file_digest(stream, 'sha256').hexdigest()
     manifest = {
         'boot_args': kernel_args,
         'unique_chip_id': args.unique_chip_id,
-        'files': {
-            str(p.relative_to(out_dir)): p.stat().st_size
-            for p in sorted(out_dir.rglob('*'))
-            if p.is_file() and p != zip_path
-        },
-        'zip_bytes': zip_path.stat().st_size,
+        'files': {p.relative_to(out_dir).as_posix(): p.stat().st_size for p in files},
+        'sha256': hashes,
     }
-    (out_dir / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
+    manifest_path = out_dir / 'manifest.json'
+    manifest_path.write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
+
+    zip_path = out_dir / 'yoga-slim7x-stage1-esp.zip'
+    with zipfile.ZipFile(zip_path, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+        for path in [manifest_path, *files]:
+            zf.write(path, path.relative_to(out_dir).as_posix())
+
+    with zipfile.ZipFile(zip_path) as zf:
+        for name, expected in hashes.items():
+            with zf.open(name) as stream:
+                actual = hashlib.file_digest(stream, 'sha256').hexdigest()
+            if actual != expected:
+                raise SystemExit(f'ESP archive hash mismatch: {name}')
+        if zf.read('manifest.json') != manifest_path.read_bytes():
+            raise SystemExit('ESP archive manifest mismatch')
+    print(f'Verified {len(files)} files in {zip_path.name} ({zip_path.stat().st_size} bytes)')
     print(json.dumps(manifest, indent=2))
 
 

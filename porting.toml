@@ -30,7 +30,7 @@ evidence = []
 id = "firmware"
 status = "planned"
 components = ["DarwinBoot"]
-paths = ["proprietary-files.txt", "dts/**"]
+paths = ["proprietary-files.txt", "dts/**", "tools/patch-darwinboot-el2.py", "tools/pack-stage1-esp.py"]
 inputs = ["Stock Lenovo ARM64 UEFI firmware with GOP 2944x1840 eDP scanout and external USB ESP (Disk 1 Partition 2)."]
 configuration = ["Boot UniXNU.efi / Payloads/DarwinBoot.efi directly from external USB ESP without modifying internal NVMe."]
 procedure = ["Build DarwinBoot.efi and verify UEFI handoff to EL1 kernel entry."]
@@ -38,10 +38,11 @@ findings = [
   "Stock UEFI provides GOP and GetMemoryMap() directly; payload loader set to payload for ESP-loaded DarwinBoot.efi.",
   "Updated dts/yoga_slim7x.dts GICv3 node to unixnu,adt-name = \"intc\" and verified Hamoa GIC addresses (GICD 0x17000000, GICR 0x17080000 len 0x300000, stride 0x40000) for ArmDTPlatform/AppleARMPE.",
   "Added tools/patch-darwinboot-el2.py so DarwinBoot accepts CurrentEL == 8 from stock Yoga Slim 7x ARM64 UEFI and drops cleanly from EL2 to EL1h (configuring HCR_EL2.RW, CNTHCTL_EL2, CPTR_EL2, and ICC_SRE_EL2) before entering XNU.",
+  "DarwinBoot verifies the APSS watchdog mapping, enable bit, and bite interval before exiting UEFI. An opt-in menu entry checks the 8-second APSS reset with a 20-second firmware reset fallback. Normal Stage 1 uses a 28-second watchdog.",
 ]
 completion = ["DarwinBoot validates kernel/ADT/trustcache and hands off at EL1 with GOP framebuffer active."]
-limits = ["Not yet tested on Yoga Slim 7x hardware."]
-next_action = ["Deploy Stage 1 EFI payload to external USB ESP and capture GOP console output."]
+limits = ["The prior Stage 1 bundle reached the green loader marker on hardware. The new APSS reset and subsequent Windows boot still require hardware verification."]
+next_action = ["Verify the short watchdog check and return to Windows with Windows Boot Manager as the firmware default. Then record the last marker reached by the instrumented Stage 1 kernel."]
 evidence = []
 
 [[area]]
@@ -65,7 +66,7 @@ evidence = []
 id = "display"
 status = "planned"
 components = []
-paths = ["dts/yoga_slim7x.dts"]
+paths = ["dts/yoga_slim7x.dts", "tools/pack-stage1-esp.py", "tools/uefi-font/**"]
 inputs = ["UEFI GOP framebuffer for 14.5-inch 2944x1840 OLED eDP panel."]
 configuration = ["Stage 1 uses macos-verbose-text-console (vc-text=1) on DarwinBoot GOP PE_state.video; GopFramebuffer C++ kext deferred to Stage 2."]
 procedure = ["Confirm vc-text=1 kernel console renders on panel during Stage 1 boot."]
@@ -73,6 +74,7 @@ findings = [
   "Stock UEFI leaves GOP framebuffer active across ExitBootServices.",
   "Stage 1 kernel uses built-in vc-text=1 without GopFramebuffer C++ kext dependency.",
   "Retained verified GOP framebuffer ADT compatibility alongside Hamoa GIC/CPU updates in dts/yoga_slim7x.dts.",
+  "Green marks entry into DarwinEnter after ExitBootServices. Yellow marks the last EL2 handoff instructions before ERET. Blue marks XNU entry. Magenta marks the XNU MMU-enable site. The instrumented source kernel also includes the panic screen.",
 ]
 completion = ["Kernel console and macOS WindowServer scanout present cleanly."]
 limits = ["Pending Stage 1 hardware boot."]
