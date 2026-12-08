@@ -66,24 +66,40 @@ jobs:
           ./unixnu ipsw fetch
           ./unixnu tree
 
-      - name: Build Stage 1 macOS 27.3 EL1 4KB Kernel
+      - name: Build Stage 1 macOS 27.3 EL1 4KB Kernel (--skip-prelink)
         working-directory: UniXNU
         run: |
           set -euo pipefail
-          ./unixnu build kernel
+          ./unixnu build kernel --skip-prelink
+          mkdir -p ../stage1-out
+          cp build/yoga_slim7x.dtb ../stage1-out/ 2>/dev/null || cp ../build/yoga_slim7x.dtb ../stage1-out/
+          cp ../UniXNU-yoga-slim7x/unixnu.lock ../stage1-out/ 2>/dev/null || true
+          find out -path '*/kernel/kernel.macho' -exec cp {} ../stage1-out/kernel.native.macho \;
+          find out -path '*/kernel/kernel.json' -exec cp {} ../stage1-out/kernel.native.json \;
+          ls -lh ../stage1-out/
 
-      - name: Stage artifacts
+      - name: Attempt full macOS 27.3 prelink (best-effort diagnostic in Stage 1)
+        id: prelink_try
+        continue-on-error: true
+        working-directory: UniXNU
         run: |
           set -euo pipefail
-          mkdir -p stage1-out
-          cp build/yoga_slim7x.dtb stage1-out/
-          cp UniXNU-yoga-slim7x/unixnu.lock stage1-out/ 2>/dev/null || true
-          find UniXNU/out -maxdepth 6 \( -name 'mach.development*' -o -name 'kernelcache*' -o -name '*.macho' \) -exec cp {} stage1-out/ \; || true
-          ls -lh stage1-out/
+          ./unixnu build prelink
+          find out -path '*/kernel/kernel.macho' -exec cp {} ../stage1-out/kernel.prelinked.macho \;
+          ls -lh ../stage1-out/
 
-      - name: Upload Stage 1 Kernel & DTB
+      - name: Collect build logs on failure
+        if: failure()
+        run: |
+          set -euo pipefail
+          mkdir -p stage1-out/logs
+          find UniXNU/out -path '*/logs/*.log' -exec cp {} stage1-out/logs/ \; || true
+
+      - name: Upload Stage 1 Kernel, DTB & Logs
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: yoga-slim7x-stage1-macos27-kernel
           path: stage1-out/
           if-no-files-found: warn
+          retention-days: 5

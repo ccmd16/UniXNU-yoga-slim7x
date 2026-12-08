@@ -13,10 +13,6 @@ example = false
 include = [
   "ArmDTPlatform",
   "ArmCpu",
-  "GopFramebuffer",
-  "SoftwareAES",
-  "AppleKeyStoreState",
-  "RamBlock",
   "XnuPrelink",
   "DarwinBoot",
 ]
@@ -24,17 +20,13 @@ include = [
 [kernel]
 defconfig = "yoga_slim7x_macos_defconfig"
 config_fragments = ["arch:configs/common.config", "os:configs/macos.config"]
-patch_series = ["arch:patches/xnu/series", "os:patches/xnu/series", "device:patches/xnu/series"]
+patch_series = ["arch:patches/xnu/series", "soc:patches/xnu-12377/series", "os:patches/xnu/series", "device:patches/xnu/series"]
 archives = [
   "build-corecrypto-14.py",
   "build-corecrypto-14.py --namespace",
   "component:ArmDTPlatform",
   "component:ArmCpu",
   "build-libpthread-kernel.py",
-  "component:GopFramebuffer",
-  "component:SoftwareAES",
-  "component:AppleKeyStoreState",
-  "component:RamBlock",
 ]
 
 [device_tree]
@@ -44,16 +36,14 @@ include_dirs = ["device:dts"]
 [payload]
 volume = "YOGA7X"
 size_mib = 200
-loader = "firmware"
+loader = "payload"
 title = "UniXNU macOS 27.3 (Yoga Slim 7x)"
 kernel_args = [
   "-v",
   "serial=3",
   "vc-text=1",
   "timebase-hz=24000000",
-  "apfs-boot-shim=1",
   "acm_fastsim=1",
-  "boot-progress=2",
 ]
 
 [package]
@@ -72,5 +62,5 @@ build = "26C5035r"
 data_seed_tool = "scripts/make-macos-data-seed.py"
 data_gib = 64
 skip_setup = false
-boot_shims = true
+boot_shims = false
 gpu_addon = false
