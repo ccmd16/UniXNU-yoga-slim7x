@@ -70,7 +70,7 @@ def main():
     )
 
     status_json = subprocess.check_output(
-        [sys.executable, str(unixnu_root / 'unixnu'), '-D', str(device_root), 'status', '--json'],
+        [sys.executable, str(unixnu_root / 'unixnu'), 'status', '-D', str(device_root), '--json'],
         text=True,
     )
     board_config = json.loads(status_json)['board']
@@ -90,7 +90,16 @@ def main():
     kernel_args = ' '.join(str(x) for x in payload_cfg.get('kernel_args', ['-v', 'serial=3', 'vc-text=1', 'timebase-hz=19200000', 'debug=0x14e']))
     seal_script = unixnu_root / 'scripts/seal-source-crypto-kernel.py'
     if seal_script.is_file():
-        subprocess.run([sys.executable, str(seal_script), str(kernel_dst), '--kernel-args', kernel_args], check=True)
+        seal_env = dict(
+            os.environ,
+            UNIXNU_XNU_ARCH='arm64e',
+            UNIXNU_IOS_VERSION=str(board_config.get('os', {}).get('ios_version', '27.0')),
+        )
+        subprocess.run(
+            [sys.executable, str(seal_script), str(kernel_dst), '--kernel-args', kernel_args],
+            env=seal_env,
+            check=True,
+        )
     title = payload_cfg.get('title', 'UniXNU macOS 27.3 (Yoga Slim 7x)')
     unixnu_toml = (
         'version = 1\n'

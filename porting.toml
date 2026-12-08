@@ -209,6 +209,7 @@ findings = [
   "Resolved exact Format 2 output directory (out/yoga-slim7x/macos-27.3-26C5035r/yoga_slim7x_macos/) dynamically from unixnu status --json after Stage 1 kernel.macho linked cleanly.",
   "Added tools/pack-stage1-esp.py to emit kernel.macho.adt, unixnu.toml, EFI/BOOT/BOOTAA64.EFI (UniXNU.efi), Payloads/DarwinBoot.efi, sealed kernel.macho, deploy-usb.ps1, and yoga-slim7x-stage1-esp.zip.",
   "Verified Stage 1 native EL1 4 KiB macOS 27.3 kernel.macho builds and links cleanly with libYogaStage1Stubs.a (sha256 415714ad3dfa...).",
+  "Verified UniXNU.efi (97K) and EL2-capable DarwinBoot.efi (48K) compile cleanly with CLANGPDB/RELEASE; fixed unixnu status argument order in tools/pack-stage1-esp.py.",
 ]
 completion = ["CI produces verified DTB, DarwinBoot.efi, and macOS 27.3 kernelcache."]
 limits = ["DarwinBoot/UniXNU EFI build step to be added alongside Stage 1 kernel artifact."]
