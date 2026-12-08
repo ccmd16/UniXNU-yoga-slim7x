@@ -2,7 +2,7 @@
 
 /*
  * Stage 1 bring-up Device Tree for Lenovo Yoga Slim 7x (Qualcomm Snapdragon X Elite X1E-78-100).
- * Hardware addresses follow mainline Linux arch/arm64/boot/dts/qcom/x1e80100.dtsi
+ * Hardware addresses match mainline Linux arch/arm64/boot/dts/qcom/hamoa.dtsi
  * and x1e80100-lenovo-yoga-slim7x.dts.
  */
 / {
@@ -12,85 +12,91 @@
     #size-cells = <2>;
     interrupt-parent = <&intc>;
 
-    chosen {
-        stdout-path = "serial0:115200n8";
-    };
-
     cpus {
-        #address-cells = <1>;
+        #address-cells = <2>;
         #size-cells = <0>;
+        timebase-frequency = <19200000>;
 
         cpu0: cpu@0 {
             device_type = "cpu";
             compatible = "qcom,oryon";
-            reg = <0x00000000>;
+            reg = <0x0 0x0>;
             enable-method = "psci";
         };
         cpu1: cpu@100 {
             device_type = "cpu";
             compatible = "qcom,oryon";
-            reg = <0x00000100>;
+            reg = <0x0 0x100>;
             enable-method = "psci";
         };
         cpu2: cpu@200 {
             device_type = "cpu";
             compatible = "qcom,oryon";
-            reg = <0x00000200>;
+            reg = <0x0 0x200>;
             enable-method = "psci";
         };
         cpu3: cpu@300 {
             device_type = "cpu";
             compatible = "qcom,oryon";
-            reg = <0x00000300>;
+            reg = <0x0 0x300>;
             enable-method = "psci";
         };
+        /* Clusters 1 & 2 disabled during initial Stage 1 console bring-up until MPIDR & ArmCpu slots are expanded */
         cpu4: cpu@10000 {
             device_type = "cpu";
             compatible = "qcom,oryon";
-            reg = <0x00010000>;
+            reg = <0x0 0x10000>;
             enable-method = "psci";
+            status = "disabled";
         };
         cpu5: cpu@10100 {
             device_type = "cpu";
             compatible = "qcom,oryon";
-            reg = <0x00010100>;
+            reg = <0x0 0x10100>;
             enable-method = "psci";
+            status = "disabled";
         };
         cpu6: cpu@10200 {
             device_type = "cpu";
             compatible = "qcom,oryon";
-            reg = <0x00010200>;
+            reg = <0x0 0x10200>;
             enable-method = "psci";
+            status = "disabled";
         };
         cpu7: cpu@10300 {
             device_type = "cpu";
             compatible = "qcom,oryon";
-            reg = <0x00010300>;
+            reg = <0x0 0x10300>;
             enable-method = "psci";
+            status = "disabled";
         };
         cpu8: cpu@20000 {
             device_type = "cpu";
             compatible = "qcom,oryon";
-            reg = <0x00020000>;
+            reg = <0x0 0x20000>;
             enable-method = "psci";
+            status = "disabled";
         };
         cpu9: cpu@20100 {
             device_type = "cpu";
             compatible = "qcom,oryon";
-            reg = <0x00020100>;
+            reg = <0x0 0x20100>;
             enable-method = "psci";
+            status = "disabled";
         };
         cpu10: cpu@20200 {
             device_type = "cpu";
             compatible = "qcom,oryon";
-            reg = <0x00020200>;
+            reg = <0x0 0x20200>;
             enable-method = "psci";
+            status = "disabled";
         };
         cpu11: cpu@20300 {
             device_type = "cpu";
             compatible = "qcom,oryon";
-            reg = <0x00020300>;
+            reg = <0x0 0x20300>;
             enable-method = "psci";
+            status = "disabled";
         };
     };
 
@@ -99,16 +105,7 @@
         method = "smc";
     };
 
-    timer {
-        compatible = "arm,armv8-timer";
-        interrupts = <1 13 0xf08>,
-                     <1 14 0xf08>,
-                     <1 11 0xf08>,
-                     <1 10 0xf08>;
-        clock-frequency = <19200000>;
-    };
-
-    /* Base 16 GiB RAM placeholder; DarwinBoot updates final memory map from UEFI GetMemoryMap() */
+    /* Base 16 GiB RAM placeholder; DarwinBoot replaces/expands from UEFI GetMemoryMap() */
     memory@80000000 {
         device_type = "memory";
         reg = <0x0 0x80000000 0x4 0x00000000>;
@@ -120,14 +117,15 @@
         #size-cells = <2>;
         ranges;
 
-        intc: interrupt-controller@17a00000 {
+        intc: interrupt-controller@17000000 {
             compatible = "arm,gic-v3";
+            unixnu,adt-name = "intc";
             #interrupt-cells = <3>;
+            #address-cells = <0>;
             interrupt-controller;
-            #redistributor-regions = <1>;
-            redistributor-stride = <0x0 0x20000>;
-            reg = <0x0 0x17a00000 0x0 0x10000>,
-                  <0x0 0x17a60000 0x0 0x180000>;
+            redistributor-stride = <0x0 0x40000>;
+            reg = <0x0 0x17000000 0x0 0x10000>,
+                  <0x0 0x17080000 0x0 0x300000>;
             interrupts = <1 9 0x4>;
         };
     };

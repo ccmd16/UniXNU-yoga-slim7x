@@ -10,7 +10,7 @@ summary = "Lenovo Yoga Slim 7x (X1E-78-100, Adreno X1-85): Stage 1 Format 2 macO
 id = "configuration"
 status = "planned"
 components = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "DarwinBoot"]
-paths = ["board.toml", "feeds.toml", "configs/**", ".github/**", ".gitignore"]
+paths = ["board.toml", "feeds.toml", "configs/**", ".github/**", ".gitignore", "scripts/build-yoga-stage1-stubs.py"]
 inputs = ["Lenovo Yoga Slim 7x (Qualcomm Snapdragon X Elite X1E-78-100, 12x Oryon, Adreno X1-85 0x43050c01, 16 GiB RAM, stock ARM64 UEFI + GOP)."]
 configuration = ["Format 2 board.toml targeting macos-27.3-26C5035r with yoga_slim7x_macos_defconfig and Stage 1 minimal components."]
 procedure = ["Validate configuration with ./unixnu defconfig yoga_slim7x_macos_defconfig -D ../UniXNU-yoga-slim7x and porting-record.py check."]
@@ -18,6 +18,7 @@ findings = [
   "Yoga Slim 7x ships standard ARM64 UEFI with GOP framebuffer, removing the need for a Mu-Silicium UEFI port.",
   "Format 2 schema requires [board] soc_source; pinned UniXNU-sm8550-common (2dc650ca) in feeds.toml while keeping standalone X1E-78-100 DTS and macOS 27.3 Stage 1 kernel workflow.",
   "Stage 1 macos-27.3 build uses soc:patches/xnu-12377/series (for zzz-boot-progress bsd_init.c context and cluster-aware MPIDR secondary boot), CONFIG_XNU_CRYPTO_BOOTSTRAP=source, and minimal components (ArmDTPlatform, ArmCpu).",
+  "Added scripts/build-yoga-stage1-stubs.py (libYogaStage1Stubs.a) via CONFIG_XNU_EXTRA_LD_ARCHIVES to resolve _arm64_platform_sleep_hook, _native_exit_trace, _native_owner_root_accepted, and _native_owner_root_mount_device for Stage 1 standalone kernel linking, and fixed board.toml kernel_args timebase-hz=19200000.",
 ]
 completion = ["Source pins resolve cleanly, porting-record check passes, and Stage 1 macOS 27.3 kernel builds in CI."]
 limits = ["Initial Stage 1 bring-up; storage, GPU, Wi-Fi/BT, and I2C-HID are staged for subsequent milestones."]
@@ -32,7 +33,11 @@ paths = ["proprietary-files.txt", "dts/**"]
 inputs = ["Stock Lenovo ARM64 UEFI firmware with GOP 2944x1840 eDP scanout and external USB ESP (Disk 1 Partition 2)."]
 configuration = ["Boot UniXNU.efi / Payloads/DarwinBoot.efi directly from external USB ESP without modifying internal NVMe."]
 procedure = ["Build DarwinBoot.efi and verify UEFI handoff to EL1 kernel entry."]
-findings = ["Stock UEFI provides GOP and GetMemoryMap() directly; payload loader set to payload for ESP-loaded DarwinBoot.efi."]
+findings = [
+  "Stock UEFI provides GOP and GetMemoryMap() directly; payload loader set to payload for ESP-loaded DarwinBoot.efi.",
+  "Updated dts/yoga_slim7x.dts GICv3 node to unixnu,adt-name = \"intc\" and verified Hamoa GIC addresses (GICD 0x17000000, GICR 0x17080000 len 0x300000, stride 0x40000) for ArmDTPlatform/AppleARMPE.",
+  "Added tools/patch-darwinboot-el2.py so DarwinBoot accepts CurrentEL == 8 from stock Yoga Slim 7x ARM64 UEFI and drops cleanly from EL2 to EL1h (configuring HCR_EL2.RW, CNTHCTL_EL2, CPTR_EL2, and ICC_SRE_EL2) before entering XNU.",
+]
 completion = ["DarwinBoot validates kernel/ADT/trustcache and hands off at EL1 with GOP framebuffer active."]
 limits = ["Not yet tested on Yoga Slim 7x hardware."]
 next_action = ["Deploy Stage 1 EFI payload to external USB ESP and capture GOP console output."]
@@ -43,10 +48,13 @@ id = "cpu"
 status = "planned"
 components = ["ArmCpu", "ArmDTPlatform"]
 paths = ["dts/yoga_slim7x.dts", "configs/yoga_slim7x_macos_defconfig"]
-inputs = ["12x Qualcomm Oryon v1 cores (3 clusters x 4), GICv3 at 0x17a00000 / 0x17a60000, ARM Generic Timer @ 19.2 MHz, PSCI 1.0 SMC."]
-configuration = ["ArmCpu + ArmDTPlatform with timebase-hz=24000000 boot-arg and soc:patches/xnu-12377/series cluster MPIDR support."]
+inputs = ["12x Qualcomm Oryon v1 cores (3 clusters x 4), GICv3 at 0x17000000 / 0x17080000, ARM Generic Timer @ 19.2 MHz, PSCI 1.0 SMC."]
+configuration = ["ArmCpu + ArmDTPlatform with timebase-hz=19200000 boot-arg and soc:patches/xnu-12377/series cluster MPIDR support."]
 procedure = ["Verify single-core and SMP bring-up at EL1 with native 4 KiB translation tables."]
-findings = ["Hardware Oryon v1 supports 4 KiB / 64 KiB granules natively at EL1; config updated to CRYPTO_BOOTSTRAP=source and BOOT_PROGRESS=n for Stage 1 build."]
+findings = [
+  "Hardware Oryon v1 supports 4 KiB / 64 KiB granules natively at EL1; config updated to CRYPTO_BOOTSTRAP=source and BOOT_PROGRESS=n for Stage 1 build.",
+  "Fixed dts/yoga_slim7x.dts /cpus #address-cells = <2> and timebase-frequency = <19200000>; capped active CPUs in Stage 1 DTS to cluster 0 (cpu0..cpu3) while disabling cpu4..cpu11 within ArmCpu's 8-slot SMP table.",
+]
 completion = ["All 12 Oryon cores initialize and timer/IPI delivery is stable."]
 limits = ["Pending Stage 1 hardware boot."]
 next_action = ["Verify XNU entry and ArmCpu timer/GICv3 init on Yoga Slim 7x."]
@@ -60,7 +68,11 @@ paths = ["dts/yoga_slim7x.dts"]
 inputs = ["UEFI GOP framebuffer for 14.5-inch 2944x1840 OLED eDP panel."]
 configuration = ["Stage 1 uses macos-verbose-text-console (vc-text=1) on DarwinBoot GOP PE_state.video; GopFramebuffer C++ kext deferred to Stage 2."]
 procedure = ["Confirm vc-text=1 kernel console renders on panel during Stage 1 boot."]
-findings = ["Stock UEFI leaves GOP framebuffer active across ExitBootServices.", "Stage 1 kernel uses built-in vc-text=1 without GopFramebuffer C++ kext dependency."]
+findings = [
+  "Stock UEFI leaves GOP framebuffer active across ExitBootServices.",
+  "Stage 1 kernel uses built-in vc-text=1 without GopFramebuffer C++ kext dependency.",
+  "Retained verified GOP framebuffer ADT compatibility alongside Hamoa GIC/CPU updates in dts/yoga_slim7x.dts.",
+]
 completion = ["Kernel console and macOS WindowServer scanout present cleanly."]
 limits = ["Pending Stage 1 hardware boot."]
 next_action = ["Verify vc-text=1 console output on Stage 1 boot."]
@@ -102,7 +114,11 @@ paths = ["dts/**"]
 inputs = ["16 GiB LPDDR5X RAM reported by stock ARM64 UEFI GetMemoryMap()."]
 configuration = ["Base memory node in dts/yoga_slim7x.dts updated at boot by DarwinBoot."]
 procedure = ["Verify full physical RAM visibility under EL1 4 KiB XNU."]
-findings = ["Eliminates Snapintosh EL2 memory window restriction.", "Cleaned /soc node unit-address warning in yoga_slim7x.dts so dtc compiles with zero warnings."]
+findings = [
+  "Eliminates Snapintosh EL2 memory window restriction.",
+  "Cleaned /soc node unit-address warning in yoga_slim7x.dts so dtc compiles with zero warnings.",
+  "Configured [payload.adt] in board.toml with owned_memory_size=0x180000000 (6 GiB window), excluded/outside range slots (64), and loader_inputs=true alongside the Stage 1 DTS memory map.",
+]
 completion = ["Full physical RAM reported by sysctl hw.memsize."]
 limits = ["Pending Stage 1 hardware boot."]
 next_action = ["Verify memory map handoff in DarwinBoot."]
@@ -182,11 +198,15 @@ evidence = []
 id = "packaging"
 status = "planned"
 components = ["XnuPrelink"]
-paths = ["scripts/package.sh", ".github/workflows/package.yml", ".github/workflows/stage1-kernel.yml"]
+paths = ["scripts/package.sh", ".github/workflows/package.yml", ".github/workflows/stage1-kernel.yml", "tools/**"]
 inputs = ["UniXNU Format 2 packaging and macos-26 GitHub Actions CI."]
-configuration = ["stage1-kernel.yml validates porting record, compiles DTB, builds Stage 1 native EL1 4 KiB kernel, and tests prelink on macos-26."]
+configuration = ["stage1-kernel.yml validates porting record, compiles Stage 1 native EL1 4 KiB kernel, builds UniXNU.efi and EL2-patched DarwinBoot.efi, and packs a ready-to-deploy FAT32 ESP zip."]
 procedure = ["Run stage1-kernel.yml and porting-record.yml on every push to main."]
-findings = ["macos-26 hosted runner starts immediately without queue delay.", "Added --skip-prelink native Stage 1 kernel build followed by best-effort prelink verification in stage1-kernel.yml."]
+findings = [
+  "macos-26 hosted runner starts immediately without queue delay.",
+  "Added --skip-prelink native Stage 1 kernel build followed by best-effort prelink verification in stage1-kernel.yml.",
+  "Added tools/pack-stage1-esp.py to emit kernel.macho.adt, unixnu.toml, EFI/BOOT/BOOTAA64.EFI (UniXNU.efi), Payloads/DarwinBoot.efi, sealed kernel.macho, deploy-usb.ps1, and yoga-slim7x-stage1-esp.zip.",
+]
 completion = ["CI produces verified DTB, DarwinBoot.efi, and macOS 27.3 kernelcache."]
 limits = ["DarwinBoot/UniXNU EFI build step to be added alongside Stage 1 kernel artifact."]
 next_action = ["Verify Stage 1 kernel build passes on macos-26."]

@@ -1,4 +1,4 @@
-name: Yoga Slim 7x Stage 1 (Build macOS 27.3 EL1 4KB Kernel)
+name: Yoga Slim 7x Stage 1 (macOS 27.3 EL1 Kernel + ESP Bundle)
 
 on:
   push:
@@ -14,7 +14,7 @@ env:
   HOMEBREW_NO_ENV_HINTS: 1
 
 jobs:
-  build-stage1-kernel:
+  build-stage1-esp:
     runs-on: macos-26
     timeout-minutes: 90
     steps:
@@ -40,6 +40,11 @@ jobs:
             brew install unifdef
             echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
           fi
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
+          export PATH="$(brew --prefix llvm)/bin:$(brew --prefix lld)/bin:$PATH"
+          clang --version
+          lld-link --version
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version || true
           xcrun --sdk macosx --show-sdk-version
@@ -47,13 +52,6 @@ jobs:
       - name: Check Format 2 porting record
         working-directory: UniXNU
         run: python3 scripts/porting-record.py check --device ../UniXNU-yoga-slim7x
-
-      - name: Compile Stage 1 Device Tree (yoga_slim7x.dts -> yoga_slim7x.dtb)
-        run: |
-          set -euo pipefail
-          mkdir -p build
-          dtc -I dts -O dtb -o build/yoga_slim7x.dtb UniXNU-yoga-slim7x/dts/yoga_slim7x.dts
-          ls -lh build/yoga_slim7x.dtb
 
       - name: Resolve defconfig, fetch components & IPSW members, assemble tree
         working-directory: UniXNU
@@ -71,35 +69,59 @@ jobs:
         run: |
           set -euo pipefail
           ./unixnu build kernel --skip-prelink
-          mkdir -p ../stage1-out
-          cp build/yoga_slim7x.dtb ../stage1-out/ 2>/dev/null || cp ../build/yoga_slim7x.dtb ../stage1-out/
-          cp ../UniXNU-yoga-slim7x/unixnu.lock ../stage1-out/ 2>/dev/null || true
-          find out -path '*/kernel/kernel.macho' -exec cp {} ../stage1-out/kernel.native.macho \;
-          find out -path '*/kernel/kernel.json' -exec cp {} ../stage1-out/kernel.native.json \;
-          ls -lh ../stage1-out/
+          ls -lh out/yoga_slim7x/kernel/kernel.macho
+
+      - name: Build UniXNU.efi and EL2-capable DarwinBoot.efi
+        run: |
+          set -euo pipefail
+          (
+            cd UniXNU
+            ./unixnu build package --target RELEASE
+          )
+          python3 UniXNU-yoga-slim7x/tools/patch-darwinboot-el2.py \
+            --driver-dir UniXNU/out/yoga_slim7x/tree/drivers/DarwinBoot
+          TARGET=RELEASE \
+          UNIXNU_EDK2="$PWD/UniXNU/out/yoga_slim7x/tree/refer/edk2" \
+          CONF_PATH="$PWD/UniXNU/out/yoga_slim7x/package/Build/Conf" \
+          CLANG_BIN="$PWD/UniXNU/out/yoga_slim7x/toolchain/" \
+          JOBS="$(sysctl -n hw.ncpu)" \
+          bash UniXNU/out/yoga_slim7x/tree/scripts/build-darwinboot.sh
+          ls -lh UniXNU/out/yoga_slim7x/package/Build/Out/AARCH64-RELEASE/UniXNU.efi \
+                 UniXNU/out/yoga_slim7x/tree/build/DarwinBoot/RELEASE_CLANGPDB/AARCH64/DarwinBoot.efi
+
+      - name: Pack Stage 1 ESP Bundle (DTB -> ADT, unixnu.toml, zip, deploy-usb.ps1)
+        run: |
+          set -euo pipefail
+          python3 UniXNU-yoga-slim7x/tools/pack-stage1-esp.py \
+            --unixnu-root UniXNU \
+            --device-root UniXNU-yoga-slim7x \
+            --unixnu-efi UniXNU/out/yoga_slim7x/package/Build/Out/AARCH64-RELEASE/UniXNU.efi \
+            --darwinboot-efi UniXNU/out/yoga_slim7x/tree/build/DarwinBoot/RELEASE_CLANGPDB/AARCH64/DarwinBoot.efi \
+            --kernel UniXNU/out/yoga_slim7x/kernel/kernel.macho \
+            --output-dir stage1-out
+          mkdir -p stage1-out/logs
+          find UniXNU/out -path '*/logs/*.log' -exec cp {} stage1-out/logs/ \; || true
 
       - name: Attempt full macOS 27.3 prelink (best-effort diagnostic in Stage 1)
-        id: prelink_try
         continue-on-error: true
         working-directory: UniXNU
         run: |
           set -euo pipefail
           ./unixnu build prelink
-          find out -path '*/kernel/kernel.macho' -exec cp {} ../stage1-out/kernel.prelinked.macho \;
-          ls -lh ../stage1-out/
+          cp out/yoga_slim7x/kernel/kernel.macho ../stage1-out/kernel.prelinked.macho || true
 
-      - name: Collect build logs on failure
+      - name: Collect failure logs if anything failed
         if: failure()
         run: |
           set -euo pipefail
           mkdir -p stage1-out/logs
           find UniXNU/out -path '*/logs/*.log' -exec cp {} stage1-out/logs/ \; || true
 
-      - name: Upload Stage 1 Kernel, DTB & Logs
+      - name: Upload Stage 1 ESP Bundle & Logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: yoga-slim7x-stage1-macos27-kernel
+          name: yoga-slim7x-stage1-esp
           path: stage1-out/
           if-no-files-found: warn
-          retention-days: 5
+          retention-days: 7

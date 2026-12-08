@@ -27,6 +27,7 @@ archives = [
   "component:ArmDTPlatform",
   "component:ArmCpu",
   "build-libpthread-kernel.py",
+  "build-yoga-stage1-stubs.py",
 ]
 
 [device_tree]
@@ -42,7 +43,8 @@ kernel_args = [
   "-v",
   "serial=3",
   "vc-text=1",
-  "timebase-hz=24000000",
+  "timebase-hz=19200000",
+  "debug=0x14e",
   "acm_fastsim=1",
 ]
 
@@ -55,6 +57,10 @@ unixnu = "../UniXNU"
 [payload.adt]
 chip_id = "6050"
 unique_chip_id = "required"
+owned_memory_size = "0x180000000"
+owned_memory_excluded_ranges = 64
+owned_memory_outside_ranges = 64
+loader_inputs = true
 
 [payload.runtime]
 target = "macos27"

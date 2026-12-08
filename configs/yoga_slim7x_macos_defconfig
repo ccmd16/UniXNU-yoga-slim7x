@@ -5,6 +5,7 @@ CONFIG_XNU_SOURCE_PTHREAD=y
 # Use source crypto bootstrap on macos-27.3 (os default 'prelinked' drops prng_random used by OSKext).
 CONFIG_XNU_CRYPTO_BOOTSTRAP="source"
 CONFIG_XNU_KERNEL_CHAINED_FIXUPS=y
+CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/yoga-stage1-stubs/libYogaStage1Stubs.a"
 CONFIG_XNU_ARM_DT_PLATFORM=y
 CONFIG_XNU_ARMCPU=y
 CONFIG_XNU_NATIVE_ARCH_TIMER=y
