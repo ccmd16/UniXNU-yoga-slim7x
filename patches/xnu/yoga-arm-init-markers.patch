@@ -1,33 +1,43 @@
-Paint cold C checkpoints in the second row before the bootstrap tables are replaced.
+Paint cold C and platform checkpoints before the bootstrap tables are replaced.
 
 --- a/osfmk/arm/arm_init.c
 +++ b/osfmk/arm/arm_init.c
 @@ -345,6 +345,8 @@
   *		Function:		Runs on the boot CPU, once, on entry from iBoot.
   */
-
+ 
 +extern void yoga_arm_init_mark(const boot_args *args, uint32_t color, unsigned int xoff);
 +
  __startup_func
  void
  arm_init(
-@@ -357,7 +359,9 @@
+@@ -357,13 +359,17 @@
  	DTEntry chosen = NULL;
  	unsigned int dt_entry_size = 0;
-
-+	yoga_arm_init_mark(args, 0xFFFFA500, 120);
+ 
++	yoga_arm_init_mark(args, 0xFFFFA500, 300);
  	arm_slide_rebase_and_sign_image();
-+	yoga_arm_init_mark(args, 0xFFFFFFFF, 84);
-
++	yoga_arm_init_mark(args, 0xFFFFFFFF, 264);
+ 
  	arm_static_if_init(args);
-
-@@ -377,6 +381,7 @@
++	yoga_arm_init_mark(args, 0xFF9B6CFF, 228);
+ 
+ 	/* If kernel integrity is supported, use a constant copy of the boot args. */
+ 	const_boot_args = *args;
+ 	BootArgs = args = &const_boot_args;
++	yoga_arm_init_mark(args, 0xFF9BE22F, 192);
+ 
+ #if APPLEVIRTUALPLATFORM
+ 	reset_vector_vaddr = (vm_offset_t) &LowResetVectorBase;
+@@ -376,7 +382,9 @@
+ 	BootCpuData.jop_key = ml_default_jop_pid();
  #endif /* defined(HAS_APPLE_PAC) */
-
+ 
++	yoga_arm_init_mark(args, 0xFFFF69B4, 156);
  	PE_init_platform(FALSE, args); /* Get platform expert set up */
 +	yoga_arm_init_mark(args, 0xFFFFFF00, 48);
  	boot_progress_init();
-
+ 
  #if __arm64__
 --- a/osfmk/arm64/start.s
 +++ b/osfmk/arm64/start.s
@@ -93,3 +103,24 @@ Paint cold C checkpoints in the second row before the bootstrap tables are repla
  //#include	"globals_asm.h"
 
  /* vim: set ts=4: */
+--- a/pexpert/arm/pe_init.c
++++ b/pexpert/arm/pe_init.c
+@@ -432,6 +432,8 @@
+ 	SecureDTInit(PE_state.deviceTreeHead, PE_state.deviceTreeSize);
+ }
+ 
++extern void yoga_arm_init_mark(const boot_args *args, uint32_t color, unsigned int xoff);
++
+ void
+ PE_init_platform(boolean_t vm_initialized, void *args)
+ {
+@@ -466,7 +468,9 @@
+ 		 * can be used..
+ 		 */
+ 		SecureDTInit(PE_state.deviceTreeHead, PE_state.deviceTreeSize);
++		yoga_arm_init_mark(boot_args_ptr, 0xFF17C6AE, 120);
+ 		pe_identify_machine(boot_args_ptr);
++		yoga_arm_init_mark(boot_args_ptr, 0xFF3984FF, 84);
+ 	} else {
+ 		pe_arm_init_interrupts(args);
+ 	}

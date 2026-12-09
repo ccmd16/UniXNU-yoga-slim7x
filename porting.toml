@@ -88,6 +88,7 @@ findings = [
   "Build 0b1a04bb187c painted magenta on the Yoga panel. The revised marker executes before the final SCTLR value load and preserves the original adjacent SCTLR write and ISB.",
   "Build 9923e78e1987 reached magenta again with the original SCTLR and ISB sequence. Red now marks execution after the MMU switch. Cyan marks the cold return to arm_init. Both markers draw through the physical GOP address from the identity-mapped entry code.",
   "On Yoga, build 4ad9b16618e9 displayed both red and cyan. The upper row now marks entry into the C function in orange, completion of image rebasing in white, and return from the first PE_init_platform call in yellow.",
+  "On Yoga, build 941c884c37a0 displayed orange and white. The yellow marker after PE_init_platform(FALSE) was absent.",
   "The default kernel keeps the entry markers and panic screen during the full CPU and memory bring-up.",
 ]
 completion = ["Kernel console and macOS WindowServer scanout present cleanly."]
@@ -216,12 +217,13 @@ findings = [
   "Build 0b1a04bb187c reached the magenta marker and the operator forced a restart after about 30 seconds. The result establishes the pre-MMU checkpoint; platform initialization remains unverified.",
   "The new cold-entry checkpoints split the previous magenta boundary at the first post-MMU code and the return to arm_init.",
   "The C markers read the boot arguments through the current virtual mapping, draw at the physical alias before arm_vm_init replaces the bootstrap mappings, and return to the caller at its original virtual address.",
+  "After the 941c884c37a0 result, the row above the original entry markers adds violet after static conditional initialization, lime after copying the boot arguments, pink before PE_init_platform, teal after SecureDTInit, and blue after pe_identify_machine. Orange, white, and yellow retain their checkpoint meanings. Read the row from left to right.",
   "The default XNU entry continues towards platform initialization, with host-visible diagnostics before handoff and the XNU panic renderer after console mapping.",
   "The Restart menu action returns through UEFI while boot services are available.",
 ]
 completion = ["Early boot logs captured cleanly for every stage."]
 limits = ["The on-disk EFI log stops before ExitBootServices. XNU needs its own storage or serial transport for later checkpoints."]
-next_action = ["Read the appended EFI records from Windows and compare them with the earliest native console and CPU startup messages."]
+next_action = ["Compare the last color in the arm_init row with the marker after platform initialization and retain the pre-handoff log from the external EFI partition."]
 evidence = []
 
 [[area]]
