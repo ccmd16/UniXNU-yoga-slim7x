@@ -11,13 +11,13 @@ id = "configuration"
 status = "planned"
 components = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "DarwinBoot"]
 paths = ["board.toml", "feeds.toml", "configs/**", ".github/**", ".gitignore", "scripts/build-yoga-stage1-stubs.py"]
-inputs = ["Lenovo Yoga Slim 7x (Qualcomm Snapdragon X Elite X1E-78-100, 12x Oryon, Adreno X1-85 0x43050c01, 16 GiB RAM, stock ARM64 UEFI + GOP)."]
+inputs = ["Lenovo Yoga Slim 7x (Qualcomm Snapdragon X Elite X1E-78-100, 12x Oryon, Adreno X1-85 0x43050c01, 32 GiB RAM, stock ARM64 UEFI + GOP)."]
 configuration = ["Format 2 board.toml targeting macos-27.3-26C5035r with yoga_slim7x_macos_defconfig and Stage 1 minimal components."]
 procedure = ["Validate configuration with ./unixnu defconfig yoga_slim7x_macos_defconfig -D ../UniXNU-yoga-slim7x and porting-record.py check."]
 findings = [
   "Yoga Slim 7x ships standard ARM64 UEFI with GOP framebuffer, removing the need for a Mu-Silicium UEFI port.",
-  "Format 2 schema requires [board] soc_source; pinned UniXNU-sm8550-common (2dc650ca) in feeds.toml while keeping standalone X1E-78-100 DTS and macOS 27.3 Stage 1 kernel workflow.",
-  "Stage 1 macos-27.3 build uses soc:patches/xnu-12377/series (for zzz-boot-progress bsd_init.c context and cluster-aware MPIDR secondary boot), CONFIG_XNU_CRYPTO_BOOTSTRAP=source, and minimal components (ArmDTPlatform, ArmCpu).",
+  "The Stage 1 configuration reuses the SM8750 Oryon kernel fragment pinned by the Xiaomi Pad 8 Pro macOS port. Hardware nodes stay in the X1E-78-100 DTS.",
+  "The Hamoa series applies the guarded shared power hook and board CPU topology before the macOS 27.3 patch series. The standalone build uses CONFIG_XNU_CRYPTO_BOOTSTRAP=source, ArmDTPlatform and ArmCpu.",
   "Added scripts/build-yoga-stage1-stubs.py (libYogaStage1Stubs.a) via CONFIG_XNU_EXTRA_LD_ARCHIVES to resolve _arm64_platform_sleep_hook, _native_exit_trace, _native_owner_root_accepted, and _native_owner_root_mount_device for Stage 1 standalone kernel linking, and fixed board.toml kernel_args timebase-hz=19200000.",
   "Updated .github/workflows/stage1-kernel.yml to query Format 2 output path via unixnu status --json after Stage 1 kernel link verification.",
   "Stage 1 CI pins the UniXNU revision used for the source entry probes and kernel seal.",
@@ -43,6 +43,7 @@ findings = [
   "DarwinBoot appends and flushes the watchdog decision and XNU handoff attempt to the boot ESP before acquiring the final UEFI memory map. The watchdog check records whether the firmware requested a software reset.",
   "The combined test records the optional UEFI timer status separately from the APSS mapping and register readback. A verified APSS timer permits the XNU handoff. A refusal logs its specific result and requests ResetSystem while still in UEFI.",
   "The XNU early-reset menu entry also accepts a native EL1 handoff and logs its PSCI checkpoint before leaving firmware. APSS remains available where it can be armed and read back.",
+  "The before-ExitBootServices handoff record includes the loader exception level, the boot CPU's MIDR and MPIDR, XNU physical and virtual bases, and the selected memory window.",
   "The Stage 1 deployment bundle includes the panic font notice and a SHA-256 manifest. The Windows script accepts a FAT32 EFI System Partition on external USB and verifies the copied files by readback.",
 ]
 completion = ["DarwinBoot validates kernel/ADT/trustcache and hands off at EL1 with GOP framebuffer active."]
@@ -54,13 +55,14 @@ evidence = []
 id = "cpu"
 status = "planned"
 components = ["ArmCpu", "ArmDTPlatform"]
-paths = ["dts/yoga_slim7x.dts", "configs/yoga_slim7x_macos_defconfig"]
-inputs = ["12x Qualcomm Oryon v1 cores (3 clusters x 4), GICv3 at 0x17000000 / 0x17080000, ARM Generic Timer @ 19.2 MHz, PSCI 1.0 SMC."]
-configuration = ["ArmCpu + ArmDTPlatform with timebase-hz=19200000 boot-arg and soc:patches/xnu-12377/series cluster MPIDR support."]
+paths = ["board.toml", "feeds.toml", "dts/yoga_slim7x.dts", "configs/yoga_slim7x_macos_defconfig", "patches/xnu/hamoa*"]
+inputs = ["Yoga firmware MADT: 12 Oryon v1 cores in three four-core clusters, GIC distributor at 0x17000000, and GIC redistributors at 0x17080000 with 0x40000 stride. GTDT virtual timer PPI 27, logged counter frequency 19.2 MHz and FADT PSCI via SMC."]
+configuration = ["ArmCpu and ArmDTPlatform with the SM8750 Oryon fragment, Hamoa affinity support, and timebase-hz=19200000."]
 procedure = ["Verify single-core and SMP bring-up at EL1 with native 4 KiB translation tables."]
 findings = [
-  "Hardware Oryon v1 supports 4 KiB / 64 KiB granules natively at EL1; config updated to CRYPTO_BOOTSTRAP=source and BOOT_PROGRESS=n for Stage 1 build.",
-  "Fixed dts/yoga_slim7x.dts /cpus #address-cells = <2> and timebase-frequency = <19200000>; capped active CPUs in Stage 1 DTS to cluster 0 (cpu0..cpu3) while disabling cpu4..cpu11 within ArmCpu's 8-slot SMP table.",
+  "The SM8750 kernel fragment enables the architectural timer, native PAN and the device-tree panic region.",
+  "The Hamoa patch adapts the SM8750 affinity logic: core in Aff1, cluster in Aff2, no Apple CPU_OVRD access, and a single Clutch processor set. XNU now allows 12 cores across three clusters.",
+  "The Stage 1 ADT advertises cluster 0 (cpu0..cpu3). Enabling clusters 1 and 2 requires extending the pinned ArmCpu driver's eight CPU slots.",
 ]
 completion = ["All 12 Oryon cores initialize and timer/IPI delivery is stable."]
 limits = ["Pending Stage 1 hardware boot."]
@@ -120,18 +122,20 @@ evidence = []
 id = "memory"
 status = "planned"
 components = []
-paths = ["dts/**"]
-inputs = ["16 GiB LPDDR5X RAM reported by stock ARM64 UEFI GetMemoryMap()."]
+paths = ["board.toml", "dts/**"]
+inputs = ["Yoga with 32 GiB LPDDR5X. Windows reports 33626505216 bytes of usable physical memory."]
 configuration = ["Base memory node in dts/yoga_slim7x.dts updated at boot by DarwinBoot."]
 procedure = ["Verify full physical RAM visibility under EL1 4 KiB XNU."]
 findings = [
   "Eliminates Snapintosh EL2 memory window restriction.",
   "Cleaned /soc node unit-address warning in yoga_slim7x.dts so dtc compiles with zero warnings.",
   "Configured [payload.adt] in board.toml with owned_memory_size=0x180000000 (6 GiB window), excluded/outside range slots (64), and loader_inputs=true alongside the Stage 1 DTS memory map.",
+  "The pinned DarwinBoot may auto-expand that window to 16 GiB. Native 4 KiB XNU reserves 16 bootstrap pages for both mappings and stops before enabling the MMU if that pool is exhausted.",
+  "Stage 1 sets window-auto=0 so DarwinBoot uses the 6 GiB bootstrap window. The loader still describes usable memory outside that window.",
 ]
 completion = ["Full physical RAM reported by sysctl hw.memsize."]
 limits = ["Pending Stage 1 hardware boot."]
-next_action = ["Verify memory map handoff in DarwinBoot."]
+next_action = ["Read the logged window from the USB and check whether XNU reaches the magenta MMU marker and the PE_init_platform reset checkpoint."]
 evidence = []
 
 [[area]]
@@ -198,7 +202,12 @@ paths = ["scripts/*diag*", "tools/patch-darwinboot-el2.py", "tools/pack-stage1-e
 inputs = ["GOP vc-text=1 framebuffer console and USB CDC serial logging."]
 configuration = ["Enabled -v serial=3 vc-text=1 in board.toml."]
 procedure = ["Capture early DarwinBoot and XNU console output on screen and serial."]
-findings = ["vc-text=1 gives immediate visual feedback on Yoga's eDP panel.", "EFI/UniXNU/yoga-boot.log on the startup USB records the watchdog check, APSS readback, software reset request, and attempted XNU handoff. Records include firmware time when available and the physical counter.", "The hardware returned to Windows from the standalone test without a new log record. The combined test writes its begin record even when the UEFI timer API reports an error.", "The default early-reset payload issues PSCI SYSTEM_RESET four seconds after PE_init_platform returns in arm_init. The on-disk log identifies the requested checkpoint and the Windows boot time provides the outcome."]
+findings = [
+  "vc-text=1 gives immediate visual feedback on Yoga's eDP panel.",
+  "EFI/UniXNU/yoga-boot.log records watchdog decisions, firmware time when available, the physical counter, and the selected handoff memory layout and CPU.",
+  "Three early-reset handoffs recorded apss=not-el2 on this Yoga. Two earlier regular entries requested a return to Windows in firmware for the same reason.",
+  "The default early-reset payload issues PSCI SYSTEM_RESET four seconds after PE_init_platform returns in arm_init. The on-disk log identifies the requested checkpoint and the Windows boot time provides the outcome.",
+]
 completion = ["Early boot logs captured cleanly for every stage."]
 limits = ["The on-disk EFI log stops before ExitBootServices. XNU needs its own storage or serial transport for later checkpoints."]
 next_action = ["Read the appended EFI records from Windows and correlate them with the combined test boot."]
@@ -224,6 +233,7 @@ findings = [
   "The DarwinBoot EFI in the Stage 1 archive owns the on-disk UEFI log. The initial ESP files are still covered by the manifest, and runtime log records append separately.",
   "The combined watchdog and XNU test uses the standard XNU menu entry and the rebuilt DarwinBoot EFI.",
   "CI builds and seals the regular and early-reset kernels from the same source build. The ESP manifest includes the early-reset checkpoint, its delay, and hashes for both payloads.",
+  "The Stage 1 manifest records window-auto=0 for both payloads and covers the DarwinBoot EFI containing the extended handoff record.",
 ]
 completion = ["CI produces verified DTB, DarwinBoot.efi, and macOS 27.3 kernelcache."]
 limits = ["Verified build and archive from CI; hardware boot and reset are pending."]

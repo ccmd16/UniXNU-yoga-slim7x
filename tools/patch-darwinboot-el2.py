@@ -30,7 +30,7 @@ YogaAppendBootLog (EFI_HANDLE Volume, CONST CHAR8 *Event)
   EFI_STATUS                       CloseStatus;
   EFI_TIME                         Time;
   CHAR8                            Clock[48];
-  CHAR8                            Line[192];
+  CHAR8                            Line[320];
   UINTN                            Length;
   UINTN                            Written;
 
@@ -127,8 +127,11 @@ ARM_WATCHDOG = """  // Start APSS after loading the payload so it covers the han
     goto Fail;
   }
   if (ApssResult == 0) { Print (L"YOGA: APSS armed, enable and bite read back (28 s)\\n"); }
-  AsciiSPrint (WatchdogLog, sizeof (WatchdogLog), "xnu handoff-attempt apss=%a recovery=%a",
-               YogaApssResult (ApssResult), EarlyReset ? "psci-after-PE_init_platform" : "apss-28s");
+  AsciiSPrint (WatchdogLog, sizeof (WatchdogLog),
+               "xnu handoff-attempt apss=%a recovery=%a el=%u midr=0x%Lx mpidr=0x%Lx va=0x%Lx pa=0x%Lx window=0x%Lx",
+               YogaApssResult (ApssResult), EarlyReset ? "psci-after-PE_init_platform" : "apss-28s",
+               (UINT32)(DarwinCurrentEl () >> 2), READ_SYSREG (midr_el1), READ_SYSREG (mpidr_el1),
+               Kernel.Base, Address, WindowSize);
   Status = YogaAppendBootLog (Request->Volume, WatchdogLog);
   if (EFI_ERROR (Status)) { Print (L"YOGA: unable to persist handoff checkpoint: %r\\n", Status); }
   Print (L"DARWINBOOT: inputs validated; exiting boot services\\n");"""
@@ -339,7 +342,7 @@ def main():
          '  EFI_STATUS                      FirmwareWatchdog;\n'
          '  UINT64                          ApssResult;\n'
          '  BOOLEAN                         EarlyReset;\n'
-         '  CHAR8                           WatchdogLog[128];'),
+         '  CHAR8                           WatchdogLog[208];'),
         ('  for (Attempt = 0; Attempt < 3; Attempt++) {\n    MapSize = Capacity;',
          '  Yellow = 0;\n'
          '  if ((VideoBytes != 0) && (Video[3] >= 156) && (Video[4] >= 48) &&\n'
