@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import zipfile
@@ -64,9 +65,23 @@ def main():
     parser.add_argument('--unixnu-efi', required=True, type=Path)
     parser.add_argument('--darwinboot-efi', required=True, type=Path)
     parser.add_argument('--kernel', required=True, type=Path)
+    parser.add_argument('--root-policies', type=Path)
+    parser.add_argument('--data-seed', type=Path)
     parser.add_argument('--output-dir', required=True, type=Path)
     parser.add_argument('--unique-chip-id', default='0x1122334455667788')
     args = parser.parse_args()
+    usb_root = args.root_policies is not None
+    if usb_root != (args.data_seed is not None):
+        parser.error('--root-policies and --data-seed must be supplied together')
+    if usb_root:
+        with args.kernel.open('rb') as kernel, args.root_policies.open('rb') as policies, args.data_seed.open('rb') as seed:
+            mach_magic, cpu, _, kind = struct.unpack('<4I', kernel.read(16))
+            if (mach_magic, cpu, kind) != (0xfeedfacf, 0x100000c, 12):
+                parser.error('USB root requires the prelinked arm64 fileset')
+            if struct.unpack('<8sQQQ', policies.read(32)) != (b'VROOTB01', 1, 3, args.root_policies.stat().st_size):
+                parser.error('USB root requires a complete three-volume policy bundle')
+            if seed.read(8) != b'DBRDISK1':
+                parser.error('USB root requires a packed Data seed')
 
     unixnu_root = args.unixnu_root.resolve()
     device_root = args.device_root.resolve()
@@ -96,13 +111,18 @@ def main():
     sys.path.insert(0, str(unixnu_root / 'scripts'))
     from unixnu import devicetree  # noqa: E402
 
-    adt_bytes = devicetree.generate(dtb_path, board_config, unique_chip_id=args.unique_chip_id)
+    adt_bytes = devicetree.generate(dtb_path, board_config, unique_chip_id=args.unique_chip_id,
+                                   root_policies=usb_root, data=usb_root)
 
     shutil.copy2(args.unixnu_efi, boot_dir / 'BOOTAA64.EFI')
     shutil.copy2(args.darwinboot_efi, payloads_dir / 'DarwinBoot.efi')
 
     payload_cfg = board_config.get('payload', {})
     kernel_args = ' '.join(str(x) for x in payload_cfg.get('kernel_args', ['-v', 'serial=3', 'vc-text=1', 'timebase-hz=19200000', 'debug=0x14e']))
+    if usb_root:
+        kernel_args += ' native-source-storage=1 yoga-usb-root=1'
+        shutil.copy2(args.root_policies, payloads_dir / 'kernel.macho.vroot')
+        shutil.copy2(args.data_seed, payloads_dir / 'scratch-data.img')
     early_reset_args = f'yoga-early-reset=1 {kernel_args}'
     early_reset_kernel = 'kernel.early-reset.macho'
     reset_after = '_PE_init_platform'
@@ -119,19 +139,21 @@ def main():
         UNIXNU_XNU_ARCH='arm64e',
         UNIXNU_IOS_VERSION=str(board_config.get('os', {}).get('ios_version', '27.0')),
     )
-    for name, boot_args, probe_args in (
+    variants = (
         ('kernel.macho', kernel_args, ['--panic-screen', '--no-reset']),
         (early_reset_kernel, early_reset_args, ['--reset-after', reset_after, '--reset-delay', str(reset_delay)]),
-    ):
+    ) if not usb_root else (('kernel.macho', kernel_args, []),)
+    for name, boot_args, probe_args in variants:
         kernel_dst = payloads_dir / name
         shutil.copy2(args.kernel, kernel_dst)
         (payloads_dir / f'{name}.adt').write_bytes(adt_bytes)
-        subprocess.run(
-            [sys.executable, str(probe_script), str(kernel_dst), *probe_args],
-            env=probe_env,
-            cwd=unixnu_root,
-            check=True,
-        )
+        if probe_args:
+            subprocess.run(
+                [sys.executable, str(probe_script), str(kernel_dst), *probe_args],
+                env=probe_env,
+                cwd=unixnu_root,
+                check=True,
+            )
         subprocess.run(
             [sys.executable, str(seal_script), str(kernel_dst), '--kernel-args', boot_args],
             env=seal_env,
@@ -152,6 +174,7 @@ def main():
         f'title = {json.dumps(title)}\n'
         'type = "xnu"\n'
         'path = "Payloads/kernel.macho"\n'
+        + ('initrd = "Payloads/scratch-data.img"\n' if usb_root else '') +
         f'args = {json.dumps(kernel_args)}\n'
         '[[entry]]\n'
         'id = "reset"\n'
@@ -172,7 +195,7 @@ def main():
             hashes[path.relative_to(out_dir).as_posix()] = hashlib.file_digest(stream, 'sha256').hexdigest()
     manifest = {
         'boot_args': kernel_args,
-        'early_reset': {'after': reset_after, 'delay_seconds': reset_delay, 'boot_args': early_reset_args},
+        'usb_root_extent_required': usb_root,
         'unique_chip_id': args.unique_chip_id,
         'files': {p.relative_to(out_dir).as_posix(): p.stat().st_size for p in files},
         'sha256': hashes,
@@ -180,7 +203,8 @@ def main():
     manifest_path = out_dir / 'manifest.json'
     manifest_path.write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
 
-    zip_path = out_dir / 'yoga-slim7x-stage1-esp.zip'
+    artifact = 'yoga-slim7x-usb-root-esp' if usb_root else 'yoga-slim7x-stage1-esp'
+    zip_path = out_dir / f'{artifact}.zip'
     with zipfile.ZipFile(zip_path, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
         for path in [manifest_path, *files]:
             zf.write(path, path.relative_to(out_dir).as_posix())

@@ -1,0 +1,9 @@
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -796,2 +796,5 @@
+ 	vfsinit();
++	/* Register the external USB System and RAM-backed Data before root selection. */
++	extern void native_source_storage_start(void);
++	native_source_storage_start();
+ #if DEVELOPMENT || DEBUG

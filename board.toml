@@ -13,6 +13,8 @@ example = false
 include = [
   "ArmDTPlatform",
   "ArmCpu",
+  "ShengUfs",
+  "RamBlock",
   "XnuPrelink",
   "DarwinBoot",
 ]
@@ -28,7 +30,12 @@ archives = [
   "component:ArmCpu",
   "build-libpthread-kernel.py",
   "build-yoga-stage1-stubs.py",
+  "build-yoga-usb-storage.py",
 ]
+
+[kernel.embedded_components]
+ShengUfs = "build-yoga-usb-storage.py"
+RamBlock = "build-yoga-usb-storage.py"
 
 [device_tree]
 source = "device:dts/yoga_slim7x.dts"
@@ -61,6 +68,7 @@ unixnu = "../UniXNU"
 [payload.adt]
 chip_id = "6050"
 unique_chip_id = "required"
+packed_data_ramdisk = true
 owned_memory_size = "0x180000000"
 owned_memory_excluded_ranges = 64
 owned_memory_outside_ranges = 64

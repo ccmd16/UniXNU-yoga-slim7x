@@ -327,6 +327,8 @@ def main():
         (ENTER_DECL, ENTER_DECL_YOGA),
         (DARWINBOOT_C_OLD, DARWINBOOT_C_NEW),
         (READ_FILE_DECL, BOOT_LOG + READ_FILE_DECL),
+        ('ReadFile (Root, TreePath, SIZE_128MB, &Policies, &PolicySize)',
+         'ReadFile (Root, TreePath, 144 * SIZE_1MB, &Policies, &PolicySize)'),
         (BOOT_ARGS_END, WATCHDOG_TEST),
         (ENTRY_LOG, ARM_WATCHDOG),
         (FAIL_LOG, FAIL_RESET),

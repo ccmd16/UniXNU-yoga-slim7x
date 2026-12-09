@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""Build the upstream verified storage runtime with the Yoga USB transport."""
+import os
+from pathlib import Path
+import re
+import shutil
+import sys
+
+
+TREE = Path(__file__).resolve().parents[1]
+DEVICE = Path(os.environ['UNIXNU_DEVICE'])
+REFERENCE = Path(os.environ['YOGA_STORAGE_REFERENCE'])
+OUTPUT = TREE / 'build/yoga-usb-sources'
+POLICY_LIMIT = 144 * 1024 * 1024
+
+
+def replace(source, old, new):
+    if source.count(old) != 1:
+        raise ValueError(f'Expected one upstream source anchor {old!r}')
+    return source.replace(old, new, 1)
+
+
+def body(source, signature, implementation):
+    # These definitions start and end at column zero in the pinned component.
+    pattern = rf'(?m)^({re.escape(signature)}[^\n]*\n)\{{\n.*?^\}}$'
+    result, count = re.subn(pattern, lambda m: m[1] + '{\n' + implementation + '\n}',
+                            source, flags=re.S)
+    if count != 1:
+        raise ValueError(f'Expected one upstream definition of {signature}')
+    return result
+
+
+def adapt_transport():
+    upstream = TREE / 'drivers/ShengUfs'
+    OUTPUT.mkdir(parents=True, exist_ok=True)
+    for path in upstream.glob('*.h'):
+        shutil.copyfile(path, OUTPUT / path.name)
+    native = (upstream / 'NativeUfs.cpp').read_text()
+    native = '#include "YogaUsbTransport.h"\n' + native
+    native = body(native, 'static bool hostBringUp (', '  return yogaUsbStart (why);')
+    native = body(native, 'static unsigned storeMode (', '  return 0;')
+    native = body(native, 'bool NativeUfs::start (', '''  unsigned enabled = 0;
+  if (!PE_parse_boot_argn ("yoga-usb-root", &enabled, sizeof (enabled)) || enabled != 1 ||
+      !OSDynamicCast (IOPlatformExpertDevice, provider) || !IOService::start (provider)) return false;
+  return startRoot (provider);''')
+    (OUTPUT / 'NativeUfs.cpp').write_text(native)
+
+    commands = (upstream / 'RootCommands.h').read_text()
+    commands = body(commands, 'static IOReturn hostRead4k (', '  return yogaUsbRead4k (lun, lba, blocks, dst);')
+    commands = body(commands, 'static IOReturn hostWrite4k (', '  return kIOReturnNotWritable;')
+    (OUTPUT / 'RootCommands.h').write_text(commands)
+
+    layout = (upstream / 'RootLayout.h').read_text()
+    start = layout.index('  gRootDiagnostic.stage = "GPT header";')
+    end = layout.index('  gRootDiagnostic.first = layout->userdataFirst;', start)
+    layout = layout[:start] + '''  bzero (layout, sizeof (*layout));
+  if (!yogaUsbRootRange (&layout->userdataFirst, &layout->userdataLast, why)) return false;
+''' + layout[end:]
+    (OUTPUT / 'RootLayout.h').write_text(layout)
+
+
+def adapt_runtime():
+    runtime = (REFERENCE / 'package/SourceStorage.cpp').read_text()
+    start = runtime.index('// Starts the log writer')
+    end = runtime.index('static const OSMetaClass *storageParent;', start)
+    runtime = runtime[:start] + runtime[end:]
+    runtime = runtime[:runtime.index('    // The UFS log area exists from here on')] + '}\n'
+    runtime = runtime.replace('"SourceStorage: UFS ', '"SourceStorage: Yoga USB ')
+    (OUTPUT / 'SourceStorage.cpp').write_text(runtime)
+
+    policy = (REFERENCE / 'package/SourceRootPolicies.cpp').read_text()
+    # This profile's 17 GiB of APFS windows require slightly over 128 MiB of
+    # signed hashes. The signature, key, UUID and block checks are unchanged.
+    policy = replace(policy, '128ULL * 1024 * 1024', f'{POLICY_LIMIT}ULL')
+    (OUTPUT / 'SourceRootPolicies.cpp').write_text(policy)
+
+
+def main():
+    adapt_transport()
+    adapt_runtime()
+    reference_builder = TREE / 'scripts/build-sheng-source-storage.py'
+    script = reference_builder.read_text()
+    script = replace(script, "    boot_log_defaults = out / 'BootLogDefaults.c'\n"
+                             "    boot_log_defaults.write_text(weak_defaults(device_source('BootLog.c')))\n", '')
+    first = script.index('    sources = [base,')
+    last = script.index('    if args.check_inputs:', first)
+    script = script[:first] + '''    yoga = device / 'package/yoga-usb'
+    adapted = tree / 'build/yoga-usb-sources'
+    reference = Path(os.environ['YOGA_STORAGE_REFERENCE']) / 'package'
+    includes += ['-I', str(yoga)]
+    sources = [base, adapted / 'NativeUfs.cpp', ROOT / 'drivers/RamBlock/NativeRamBlock.cpp',
+               adapted / 'SourceStorage.cpp', adapted / 'SourceRootPolicies.cpp',
+               reference / 'SourceRootBinding.cpp', yoga / 'YogaUsbTransport.cpp',
+               yoga / 'xhci.c', yoga / 'usb_msc.c', ROOT / 'kits/VerifiedRoot/src/verified_root.c',
+               ROOT / 'kits/VerifiedRoot/adapters/xnu_crypto.c', anchor]
+    latency = None
+''' + script[last:]
+    script = replace(script, '        if source == base:\n',
+                     "        if source in (base, adapted / 'NativeUfs.cpp'):\n")
+    script = replace(script, "    (out / 'root-policies.bin').write_bytes(bundle)",
+                     f"    if len(bundle) > {POLICY_LIMIT}:\n"
+                     "        parser.error('Signed bundle exceeds the Yoga handoff limit')\n"
+                     "    (out / 'root-policies.bin').write_bytes(bundle)")
+    sys.argv = [str(reference_builder), '--device', str(DEVICE), '--policy-dir', os.environ['YOGA_ROOT_POLICIES']]
+    exec(compile(script, str(reference_builder), 'exec'),
+         {'__name__': '__main__', '__file__': str(reference_builder)})
+
+
+if __name__ == '__main__':
+    main()

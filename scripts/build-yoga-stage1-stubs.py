@@ -24,10 +24,6 @@ void native_exit_trace(int pid, const char *name, int status) {
     (void)status;
 }
 
-/* macos-owner-root-authenticated-open.patch consults these globals on vnode open. */
-volatile int native_owner_root_accepted = 0;
-volatile int32_t native_owner_root_mount_device = -1;
-
 }
 """
 

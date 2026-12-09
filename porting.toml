@@ -12,14 +12,14 @@ status = "planned"
 components = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "DarwinBoot"]
 paths = ["board.toml", "feeds.toml", "configs/**", ".github/**", ".gitignore", "scripts/build-yoga-stage1-stubs.py", "patches/xnu/macos-4k-stack-alignment.patch"]
 inputs = ["Lenovo Yoga Slim 7x (Qualcomm Snapdragon X Elite X1E-78-100, 12x Oryon, Adreno X1-85 0x43050c01, 32 GiB RAM, stock ARM64 UEFI + GOP)."]
-configuration = ["Format 2 board.toml targeting macos-27.3-26C5035r with yoga_slim7x_macos_defconfig and Stage 1 minimal components."]
+configuration = ["Format 2 board.toml targets macos-27.3-26C5035r with yoga_slim7x_macos_defconfig and the verified source storage runtime."]
 procedure = ["Validate configuration with ./unixnu defconfig yoga_slim7x_macos_defconfig -D ../UniXNU-yoga-slim7x and porting-record.py check."]
 findings = [
   "Yoga Slim 7x ships standard ARM64 UEFI with GOP framebuffer, removing the need for a Mu-Silicium UEFI port.",
   "The Stage 1 configuration reuses the SM8750 Oryon kernel fragment pinned by the Xiaomi Pad 8 Pro macOS port. Hardware nodes stay in the X1E-78-100 DTS.",
   "The Hamoa series applies the guarded shared power hook and board CPU topology before the macOS 27.3 patch series. The standalone build uses CONFIG_XNU_CRYPTO_BOOTSTRAP=source, ArmDTPlatform and ArmCpu.",
   "Stage 1 CI applies a Hamoa overlay to the pinned ArmCpu source before building the driver archive.",
-  "Added scripts/build-yoga-stage1-stubs.py (libYogaStage1Stubs.a) via CONFIG_XNU_EXTRA_LD_ARCHIVES to resolve _arm64_platform_sleep_hook, _native_exit_trace, _native_owner_root_accepted, and _native_owner_root_mount_device for Stage 1 standalone kernel linking, and fixed board.toml kernel_args timebase-hz=19200000.",
+  "The Yoga kernel archive provides the platform sleep and exit tracing hooks. XNU's owner root audit defines the verified boot state.",
   "Updated .github/workflows/stage1-kernel.yml to query Format 2 output path via unixnu status --json after Stage 1 kernel link verification.",
   "Stage 1 CI pins the UniXNU revision used for the source entry probes and kernel seal.",
   "The macOS prelink bindings expect unixnu_kernel_stack_shift. The board's 4 KiB XNU patch exports it from the alignment of each stack and its three guard pages.",
@@ -101,15 +101,15 @@ evidence = []
 [[area]]
 id = "storage"
 status = "planned"
-components = []
-paths = ["package/**", ".github/workflows/macos-data-seed.yml", "tools/build-usb-root.py"]
+components = ["ShengUfs", "RamBlock", "VerifiedRoot", "VirtioMmioBlock"]
+paths = ["package/**", ".github/workflows/macos-data-seed.yml", "tools/build-usb-root.py", "tools/prepare-usb-root-ci.py", "scripts/build-yoga-usb-storage.py", "patches/xnu/yoga-usb-storage-runtime.patch"]
 inputs = ["Yoga right-side USB 1 SS2, the 26C5035r IPSW System and cryptex volumes, and the APFS Data seed."]
-configuration = ["Prepare the external USB root and separate packed Data seed. Use the boot disk's 512-byte logical sectors."]
+configuration = ["Use the right xHCI controller with 512-byte logical USB sectors, the verified System and cryptex windows, and a packed APFS Data seed held in RAM."]
 procedure = ["Build and verify the root windows, confirm the physical external USB sector ranges, and publish the System and Data devices from the native USB transport."]
-findings = ["UniXNU macos-27.3-26C5035r selects IOUSBHostFamily and IOUSBMassStorageDriver for prelink. The matching IPSW supplies the OS and cryptex images.", "tools/build-usb-root.py writes and verifies the three read-only APFS windows using the profile digests and the existing SHNGROOT format.", "The Yoga Data seed uses the macOS template, a fixed APFS volume UUID d6b9737f-ddf2-4d54-b58c-0c465914aa11 and a 64 GiB logical capacity. Setup Assistant remains enabled.", "On the Yoga USB, the 17466130432-byte root image and the packed Data seed each occupy one exFAT extent. The first block of each file matched a read from its external disk LBA."]
+findings = ["The native xHCI kernel runtime uses the port and controller from Snapintosh-X1E a33e9de7dcdf7f6b5615c5b37a60a2cfacfb90a8. It publishes the signed root and cryptex windows through source IOStorageFamily and APFS.", "tools/build-usb-root.py writes and verifies the three read-only APFS windows using the profile digests and the existing SHNGROOT format.", "The Yoga Data seed uses the macOS template, a fixed APFS volume UUID d6b9737f-ddf2-4d54-b58c-0c465914aa11 and a 64 GiB logical capacity. Setup Assistant remains enabled.", "On the Yoga USB, the 17466130432-byte root image and the packed Data seed each occupy one exFAT extent. The first block of each file matched a read from its external disk LBA."]
 completion = ["APFS System + Data volumes mount and launchd starts."]
-limits = ["Stage 1 has no Yoga USB host transport registered with XNU. The reference ShengUfs storage parser uses a 4 KiB UFS GPT, while the Yoga external disk uses 512-byte logical sectors.", "The root image and packed Data seed are host inputs until a Yoga USB transport publishes their media."]
-next_action = ["Integrate the Yoga right-side USB 1 SS2 host at 0x0a000000, GIC SPI 353 and SMMU stream 0x14a0. Bind external root and Data publication to this transport before a combined mount test."]
+limits = ["Native xHCI and APFS publication need hardware validation. Data changes are kept in memory during this bring-up."]
+next_action = ["Verify right-side xHCI reset, USB mass storage enumeration, signed root publication, System and Data mounts, and launchd on the same hardware boot."]
 evidence = []
 
 [[area]]
@@ -235,7 +235,7 @@ status = "planned"
 components = ["XnuPrelink"]
 paths = ["scripts/package.sh", ".github/workflows/package.yml", ".github/workflows/stage1-kernel.yml", "tools/**", "patches/armcpu/**", "patches/unixnu/**"]
 inputs = ["UniXNU Format 2 packaging and macos-26 GitHub Actions CI."]
-configuration = ["stage1-kernel.yml validates porting record, compiles Stage 1 native EL1 4 KiB kernel, builds UniXNU.efi and EL2-patched DarwinBoot.efi, and packs a ready-to-deploy FAT32 ESP zip."]
+configuration = ["stage1-kernel.yml validates the porting record, signs and validates the pinned IPSW windows, prelinks the native EL1 4 KiB kernel, and packages it with the EFI loaders, verified policy bundle and Data seed."]
 procedure = ["Run stage1-kernel.yml and porting-record.yml on every push to main."]
 findings = [
   "macos-26 hosted runner starts immediately without queue delay.",
