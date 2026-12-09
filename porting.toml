@@ -28,6 +28,7 @@ findings = [
   "The ESP workflow pins the UniXNU ADT generator that exports Apple interrupt-controller phandles.",
   "The native USB root payload requests contiguous-hint handling suitable for the 4 KiB lockdown mappings.",
   "The Yoga boot arguments enable the native SS1 CDC debug console via yoga-usb-cdc=1.",
+  "Proprietary inputs stay under the ignored .cache/firmware directory, as the device repository layout requires; .gitignore excludes /.cache/.",
 ]
 completion = ["Source pins resolve cleanly, porting-record check passes, and Stage 1 macOS 27.3 kernel builds in CI."]
 limits = ["Initial Stage 1 bring-up; storage, GPU, Wi-Fi/BT, and I2C-HID are staged for subsequent milestones."]
