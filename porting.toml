@@ -219,6 +219,7 @@ findings = [
   "The new cold-entry checkpoints split the previous magenta boundary at the first post-MMU code and the return to arm_init.",
   "The C markers read the boot arguments through the current virtual mapping, draw at the physical alias before arm_vm_init replaces the bootstrap mappings, and return to the caller at its original virtual address.",
   "After the 941c884c37a0 result, the row above the original entry markers adds violet after static conditional initialization, lime after copying the boot arguments, pink before PE_init_platform, teal after SecureDTInit, and blue after pe_identify_machine. Orange, white, and yellow retain their checkpoint meanings. Read the row from left to right.",
+  "The Stage 1 artifact retains the full prelink log, including any refused ABI bindings. When prelink succeeds, the separate kernel artifact carries the binding report.",
   "The default XNU entry continues towards platform initialization, with host-visible diagnostics before handoff and the XNU panic renderer after console mapping.",
   "The Restart menu action returns through UEFI while boot services are available.",
 ]
