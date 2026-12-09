@@ -106,13 +106,29 @@ jobs:
           mkdir -p stage1-out/logs
           find "$UNIXNU_OUT_DIR/logs" -maxdepth 2 -name '*.log' -exec cp {} stage1-out/logs/ \; || true
 
-      - name: Attempt full macOS 27.3 prelink (best-effort diagnostic in Stage 1)
+      - name: Prelink the macOS 27.3 kernel and extensions
+        id: prelink
         continue-on-error: true
         working-directory: UniXNU
         run: |
           set -euo pipefail
           ./unixnu build prelink
-          cp "$UNIXNU_OUT_DIR/kernel/kernel.macho" ../stage1-out/kernel.prelinked.macho || true
+          mkdir -p ../prelink-out
+          cp "$UNIXNU_OUT_DIR/kernel/kernel.macho" ../prelink-out/kernel.prelinked.macho
+          cp "$UNIXNU_OUT_DIR/kernel/kernel.json" ../prelink-out/prelink-report.json
+          cd ../prelink-out
+          shasum -a 256 kernel.prelinked.macho > SHA256SUMS
+
+      - name: Record the macOS prelink result
+        if: always()
+        env:
+          PRELINK_OUTCOME: ${{ steps.prelink.outcome }}
+        run: |
+          printf 'macOS kernel prelink result `%s`\n' "$PRELINK_OUTCOME" >> "$GITHUB_STEP_SUMMARY"
+          if [[ -n "${UNIXNU_OUT_DIR:-}" && -f "$UNIXNU_OUT_DIR/logs/prelink.log" ]]; then
+            mkdir -p stage1-out/logs
+            cp "$UNIXNU_OUT_DIR/logs/prelink.log" stage1-out/logs/prelink.log
+          fi
 
       - name: Collect failure logs if anything failed
         if: failure()
@@ -128,4 +144,13 @@ jobs:
           name: yoga-slim7x-stage1-esp
           path: stage1-out/
           if-no-files-found: warn
+          retention-days: 7
+
+      - name: Upload the prelinked macOS kernel and binding report
+        if: steps.prelink.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: yoga-slim7x-prelinked-kernel
+          path: prelink-out/
+          if-no-files-found: error
           retention-days: 7

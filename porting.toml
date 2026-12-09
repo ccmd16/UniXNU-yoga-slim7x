@@ -10,7 +10,7 @@ summary = "Lenovo Yoga Slim 7x (X1E-78-100, Adreno X1-85): Stage 1 Format 2 macO
 id = "configuration"
 status = "planned"
 components = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "DarwinBoot"]
-paths = ["board.toml", "feeds.toml", "configs/**", ".github/**", ".gitignore", "scripts/build-yoga-stage1-stubs.py"]
+paths = ["board.toml", "feeds.toml", "configs/**", ".github/**", ".gitignore", "scripts/build-yoga-stage1-stubs.py", "patches/xnu/macos-4k-stack-alignment.patch"]
 inputs = ["Lenovo Yoga Slim 7x (Qualcomm Snapdragon X Elite X1E-78-100, 12x Oryon, Adreno X1-85 0x43050c01, 32 GiB RAM, stock ARM64 UEFI + GOP)."]
 configuration = ["Format 2 board.toml targeting macos-27.3-26C5035r with yoga_slim7x_macos_defconfig and Stage 1 minimal components."]
 procedure = ["Validate configuration with ./unixnu defconfig yoga_slim7x_macos_defconfig -D ../UniXNU-yoga-slim7x and porting-record.py check."]
@@ -22,6 +22,7 @@ findings = [
   "Added scripts/build-yoga-stage1-stubs.py (libYogaStage1Stubs.a) via CONFIG_XNU_EXTRA_LD_ARCHIVES to resolve _arm64_platform_sleep_hook, _native_exit_trace, _native_owner_root_accepted, and _native_owner_root_mount_device for Stage 1 standalone kernel linking, and fixed board.toml kernel_args timebase-hz=19200000.",
   "Updated .github/workflows/stage1-kernel.yml to query Format 2 output path via unixnu status --json after Stage 1 kernel link verification.",
   "Stage 1 CI pins the UniXNU revision used for the source entry probes and kernel seal.",
+  "The macOS prelink bindings expect unixnu_kernel_stack_shift. The board's 4 KiB XNU patch exports it from the alignment of each stack and its three guard pages.",
 ]
 completion = ["Source pins resolve cleanly, porting-record check passes, and Stage 1 macOS 27.3 kernel builds in CI."]
 limits = ["Initial Stage 1 bring-up; storage, GPU, Wi-Fi/BT, and I2C-HID are staged for subsequent milestones."]
@@ -104,7 +105,7 @@ paths = ["package/**"]
 inputs = ["Stage 1 RamBlock/ramdisk placeholder, Stage 2 external USB (QcomDwc3) root, followed by PCIe NVMe bring-up."]
 configuration = ["Storage kext adapters deferred until Stage 1 native EL1 kernel boots to console/platform expert."]
 procedure = ["Boot Stage 1 kernel to platform expert, then attach external USB / NVMe root volume."]
-findings = ["UniXNU macos-27.3-26C5035r prelinks IOUSBHostFamily and IOUSBMassStorageDriver; SoftwareAES/RamBlock deferred to Stage 2 alongside prelink ABI bindings."]
+findings = ["UniXNU macos-27.3-26C5035r selects IOUSBHostFamily and IOUSBMassStorageDriver for prelink. The matching IPSW supplies the OS and cryptex disk images. The external USB root transport and Data volume layout still need board integration."]
 completion = ["APFS System + Data volumes mount and launchd starts."]
 limits = ["No native NVMe driver integrated yet."]
 next_action = ["Bring up QcomDwc3 USB storage in Stage 2, then integrate PCIe NVMe."]
@@ -236,7 +237,7 @@ configuration = ["stage1-kernel.yml validates porting record, compiles Stage 1 n
 procedure = ["Run stage1-kernel.yml and porting-record.yml on every push to main."]
 findings = [
   "macos-26 hosted runner starts immediately without queue delay.",
-  "Added --skip-prelink native Stage 1 kernel build followed by best-effort prelink verification in stage1-kernel.yml.",
+  "stage1-kernel.yml builds the Stage 1 ESP independently of prelink. It records the actual prelink outcome and emits a separate kernel artifact with its binding report and SHA-256 only after prelink succeeds.",
   "Resolved exact Format 2 output directory (out/yoga-slim7x/macos-27.3-26C5035r/yoga_slim7x_macos/) dynamically from unixnu status --json after Stage 1 kernel.macho linked cleanly.",
   "Added tools/pack-stage1-esp.py to emit kernel.macho.adt, unixnu.toml, EFI/BOOT/BOOTAA64.EFI (UniXNU.efi), Payloads/DarwinBoot.efi, sealed kernel.macho, deploy-usb.ps1, and yoga-slim7x-stage1-esp.zip.",
   "Verified Stage 1 native EL1 4 KiB macOS 27.3 kernel.macho builds and links cleanly with libYogaStage1Stubs.a (sha256 415714ad3dfa...).",
@@ -253,5 +254,5 @@ findings = [
 ]
 completion = ["CI produces verified DTB, DarwinBoot.efi, and macOS 27.3 kernelcache."]
 limits = ["Verified build and archive from CI; hardware boot and reset are pending."]
-next_action = ["Verify the external USB readback and the watchdog recovery on Yoga Slim 7x."]
+next_action = ["Validate the full prelink artifact and integrate the external root and Data payload for Yoga Slim 7x."]
 evidence = []
