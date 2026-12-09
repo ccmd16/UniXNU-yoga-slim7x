@@ -298,8 +298,9 @@ findings = [
   "The corrected Yoga ADT resolves the GIC interrupt-parent through its AAPL,phandle. The existing sealed kernel and the RootPolicies and PackedRAMDisk handoffs can be reused for the next boot.",
   "The USB deploy script provisions a contiguous log file on the external data partition and verifies its header against a physical-disk read before adding its identity and LBA to the menu.",
   "tools/capture-yoga-cdc.ps1 writes a separate raw CDC capture and listener log on the x86 host; it identifies the USB device using the UniXNU CDC serial string.",
+  "scripts/package.sh runs unixnu release, whose pack step always builds an Android boot image from a Mu-Silicium firmware volume (UniXNU scripts/unixnu/cli.py cmd_release calls cmd_bootimg). The stock UEFI external ESP route cannot produce its artifact through it, so stage1-kernel.yml is the build of record.",
 ]
 completion = ["CI produces verified DTB, DarwinBoot.efi, and macOS 27.3 kernelcache."]
-limits = ["Verified build and archive from CI; hardware boot and reset are pending."]
+limits = ["Verified build and archive from CI; hardware boot and reset are pending.", "package.yml is still the unmodified template, and unixnu.lock is not committed; the CI fetch step resolves sources on each run."]
 next_action = ["Validate the full prelink artifact and integrate the external root and Data payload for Yoga Slim 7x."]
 evidence = []
