@@ -41,11 +41,13 @@ loader = "payload"
 title = "UniXNU macOS 27.3 (Yoga Slim 7x)"
 kernel_args = [
   "-v",
-  "serial=3",
+  "serial=0",
   "vc-text=1",
   "timebase-hz=19200000",
   "debug=0x14e",
   "acm_fastsim=1",
+  "smp=1",
+  "armcpu-self-ipi=1",
   # Keep the cold-boot mapping within the native 4 KiB bootstrap table budget.
   "window-auto=0",
 ]

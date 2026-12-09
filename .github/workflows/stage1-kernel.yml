@@ -68,8 +68,9 @@ jobs:
         working-directory: UniXNU
         run: |
           set -euo pipefail
-          ./unixnu build kernel --skip-prelink
           OUT_DIR="$(./unixnu status --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["output"])')"
+          git -C "$OUT_DIR/tree/drivers/ArmCpu" apply "$GITHUB_WORKSPACE/UniXNU-yoga-slim7x/patches/armcpu/hamoa-12-cpu.patch"
+          ./unixnu build kernel --skip-prelink
           echo "UNIXNU_OUT_DIR=$OUT_DIR" >> "$GITHUB_ENV"
           ls -lh "$OUT_DIR/kernel/kernel.macho"
 
@@ -94,6 +95,7 @@ jobs:
       - name: Add entry probes, seal kernel, and verify Stage 1 ESP archive
         run: |
           set -euo pipefail
+          git -C UniXNU apply "$GITHUB_WORKSPACE/UniXNU-yoga-slim7x/patches/unixnu/entry-probe-keep-mmu-isb.patch"
           python3 UniXNU-yoga-slim7x/tools/pack-stage1-esp.py \
             --unixnu-root UniXNU \
             --device-root UniXNU-yoga-slim7x \

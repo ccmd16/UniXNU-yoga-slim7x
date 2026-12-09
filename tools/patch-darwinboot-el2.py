@@ -30,7 +30,7 @@ YogaAppendBootLog (EFI_HANDLE Volume, CONST CHAR8 *Event)
   EFI_STATUS                       CloseStatus;
   EFI_TIME                         Time;
   CHAR8                            Clock[48];
-  CHAR8                            Line[320];
+  CHAR8                            Line[416];
   UINTN                            Length;
   UINTN                            Written;
 
@@ -74,7 +74,7 @@ YogaApssResult (UINT64 Result)
 {
   STATIC CONST CHAR8 *CONST Names[] = {
     "armed", "translation-fault", "not-device-memory", "not-identity-mapped",
-    "already-enabled", "enable-readback", "bark-readback", "bite-readback", "not-el2"
+    "already-enabled", "enable-readback", "bark-readback", "bite-readback", "not-el2", "skipped"
   };
 
   return (Result < ARRAY_SIZE (Names)) ? Names[Result] : "unknown";
@@ -112,26 +112,20 @@ WATCHDOG_TEST = """  EarlyReset = DarwinBootArgDisabled (CommandLine, "yoga-earl
     gST->RuntimeServices->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
     return EFI_DEVICE_ERROR;
   }
+  OutsideCount = 0;
+  OutsideBytes = 0;
   Root = NULL;
   Image = NULL;"""
 
 ENTRY_LOG = '  Print (L"DARWINBOOT: inputs validated; exiting boot services\\n");'
-ARM_WATCHDOG = """  // Start APSS after loading the payload so it covers the handoff and early XNU.
-  ApssResult = (DarwinCurrentEl () == 8) ? DarwinYogaArmWatchdog (28 * 32764) : 8;
-  if ((ApssResult != 0) && !EarlyReset) {
-    AsciiSPrint (WatchdogLog, sizeof (WatchdogLog), "xnu handoff-refused apss=%a efi-watchdog=%Lx",
-                 YogaApssResult (ApssResult), (UINT64)FirmwareWatchdog);
-    (VOID)YogaAppendBootLog (Request->Volume, WatchdogLog);
-    Print (L"YOGA: APSS refused: %a. Resetting in firmware.\\n", YogaApssResult (ApssResult));
-    Status = EFI_DEVICE_ERROR;
-    goto Fail;
-  }
+ARM_WATCHDOG = """  // The explicit reset diagnostic can use APSS on firmware that starts at EL2.
+  ApssResult = !EarlyReset ? 9 : ((DarwinCurrentEl () == 8) ? DarwinYogaArmWatchdog (28 * 32764) : 8);
   if (ApssResult == 0) { Print (L"YOGA: APSS armed, enable and bite read back (28 s)\\n"); }
   AsciiSPrint (WatchdogLog, sizeof (WatchdogLog),
-               "xnu handoff-attempt apss=%a recovery=%a el=%u midr=0x%Lx mpidr=0x%Lx va=0x%Lx pa=0x%Lx window=0x%Lx",
-               YogaApssResult (ApssResult), EarlyReset ? "psci-after-PE_init_platform" : "apss-28s",
+               "xnu handoff-attempt apss=%a recovery=%a el=%u midr=0x%Lx mpidr=0x%Lx va=0x%Lx pa=0x%Lx window=0x%Lx usable=0x%Lx outside=0x%Lx ranges=%Lu",
+               YogaApssResult (ApssResult), EarlyReset ? "psci-after-PE_init_platform" : "manual",
                (UINT32)(DarwinCurrentEl () >> 2), READ_SYSREG (midr_el1), READ_SYSREG (mpidr_el1),
-               Kernel.Base, Address, WindowSize);
+               Kernel.Base, Address, WindowSize, Args->MemorySizeActual, OutsideBytes, (UINT64)OutsideCount);
   Status = YogaAppendBootLog (Request->Volume, WatchdogLog);
   if (EFI_ERROR (Status)) { Print (L"YOGA: unable to persist handoff checkpoint: %r\\n", Status); }
   Print (L"DARWINBOOT: inputs validated; exiting boot services\\n");"""
@@ -342,7 +336,7 @@ def main():
          '  EFI_STATUS                      FirmwareWatchdog;\n'
          '  UINT64                          ApssResult;\n'
          '  BOOLEAN                         EarlyReset;\n'
-         '  CHAR8                           WatchdogLog[208];'),
+         '  CHAR8                           WatchdogLog[288];'),
         ('  for (Attempt = 0; Attempt < 3; Attempt++) {\n    MapSize = Capacity;',
          '  Yellow = 0;\n'
          '  if ((VideoBytes != 0) && (Video[3] >= 156) && (Video[4] >= 48) &&\n'

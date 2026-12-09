@@ -1,0 +1,42 @@
+Paint the MMU marker before the final immediate load to keep XNU's SCTLR write and ISB adjacent.
+
+--- a/scripts/patch-xnu-entry-probe.py
++++ b/scripts/patch-xnu-entry-probe.py
+@@ -83,7 +83,7 @@
+ SOURCES = {
+     1: ".text\n.global _start\n_start:\n" + PAINT.format(args='x0', xoff=84, lo='0x00FF', hi='0xFF00') + "  b target\n",
+     2: ".text\n.global _start\n_start:\n" + PAINT.format(args='x20', xoff=48, lo='0x00FF', hi='0xFFFF')
+-       + "  msr SCTLR_EL1, x0\n  b target\n",
++       + "  .inst {mmu_prepare:#x}\n  b target\n",
+     3: """.text
+ .global _start
+ _start:
+@@ -439,9 +439,15 @@
+         if any(data[file_offset(va):file_offset(va) + CAVE_SIZE]):
+             raise SystemExit(f'Padding at {va:#x} is not empty')
+
+-    # (site, cave stage, symbols the cave is linked with)
++    mmu_prepare_site = MMU_ENABLE_VA - 4
++    mmu_prepare = word(mmu_prepare_site)
++    if mmu_prepare & 0xFF80001F not in (0x92800000, 0xD2800000, 0xF2800000):
++        raise SystemExit('Expected the final MOVN/MOVZ/MOVK to x0 before enabling the MMU')
++
++    # Preserve the native SCTLR_EL1 write and its immediately following ISB.
++    # The displaced wide-immediate instruction has no PC-relative operands.
+     sites = [(ENTRY_VA, 1, {'target': START_FIRST_CPU}),
+-             (MMU_ENABLE_VA, 2, {'target': MMU_ENABLE_VA + 4})]
++             (mmu_prepare_site, 2, {'target': MMU_ENABLE_VA})]
+     if args.no_reset:
+         description = 'no reset probe'
+     elif args.reset_after:
+@@ -455,7 +461,9 @@
+
+     with tempfile.TemporaryDirectory() as tmp:
+         for site, stage, symbols in sites:
+-            source = RESET_BEFORE if (stage == 4 and args.reset_before) else SOURCES[stage].format(ticks=TIMEBASE * args.reset_delay)
++            source = RESET_BEFORE if (stage == 4 and args.reset_before) else SOURCES[stage].format(
++                ticks=TIMEBASE * args.reset_delay, mmu_prepare=mmu_prepare,
++            )
+             code = assemble(source, CAVES[stage], symbols, Path(tmp))
+             if len(code) > CAVE_SIZE:
+                 raise SystemExit(f'Stage {stage} code is too large')
