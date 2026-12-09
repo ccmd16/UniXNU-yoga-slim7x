@@ -97,48 +97,62 @@ def main():
     from unixnu import devicetree  # noqa: E402
 
     adt_bytes = devicetree.generate(dtb_path, board_config, unique_chip_id=args.unique_chip_id)
-    (payloads_dir / 'kernel.macho.adt').write_bytes(adt_bytes)
 
     shutil.copy2(args.unixnu_efi, boot_dir / 'BOOTAA64.EFI')
     shutil.copy2(args.darwinboot_efi, payloads_dir / 'DarwinBoot.efi')
-    kernel_dst = payloads_dir / 'kernel.macho'
-    shutil.copy2(args.kernel, kernel_dst)
 
     payload_cfg = board_config.get('payload', {})
     kernel_args = ' '.join(str(x) for x in payload_cfg.get('kernel_args', ['-v', 'serial=3', 'vc-text=1', 'timebase-hz=19200000', 'debug=0x14e']))
+    early_reset_args = f'yoga-early-reset=1 {kernel_args}'
+    early_reset_kernel = 'kernel.early-reset.macho'
+    reset_after = '_PE_init_platform'
+    reset_delay = 4
     probe_script = unixnu_root / 'scripts/patch-xnu-entry-probe.py'
     font_root = device_root / 'tools/uefi-font'
     font = font_root / 'Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib/Font.h'
     if not font.is_file():
         raise SystemExit(f'Missing panic-screen font: {font}')
     probe_env = dict(os.environ, UNIXNU_UEFI=str(font_root))
-    subprocess.run(
-        [sys.executable, str(probe_script), str(kernel_dst), '--panic-screen', '--no-reset'],
-        env=probe_env,
-        cwd=unixnu_root,
-        check=True,
-    )
     seal_script = unixnu_root / 'scripts/seal-source-crypto-kernel.py'
     seal_env = dict(
         os.environ,
         UNIXNU_XNU_ARCH='arm64e',
         UNIXNU_IOS_VERSION=str(board_config.get('os', {}).get('ios_version', '27.0')),
     )
-    subprocess.run(
-        [sys.executable, str(seal_script), str(kernel_dst), '--kernel-args', kernel_args],
-        env=seal_env,
-        check=True,
-    )
+    for name, boot_args, probe_args in (
+        ('kernel.macho', kernel_args, ['--panic-screen', '--no-reset']),
+        (early_reset_kernel, early_reset_args, ['--reset-after', reset_after, '--reset-delay', str(reset_delay)]),
+    ):
+        kernel_dst = payloads_dir / name
+        shutil.copy2(args.kernel, kernel_dst)
+        (payloads_dir / f'{name}.adt').write_bytes(adt_bytes)
+        subprocess.run(
+            [sys.executable, str(probe_script), str(kernel_dst), *probe_args],
+            env=probe_env,
+            cwd=unixnu_root,
+            check=True,
+        )
+        subprocess.run(
+            [sys.executable, str(seal_script), str(kernel_dst), '--kernel-args', boot_args],
+            env=seal_env,
+            check=True,
+        )
     title = payload_cfg.get('title', 'UniXNU macOS 27.3 (Yoga Slim 7x)')
     unixnu_toml = (
         'version = 1\n'
         '[boot]\n'
         'timeout = 3\n'
-        'default = "xnu"\n'
+        'default = "xnu-early-reset"\n'
         '[kits]\n'
         'autoload = false\n'
         '[[driver]]\n'
         'path = "Payloads/DarwinBoot.efi"\n'
+        '[[entry]]\n'
+        'id = "xnu-early-reset"\n'
+        'title = "XNU early boot (auto-restart)"\n'
+        'type = "xnu"\n'
+        f'path = "Payloads/{early_reset_kernel}"\n'
+        f'args = {json.dumps(early_reset_args)}\n'
         '[[entry]]\n'
         'id = "xnu"\n'
         f'title = {json.dumps(title)}\n'
@@ -175,6 +189,7 @@ def main():
             hashes[path.relative_to(out_dir).as_posix()] = hashlib.file_digest(stream, 'sha256').hexdigest()
     manifest = {
         'boot_args': kernel_args,
+        'early_reset': {'after': reset_after, 'delay_seconds': reset_delay, 'boot_args': early_reset_args},
         'unique_chip_id': args.unique_chip_id,
         'files': {p.relative_to(out_dir).as_posix(): p.stat().st_size for p in files},
         'sha256': hashes,

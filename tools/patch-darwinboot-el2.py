@@ -15,7 +15,7 @@ DARWINBOOT_C_NEW = """  if ((Request->KextCount != 0) || (Request->DeviceTree !=
 ENTER_DECL = "VOID EFIAPI DarwinEnter (UINT64 Args, UINT64 Entry, UINT64 Memory, UINT64 Size, UINT64 VideoBase, UINT64 VideoBytes);"
 ENTER_DECL_YOGA = """UINT64 EFIAPI DarwinYogaArmWatchdog (UINT64 Ticks);
 VOID EFIAPI DarwinEnter (UINT64 Args, UINT64 Entry, UINT64 Memory, UINT64 Size,
-                         UINT64 VideoBase, UINT64 VideoBytes, UINT64 Yellow, UINT64 RowBytes);"""
+                         UINT64 VideoBase, UINT64 VideoBytes, UINT64 Yellow, UINT64 RowBytes, UINT64 ApssArmed);"""
 
 READ_FILE_DECL = "STATIC\nEFI_STATUS\nReadFile ("
 BOOT_LOG = r"""// Append to the volume that supplied the selected boot entry, while Boot Services are active.
@@ -67,7 +67,7 @@ YogaAppendBootLog (EFI_HANDLE Volume, CONST CHAR8 *Event)
   return EFI_ERROR (Status) ? Status : CloseStatus;
 }
 
-// Match the return codes in DarwinYogaArmWatchdog. Only zero permits the XNU handoff.
+// Match the return codes in DarwinYogaArmWatchdog.
 STATIC
 CONST CHAR8 *
 YogaApssResult (UINT64 Result)
@@ -84,10 +84,12 @@ YogaApssResult (UINT64 Result)
 
 BOOT_ARGS_END = """  Root = NULL;
   Image = NULL;"""
-WATCHDOG_TEST = """  // Some firmware does not provide the UEFI timer. APSS still decides whether XNU can start.
+WATCHDOG_TEST = """  EarlyReset = DarwinBootArgDisabled (CommandLine, "yoga-early-reset=1");
+  // The firmware timer only covers the portion before ExitBootServices.
   FirmwareWatchdog = gBS->SetWatchdogTimer (45, 0x10000, 0, NULL);
   AsciiSPrint (WatchdogLog, sizeof (WatchdogLog), "%a begin efi-watchdog=%Lx",
-               AsciiStrCmp (CommandLine, "yoga-watchdog-check=1") == 0 ? "watchdog-check" : "xnu",
+               AsciiStrCmp (CommandLine, "yoga-watchdog-check=1") == 0 ? "watchdog-check" :
+                 (EarlyReset ? "xnu-early-reset" : "xnu"),
                (UINT64)FirmwareWatchdog);
   Status = YogaAppendBootLog (Request->Volume, WatchdogLog);
   if (EFI_ERROR (Status)) { Print (L"YOGA: boot log unavailable: %r\\n", Status); }
@@ -116,7 +118,7 @@ WATCHDOG_TEST = """  // Some firmware does not provide the UEFI timer. APSS stil
 ENTRY_LOG = '  Print (L"DARWINBOOT: inputs validated; exiting boot services\\n");'
 ARM_WATCHDOG = """  // Start APSS after loading the payload so it covers the handoff and early XNU.
   ApssResult = (DarwinCurrentEl () == 8) ? DarwinYogaArmWatchdog (28 * 32764) : 8;
-  if (ApssResult != 0) {
+  if ((ApssResult != 0) && !EarlyReset) {
     AsciiSPrint (WatchdogLog, sizeof (WatchdogLog), "xnu handoff-refused apss=%a efi-watchdog=%Lx",
                  YogaApssResult (ApssResult), (UINT64)FirmwareWatchdog);
     (VOID)YogaAppendBootLog (Request->Volume, WatchdogLog);
@@ -124,8 +126,10 @@ ARM_WATCHDOG = """  // Start APSS after loading the payload so it covers the han
     Status = EFI_DEVICE_ERROR;
     goto Fail;
   }
-  Print (L"YOGA: APSS armed, enable and bite read back (28 s)\\n");
-  Status = YogaAppendBootLog (Request->Volume, "xnu handoff-attempt apss-armed bite=28s");
+  if (ApssResult == 0) { Print (L"YOGA: APSS armed, enable and bite read back (28 s)\\n"); }
+  AsciiSPrint (WatchdogLog, sizeof (WatchdogLog), "xnu handoff-attempt apss=%a recovery=%a",
+               YogaApssResult (ApssResult), EarlyReset ? "psci-after-PE_init_platform" : "apss-28s");
+  Status = YogaAppendBootLog (Request->Volume, WatchdogLog);
   if (EFI_ERROR (Status)) { Print (L"YOGA: unable to persist handoff checkpoint: %r\\n", Status); }
   Print (L"DARWINBOOT: inputs validated; exiting boot services\\n");"""
 
@@ -222,6 +226,7 @@ ENTRY_S_NEW = """  ic iallu
   isb
   // Confirm the counter survived ExitBootServices with its original budget.
   // Some firmware watchdog drivers stop the timer during that transition.
+  cbz x8, 10f
   mov x16, #0x17410000
   movz w5, #0xff90
   movk w5, #0x000d, lsl #16 // 28 * 32764
@@ -333,6 +338,7 @@ def main():
          '  UINT64                          Yellow;\n'
          '  EFI_STATUS                      FirmwareWatchdog;\n'
          '  UINT64                          ApssResult;\n'
+         '  BOOLEAN                         EarlyReset;\n'
          '  CHAR8                           WatchdogLog[128];'),
         ('  for (Attempt = 0; Attempt < 3; Attempt++) {\n    MapSize = Capacity;',
          '  Yellow = 0;\n'
@@ -343,15 +349,16 @@ def main():
          '  }\n'
          '  for (Attempt = 0; Attempt < 3; Attempt++) {\n    MapSize = Capacity;'),
         ('WindowSize, Video[0], Video[2] * Video[4]);',
-         'WindowSize, Video[0], VideoBytes, Yellow, Video[2]);'),
+         'WindowSize, Video[0], VideoBytes, Yellow, Video[2], ApssResult == 0);'),
         ('HeadSize, Video[0], Video[2] * Video[4]);',
-         'HeadSize, Video[0], VideoBytes, Yellow, Video[2]);'),
+         'HeadSize, Video[0], VideoBytes, Yellow, Video[2], ApssResult == 0);'),
     ):
         c_source = replace_once(c_path, c_source, old, new)
 
     handoff = 'ASM_FUNC(DarwinEnter)\n  msr daifset, #15'
     entry_source = replace_once(entry_path, entry_source, handoff,
-                                handoff + '\n  mov x14, x6\n  mov x15, x7')
+                                handoff + '\n  ldr x8, [sp] // The ninth argument is the APSS armed flag.\n'
+                                '  mov x14, x6\n  mov x15, x7')
     entry_source = replace_once(entry_path, entry_source, 'ASM_FUNC(DarwinCurrentEl)',
                                 WATCHDOG_ASM + 'ASM_FUNC(DarwinCurrentEl)')
     entry_source = replace_once(entry_path, entry_source, ENTRY_S_OLD, ENTRY_S_NEW)
