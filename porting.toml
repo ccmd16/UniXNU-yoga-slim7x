@@ -23,6 +23,7 @@ findings = [
   "Updated .github/workflows/stage1-kernel.yml to query Format 2 output path via unixnu status --json after Stage 1 kernel link verification.",
   "Stage 1 CI pins the UniXNU revision used for the source entry probes and kernel seal.",
   "The macOS prelink bindings expect unixnu_kernel_stack_shift. The board's 4 KiB XNU patch exports it from the alignment of each stack and its three guard pages.",
+  "The Data seed workflow uses the same 26C5035r System image as the external root media and verifies its SHA-256 before seeding.",
 ]
 completion = ["Source pins resolve cleanly, porting-record check passes, and Stage 1 macOS 27.3 kernel builds in CI."]
 limits = ["Initial Stage 1 bring-up; storage, GPU, Wi-Fi/BT, and I2C-HID are staged for subsequent milestones."]
@@ -101,11 +102,11 @@ evidence = []
 id = "storage"
 status = "planned"
 components = []
-paths = ["package/**"]
+paths = ["package/**", ".github/workflows/macos-data-seed.yml"]
 inputs = ["Stage 1 RamBlock/ramdisk placeholder, Stage 2 external USB (QcomDwc3) root, followed by PCIe NVMe bring-up."]
 configuration = ["Storage kext adapters deferred until Stage 1 native EL1 kernel boots to console/platform expert."]
 procedure = ["Boot Stage 1 kernel to platform expert, then attach external USB / NVMe root volume."]
-findings = ["UniXNU macos-27.3-26C5035r selects IOUSBHostFamily and IOUSBMassStorageDriver for prelink. The matching IPSW supplies the OS and cryptex disk images. The external USB root transport and Data volume layout still need board integration."]
+findings = ["UniXNU macos-27.3-26C5035r selects IOUSBHostFamily and IOUSBMassStorageDriver for prelink. The matching IPSW supplies the OS and cryptex images.", "The Yoga Data seed uses the macOS template, a fixed APFS volume UUID d6b9737f-ddf2-4d54-b58c-0c465914aa11 and a 64 GiB logical capacity. Setup Assistant remains enabled."]
 completion = ["APFS System + Data volumes mount and launchd starts."]
 limits = ["No native NVMe driver integrated yet."]
 next_action = ["Bring up QcomDwc3 USB storage in Stage 2, then integrate PCIe NVMe."]
