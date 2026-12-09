@@ -1,0 +1,139 @@
+param(
+    [Parameter(Mandatory = $true)][string]$Bundle,
+    [Parameter(Mandatory = $true)][ValidatePattern('^[A-Za-z]$')][string]$DataDrive,
+    [Parameter(Mandatory = $true)][Guid]$EspId,
+    [Parameter(Mandatory = $true)][ValidatePattern('^[0-9a-f]{7,40}$')][string]$Revision
+)
+
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+
+$partition = Get-Partition -DriveLetter $DataDrive
+$disk = Get-Disk -Number $partition.DiskNumber
+$volume = Get-Volume -DriveLetter $DataDrive
+$espRoot = '\\?\Volume{' + $EspId.ToString() + '}\'
+$esp = @(Get-Partition -DiskNumber $disk.Number | Where-Object { $_.AccessPaths -contains $espRoot })
+$espVolume = @(Get-Volume | Where-Object Path -eq $espRoot)
+if ($disk.BusType -ne 'USB' -or $disk.IsBoot -or $disk.IsSystem -or $disk.LogicalSectorSize -ne 512 -or
+    $volume.FileSystem -ne 'exFAT' -or $esp.Count -ne 1 -or $espVolume.Count -ne 1 -or
+    $esp[0].IsBoot -or $esp[0].IsSystem -or $esp[0].GptType -ne '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}' -or
+    $espVolume[0].FileSystem -ne 'FAT32') {
+    throw 'Expected the Yoga USB exFAT data partition and its FAT32 EFI partition on the same external disk.'
+}
+
+$media = "${DataDrive}:\UniXNU\macos-27.3-26C5035r"
+$layout = Get-Content -Raw -LiteralPath (Join-Path $media 'usb-media-layout.json') | ConvertFrom-Json
+$root = Join-Path $media 'root-windows.img'
+$length = (Get-Item -LiteralPath $root).Length
+$extents = (fsutil.exe file queryextents $root | Out-String)
+$matches = [regex]::Matches($extents, '(?im)^\s*VCN:\s*0x([0-9a-f]+)[^\r\n]*?0x([0-9a-f]+)\s+LCN:\s*0x([0-9a-f]+)')
+# fsutil returns 1 on exFAT even when it prints complete retrieval pointers.
+if ($matches.Count -ne 1 -or $matches[0].Groups[1].Value -ne '0') {
+    throw 'The root image must occupy a single contiguous USB extent.'
+}
+$clusterBytes = [uint64]$volume.AllocationUnitSize
+$clusters = [Convert]::ToUInt64($matches[0].Groups[2].Value, 16)
+$lcn = [Convert]::ToUInt64($matches[0].Groups[3].Value, 16)
+$sectors = [uint64]($length / 512)
+if ($clusterBytes -lt 4096 -or $length % 4096 -or $length -gt $clusters * $clusterBytes -or
+    $layout.partition_offset -ne $partition.Offset -or $layout.root.sectors -ne $sectors -or $layout.root.bytes -ne $length) {
+    throw 'The live root image extent differs from the verified media layout.'
+}
+
+$header = New-Object byte[] 4096
+$stream = [IO.File]::OpenRead($root)
+try {
+    if ($stream.Read($header, 0, $header.Length) -ne $header.Length) { throw 'Short root manifest read.' }
+} finally { $stream.Dispose() }
+$sha256 = [Security.Cryptography.SHA256]::Create()
+try {
+    $headerHash = [BitConverter]::ToString($sha256.ComputeHash($header, 0, 4064)).Replace('-', '')
+} finally { $sha256.Dispose() }
+if ([Text.Encoding]::ASCII.GetString($header, 0, 8) -ne 'SHNGROOT' -or
+    [BitConverter]::ToUInt64($header, 16) -ne $length -or
+    [BitConverter]::ToString($header, 4064, 32).Replace('-', '') -ne $headerHash -or
+    $headerHash -ne $layout.root.manifest_sha256) {
+    throw 'USB root manifest readback failed.'
+}
+
+Add-Type -Namespace UniXnuYoga -Name ExternalMedia -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet=System.Runtime.InteropServices.CharSet.Unicode, SetLastError=true)]
+public static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFile(string name, uint access, uint sharing,
+    System.IntPtr security, uint disposition, uint flags, System.IntPtr template);
+[System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet=System.Runtime.InteropServices.CharSet.Unicode, SetLastError=true)]
+public static extern bool MoveFileEx(string source, string destination, uint flags);
+'@
+$handle = [UniXnuYoga.ExternalMedia]::CreateFile(('\\.\PhysicalDrive' + $disk.Number), 2147483648, 3,
+    [IntPtr]::Zero, 3, 0, [IntPtr]::Zero)
+if ($handle.IsInvalid) { throw 'Could not open the identified external USB disk for read-only verification.' }
+$raw = [IO.FileStream]::new($handle, [IO.FileAccess]::Read, 4096, $false)
+try {
+    $null = $raw.Seek($partition.Offset, [IO.SeekOrigin]::Begin)
+    $exfat = New-Object byte[] 512
+    if ($raw.Read($exfat, 0, $exfat.Length) -ne $exfat.Length -or
+        [Text.Encoding]::ASCII.GetString($exfat, 3, 8) -cne 'EXFAT   ' -or $exfat[108] -ne 9 -or
+        $exfat[109] -gt 16 -or (512 -shl $exfat[109]) -ne $clusterBytes) {
+        throw 'External USB exFAT geometry readback failed.'
+    }
+    $heap = [uint64][BitConverter]::ToUInt32($exfat, 88) * 512
+    $offset = [uint64]($partition.Offset + $heap + $lcn * $clusterBytes)
+    $lba = [uint64]($offset / 512)
+    if ($offset % 4096 -or $offset + $length -gt $partition.Offset + $partition.Size -or
+        $lba -ne $layout.root.start_lba) { throw 'External USB root LBA changed.' }
+    $null = $raw.Seek([int64]$offset, [IO.SeekOrigin]::Begin)
+    $first = New-Object byte[] 4096
+    if ($raw.Read($first, 0, $first.Length) -ne $first.Length -or
+        [Convert]::ToBase64String($first) -cne [Convert]::ToBase64String($header)) {
+        throw 'Raw external USB read does not match the root image file.'
+    }
+} finally { $raw.Dispose() }
+
+$bundleRoot = (Resolve-Path -LiteralPath $Bundle).ProviderPath
+$manifest = Get-Content -Raw -LiteralPath (Join-Path $bundleRoot 'manifest.json') | ConvertFrom-Json
+if (-not $manifest.usb_root_extent_required) { throw 'Expected a verified USB root ESP bundle.' }
+$deployment = 'Payloads\UsbRoot-' + $Revision
+$installed = $espRoot + 'EFI\UniXNU\' + $deployment
+$source = Join-Path $bundleRoot 'esp\EFI\UniXNU\Payloads'
+$configSource = Join-Path $bundleRoot 'esp\EFI\UniXNU\unixnu.toml'
+$files = @('DarwinBoot.efi', 'kernel.macho', 'kernel.macho.adt', 'kernel.macho.crypto-hmac.json',
+           'kernel.macho.vroot', 'scratch-data.img')
+foreach ($name in $files) {
+    $property = $manifest.sha256.PSObject.Properties["esp/EFI/UniXNU/Payloads/$name"]
+    if (-not $property -or (Get-FileHash -LiteralPath (Join-Path $source $name)).Hash -ne $property.Value) {
+        throw "CI artifact digest mismatch for $name."
+    }
+}
+$configDigest = $manifest.sha256.PSObject.Properties['esp/EFI/UniXNU/unixnu.toml'].Value
+if ((Get-FileHash -LiteralPath $configSource).Hash -ne $configDigest) { throw 'CI menu digest mismatch.' }
+
+$config = [IO.File]::ReadAllText($configSource)
+$config = $config.Replace('Payloads/', ($deployment.Replace('\', '/') + '/'))
+$arg = 'args = "' + $manifest.boot_args + '"'
+if ([regex]::Matches($config, [regex]::Escape($arg)).Count -ne 1) { throw 'Unexpected CI boot arguments.' }
+$config = $config.Replace($arg, ('args = "' + $manifest.boot_args + " yoga-usb-root-lba=$lba yoga-usb-root-sectors=$sectors" + '"'))
+
+$null = [IO.Directory]::CreateDirectory($installed)
+foreach ($name in $files) {
+    $from = Join-Path $source $name
+    $to = $installed + '\' + $name
+    [IO.File]::Copy($from, $to, $true)
+    $verify = [IO.File]::OpenRead($to)
+    try { $copied = (Get-FileHash -InputStream $verify).Hash } finally { $verify.Dispose() }
+    if ($copied -ne $manifest.sha256.PSObject.Properties["esp/EFI/UniXNU/Payloads/$name"].Value) {
+        throw "External EFI readback mismatch for $name."
+    }
+    Write-Output "Verified $name"
+}
+
+$menu = $espRoot + 'EFI\UniXNU\unixnu.toml'
+$backup = $installed + '\previous-unixnu.toml'
+$next = $espRoot + 'EFI\UniXNU\unixnu.' + $Revision + '.toml.new'
+if (-not [IO.File]::Exists($backup)) { [IO.File]::Copy($menu, $backup) }
+[IO.File]::WriteAllText($next, $config, (New-Object Text.UTF8Encoding($false)))
+if ([IO.File]::ReadAllText($next) -cne $config) { throw 'External EFI menu staging readback failed.' }
+
+if (-not [UniXnuYoga.ExternalMedia]::MoveFileEx($next, $menu, 0x9)) {
+    throw (New-Object ComponentModel.Win32Exception([Runtime.InteropServices.Marshal]::GetLastWin32Error()))
+}
+if ([IO.File]::ReadAllText($menu) -cne $config) { throw 'External EFI menu readback failed.' }
+Write-Output "Verified activated boot entry $Revision on USB disk $($disk.Number), root LBA $lba for $sectors sectors."

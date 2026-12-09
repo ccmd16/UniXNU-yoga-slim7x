@@ -34,9 +34,11 @@
 #define P_PRC (1u << 21)
 #define P_PLC (1u << 22)
 #define P_CEC (1u << 23)
+#define P_WPR (1u << 31)
+#define PORTSC_CHANGE (P_CSC | P_PEC | P_WRC | P_OCC | P_PRC | P_PLC | P_CEC)
 /* PED is write-1-to-disable and the change bits are write-1-to-clear, so every
  * read-modify-write of PORTSC has to mask all of them out. */
-#define PORTSC_RW (~(P_PED | P_CSC | P_PEC | P_WRC | P_OCC | P_PRC | P_PLC | P_CEC))
+#define PORTSC_RW (~(P_PED | P_PR | P_WPR | PORTSC_CHANGE))
 
 #define TRB_NORMAL 1
 #define TRB_SETUP 2
@@ -345,41 +347,55 @@ static void portsc_write(struct xhci *x, uint32_t port, uint32_t bits)
     xhci_wr32(x->op + PORTSC(port), (xhci_portsc(x, port) & PORTSC_RW) | bits);
 }
 
+static int reset_port(struct xhci *x, uint32_t port, uint32_t reset, uint32_t complete)
+{
+    portsc_write(x, port, PORTSC_CHANGE);
+    portsc_write(x, port, reset);
+    const uint64_t deadline = xhci_now_us() + 1500000;
+    while (xhci_now_us() < deadline) {
+        const uint32_t status = xhci_portsc(x, port);
+        const uint32_t ready = complete | P_CCS | P_PED;
+        if ((status & (reset | ready)) == ready) return 1;
+        xhci_delay_us(1000);
+    }
+    return 0;
+}
+
 uint32_t xhci_wait_port(struct xhci *x, uint32_t timeout_ms)
 {
     uint64_t deadline = xhci_now_us() + (uint64_t)timeout_ms * 1000;
     struct xhci_event event;
     uint32_t port = 0;
+    for (uint32_t n = 1; n <= x->max_ports; n++) {
+        if (!(xhci_portsc(x, n) & P_PP)) portsc_write(x, n, P_PP);
+    }
     do {
         while (xhci_poll(x, &event)) defer(x, &event);
-        for (uint32_t n = 1; n <= x->max_ports && !port; n++)
-            if (xhci_portsc(x, n) & P_CCS) port = n;
+        for (uint32_t n = 1; n <= x->max_ports; n++) {
+            const uint32_t status = xhci_portsc(x, n);
+            if (!(status & P_CCS)) continue;
+            if (!port) port = n;
+            if (((status >> 10) & 15) >= 4 && (status & P_PED)) {
+                port = n;
+                break;
+            }
+        }
         if (port) break;
         xhci_delay_us(1000);
     } while (xhci_now_us() < deadline);
     if (!port) return 0;
 
-    /* A previous controller instance can leave PRC/PED latched. Clear the old
-     * completion before requesting a new reset; stale PED is not proof that
-     * this reset completed or that the device is at address zero. */
-    portsc_write(x, port, P_PRC | P_WRC | P_CSC | P_PEC | P_PLC);
-    portsc_write(x, port, P_PR);
-    uint64_t reset_deadline = xhci_now_us() + 1000 * 1000;
-    int reset_complete = 0;
-    while (xhci_now_us() < reset_deadline) {
-        uint32_t status = xhci_portsc(x, port);
-        if (!(status & P_CCS)) return 0;
-        if (!(status & P_PR) && (status & P_PED) && (status & (P_PRC | P_WRC))) {
-            reset_complete = 1;
-            break;
-        }
-        xhci_delay_us(1000);
-    }
-    if (!reset_complete) return 0;
-    portsc_write(x, port, P_PRC | P_WRC | P_CSC | P_PEC | P_PLC);
+    const uint32_t status = xhci_portsc(x, port);
+    const int superspeed = ((status >> 10) & 15) >= 4;
+    /* Snapintosh's right-port path can address a SuperSpeed link in U0
+     * immediately after HCRST. An extra hot reset can drop that link. */
+    const int ready = superspeed && (status & P_PED) && !(status & (15u << 5));
+    if (!ready && !reset_port(x, port, P_PR, P_PRC) &&
+        (!(superspeed || port >= 2) || !reset_port(x, port, P_WPR, P_WRC))) return 0;
+    portsc_write(x, port, PORTSC_CHANGE);
     while (xhci_poll(x, &event)) defer(x, &event);
     if (!(xhci_portsc(x, port) & P_PED)) return 0;
-    xhci_delay_us(100 * 1000);      /* USB reset recovery before SET_ADDRESS */
+    if (!ready) xhci_delay_us(50 * 1000);
     return port;
 }
 

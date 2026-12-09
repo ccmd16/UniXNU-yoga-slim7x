@@ -24,6 +24,7 @@ findings = [
   "Stage 1 CI pins the UniXNU revision used for the source entry probes and kernel seal.",
   "The macOS prelink bindings expect unixnu_kernel_stack_shift. The board's 4 KiB XNU patch exports it from the alignment of each stack and its three guard pages.",
   "The Data seed workflow uses the same 26C5035r System image as the external root media and verifies its SHA-256 before seeding.",
+  "The USB root build requires the external disk extent and the source storage archive. CI checks for APFS and IOStorageFamily in the prelinked closure.",
 ]
 completion = ["Source pins resolve cleanly, porting-record check passes, and Stage 1 macOS 27.3 kernel builds in CI."]
 limits = ["Initial Stage 1 bring-up; storage, GPU, Wi-Fi/BT, and I2C-HID are staged for subsequent milestones."]
@@ -49,6 +50,7 @@ findings = [
   "The before-ExitBootServices handoff record includes the loader exception level, CPU identity, memory bases, usable bootstrap bytes and the offered outside-window ranges.",
   "Build 0b1a04bb187c reported EL1, MIDR 0x512F0011, MPIDR 0x80000000, physical base 0x880004000 and a 6 GiB window before reaching the magenta marker on Yoga.",
   "The Stage 1 deployment bundle includes the panic font notice and a SHA-256 manifest. The Windows script accepts a FAT32 EFI System Partition on external USB and verifies the copied files by readback.",
+  "The USB bundle uses DarwinBoot's standard fileset, RootPolicies and PackedRAMDisk handoffs. It stages a new payload folder on the same USB disk and only switches the menu after readback.",
 ]
 completion = ["DarwinBoot validates kernel/ADT/trustcache and hands off at EL1 with GOP framebuffer active."]
 limits = ["The revised Stage 1 kernel needs hardware verification beyond the magenta marker."]
@@ -67,6 +69,7 @@ findings = [
   "The SM8750 kernel fragment enables the architectural timer, native PAN and the device-tree panic region.",
   "The Hamoa patch adapts the SM8750 affinity logic: core in Aff1, cluster in Aff2, no Apple CPU_OVRD access, and a single Clutch processor set. XNU now allows 12 cores across three clusters.",
   "The Stage 1 ADT advertises all 12 firmware-listed affinities. ArmCpu uses 12 logical slots, preserves Aff2 during CPU_ON validation, and logs the running count after the PSCI startup calls.",
+  "The USB root profile continues to use all 12 affinity entries and the 19.2 MHz counter. The transport uses that counter for polling timeouts.",
 ]
 completion = ["All 12 Oryon cores initialize and timer/IPI delivery is stable."]
 limits = ["Pending Stage 1 hardware boot."]
@@ -82,6 +85,7 @@ inputs = ["UEFI GOP framebuffer for 14.5-inch 2944x1840 OLED eDP panel."]
 configuration = ["Stage 1 uses macos-verbose-text-console (vc-text=1) on DarwinBoot GOP PE_state.video; GopFramebuffer C++ kext deferred to Stage 2."]
 procedure = ["Confirm vc-text=1 kernel console renders on panel during Stage 1 boot."]
 findings = [
+  "The prelinked USB bundle retains the GOP console and source arm_init markers.",
   "Stock UEFI leaves GOP framebuffer active across ExitBootServices.",
   "Stage 1 kernel uses built-in vc-text=1 without GopFramebuffer C++ kext dependency.",
   "Retained verified GOP framebuffer ADT compatibility alongside Hamoa GIC/CPU updates in dts/yoga_slim7x.dts.",
@@ -142,6 +146,7 @@ findings = [
   "Stage 1 sets window-auto=0 so DarwinBoot uses the 6 GiB bootstrap window. The loader still describes usable memory outside that window.",
   "The firmware log records the outside-window bytes offered to XNU before ExitBootServices. The upstream EARLY_BOOT adoption path probes each offered page and exports the accepted and refused counts.",
   "Build 9923e78e1987 offered 6 GiB within the window and 25.065 GiB across 14 outside ranges. The run reached magenta and was manually restarted. XNU memory adoption remains unmeasured.",
+  "DarwinBoot hands off the packed APFS Data seed and signed hash tables with the USB fileset inside the existing boot window.",
 ]
 completion = ["Full physical RAM reported by sysctl hw.memsize."]
 limits = ["Pending Stage 1 hardware boot."]
@@ -223,6 +228,7 @@ findings = [
   "The Stage 1 artifact retains the full prelink log, including any refused ABI bindings. When prelink succeeds, the separate kernel artifact carries the binding report.",
   "The default XNU entry continues towards platform initialization, with host-visible diagnostics before handoff and the XNU panic renderer after console mapping.",
   "The Restart menu action returns through UEFI while boot services are available.",
+  "The USB root kernel prints xHCI and BOT initialization stages, the attached disk capacity, and the selected external extent on the GOP console.",
 ]
 completion = ["Early boot logs captured cleanly for every stage."]
 limits = ["The on-disk EFI log stops before ExitBootServices. XNU needs its own storage or serial transport for later checkpoints."]
@@ -239,7 +245,7 @@ configuration = ["stage1-kernel.yml validates the porting record, signs and vali
 procedure = ["Run stage1-kernel.yml and porting-record.yml on every push to main."]
 findings = [
   "macos-26 hosted runner starts immediately without queue delay.",
-  "stage1-kernel.yml builds the Stage 1 ESP independently of prelink. It records the actual prelink outcome and emits a separate kernel artifact with its binding report and SHA-256 only after prelink succeeds.",
+  "The USB root ESP requires a successful prelink. CI seals the fileset and includes the owner policy bundle and packed Data on the ESP. DarwinBoot accepts the complete policy bundle for this profile.",
   "Resolved exact Format 2 output directory (out/yoga-slim7x/macos-27.3-26C5035r/yoga_slim7x_macos/) dynamically from unixnu status --json after Stage 1 kernel.macho linked cleanly.",
   "Added tools/pack-stage1-esp.py to emit kernel.macho.adt, unixnu.toml, EFI/BOOT/BOOTAA64.EFI (UniXNU.efi), Payloads/DarwinBoot.efi, sealed kernel.macho, deploy-usb.ps1, and yoga-slim7x-stage1-esp.zip.",
   "Verified Stage 1 native EL1 4 KiB macOS 27.3 kernel.macho builds and links cleanly with libYogaStage1Stubs.a (sha256 415714ad3dfa...).",
@@ -253,7 +259,7 @@ findings = [
   "The Stage 1 menu exposes the regular XNU entry and the firmware restart action.",
   "The ESP build applies the Hamoa ArmCpu overlay and the adjusted entry marker against their exact pinned inputs before verifying the archive.",
   "The image builder verifies the native cold return instruction sequence and empty low vector padding before inserting post-MMU markers.",
-  "The root image packer checks the IPSW window digests and reads every packaged window back before renaming the image. These storage artifacts are separate from the active Stage 1 ESP.",
+  "The root image packer checks the IPSW window digests and reads every packaged window back before renaming the image. The Yoga external USB boot passes the measured contiguous root file extent as a per-disk boot argument.",
 ]
 completion = ["CI produces verified DTB, DarwinBoot.efi, and macOS 27.3 kernelcache."]
 limits = ["Verified build and archive from CI; hardware boot and reset are pending."]

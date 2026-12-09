@@ -183,7 +183,10 @@ def main():
         'action = "reset"\n'
     )
     (esp_dir / 'EFI/UniXNU/unixnu.toml').write_text(unixnu_toml)
-    (out_dir / 'deploy-usb.ps1').write_text(DEPLOY_PS1)
+    if usb_root:
+        shutil.copy2(device_root / 'tools/deploy-usb-root.ps1', out_dir / 'deploy-usb.ps1')
+    else:
+        (out_dir / 'deploy-usb.ps1').write_text(DEPLOY_PS1)
 
     font_notice = out_dir / 'FONT-NOTICE.txt'
     notice = font.read_text(encoding='utf-8').split('**/', 1)[0].removeprefix('/**')
@@ -200,6 +203,8 @@ def main():
         'files': {p.relative_to(out_dir).as_posix(): p.stat().st_size for p in files},
         'sha256': hashes,
     }
+    if not usb_root:
+        manifest['early_reset'] = {'after': reset_after, 'delay_seconds': reset_delay, 'boot_args': early_reset_args}
     manifest_path = out_dir / 'manifest.json'
     manifest_path.write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
 

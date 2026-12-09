@@ -98,6 +98,16 @@ jobs:
           mkdir -p ../prelink-out
           cp "$UNIXNU_OUT_DIR/kernel/kernel.macho" ../prelink-out/kernel.prelinked.macho
           cp "$UNIXNU_OUT_DIR/kernel/kernel.json" ../prelink-out/prelink-report.json
+          python3 - ../prelink-out/prelink-report.json <<'PY'
+          import json
+          import sys
+          with open(sys.argv[1]) as stream:
+              report = json.load(stream)
+          needed = {'com.apple.iokit.IOStorageFamily', 'com.apple.filesystems.apfs'}
+          if (not report.get('mapping_complete') or report.get('missing') or report.get('stubbed')
+              or not needed.issubset(report['closure'])):
+              raise SystemExit('Incomplete System/Data fileset prelink')
+          PY
           cd ../prelink-out
           shasum -a 256 kernel.prelinked.macho > SHA256SUMS
 
@@ -152,13 +162,22 @@ jobs:
           mkdir -p stage1-out/logs
           find UniXNU/out -path '*/logs/*.log' -exec cp {} stage1-out/logs/ \; || true
 
-      - name: Upload the USB root ESP and logs
-        if: always()
+      - name: Upload the USB root ESP
         uses: actions/upload-artifact@v4
         with:
           name: yoga-slim7x-usb-root-esp
-          path: stage1-out/
-          if-no-files-found: warn
+          path: stage1-out/yoga-slim7x-usb-root-esp.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: yoga-slim7x-usb-root-logs
+          path: stage1-out/logs/
+          if-no-files-found: ignore
           retention-days: 7
 
       - name: Upload the prelinked macOS kernel and binding report

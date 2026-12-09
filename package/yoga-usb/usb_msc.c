@@ -26,11 +26,12 @@ static int bulk(struct yoga_usb_msc *m, uint32_t endpoint, uint8_t *data, uint32
     struct xhci *x = &m->controller;
     struct xhci_device *d = &m->device;
     if (xhci_post(x, d, endpoint, data, bytes) != 1) return -1;
-    const uint64_t deadline = xhci_now_us() + 2000000;
+    const uint64_t start = xhci_now_us();
+    const uint64_t deadline = start + 2000000;
     do {
         const int result = xhci_reap(x, d, endpoint, bytes);
         if (result) return result;
-        xhci_delay_us(50);
+        xhci_delay_us(xhci_now_us() - start < 100 ? 5 : 50);
     } while (xhci_now_us() < deadline);
     return -1;
 }
