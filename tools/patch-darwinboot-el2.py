@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Add the Yoga watchdog and EL2-to-EL1 handoff to the pinned DarwinBoot source."""
+"""Add the Yoga watchdog, EFI boot log, and EL2-to-EL1 handoff to DarwinBoot."""
 import argparse
 from pathlib import Path
 
@@ -17,19 +17,78 @@ ENTER_DECL_YOGA = """BOOLEAN EFIAPI DarwinYogaArmWatchdog (UINT64 Ticks);
 VOID EFIAPI DarwinEnter (UINT64 Args, UINT64 Entry, UINT64 Memory, UINT64 Size,
                          UINT64 VideoBase, UINT64 VideoBytes, UINT64 Yellow, UINT64 RowBytes);"""
 
+READ_FILE_DECL = "STATIC\nEFI_STATUS\nReadFile ("
+BOOT_LOG = r"""// Append to the volume that supplied the selected boot entry, while Boot Services are active.
+STATIC
+EFI_STATUS
+YogaAppendBootLog (EFI_HANDLE Volume, CONST CHAR8 *Event)
+{
+  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *Fs;
+  EFI_FILE_PROTOCOL                *Root;
+  EFI_FILE_PROTOCOL                *File;
+  EFI_STATUS                       Status;
+  EFI_STATUS                       CloseStatus;
+  EFI_TIME                         Time;
+  CHAR8                            Clock[48];
+  CHAR8                            Line[192];
+  UINTN                            Length;
+  UINTN                            Written;
+
+  Status = gBS->HandleProtocol (Volume, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs);
+  if (EFI_ERROR (Status)) { return Status; }
+  Status = Fs->OpenVolume (Fs, &Root);
+  if (EFI_ERROR (Status)) { return Status; }
+  Status = Root->Open (Root, &File, L"\\EFI\\UniXNU\\yoga-boot.log",
+                       EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE, 0);
+  Root->Close (Root);
+  if (EFI_ERROR (Status)) { return Status; }
+
+  if (EFI_ERROR (gST->RuntimeServices->GetTime (&Time, NULL))) {
+    AsciiSPrint (Clock, sizeof (Clock), "rtc=unavailable");
+  } else {
+    AsciiSPrint (Clock, sizeof (Clock), "rtc=%04d-%02d-%02dT%02d:%02d:%02d tz=%d",
+                 (UINT32)Time.Year, (UINT32)Time.Month, (UINT32)Time.Day,
+                 (UINT32)Time.Hour, (UINT32)Time.Minute, (UINT32)Time.Second, (INT32)Time.TimeZone);
+  }
+  Length = AsciiSPrint (Line, sizeof (Line), "yoga-boot-v1 %a ticks=%Lu hz=%Lu %a\r\n",
+                        Clock, READ_SYSREG (cntpct_el0), READ_SYSREG (cntfrq_el0), Event);
+  Status = File->SetPosition (File, MAX_UINT64);
+  if (!EFI_ERROR (Status)) {
+    Written = Length;
+    Status = File->Write (File, &Written, Line);
+    if (!EFI_ERROR (Status)) {
+      Status = (Written == Length) ? File->Flush (File) : EFI_DEVICE_ERROR;
+    }
+  }
+  CloseStatus = File->Close (File);
+  return EFI_ERROR (Status) ? Status : CloseStatus;
+}
+
+"""
+
 BOOT_ARGS_END = """  Root = NULL;
   Image = NULL;"""
 WATCHDOG_TEST = """  // The menu's watchdog check stays in UEFI, where a timed firmware reset is available.
   if (AsciiStrCmp (CommandLine, "yoga-watchdog-check=1") == 0) {
     if (DarwinCurrentEl () != 8) { return EFI_UNSUPPORTED; }
     Status = gBS->SetWatchdogTimer (45, 0x10000, 0, NULL);
-    if (EFI_ERROR (Status)) { return Status; }
-    Print (L"YOGA: checking APSS watchdog (8 s); firmware fallback at 20 s\\n");
-    if (DarwinYogaArmWatchdog (8 * 32764)) {
-      gBS->Stall (18000000);
-      Print (L"YOGA: APSS did not reset; using firmware fallback\\n");
+    if (EFI_ERROR (Status)) {
+      Print (L"YOGA: firmware watchdog unavailable: %r\\n", Status);
     } else {
-      Print (L"YOGA: APSS mapping or register readback failed\\n");
+      Status = YogaAppendBootLog (Request->Volume, "watchdog-check begin bite=8s software-fallback=20s");
+      if (EFI_ERROR (Status)) {
+        Print (L"YOGA: unable to start watchdog log: %r\\n", Status);
+      } else if (DarwinYogaArmWatchdog (8 * 32764)) {
+        Print (L"YOGA: checking APSS watchdog (8 s); firmware fallback at 20 s\\n");
+        Status = YogaAppendBootLog (Request->Volume, "watchdog-check apss-armed bite=8s");
+        if (EFI_ERROR (Status)) { Print (L"YOGA: unable to persist APSS readback: %r\\n", Status); }
+        gBS->Stall (18000000);
+        (VOID)YogaAppendBootLog (Request->Volume, "watchdog-check software-reset reason=apss-did-not-reset");
+        Print (L"YOGA: APSS did not reset; using firmware fallback\\n");
+      } else {
+        (VOID)YogaAppendBootLog (Request->Volume, "watchdog-check software-reset reason=apss-arm-failed");
+        Print (L"YOGA: APSS mapping or register readback failed\\n");
+      }
     }
     gBS->Stall (2000000);
     gST->RuntimeServices->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
@@ -43,12 +102,16 @@ ARM_WATCHDOG = """  // Keep the firmware fallback until ExitBootServices. Arm af
   // preparation so the next 28 seconds cover handoff and early XNU.
   if (DarwinCurrentEl () == 8) {
     Status = gBS->SetWatchdogTimer (45, 0x10000, 0, NULL);
-    if (EFI_ERROR (Status) || !DarwinYogaArmWatchdog (28 * 32764)) {
+    if (EFI_ERROR (Status)) { goto Fail; }
+    if (!DarwinYogaArmWatchdog (28 * 32764)) {
+      (VOID)YogaAppendBootLog (Request->Volume, "xnu handoff-refused reason=apss-arm-failed");
       Print (L"YOGA: watchdog unavailable; retaining UEFI\\n");
       Status = EFI_DEVICE_ERROR;
       goto Fail;
     }
     Print (L"YOGA: APSS armed, enable and bite read back (28 s)\\n");
+    Status = YogaAppendBootLog (Request->Volume, "xnu handoff-attempt apss-armed bite=28s");
+    if (EFI_ERROR (Status)) { Print (L"YOGA: unable to persist handoff checkpoint: %r\\n", Status); }
   }
   Print (L"DARWINBOOT: inputs validated; exiting boot services\\n");"""
 
@@ -233,6 +296,7 @@ def main():
     for old, new in (
         (ENTER_DECL, ENTER_DECL_YOGA),
         (DARWINBOOT_C_OLD, DARWINBOOT_C_NEW),
+        (READ_FILE_DECL, BOOT_LOG + READ_FILE_DECL),
         (BOOT_ARGS_END, WATCHDOG_TEST),
         (ENTRY_LOG, ARM_WATCHDOG),
         ('  UINT64                          VideoBytes;',
