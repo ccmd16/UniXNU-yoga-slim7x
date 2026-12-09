@@ -86,6 +86,7 @@ findings = [
   "Green marks entry into DarwinEnter after ExitBootServices. Yellow marks the last EL2 handoff instructions before ERET. Blue marks XNU entry. Magenta marks the XNU MMU-enable site. The instrumented source kernel also includes the panic screen.",
   "The panic font stores the 95 printable ASCII glyphs used by the renderer so it fits the Stage 1 entry padding without changing the kernel layout.",
   "Build 0b1a04bb187c painted magenta on the Yoga panel. The revised marker executes before the final SCTLR value load and preserves the original adjacent SCTLR write and ISB.",
+  "Build 9923e78e1987 reached magenta again with the original SCTLR and ISB sequence. Red now marks execution after the MMU switch. Cyan marks the cold return to arm_init. Both markers draw through the physical GOP address from the identity-mapped entry code.",
   "The default kernel keeps the entry markers and panic screen during the full CPU and memory bring-up.",
 ]
 completion = ["Kernel console and macOS WindowServer scanout present cleanly."]
@@ -136,6 +137,7 @@ findings = [
   "The pinned DarwinBoot may auto-expand that window to 16 GiB. Native 4 KiB XNU reserves 16 bootstrap pages for both mappings and stops before enabling the MMU if that pool is exhausted.",
   "Stage 1 sets window-auto=0 so DarwinBoot uses the 6 GiB bootstrap window. The loader still describes usable memory outside that window.",
   "The firmware log records the outside-window bytes offered to XNU before ExitBootServices. The upstream EARLY_BOOT adoption path probes each offered page and exports the accepted and refused counts.",
+  "Build 9923e78e1987 offered 6 GiB within the window and 25.065 GiB across 14 outside ranges. The run reached magenta and was manually restarted. XNU memory adoption remains unmeasured.",
 ]
 completion = ["Full physical RAM reported by sysctl hw.memsize."]
 limits = ["Pending Stage 1 hardware boot."]
@@ -211,6 +213,7 @@ findings = [
   "EFI/UniXNU/yoga-boot.log records watchdog decisions, firmware time when available, the physical counter, and the selected handoff memory layout and CPU.",
   "Three early-reset handoffs recorded apss=not-el2 on this Yoga. Two earlier regular entries requested a return to Windows in firmware for the same reason.",
   "Build 0b1a04bb187c reached the magenta marker and the operator forced a restart after about 30 seconds. The result establishes the pre-MMU checkpoint; platform initialization remains unverified.",
+  "The new cold-entry checkpoints split the previous magenta boundary at the first post-MMU code and the return to arm_init.",
   "The default XNU entry continues towards platform initialization, with host-visible diagnostics before handoff and the XNU panic renderer after console mapping.",
   "The Restart menu action returns through UEFI while boot services are available.",
 ]
@@ -242,6 +245,7 @@ findings = [
   "The Stage 1 manifest records window-auto=0 for both payloads and covers the DarwinBoot EFI containing the extended handoff record.",
   "The Stage 1 menu exposes the regular XNU entry and the firmware restart action.",
   "The ESP build applies the Hamoa ArmCpu overlay and the adjusted entry marker against their exact pinned inputs before verifying the archive.",
+  "The image builder verifies the native cold return instruction sequence and empty low vector padding before inserting post-MMU markers.",
 ]
 completion = ["CI produces verified DTB, DarwinBoot.efi, and macOS 27.3 kernelcache."]
 limits = ["Verified build and archive from CI; hardware boot and reset are pending."]
