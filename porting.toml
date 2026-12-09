@@ -102,14 +102,14 @@ evidence = []
 id = "storage"
 status = "planned"
 components = []
-paths = ["package/**", ".github/workflows/macos-data-seed.yml"]
-inputs = ["Stage 1 RamBlock/ramdisk placeholder, Stage 2 external USB (QcomDwc3) root, followed by PCIe NVMe bring-up."]
-configuration = ["Storage kext adapters deferred until Stage 1 native EL1 kernel boots to console/platform expert."]
-procedure = ["Boot Stage 1 kernel to platform expert, then attach external USB / NVMe root volume."]
-findings = ["UniXNU macos-27.3-26C5035r selects IOUSBHostFamily and IOUSBMassStorageDriver for prelink. The matching IPSW supplies the OS and cryptex images.", "The Yoga Data seed uses the macOS template, a fixed APFS volume UUID d6b9737f-ddf2-4d54-b58c-0c465914aa11 and a 64 GiB logical capacity. Setup Assistant remains enabled."]
+paths = ["package/**", ".github/workflows/macos-data-seed.yml", "tools/build-usb-root.py"]
+inputs = ["Yoga right-side USB 1 SS2, the 26C5035r IPSW System and cryptex volumes, and the APFS Data seed."]
+configuration = ["Prepare the external USB root and separate packed Data seed. Use the boot disk's 512-byte logical sectors."]
+procedure = ["Build and verify the root windows, confirm the physical external USB sector ranges, and publish the System and Data devices from the native USB transport."]
+findings = ["UniXNU macos-27.3-26C5035r selects IOUSBHostFamily and IOUSBMassStorageDriver for prelink. The matching IPSW supplies the OS and cryptex images.", "tools/build-usb-root.py writes and verifies the three read-only APFS windows using the profile digests and the existing SHNGROOT format.", "The Yoga Data seed uses the macOS template, a fixed APFS volume UUID d6b9737f-ddf2-4d54-b58c-0c465914aa11 and a 64 GiB logical capacity. Setup Assistant remains enabled.", "On the Yoga USB, the 17466130432-byte root image and the packed Data seed each occupy one exFAT extent. The first block of each file matched a read from its external disk LBA."]
 completion = ["APFS System + Data volumes mount and launchd starts."]
-limits = ["No native NVMe driver integrated yet."]
-next_action = ["Bring up QcomDwc3 USB storage in Stage 2, then integrate PCIe NVMe."]
+limits = ["Stage 1 has no Yoga USB host transport registered with XNU. The reference ShengUfs storage parser uses a 4 KiB UFS GPT, while the Yoga external disk uses 512-byte logical sectors.", "The root image and packed Data seed are host inputs until a Yoga USB transport publishes their media."]
+next_action = ["Integrate the Yoga right-side USB 1 SS2 host at 0x0a000000, GIC SPI 353 and SMMU stream 0x14a0. Bind external root and Data publication to this transport before a combined mount test."]
 evidence = []
 
 [[area]]
@@ -253,6 +253,7 @@ findings = [
   "The Stage 1 menu exposes the regular XNU entry and the firmware restart action.",
   "The ESP build applies the Hamoa ArmCpu overlay and the adjusted entry marker against their exact pinned inputs before verifying the archive.",
   "The image builder verifies the native cold return instruction sequence and empty low vector padding before inserting post-MMU markers.",
+  "The root image packer checks the IPSW window digests and reads every packaged window back before renaming the image. These storage artifacts are separate from the active Stage 1 ESP.",
 ]
 completion = ["CI produces verified DTB, DarwinBoot.efi, and macOS 27.3 kernelcache."]
 limits = ["Verified build and archive from CI; hardware boot and reset are pending."]
