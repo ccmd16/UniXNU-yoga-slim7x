@@ -13,7 +13,7 @@ DARWINBOOT_C_NEW = """  if ((Request->KextCount != 0) || (Request->DeviceTree !=
            (UINT32)(DarwinCurrentEl () >> 2));"""
 
 ENTER_DECL = "VOID EFIAPI DarwinEnter (UINT64 Args, UINT64 Entry, UINT64 Memory, UINT64 Size, UINT64 VideoBase, UINT64 VideoBytes);"
-ENTER_DECL_YOGA = """BOOLEAN EFIAPI DarwinYogaArmWatchdog (UINT64 Ticks);
+ENTER_DECL_YOGA = """UINT64 EFIAPI DarwinYogaArmWatchdog (UINT64 Ticks);
 VOID EFIAPI DarwinEnter (UINT64 Args, UINT64 Entry, UINT64 Memory, UINT64 Size,
                          UINT64 VideoBase, UINT64 VideoBytes, UINT64 Yellow, UINT64 RowBytes);"""
 
@@ -38,10 +38,12 @@ YogaAppendBootLog (EFI_HANDLE Volume, CONST CHAR8 *Event)
   if (EFI_ERROR (Status)) { return Status; }
   Status = Fs->OpenVolume (Fs, &Root);
   if (EFI_ERROR (Status)) { return Status; }
-  Status = Root->Open (Root, &File, L"\\EFI\\UniXNU\\yoga-boot.log",
+  Status = Root->Open (Root, &File, L"EFI\\UniXNU\\yoga-boot.log",
                        EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE, 0);
-  Root->Close (Root);
-  if (EFI_ERROR (Status)) { return Status; }
+  if (EFI_ERROR (Status)) {
+    Root->Close (Root);
+    return Status;
+  }
 
   if (EFI_ERROR (gST->RuntimeServices->GetTime (&Time, NULL))) {
     AsciiSPrint (Clock, sizeof (Clock), "rtc=unavailable");
@@ -61,34 +63,48 @@ YogaAppendBootLog (EFI_HANDLE Volume, CONST CHAR8 *Event)
     }
   }
   CloseStatus = File->Close (File);
+  Root->Close (Root);
   return EFI_ERROR (Status) ? Status : CloseStatus;
+}
+
+// Match the return codes in DarwinYogaArmWatchdog. Only zero permits the XNU handoff.
+STATIC
+CONST CHAR8 *
+YogaApssResult (UINT64 Result)
+{
+  STATIC CONST CHAR8 *CONST Names[] = {
+    "armed", "translation-fault", "not-device-memory", "not-identity-mapped",
+    "already-enabled", "enable-readback", "bark-readback", "bite-readback", "not-el2"
+  };
+
+  return (Result < ARRAY_SIZE (Names)) ? Names[Result] : "unknown";
 }
 
 """
 
 BOOT_ARGS_END = """  Root = NULL;
   Image = NULL;"""
-WATCHDOG_TEST = """  // The menu's watchdog check stays in UEFI, where a timed firmware reset is available.
+WATCHDOG_TEST = """  // Some firmware does not provide the UEFI timer. APSS still decides whether XNU can start.
+  FirmwareWatchdog = gBS->SetWatchdogTimer (45, 0x10000, 0, NULL);
+  AsciiSPrint (WatchdogLog, sizeof (WatchdogLog), "%a begin efi-watchdog=%Lx",
+               AsciiStrCmp (CommandLine, "yoga-watchdog-check=1") == 0 ? "watchdog-check" : "xnu",
+               (UINT64)FirmwareWatchdog);
+  Status = YogaAppendBootLog (Request->Volume, WatchdogLog);
+  if (EFI_ERROR (Status)) { Print (L"YOGA: boot log unavailable: %r\\n", Status); }
+
+  // The standalone entry remains available for firmware diagnostics.
   if (AsciiStrCmp (CommandLine, "yoga-watchdog-check=1") == 0) {
-    if (DarwinCurrentEl () != 8) { return EFI_UNSUPPORTED; }
-    Status = gBS->SetWatchdogTimer (45, 0x10000, 0, NULL);
-    if (EFI_ERROR (Status)) {
-      Print (L"YOGA: firmware watchdog unavailable: %r\\n", Status);
+    ApssResult = (DarwinCurrentEl () == 8) ? DarwinYogaArmWatchdog (8 * 32764) : 8;
+    if (ApssResult == 0) {
+      Print (L"YOGA: checking APSS watchdog (8 s); firmware fallback at 20 s\\n");
+      (VOID)YogaAppendBootLog (Request->Volume, "watchdog-check apss-armed bite=8s");
+      gBS->Stall (18000000);
+      (VOID)YogaAppendBootLog (Request->Volume, "watchdog-check software-reset reason=apss-did-not-reset");
     } else {
-      Status = YogaAppendBootLog (Request->Volume, "watchdog-check begin bite=8s software-fallback=20s");
-      if (EFI_ERROR (Status)) {
-        Print (L"YOGA: unable to start watchdog log: %r\\n", Status);
-      } else if (DarwinYogaArmWatchdog (8 * 32764)) {
-        Print (L"YOGA: checking APSS watchdog (8 s); firmware fallback at 20 s\\n");
-        Status = YogaAppendBootLog (Request->Volume, "watchdog-check apss-armed bite=8s");
-        if (EFI_ERROR (Status)) { Print (L"YOGA: unable to persist APSS readback: %r\\n", Status); }
-        gBS->Stall (18000000);
-        (VOID)YogaAppendBootLog (Request->Volume, "watchdog-check software-reset reason=apss-did-not-reset");
-        Print (L"YOGA: APSS did not reset; using firmware fallback\\n");
-      } else {
-        (VOID)YogaAppendBootLog (Request->Volume, "watchdog-check software-reset reason=apss-arm-failed");
-        Print (L"YOGA: APSS mapping or register readback failed\\n");
-      }
+      AsciiSPrint (WatchdogLog, sizeof (WatchdogLog), "watchdog-check software-reset apss=%a",
+                   YogaApssResult (ApssResult));
+      (VOID)YogaAppendBootLog (Request->Volume, WatchdogLog);
+      Print (L"YOGA: APSS refused: %a\\n", YogaApssResult (ApssResult));
     }
     gBS->Stall (2000000);
     gST->RuntimeServices->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
@@ -98,22 +114,26 @@ WATCHDOG_TEST = """  // The menu's watchdog check stays in UEFI, where a timed f
   Image = NULL;"""
 
 ENTRY_LOG = '  Print (L"DARWINBOOT: inputs validated; exiting boot services\\n");'
-ARM_WATCHDOG = """  // Keep the firmware fallback until ExitBootServices. Arm after lengthy payload
-  // preparation so the next 28 seconds cover handoff and early XNU.
-  if (DarwinCurrentEl () == 8) {
-    Status = gBS->SetWatchdogTimer (45, 0x10000, 0, NULL);
-    if (EFI_ERROR (Status)) { goto Fail; }
-    if (!DarwinYogaArmWatchdog (28 * 32764)) {
-      (VOID)YogaAppendBootLog (Request->Volume, "xnu handoff-refused reason=apss-arm-failed");
-      Print (L"YOGA: watchdog unavailable; retaining UEFI\\n");
-      Status = EFI_DEVICE_ERROR;
-      goto Fail;
-    }
-    Print (L"YOGA: APSS armed, enable and bite read back (28 s)\\n");
-    Status = YogaAppendBootLog (Request->Volume, "xnu handoff-attempt apss-armed bite=28s");
-    if (EFI_ERROR (Status)) { Print (L"YOGA: unable to persist handoff checkpoint: %r\\n", Status); }
+ARM_WATCHDOG = """  // Start APSS after loading the payload so it covers the handoff and early XNU.
+  ApssResult = (DarwinCurrentEl () == 8) ? DarwinYogaArmWatchdog (28 * 32764) : 8;
+  if (ApssResult != 0) {
+    AsciiSPrint (WatchdogLog, sizeof (WatchdogLog), "xnu handoff-refused apss=%a efi-watchdog=%Lx",
+                 YogaApssResult (ApssResult), (UINT64)FirmwareWatchdog);
+    (VOID)YogaAppendBootLog (Request->Volume, WatchdogLog);
+    Print (L"YOGA: APSS refused: %a. Resetting in firmware.\\n", YogaApssResult (ApssResult));
+    Status = EFI_DEVICE_ERROR;
+    goto Fail;
   }
+  Print (L"YOGA: APSS armed, enable and bite read back (28 s)\\n");
+  Status = YogaAppendBootLog (Request->Volume, "xnu handoff-attempt apss-armed bite=28s");
+  if (EFI_ERROR (Status)) { Print (L"YOGA: unable to persist handoff checkpoint: %r\\n", Status); }
   Print (L"DARWINBOOT: inputs validated; exiting boot services\\n");"""
+
+FAIL_LOG = '  Print (L"DARWINBOOT: boot refused: %r; firmware retained\\n", Status);'
+FAIL_RESET = """  AsciiSPrint (WatchdogLog, sizeof (WatchdogLog), "xnu software-reset status=%Lx", (UINT64)Status);
+  (VOID)YogaAppendBootLog (Request->Volume, WatchdogLog);
+  Print (L"DARWINBOOT: boot refused: %r; resetting in firmware\\n", Status);
+  gST->RuntimeServices->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);"""
 
 WATCHDOG_ASM = """// x0=ticks. Firmware must map the APSS registers as identity-mapped Device memory.
 // x16/x17 are scratch registers for the common programming sequence.
@@ -138,27 +158,35 @@ ASM_FUNC(DarwinYogaArmWatchdog)
   isb
   mrs x3, par_el1
   msr par_el1, x2
+  mov w6, #1
   tbnz x3, #0, 1f
+  mov w6, #2
   tst x3, #0xf000000000000000
   b.ne 1f
+  mov w6, #3
   and x3, x3, #0x0000fffffffff000
   cmp x3, x1
   b.ne 1f
 2:
+  mov w6, #4
   ldr w1, [x1, #8]
   cbnz w1, 1f
   yoga_arm_watchdog w0
+  mov w6, #5
   ldr w1, [x16, #8]
   tbz w1, #0, 1f
+  mov w6, #6
   ldr w1, [x16, #16]
   cmp w1, w0
   b.ne 1f
+  mov w6, #7
   ldr w1, [x16, #20]
   cmp w1, w0
-  cset w0, eq
+  b.ne 1f
+  mov w0, wzr
   ret
 1:
-  mov w0, wzr
+  mov w0, w6
   ret
 
 """
@@ -299,8 +327,13 @@ def main():
         (READ_FILE_DECL, BOOT_LOG + READ_FILE_DECL),
         (BOOT_ARGS_END, WATCHDOG_TEST),
         (ENTRY_LOG, ARM_WATCHDOG),
+        (FAIL_LOG, FAIL_RESET),
         ('  UINT64                          VideoBytes;',
-         '  UINT64                          VideoBytes;\n  UINT64                          Yellow;'),
+         '  UINT64                          VideoBytes;\n'
+         '  UINT64                          Yellow;\n'
+         '  EFI_STATUS                      FirmwareWatchdog;\n'
+         '  UINT64                          ApssResult;\n'
+         '  CHAR8                           WatchdogLog[128];'),
         ('  for (Attempt = 0; Attempt < 3; Attempt++) {\n    MapSize = Capacity;',
          '  Yellow = 0;\n'
          '  if ((VideoBytes != 0) && (Video[3] >= 156) && (Video[4] >= 48) &&\n'
