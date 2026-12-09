@@ -75,7 +75,7 @@ evidence = []
 id = "display"
 status = "planned"
 components = []
-paths = ["dts/yoga_slim7x.dts", "tools/pack-stage1-esp.py", "tools/uefi-font/**", "patches/unixnu/**"]
+paths = ["dts/yoga_slim7x.dts", "tools/pack-stage1-esp.py", "tools/uefi-font/**", "patches/unixnu/**", "patches/xnu/yoga-arm-init-markers.patch"]
 inputs = ["UEFI GOP framebuffer for 14.5-inch 2944x1840 OLED eDP panel."]
 configuration = ["Stage 1 uses macos-verbose-text-console (vc-text=1) on DarwinBoot GOP PE_state.video; GopFramebuffer C++ kext deferred to Stage 2."]
 procedure = ["Confirm vc-text=1 kernel console renders on panel during Stage 1 boot."]
@@ -87,6 +87,7 @@ findings = [
   "The panic font stores the 95 printable ASCII glyphs used by the renderer so it fits the Stage 1 entry padding without changing the kernel layout.",
   "Build 0b1a04bb187c painted magenta on the Yoga panel. The revised marker executes before the final SCTLR value load and preserves the original adjacent SCTLR write and ISB.",
   "Build 9923e78e1987 reached magenta again with the original SCTLR and ISB sequence. Red now marks execution after the MMU switch. Cyan marks the cold return to arm_init. Both markers draw through the physical GOP address from the identity-mapped entry code.",
+  "On Yoga, build 4ad9b16618e9 displayed both red and cyan. The upper row now marks entry into the C function in orange, completion of image rebasing in white, and return from the first PE_init_platform call in yellow.",
   "The default kernel keeps the entry markers and panic screen during the full CPU and memory bring-up.",
 ]
 completion = ["Kernel console and macOS WindowServer scanout present cleanly."]
@@ -204,7 +205,7 @@ evidence = []
 id = "diagnostics"
 status = "planned"
 components = []
-paths = ["scripts/*diag*", "tools/patch-darwinboot-el2.py", "tools/pack-stage1-esp.py", "patches/unixnu/**"]
+paths = ["scripts/*diag*", "tools/patch-darwinboot-el2.py", "tools/pack-stage1-esp.py", "patches/unixnu/**", "patches/xnu/series", "patches/xnu/yoga-arm-init-markers.patch"]
 inputs = ["GOP vc-text=1 framebuffer console and USB CDC serial logging."]
 configuration = ["Select the GOP text console with -v serial=0 vc-text=1."]
 procedure = ["Capture early DarwinBoot and XNU console output on screen and serial."]
@@ -214,6 +215,7 @@ findings = [
   "Three early-reset handoffs recorded apss=not-el2 on this Yoga. Two earlier regular entries requested a return to Windows in firmware for the same reason.",
   "Build 0b1a04bb187c reached the magenta marker and the operator forced a restart after about 30 seconds. The result establishes the pre-MMU checkpoint; platform initialization remains unverified.",
   "The new cold-entry checkpoints split the previous magenta boundary at the first post-MMU code and the return to arm_init.",
+  "The C markers read the boot arguments through the current virtual mapping, draw at the physical alias before arm_vm_init replaces the bootstrap mappings, and return to the caller at its original virtual address.",
   "The default XNU entry continues towards platform initialization, with host-visible diagnostics before handoff and the XNU panic renderer after console mapping.",
   "The Restart menu action returns through UEFI while boot services are available.",
 ]
