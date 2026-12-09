@@ -193,6 +193,23 @@ next_action = ["Enable after Stage 3 GPU bring-up."]
 evidence = []
 
 [[area]]
+id = "cellular"
+status = "not-applicable"
+components = []
+paths = ["package/*Modem*", "package/*Cellular*"]
+inputs = ["Linux hamoa.dtsi and x1e80100-lenovo-yoga-slim7x.dts at torvalds/linux b83b037f934ea2bca81cc159e11e6814bb435ac7."]
+configuration = ["No baseband or cellular component is selected."]
+procedure = ["Re-check the scope if a WWAN SKU or M.2 modem appears."]
+findings = ["Neither hamoa.dtsi nor the Yoga DTS describes an MPSS remoteproc or modem node, and the board has no SIM or WWAN slot."]
+completion = ["Cellular scope confirmed as absent."]
+limits = ["Not applicable: the Yoga Slim 7x has no cellular modem."]
+next_action = ["None unless a cellular variant is found."]
+evidence = [
+  { kind = "source", reference = "https://github.com/torvalds/linux/blob/b83b037f934ea2bca81cc159e11e6814bb435ac7/arch/arm64/boot/dts/qcom/hamoa.dtsi", result = "No MPSS remoteproc or modem node." },
+  { kind = "source", reference = "https://github.com/torvalds/linux/blob/b83b037f934ea2bca81cc159e11e6814bb435ac7/arch/arm64/boot/dts/qcom/x1e80100-lenovo-yoga-slim7x.dts", result = "No modem, SIM or WWAN node." },
+]
+
+[[area]]
 id = "audio"
 status = "planned"
 components = []
