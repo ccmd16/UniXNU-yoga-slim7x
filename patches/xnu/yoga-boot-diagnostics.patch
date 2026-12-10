@@ -1,0 +1,212 @@
+diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
+--- a/osfmk/kern/startup.c
++++ b/osfmk/kern/startup.c
+@@ -197,3 +197,30 @@
++const char *yoga_boot_stage_current(void);
++extern void yoga_bootlog_putc(char);
++extern bool yoga_cdc_active(void);
++extern bool yoga_bootlog_ready(void);
++
++static const char *yoga_boot_stage_name = "00 Early XNU";
++
++const char *
++yoga_boot_stage_current(void)
++{
++	return __atomic_load_n(&yoga_boot_stage_name, __ATOMIC_ACQUIRE);
++}
++
++static void
++yoga_boot_stage(const char *stage)
++{
++	__atomic_store_n(&yoga_boot_stage_name, stage, __ATOMIC_RELEASE);
++	/* IOKit entry can run with interrupts masked. Use the lock-free capture. */
++	for (const char *prefix = "Yoga stage "; *prefix; ++prefix) {
++		yoga_bootlog_putc(*prefix);
++	}
++	for (; *stage; ++stage) {
++		yoga_bootlog_putc(*stage);
++	}
++	yoga_bootlog_putc('\n');
++}
++
+ uintptr_t yoga_cdc_map_mmio(uintptr_t base, size_t size);
+ uint64_t yoga_cdc_dma_address(const void *address);
+ 
+@@ -829,5 +829,7 @@
+ #ifdef  IOKIT
+ 	kernel_bootstrap_log("PE_init_iokit");
++	yoga_boot_stage("01 IOKit init");
+ 	PE_init_iokit();
++	yoga_boot_stage("02 IOKit ready");
+ #endif
+ 
+@@ -837,2 +837,3 @@
+ 	extern void yoga_cdc_start(void);
++	yoga_boot_stage("03 Left CDC init");
+ 	yoga_cdc_start();
+@@ -840,4 +840,7 @@
+ 	extern void yoga_bootlog_start(void);
+-	yoga_bootlog_start();
++	yoga_boot_stage(yoga_cdc_active() ? "04 Right USB init (CDC started)" :
++	    "04 Right USB init (CDC unavailable)");
++	yoga_bootlog_start();
++	yoga_boot_stage(yoga_bootlog_ready() ? "05 Right USB log ready" : "05 Right USB log unavailable");
+ 
+ 	/*
+@@ -913,4 +913,6 @@
+ 	kernel_bootstrap_log("machine_lockdown");
+-	machine_lockdown();
++	yoga_boot_stage("06 Page table finalize");
++	machine_lockdown();
++	yoga_boot_stage("07 Page table finalized");
+ 
+ #ifdef CONFIG_XNUPOST
+@@ -932,3 +932,4 @@
+ #ifdef  IOKIT
++	yoga_boot_stage("08 IOKit lockdown");
+ 	kernel_bootstrap_log("PE_lockdown_iokit");
+ 	PE_lockdown_iokit();
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -1248,4 +1248,51 @@
++extern const char *yoga_boot_stage_current(void);
++extern bool yoga_panic_screen(const char *, const char *);
++extern bool yoga_cdc_active(void);
++extern bool yoga_cdc_panic(void);
++extern bool yoga_bootlog_ready(void);
++extern bool yoga_bootlog_panic(void);
++
++static unsigned int yoga_panic_state;
++static const char *yoga_first_panic_stage;
++static char yoga_first_panic[768];
++
++static void
++yoga_record_first_panic(const char *format, va_list *args)
++{
++	unsigned int expected = 0;
++	if (!__atomic_compare_exchange_n(&yoga_panic_state, &expected, 1, false,
++	    __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
++		return;
++	}
++	yoga_first_panic_stage = yoga_boot_stage_current();
++
++	va_list copy;
++	va_copy(copy, *args);
++	vsnprintf(yoga_first_panic, sizeof(yoga_first_panic), format, copy);
++	va_end(copy);
++
++	/* Preserve the summary line before a nested panic can change it. */
++	for (char *p = yoga_first_panic; *p; ++p) {
++		if (*p == '\r' || *p == '\n') {
++			*p = '\0';
++			break;
++		}
++	}
++	__atomic_store_n(&yoga_panic_state, 2, __ATOMIC_RELEASE);
++}
++
++static void
++yoga_hold_panic_screen(void)
++{
++	if (__atomic_load_n(&yoga_panic_state, __ATOMIC_ACQUIRE) == 2 &&
++	    yoga_panic_screen(yoga_first_panic_stage, yoga_first_panic)) {
++		ml_set_interrupts_enabled(FALSE);
++		panic_spin_forever();
++	}
++}
++
++
+ #pragma clang diagnostic push
+ #pragma clang diagnostic ignored "-Wmissing-noreturn"
+ __mockable void
+ panic_trap_to_debugger(const char *panic_format_str, va_list *panic_args, unsigned int reason, void *ctx,
+@@ -1258,3 +1258,11 @@
+ #pragma clang diagnostic pop
+ 
++	if (panic_format_str && panic_args) {
++		yoga_record_first_panic(panic_format_str, panic_args);
++		if (!yoga_cdc_active() && !yoga_bootlog_ready()) {
++			yoga_hold_panic_screen();
++		}
++	}
++
++
+ #if defined(__x86_64__) && (DEVELOPMENT || DEBUG)
+@@ -1534,8 +1534,8 @@
+ 		SavePanicInfo(debugger_message, debugger_panic_data, debugger_panic_options, debugger_panic_initiator);
+-		extern void yoga_cdc_panic(void);
+-		yoga_cdc_panic();
+-		/* Snapshot the completed panic text before the restart path. */
+-		extern void yoga_bootlog_panic(void);
+-		yoga_bootlog_panic();
++		const bool stored = yoga_bootlog_panic();
++		const bool sent = yoga_cdc_panic();
++		if (!stored && !sent) {
++			yoga_hold_panic_screen();
++		}
+ 
+ #if DEVELOPMENT || DEBUG
+diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
+--- a/osfmk/console/video_console.c
++++ b/osfmk/console/video_console.c
+@@ -1230,3 +1230,59 @@
++bool yoga_panic_screen(const char *stage, const char *message);
++
++bool
++yoga_panic_screen(const char *stage, const char *message)
++{
++	const uint32_t width = vinfo.v_width;
++	const uint32_t height = vinfo.v_height;
++	const uint32_t stride = vinfo.v_rowbytes;
++	const uint32_t scale = width >= 1920 ? 4 : 2;
++	const uint32_t cell = ISO_CHAR_WIDTH * scale;
++	const uint32_t line = (ISO_CHAR_HEIGHT + 3) * scale;
++	const uint32_t margin = 16;
++	if (!gc_initialized || !vinfo.v_baseaddr ||
++	    (vinfo.v_depth != 30 && vinfo.v_depth != 32) ||
++	    (stride & 3) || width > stride / 4 ||
++	    width < 320 || width > 8192 || height < 200 || height > 8192) {
++		return false;
++	}
++
++	volatile uint32_t *const framebuffer = (volatile uint32_t *)vinfo.v_baseaddr;
++	const char *const rows[] = { "XNU PANIC", stage, message };
++	uint32_t y = margin;
++	for (unsigned int i = 0; i < sizeof(rows) / sizeof(rows[0]); ++i) {
++		const unsigned char *text = (const unsigned char *)rows[i];
++		do {
++			if (y + line > height) {
++				break;
++			}
++			for (uint32_t dy = 0; dy < line; ++dy) {
++				volatile uint32_t *row = framebuffer + (y + dy) * (stride / 4);
++				for (uint32_t x = 0; x < width; ++x) {
++					row[x] = 0;
++				}
++			}
++			for (uint32_t x = margin; *text && x + cell <= width - margin; x += cell) {
++				const unsigned char ch = *text++;
++				const unsigned char *glyph = iso_font +
++				    (ch >= 32 && ch < 127 ? ch : '?') * ISO_CHAR_HEIGHT;
++				for (uint32_t row = 0; row < ISO_CHAR_HEIGHT; ++row) {
++					for (uint32_t dy = 0; dy < scale; ++dy) {
++						volatile uint32_t *out = framebuffer +
++						    (y + row * scale + dy) * (stride / 4) + x;
++						for (uint32_t dx = 0; dx < cell; ++dx) {
++							out[dx] = glyph[row] & (1u << (dx / scale)) ? UINT32_MAX : 0;
++						}
++					}
++				}
++			}
++			y += line;
++		} while (*text);
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++	return true;
++}
++
++
+ void
+ vcputc_options(char c, __unused bool poll)
+ {

@@ -244,6 +244,8 @@ findings = [
   "The early console uses a 256 KiB static prefix. The snapshot workspace and the rest of the 2 MiB capture are allocated on the boot thread to fit the native prelink segment.",
   "The optional yoga-usb-cdc=1 console reuses Snapintosh's SS1 DWC3 CDC ACM implementation and starts before the right USB mass-storage probe. The static coherent DMA arena is checked for physical contiguity. The left-front port must be powered and have no USB device attached in host mode. Windows captures the single debug interface after opening it with DTR asserted.",
   "CDC register mapping and DMA address translation use two helpers compiled inside the source kernel, so the archive does not depend on declarations hidden by the SDK-facing headers.",
+  "Boot stage records cover IOKit entry, left CDC, right USB logging, and both sides of page-table finalization. When neither transport delivers a panic, the source console draws the first formatted panic and last stage at four times normal glyph size on the Yoga panel and holds the frame.",
+  "Yoga WSL QEMU 8.2.2 with Cortex-A710 reproduced arm_vm_init.c:1376 with use_contiguous_hint=1. The same kernel returned from arm_vm_prot_finalize with use_contiguous_hint=0. Hardware confirmation is pending.",
 ]
 completion = ["Early boot logs captured cleanly for every stage."]
 limits = ["XNU USB persistence depends on the controller and the external log extent becoming available. The writer preserves the first and last MiB if the log exceeds 2 MiB. CDC preserves console output from before enumeration once the native poller starts; failures before that startup point cannot be transmitted by the poller."]

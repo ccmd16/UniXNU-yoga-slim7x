@@ -58,9 +58,9 @@ uint32_t crcUpdate(uint32_t crc, const uint8_t *data, size_t size)
     return crc;
 }
 
-void save(bool panic)
+bool save(bool panic)
 {
-    if (!__atomic_load_n(&ready, __ATOMIC_ACQUIRE) || !yogaUsbLogLock(panic)) return;
+    if (!__atomic_load_n(&ready, __ATOMIC_ACQUIRE) || !yogaUsbLogLock(panic)) return false;
     const uint64_t end = __atomic_load_n(&total, __ATOMIC_ACQUIRE);
     const uint32_t bytes = end > kLogBytes ? kLogBytes : static_cast<uint32_t>(end);
     const uint64_t skipped = end - bytes;
@@ -86,6 +86,7 @@ void save(bool panic)
         complete = xhci_now_us() < deadline &&
                    yogaUsbLogWrite(slot + 1 + offset / kBlockBytes, transfer, blocks);
     }
+    bool committed = false;
     if (complete) {
         Snapshot snapshot = {{'Y','O','G','A','S','N','P','1'}, nextSequence, end,
                              bytes, ~crc, static_cast<uint32_t>(panic), 0};
@@ -94,9 +95,11 @@ void save(bool panic)
         if (yogaUsbLogSync() && yogaUsbLogWrite(slot, transfer, 1) && yogaUsbLogSync()) {
             lastSaved = end;
             ++nextSequence;
+            committed = true;
         }
     }
     yogaUsbLogUnlock(panic);
+    return committed;
 }
 
 bool validSnapshot(uint32_t slot, const Snapshot &old)
@@ -215,7 +218,12 @@ extern "C" void yoga_bootlog_start(void)
     if (kernel_thread_start(worker, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
 }
 
-extern "C" void yoga_bootlog_panic(void)
+extern "C" bool yoga_bootlog_ready(void)
 {
-    save(true);
+    return __atomic_load_n(&ready, __ATOMIC_ACQUIRE);
+}
+
+extern "C" bool yoga_bootlog_panic(void)
+{
+    return save(true);
 }

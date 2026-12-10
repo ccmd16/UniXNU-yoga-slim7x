@@ -195,20 +195,31 @@ extern "C" void yoga_cdc_start(void)
     printf("Yoga CDC: left-front debug port started\n");
 }
 
-extern "C" void yoga_cdc_panic(void)
+extern "C" bool yoga_cdc_active(void)
 {
-    if (!__atomic_load_n(&active, __ATOMIC_ACQUIRE) ||
-        __atomic_exchange_n(&polling, true, __ATOMIC_ACQUIRE)) return;
+    return __atomic_load_n(&active, __ATOMIC_ACQUIRE);
+}
+
+extern "C" bool yoga_cdc_panic(void)
+{
+    if (!yoga_cdc_active() ||
+        __atomic_exchange_n(&polling, true, __ATOMIC_ACQUIRE)) return false;
     const uint64_t start = ticks();
+    bool drained = false;
     // Allow the x86 reader to open the device if this panic follows enumeration.
     while (__atomic_load_n(&active, __ATOMIC_RELAXED) && ticks() - start < 57600000) {
         poll();
         uint8_t next;
         uint64_t probe = cursor;
         const auto &pipe = gadget.pipe[0];
-        if (qdwc3_ready(&gadget, 0) && !yoga_bootlog_read(&probe, &next, 1) &&
-            pipe.device2host.head == pipe.device2host.tail && !gadget.ep[pipe.ep_in].in_progress) break;
+        if (qdwc3_ready(&gadget, 0) && !qdwc3_link_down(&gadget) &&
+            !yoga_bootlog_read(&probe, &next, 1) &&
+            pipe.device2host.head == pipe.device2host.tail && !gadget.ep[pipe.ep_in].in_progress) {
+            drained = true;
+            break;
+        }
         qdwc3_delay_us(1000);
     }
     __atomic_store_n(&polling, false, __ATOMIC_RELEASE);
+    return drained;
 }
