@@ -85,12 +85,14 @@ def main():
     first = script.index('    sources = [base,')
     last = script.index('    if args.check_inputs:', first)
     script = script[:first] + '''    yoga = device / 'package/yoga-usb'
+    cdc = device / 'package/yoga-cdc'
     adapted = tree / 'build/yoga-usb-sources'
     reference = Path(os.environ['YOGA_STORAGE_REFERENCE']) / 'package'
     includes += ['-I', str(yoga)]
     sources = [base, adapted / 'NativeUfs.cpp', ROOT / 'drivers/RamBlock/NativeRamBlock.cpp',
                adapted / 'SourceStorage.cpp', adapted / 'SourceRootPolicies.cpp',
                reference / 'SourceRootBinding.cpp', yoga / 'YogaUsbTransport.cpp', yoga / 'YogaBootLog.cpp',
+               cdc / 'YogaUsbConsole.cpp', cdc / 'qcom-dwc3.c',
                yoga / 'xhci.c', yoga / 'usb_msc.c', ROOT / 'kits/VerifiedRoot/src/verified_root.c',
                ROOT / 'kits/VerifiedRoot/adapters/xnu_crypto.c', anchor]
     latency = None

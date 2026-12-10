@@ -11,9 +11,11 @@ diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
 diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
 --- a/osfmk/kern/startup.c
 +++ b/osfmk/kern/startup.c
-@@ -817,4 +817,8 @@
+@@ -817,4 +817,10 @@
  	(void) spllo();         /* Allow interruptions */
  
++	extern void yoga_cdc_start(void);
++	yoga_cdc_start();
 +	/* Begin USB log snapshots before machine lockdown and BSD root selection. */
 +	extern void yoga_bootlog_start(void);
 +	yoga_bootlog_start();
@@ -23,9 +25,11 @@ diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
 diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
 --- a/osfmk/kern/debug.c
 +++ b/osfmk/kern/debug.c
-@@ -1533,4 +1533,7 @@
+@@ -1533,4 +1533,9 @@
  		 */
  		SavePanicInfo(debugger_message, debugger_panic_data, debugger_panic_options, debugger_panic_initiator);
++		extern void yoga_cdc_panic(void);
++		yoga_cdc_panic();
 +		/* Snapshot the completed panic text before the restart path. */
 +		extern void yoga_bootlog_panic(void);
 +		yoga_bootlog_panic();

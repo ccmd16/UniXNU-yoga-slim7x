@@ -220,7 +220,7 @@ evidence = []
 id = "diagnostics"
 status = "planned"
 components = []
-paths = ["scripts/*diag*", "tools/patch-darwinboot-el2.py", "tools/pack-stage1-esp.py", "tools/read-yoga-boot-log.py", "patches/unixnu/**", "patches/xnu/series", "patches/xnu/yoga-arm-init-markers.patch", "patches/xnu/yoga-early-boot-log.patch"]
+paths = ["scripts/*diag*", "tools/patch-darwinboot-el2.py", "tools/pack-stage1-esp.py", "tools/read-yoga-boot-log.py", "tools/capture-yoga-cdc.ps1", "package/yoga-cdc/*", "patches/unixnu/**", "patches/xnu/series", "patches/xnu/yoga-arm-init-markers.patch", "patches/xnu/yoga-early-boot-log.patch"]
 inputs = ["GOP vc-text=1 framebuffer console and USB CDC serial logging."]
 configuration = ["Select the GOP text console with -v serial=0 vc-text=1."]
 procedure = ["Capture early DarwinBoot and XNU console output on screen and serial."]
@@ -239,9 +239,10 @@ findings = [
   "The ca4bdc3 boot reached the corecrypto self-tests. The panic PC symbolicated to IODTGetICellCounts + 0x34 during IOKit interrupt mapping, with a fault address of zero.",
   "XNU collects native console characters from the start and snapshots them to the external USB before BSD root selection. The panic path attempts a final polled snapshot while the controller is idle.",
   "The early console uses a 256 KiB static prefix. The snapshot workspace and the rest of the 2 MiB capture are allocated on the boot thread to fit the native prelink segment.",
+  "The optional yoga-usb-cdc=1 console reuses Snapintosh's SS1 DWC3 CDC ACM implementation and starts before the right USB mass-storage probe. The static coherent DMA arena is checked for physical contiguity. The left-front port must be powered and have no USB device attached in host mode. Windows captures the single debug interface after opening it with DTR asserted.",
 ]
 completion = ["Early boot logs captured cleanly for every stage."]
-limits = ["XNU USB persistence depends on the controller and the external log extent becoming available. The writer preserves the first and last MiB if the log exceeds 2 MiB."]
+limits = ["XNU USB persistence depends on the controller and the external log extent becoming available. The writer preserves the first and last MiB if the log exceeds 2 MiB. CDC preserves console output from before enumeration once the native poller starts; failures before that startup point cannot be transmitted by the poller."]
 next_action = ["Compare the last color in the arm_init row with the marker after platform initialization and retain the pre-handoff log from the external EFI partition."]
 evidence = []
 

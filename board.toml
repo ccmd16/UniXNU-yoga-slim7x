@@ -59,6 +59,7 @@ kernel_args = [
   "window-auto=0",
   # Native 4 KiB lockdown must keep the early mappings' contiguous hint consistent.
   "use_contiguous_hint=0",
+  "yoga-usb-cdc=1",
 ]
 
 [package]

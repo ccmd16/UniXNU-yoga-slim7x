@@ -141,6 +141,29 @@ extern "C" void yoga_bootlog_putc(char value)
     }
 }
 
+extern "C" size_t yoga_bootlog_read(uint64_t *cursor, uint8_t *out, size_t capacity)
+{
+    const uint64_t end = __atomic_load_n(&total, __ATOMIC_ACQUIRE);
+    const uint8_t *tail = __atomic_load_n(&captureTail, __ATOMIC_ACQUIRE);
+    uint64_t position = *cursor;
+    uint64_t limit = end;
+    if (position < kHalfBytes && limit > kHalfBytes) limit = kHalfBytes;
+    if (!tail && limit > kEarlyBytes) limit = kEarlyBytes;
+    if (position >= kHalfBytes && end > kLogBytes && position < end - kHalfBytes) {
+        position = end - kHalfBytes;
+    }
+    size_t count = 0;
+    while (position < limit && count < capacity) {
+        const size_t at = position < kHalfBytes ? static_cast<size_t>(position) :
+                          kHalfBytes + (position - kHalfBytes) % kHalfBytes;
+        const uint8_t *source = at < kEarlyBytes ? earlyCapture + at : tail + at - kEarlyBytes;
+        out[count++] = __atomic_load_n(source, __ATOMIC_RELAXED);
+        ++position;
+    }
+    *cursor = position;
+    return count;
+}
+
 extern "C" void yoga_bootlog_start(void)
 {
     uint64_t lba = 0;
