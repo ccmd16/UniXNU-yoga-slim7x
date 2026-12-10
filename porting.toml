@@ -119,6 +119,7 @@ findings = ["The native xHCI kernel runtime uses the port and controller from Sn
 evidence = [
   { kind = "source", reference = "package/yoga-usb/xhci.c", result = "Right-port enumeration keeps an enabled SuperSpeed link and has the Snapintosh warm reset fallback. ARM64 syntax checking succeeded." },
   { kind = "source", reference = "package/yoga-usb/YogaBootLog.cpp", result = "The host harness produced boot and panic snapshots with the same writer. The decoder verified the snapshot CRC and selected the panic record." },
+  { kind = "source", reference = "package/yoga-usb/YogaBootLog.cpp", result = "A panic snapshot reports success after the data and commit header are synchronized. The left CDC drain reports success after the connected host completes the queued transfers. The console uses these results to decide when to hold the panic on screen." },
 ]
 completion = ["APFS System + Data volumes mount and launchd starts."]
 limits = ["Native xHCI and APFS publication need hardware validation. Data changes are kept in memory during this bring-up."]
