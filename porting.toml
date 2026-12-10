@@ -28,6 +28,7 @@ findings = [
   "The ESP workflow pins the UniXNU ADT generator that exports Apple interrupt-controller phandles.",
   "The native USB root payload requests contiguous-hint handling suitable for the 4 KiB lockdown mappings.",
   "The Yoga boot arguments enable the native SS1 CDC debug console via yoga-usb-cdc=1.",
+  "Proprietary inputs stay under the ignored .cache/firmware directory, as the device repository layout requires; .gitignore excludes /.cache/.",
 ]
 completion = ["Source pins resolve cleanly, porting-record check passes, and Stage 1 macOS 27.3 kernel builds in CI."]
 limits = ["Initial Stage 1 bring-up; storage, GPU, Wi-Fi/BT, and I2C-HID are staged for subsequent milestones."]
@@ -193,6 +194,23 @@ next_action = ["Enable after Stage 3 GPU bring-up."]
 evidence = []
 
 [[area]]
+id = "cellular"
+status = "not-applicable"
+components = []
+paths = ["package/*Modem*", "package/*Cellular*"]
+inputs = ["Linux hamoa.dtsi and x1e80100-lenovo-yoga-slim7x.dts at torvalds/linux b83b037f934ea2bca81cc159e11e6814bb435ac7."]
+configuration = ["No baseband or cellular component is selected."]
+procedure = ["Re-check the scope if a WWAN SKU or M.2 modem appears."]
+findings = ["Neither hamoa.dtsi nor the Yoga DTS describes an MPSS remoteproc or modem node, and the board has no SIM or WWAN slot."]
+completion = ["Cellular scope confirmed as absent."]
+limits = ["Not applicable: the Yoga Slim 7x has no cellular modem."]
+next_action = ["None unless a cellular variant is found."]
+evidence = [
+  { kind = "source", reference = "https://github.com/torvalds/linux/blob/b83b037f934ea2bca81cc159e11e6814bb435ac7/arch/arm64/boot/dts/qcom/hamoa.dtsi", result = "No MPSS remoteproc or modem node." },
+  { kind = "source", reference = "https://github.com/torvalds/linux/blob/b83b037f934ea2bca81cc159e11e6814bb435ac7/arch/arm64/boot/dts/qcom/x1e80100-lenovo-yoga-slim7x.dts", result = "No modem, SIM or WWAN node." },
+]
+
+[[area]]
 id = "audio"
 status = "planned"
 components = []
@@ -281,8 +299,9 @@ findings = [
   "The corrected Yoga ADT resolves the GIC interrupt-parent through its AAPL,phandle. The existing sealed kernel and the RootPolicies and PackedRAMDisk handoffs can be reused for the next boot.",
   "The USB deploy script provisions a contiguous log file on the external data partition and verifies its header against a physical-disk read before adding its identity and LBA to the menu.",
   "tools/capture-yoga-cdc.ps1 writes a separate raw CDC capture and listener log on the x86 host; it identifies the USB device using the UniXNU CDC serial string.",
+  "scripts/package.sh runs unixnu release, whose pack step always builds an Android boot image from a Mu-Silicium firmware volume (UniXNU scripts/unixnu/cli.py cmd_release calls cmd_bootimg). The stock UEFI external ESP route cannot produce its artifact through it, so stage1-kernel.yml is the build of record.",
 ]
 completion = ["CI produces verified DTB, DarwinBoot.efi, and macOS 27.3 kernelcache."]
-limits = ["Verified build and archive from CI; hardware boot and reset are pending."]
+limits = ["Verified build and archive from CI; hardware boot and reset are pending.", "package.yml is still the unmodified template, and unixnu.lock is not committed; the CI fetch step resolves sources on each run."]
 next_action = ["Validate the full prelink artifact and integrate the external root and Data payload for Yoga Slim 7x."]
 evidence = []
