@@ -25,6 +25,7 @@ findings = [
   "The macOS prelink bindings expect unixnu_kernel_stack_shift. The board's 4 KiB XNU patch exports it from the alignment of each stack and its three guard pages.",
   "The Data seed workflow uses the same 26C5035r System image as the external root media and verifies its SHA-256 before seeding.",
   "The USB root build requires the external disk extent and the source storage archive. CI checks for APFS and IOStorageFamily in the prelinked closure.",
+  "The ESP workflow pins the UniXNU ADT generator that exports Apple interrupt-controller phandles.",
 ]
 completion = ["Source pins resolve cleanly, porting-record check passes, and Stage 1 macOS 27.3 kernel builds in CI."]
 limits = ["Initial Stage 1 bring-up; storage, GPU, Wi-Fi/BT, and I2C-HID are staged for subsequent milestones."]
@@ -229,6 +230,7 @@ findings = [
   "The default XNU entry continues towards platform initialization, with host-visible diagnostics before handoff and the XNU panic renderer after console mapping.",
   "The Restart menu action returns through UEFI while boot services are available.",
   "The USB root kernel prints xHCI and BOT initialization stages, the attached disk capacity, and the selected external extent on the GOP console.",
+  "The ca4bdc3 boot reached the corecrypto self-tests. The panic PC symbolicated to IODTGetICellCounts + 0x34 during IOKit interrupt mapping, with a fault address of zero.",
 ]
 completion = ["Early boot logs captured cleanly for every stage."]
 limits = ["The on-disk EFI log stops before ExitBootServices. XNU needs its own storage or serial transport for later checkpoints."]
@@ -260,6 +262,7 @@ findings = [
   "The ESP build applies the Hamoa ArmCpu overlay and the adjusted entry marker against their exact pinned inputs before verifying the archive.",
   "The image builder verifies the native cold return instruction sequence and empty low vector padding before inserting post-MMU markers.",
   "The root image packer checks the IPSW window digests and reads every packaged window back before renaming the image. The Yoga external USB boot passes the measured contiguous root file extent as a per-disk boot argument.",
+  "The corrected Yoga ADT resolves the GIC interrupt-parent through its AAPL,phandle. The existing sealed kernel and the RootPolicies and PackedRAMDisk handoffs can be reused for the next boot.",
 ]
 completion = ["CI produces verified DTB, DarwinBoot.efi, and macOS 27.3 kernelcache."]
 limits = ["Verified build and archive from CI; hardware boot and reset are pending."]

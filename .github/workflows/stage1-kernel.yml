@@ -28,7 +28,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: ccmd16/UniXNU
-          ref: 0ae5817064e64896e2bdb1b73ec5bbce6d7d68ff
+          ref: 6f346bb4616a5e04e97f7d8fbc5d6a301fb2e7f4
           path: UniXNU
           persist-credentials: false
 
