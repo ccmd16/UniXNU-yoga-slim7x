@@ -11,7 +11,37 @@ diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
 diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
 --- a/osfmk/kern/startup.c
 +++ b/osfmk/kern/startup.c
-@@ -817,4 +817,10 @@
+@@ -116,5 +116,8 @@
+ #include <vm/vm_page.h>
+ #include <vm/vm_pageout_xnu.h>
+ #include <vm/vm_shared_region_xnu.h>
++#include <vm/pmap.h>
++#include <arm/machine_routines.h>
++#include <arm/misc_protos.h>
+ #include <machine/pmap.h>
+ #include <machine/commpage.h>
+@@ -198,4 +201,20 @@
++uintptr_t yoga_cdc_map_mmio(uintptr_t base, size_t size);
++uint64_t yoga_cdc_dma_address(const void *address);
++
++/* The built-in CDC archive uses the source kernel's machine VM interfaces. */
++uintptr_t
++yoga_cdc_map_mmio(uintptr_t base, size_t size)
++{
++	return ml_io_map(base, size);
++}
++
++uint64_t
++yoga_cdc_dma_address(const void *address)
++{
++	return kvtophys((vm_offset_t)address);
++}
++
+ void scale_setup(void);
+ extern void bsd_scale_setup(int);
+ extern unsigned int semaphore_max;
+ extern void stackshot_init(void);
+@@ -817,4 +836,10 @@
  	(void) spllo();         /* Allow interruptions */
  
 +	extern void yoga_cdc_start(void);

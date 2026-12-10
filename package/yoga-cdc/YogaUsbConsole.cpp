@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: MIT
 #include <IOKit/IOLib.h>
 #include <kern/thread.h>
-#include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
-#include <vm/pmap.h>
 
 extern "C" {
 #include "qcom-dwc3.h"
 size_t yoga_bootlog_read(uint64_t *cursor, uint8_t *out, size_t capacity);
+uintptr_t yoga_cdc_map_mmio(uintptr_t base, size_t size);
+uint64_t yoga_cdc_dma_address(const void *address);
 }
 
 namespace {
@@ -121,13 +121,13 @@ extern "C" void yoga_cdc_start(void)
     unsigned enabled = 0;
     if (!PE_parse_boot_argn("yoga-usb-cdc", &enabled, sizeof(enabled)) || enabled != 1) return;
 
-    gcc = ml_io_map(kGcc, kPageBytes);
+    gcc = yoga_cdc_map_mmio(kGcc, kPageBytes);
     if (!gcc || !clocksOn()) {
         printf("Yoga CDC: left-front controller clocks unavailable\n");
         return;
     }
-    core = ml_io_map(kCore, 0x10000);
-    scratch = ml_io_map(kQscratch & ~(kPageBytes - 1ULL), kPageBytes);
+    core = yoga_cdc_map_mmio(kCore, 0x10000);
+    scratch = yoga_cdc_map_mmio(kQscratch & ~(kPageBytes - 1ULL), kPageBytes);
     if (!core || !scratch) {
         printf("Yoga CDC: register mapping failed\n");
         return;
@@ -143,10 +143,10 @@ extern "C" void yoga_cdc_start(void)
 
     // The SS1 controller is DMA-coherent. Verify this kernel's static arena
     // occupies a single physical range before providing any address to it.
-    const uint64_t bus = kvtophys(reinterpret_cast<vm_offset_t>(dma));
+    const uint64_t bus = yoga_cdc_dma_address(dma);
     if (!bus) return;
     for (size_t off = kPageBytes; off < sizeof(dma); off += kPageBytes) {
-        if (kvtophys(reinterpret_cast<vm_offset_t>(dma + off)) != bus + off) {
+        if (yoga_cdc_dma_address(dma + off) != bus + off) {
             printf("Yoga CDC: DMA arena is not physically contiguous\n");
             return;
         }

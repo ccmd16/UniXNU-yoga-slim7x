@@ -27,6 +27,7 @@ findings = [
   "The USB root build requires the external disk extent and the source storage archive. CI checks for APFS and IOStorageFamily in the prelinked closure.",
   "The ESP workflow pins the UniXNU ADT generator that exports Apple interrupt-controller phandles.",
   "The native USB root payload requests contiguous-hint handling suitable for the 4 KiB lockdown mappings.",
+  "The Yoga boot arguments enable the native SS1 CDC debug console via yoga-usb-cdc=1.",
 ]
 completion = ["Source pins resolve cleanly, porting-record check passes, and Stage 1 macOS 27.3 kernel builds in CI."]
 limits = ["Initial Stage 1 bring-up; storage, GPU, Wi-Fi/BT, and I2C-HID are staged for subsequent milestones."]
@@ -73,6 +74,7 @@ findings = [
   "The Stage 1 ADT advertises all 12 firmware-listed affinities. ArmCpu uses 12 logical slots, preserves Aff2 during CPU_ON validation, and logs the running count after the PSCI startup calls.",
   "The USB root profile continues to use all 12 affinity entries and the 19.2 MHz counter. The transport uses that counter for polling timeouts.",
   "The early log writer runs after IOKit initializes and local interrupts are enabled on the XNU boot thread.",
+  "The CDC takeover and final polled panic drain use the same 19.2 MHz architectural counter for their time limits.",
 ]
 completion = ["All 12 Oryon cores initialize and timer/IPI delivery is stable."]
 limits = ["Pending Stage 1 hardware boot."]
@@ -113,7 +115,7 @@ paths = ["package/**", ".github/workflows/macos-data-seed.yml", "tools/build-usb
 inputs = ["Yoga right-side USB 1 SS2, the 26C5035r IPSW System and cryptex volumes, and the APFS Data seed."]
 configuration = ["Use the right xHCI controller with 512-byte logical USB sectors, the verified System and cryptex windows, and a packed APFS Data seed held in RAM."]
 procedure = ["Build and verify the root windows, confirm the physical external USB sector ranges, and publish the System and Data devices from the native USB transport."]
-findings = ["The native xHCI kernel runtime uses the port and controller from Snapintosh-X1E a33e9de7dcdf7f6b5615c5b37a60a2cfacfb90a8. It publishes the signed root and cryptex windows through source IOStorageFamily and APFS.", "tools/build-usb-root.py writes and verifies the three read-only APFS windows using the profile digests and the existing SHNGROOT format.", "The Yoga Data seed uses the macOS template, a fixed APFS volume UUID d6b9737f-ddf2-4d54-b58c-0c465914aa11 and a 64 GiB logical capacity. Setup Assistant remains enabled.", "On the Yoga USB, the 17466130432-byte root image and the packed Data seed each occupy one exFAT extent. The first block of each file matched a read from its external disk LBA.", "The controller opens the distinct external log file only after verifying its provisioned identity and sector range."]
+findings = ["The native xHCI kernel runtime uses the port and controller from Snapintosh-X1E a33e9de7dcdf7f6b5615c5b37a60a2cfacfb90a8. It publishes the signed root and cryptex windows through source IOStorageFamily and APFS.", "tools/build-usb-root.py writes and verifies the three read-only APFS windows using the profile digests and the existing SHNGROOT format.", "The Yoga Data seed uses the macOS template, a fixed APFS volume UUID d6b9737f-ddf2-4d54-b58c-0c465914aa11 and a 64 GiB logical capacity. Setup Assistant remains enabled.", "On the Yoga USB, the 17466130432-byte root image and the packed Data seed each occupy one exFAT extent. The first block of each file matched a read from its external disk LBA.", "The controller opens the distinct external log file only after verifying its provisioned identity and sector range.", "The early console buffer supplies both the right USB snapshot writer and the left USB CDC stream. CDC runs before the right storage probe and does not use its controller or disk extent."]
 evidence = [
   { kind = "source", reference = "package/yoga-usb/xhci.c", result = "Right-port enumeration keeps an enabled SuperSpeed link and has the Snapintosh warm reset fallback. ARM64 syntax checking succeeded." },
   { kind = "source", reference = "package/yoga-usb/YogaBootLog.cpp", result = "The host harness produced boot and panic snapshots with the same writer. The decoder verified the snapshot CRC and selected the panic record." },
@@ -154,6 +156,7 @@ findings = [
   "Build 9923e78e1987 offered 6 GiB within the window and 25.065 GiB across 14 outside ranges. The run reached magenta and was manually restarted. XNU memory adoption remains unmeasured.",
   "DarwinBoot hands off the packed APFS Data seed and signed hash tables with the USB fileset inside the existing boot window.",
   "After correcting the interrupt provider, Yoga reached MAC policy initialization and hit the arm_vm_init contiguous-hint assertion. The next payload sets use_contiguous_hint=0 during this 4 KiB bring-up.",
+  "In Yoga WSL QEMU 8.2.2, enabling the fixture's volatile NVRAM and the Yoga profile's SHA-384 setting allowed both f269aaf variants past AppleImage4. With Cortex-A710, the hint-disabled boot returned from arm_vm_prot_finalize. The initial hint-enabled run stopped earlier on a preemption timer assertion, so it did not reproduce the bare-metal page-table assertion.",
 ]
 completion = ["Full physical RAM reported by sysctl hw.memsize."]
 limits = ["Pending Stage 1 hardware boot."]
@@ -240,6 +243,7 @@ findings = [
   "XNU collects native console characters from the start and snapshots them to the external USB before BSD root selection. The panic path attempts a final polled snapshot while the controller is idle.",
   "The early console uses a 256 KiB static prefix. The snapshot workspace and the rest of the 2 MiB capture are allocated on the boot thread to fit the native prelink segment.",
   "The optional yoga-usb-cdc=1 console reuses Snapintosh's SS1 DWC3 CDC ACM implementation and starts before the right USB mass-storage probe. The static coherent DMA arena is checked for physical contiguity. The left-front port must be powered and have no USB device attached in host mode. Windows captures the single debug interface after opening it with DTR asserted.",
+  "CDC register mapping and DMA address translation use two helpers compiled inside the source kernel, so the archive does not depend on declarations hidden by the SDK-facing headers.",
 ]
 completion = ["Early boot logs captured cleanly for every stage."]
 limits = ["XNU USB persistence depends on the controller and the external log extent becoming available. The writer preserves the first and last MiB if the log exceeds 2 MiB. CDC preserves console output from before enumeration once the native poller starts; failures before that startup point cannot be transmitted by the poller."]
@@ -273,6 +277,7 @@ findings = [
   "The root image packer checks the IPSW window digests and reads every packaged window back before renaming the image. The Yoga external USB boot passes the measured contiguous root file extent as a per-disk boot argument.",
   "The corrected Yoga ADT resolves the GIC interrupt-parent through its AAPL,phandle. The existing sealed kernel and the RootPolicies and PackedRAMDisk handoffs can be reused for the next boot.",
   "The USB deploy script provisions a contiguous log file on the external data partition and verifies its header against a physical-disk read before adding its identity and LBA to the menu.",
+  "tools/capture-yoga-cdc.ps1 writes a separate raw CDC capture and listener log on the x86 host; it identifies the USB device using the UniXNU CDC serial string.",
 ]
 completion = ["CI produces verified DTB, DarwinBoot.efi, and macOS 27.3 kernelcache."]
 limits = ["Verified build and archive from CI; hardware boot and reset are pending."]
