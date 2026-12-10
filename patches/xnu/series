@@ -2,3 +2,4 @@
 yoga-arm-init-markers.patch
 macos-4k-stack-alignment.patch
 yoga-usb-storage-runtime.patch
+yoga-early-boot-log.patch

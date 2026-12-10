@@ -25,17 +25,22 @@ $media = "${DataDrive}:\UniXNU\macos-27.3-26C5035r"
 $layout = Get-Content -Raw -LiteralPath (Join-Path $media 'usb-media-layout.json') | ConvertFrom-Json
 $root = Join-Path $media 'root-windows.img'
 $length = (Get-Item -LiteralPath $root).Length
-$extents = (fsutil.exe file queryextents $root | Out-String)
-$matches = [regex]::Matches($extents, '(?im)^\s*VCN:\s*0x([0-9a-f]+)[^\r\n]*?0x([0-9a-f]+)\s+LCN:\s*0x([0-9a-f]+)')
-# fsutil returns 1 on exFAT even when it prints complete retrieval pointers.
-if ($matches.Count -ne 1 -or $matches[0].Groups[1].Value -ne '0') {
-    throw 'The root image must occupy a single contiguous USB extent.'
-}
 $clusterBytes = [uint64]$volume.AllocationUnitSize
-$clusters = [Convert]::ToUInt64($matches[0].Groups[2].Value, 16)
-$lcn = [Convert]::ToUInt64($matches[0].Groups[3].Value, 16)
+
+function Get-ContiguousCluster([string]$Path, [uint64]$Length) {
+    $extents = fsutil.exe file queryextents $Path | Out-String
+    $records = [regex]::Matches($extents, '(?im)^\s*VCN:\s*0x([0-9a-f]+)[^\r\n]*?0x([0-9a-f]+)\s+LCN:\s*0x([0-9a-f]+)')
+    # fsutil returns 1 on exFAT even when it prints full retrieval pointers.
+    if ($records.Count -ne 1 -or $records[0].Groups[1].Value -ne '0' -or
+        $Length -gt ([Convert]::ToUInt64($records[0].Groups[2].Value, 16) * $clusterBytes)) {
+        throw "The file must occupy a single contiguous USB extent: $Path"
+    }
+    [Convert]::ToUInt64($records[0].Groups[3].Value, 16)
+}
+
+$lcn = Get-ContiguousCluster $root $length
 $sectors = [uint64]($length / 512)
-if ($clusterBytes -lt 4096 -or $length % 4096 -or $length -gt $clusters * $clusterBytes -or
+if ($clusterBytes -lt 4096 -or $length % 4096 -or
     $layout.partition_offset -ne $partition.Offset -or $layout.root.sectors -ne $sectors -or $layout.root.bytes -ne $length) {
     throw 'The live root image extent differs from the verified media layout.'
 }
@@ -86,6 +91,42 @@ try {
         [Convert]::ToBase64String($first) -cne [Convert]::ToBase64String($header)) {
         throw 'Raw external USB read does not match the root image file.'
     }
+
+    $logPath = Join-Path $media 'kernel-boot-log.bin'
+    $logBlocks = 1027
+    $logLength = $logBlocks * 4096
+    if (-not [IO.File]::Exists($logPath)) {
+        $initial = New-Object byte[] $logLength
+        [Text.Encoding]::ASCII.GetBytes('YOGALOG1').CopyTo($initial, 0)
+        [Guid]::NewGuid().ToByteArray().CopyTo($initial, 8)
+        [BitConverter]::GetBytes([uint32]$logBlocks).CopyTo($initial, 24)
+        $file = [IO.FileStream]::new($logPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+        try {
+            $file.Write($initial, 0, $initial.Length)
+            $file.Flush($true)
+        } finally { $file.Dispose() }
+    }
+    if ((Get-Item -LiteralPath $logPath).Length -ne $logLength) { throw 'Unexpected log file size.' }
+    $logHeader = New-Object byte[] 4096
+    $file = [IO.File]::OpenRead($logPath)
+    try {
+        if ($file.Read($logHeader, 0, $logHeader.Length) -ne $logHeader.Length -or
+            [Text.Encoding]::ASCII.GetString($logHeader, 0, 8) -cne 'YOGALOG1' -or
+            [BitConverter]::ToUInt32($logHeader, 24) -ne $logBlocks) { throw 'Invalid USB log file header.' }
+    } finally { $file.Dispose() }
+    $logCluster = Get-ContiguousCluster $logPath $logLength
+    $logOffset = [uint64]($partition.Offset + $heap + $logCluster * $clusterBytes)
+    if ($logOffset % 4096 -or $logOffset + $logLength -gt $partition.Offset + $partition.Size -or
+        ($logOffset -lt $offset + $length -and $offset -lt $logOffset + $logLength)) {
+        throw 'USB log extent exceeds its partition or overlaps the root image.'
+    }
+    $null = $raw.Seek([int64]$logOffset, [IO.SeekOrigin]::Begin)
+    if ($raw.Read($first, 0, $first.Length) -ne $first.Length -or
+        [Convert]::ToBase64String($first) -cne [Convert]::ToBase64String($logHeader)) {
+        throw 'Raw external USB read does not match the log file header.'
+    }
+    $logLba = [uint64]($logOffset / 512)
+    $logId = [BitConverter]::ToString($logHeader, 8, 16).Replace('-', '').ToLowerInvariant()
 } finally { $raw.Dispose() }
 
 $bundleRoot = (Resolve-Path -LiteralPath $Bundle).ProviderPath
@@ -110,7 +151,8 @@ $config = [IO.File]::ReadAllText($configSource)
 $config = $config.Replace('Payloads/', ($deployment.Replace('\', '/') + '/'))
 $arg = 'args = "' + $manifest.boot_args + '"'
 if ([regex]::Matches($config, [regex]::Escape($arg)).Count -ne 1) { throw 'Unexpected CI boot arguments.' }
-$config = $config.Replace($arg, ('args = "' + $manifest.boot_args + " yoga-usb-root-lba=$lba yoga-usb-root-sectors=$sectors" + '"'))
+$storageArgs = "yoga-usb-root-lba=$lba yoga-usb-root-sectors=$sectors yoga-usb-log-lba=$logLba yoga-usb-log-id=$logId"
+$config = $config.Replace($arg, ('args = "' + $manifest.boot_args + ' ' + $storageArgs + '"'))
 
 $null = [IO.Directory]::CreateDirectory($installed)
 foreach ($name in $files) {
@@ -137,3 +179,4 @@ if (-not [UniXnuYoga.ExternalMedia]::MoveFileEx($next, $menu, 0x9)) {
 }
 if ([IO.File]::ReadAllText($menu) -cne $config) { throw 'External EFI menu readback failed.' }
 Write-Output "Verified activated boot entry $Revision on USB disk $($disk.Number), root LBA $lba for $sectors sectors."
+Write-Output "Verified kernel-boot-log.bin at external USB LBA $logLba."

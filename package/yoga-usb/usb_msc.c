@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-/* Read-only BOT transport adapted from Snapintosh-X1E a33e9de7, q1n1/platform/uefi/usb-msc-log.c. */
+/* BOT transport adapted from Snapintosh-X1E a33e9de7, q1n1/platform/uefi/usb-msc-log.c. */
 #include "usb_msc.h"
 
 void *memset(void *, int, size_t);
@@ -36,18 +36,18 @@ static int bulk(struct yoga_usb_msc *m, uint32_t endpoint, uint8_t *data, uint32
     return -1;
 }
 
-static int command(struct yoga_usb_msc *m, const uint8_t *cdb, uint8_t length, uint32_t bytes)
+static int command(struct yoga_usb_msc *m, const uint8_t *cdb, uint8_t length, uint32_t bytes, int input)
 {
     memset(m->command, 0, 31);
     put_le32(m->command, 0x43425355u);
     put_le32(m->command + 4, ++m->tag);
     put_le32(m->command + 8, bytes);
-    m->command[12] = bytes ? 0x80 : 0;
+    m->command[12] = bytes && input ? 0x80 : 0;
     m->command[14] = length;
     memcpy(m->command + 15, cdb, length);
 
     if (bulk(m, m->out_endpoint, m->command, 31) != 31) return -1;
-    int payload = bytes ? bulk(m, m->in_endpoint, m->buffer, bytes) : 0;
+    int payload = bytes ? bulk(m, input ? m->in_endpoint : m->out_endpoint, m->buffer, bytes) : 0;
     if (payload < 0 || bulk(m, m->in_endpoint, m->status, 13) != 13 ||
         le32(m->status) != 0x53425355u || le32(m->status + 4) != m->tag) return -1;
     if (m->status[12]) return m->status[12] == 1 ? 1 : -1;
@@ -114,16 +114,16 @@ int yoga_usb_msc_start(struct yoga_usb_msc *m, uintptr_t mmio, uint8_t *dma,
     const uint8_t ready[6] = {0};
     const uint8_t sense[6] = {3, 0, 0, 0, 18, 0};
     for (unsigned i = 0; i < 5; ++i) {
-        const int result = command(m, ready, sizeof(ready), 0);
+        const int result = command(m, ready, sizeof(ready), 0, 0);
         if (result == 0) {
             const uint8_t capacity[10] = {0x25};
-            if (command(m, capacity, sizeof(capacity), 8) ||
+            if (command(m, capacity, sizeof(capacity), 8, 1) ||
                 be32(m->buffer + 4) != YOGA_USB_SECTOR_BYTES || be32(m->buffer) == UINT32_MAX) goto fail;
             m->sectors = be32(m->buffer) + 1;
             return 0;
         }
         if (result < 0) break;
-        command(m, sense, sizeof(sense), 18);
+        command(m, sense, sizeof(sense), 18, 1);
         xhci_delay_us(150000);
     }
 fail:
@@ -131,12 +131,28 @@ fail:
     return -1;
 }
 
-int yoga_usb_msc_read(struct yoga_usb_msc *m, uint32_t lba, uint32_t sectors)
+static int transfer(struct yoga_usb_msc *m, uint32_t lba, uint32_t sectors, int input)
 {
     if (!sectors || sectors > YOGA_USB_READ_BYTES / YOGA_USB_SECTOR_BYTES ||
         lba >= m->sectors || sectors > m->sectors - lba) return -1;
-    const uint8_t cdb[10] = {0x28, 0, (uint8_t)(lba >> 24), (uint8_t)(lba >> 16),
+    const uint8_t cdb[10] = {(uint8_t)(input ? 0x28 : 0x2a), 0, (uint8_t)(lba >> 24), (uint8_t)(lba >> 16),
                               (uint8_t)(lba >> 8), (uint8_t)lba, 0,
                               (uint8_t)(sectors >> 8), (uint8_t)sectors, 0};
-    return command(m, cdb, sizeof(cdb), sectors * YOGA_USB_SECTOR_BYTES) ? -1 : 0;
+    return command(m, cdb, sizeof(cdb), sectors * YOGA_USB_SECTOR_BYTES, input) ? -1 : 0;
+}
+
+int yoga_usb_msc_read(struct yoga_usb_msc *m, uint32_t lba, uint32_t sectors)
+{
+    return transfer(m, lba, sectors, 1);
+}
+
+int yoga_usb_msc_write(struct yoga_usb_msc *m, uint32_t lba, uint32_t sectors)
+{
+    return transfer(m, lba, sectors, 0);
+}
+
+int yoga_usb_msc_sync(struct yoga_usb_msc *m)
+{
+    const uint8_t cdb[10] = {0x35};
+    return command(m, cdb, sizeof(cdb), 0, 0);
 }

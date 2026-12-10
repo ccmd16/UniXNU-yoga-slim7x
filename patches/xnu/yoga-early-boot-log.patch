@@ -1,0 +1,33 @@
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -255,4 +255,6 @@
+ 	const uint32_t idx = get_cons_ops_index();
+ 
++	extern void yoga_bootlog_putc(char);
++	yoga_bootlog_putc(c);
+ 	poll = poll || in_debugger;
+ 
+diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
+--- a/osfmk/kern/startup.c
++++ b/osfmk/kern/startup.c
+@@ -817,4 +817,8 @@
+ 	(void) spllo();         /* Allow interruptions */
+ 
++	/* Begin USB log snapshots before machine lockdown and BSD root selection. */
++	extern void yoga_bootlog_start(void);
++	yoga_bootlog_start();
++
+ 	/*
+ 	 * This will start displaying progress to the user, start as early as possible
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -1533,4 +1533,7 @@
+ 		 */
+ 		SavePanicInfo(debugger_message, debugger_panic_data, debugger_panic_options, debugger_panic_initiator);
++		/* Snapshot the completed panic text before the restart path. */
++		extern void yoga_bootlog_panic(void);
++		yoga_bootlog_panic();
+ 
+ #if DEVELOPMENT || DEBUG

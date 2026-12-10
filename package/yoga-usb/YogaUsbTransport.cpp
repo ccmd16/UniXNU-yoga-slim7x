@@ -20,6 +20,20 @@ IOMemoryMap *registers;
 IOLock *ioLock;
 uint64_t firstSector;
 uint64_t endSector;
+bool storageReady;
+bool busy;
+uint64_t logSector;
+uint32_t logBlocks;
+
+bool claimBus()
+{
+    return !__atomic_exchange_n(&busy, true, __ATOMIC_ACQUIRE);
+}
+
+void releaseBus()
+{
+    __atomic_store_n(&busy, false, __ATOMIC_RELEASE);
+}
 }
 
 extern "C" uint32_t xhci_rd32(uintptr_t address)
@@ -61,6 +75,7 @@ extern "C" uint64_t xhci_now_us(void)
 
 bool yogaUsbStart(const char **reason)
 {
+    if (storageReady) return true;
     uint64_t sectors = 0;
     if (!PE_parse_boot_argn("yoga-usb-root-lba", &firstSector, sizeof(firstSector)) ||
         !PE_parse_boot_argn("yoga-usb-root-sectors", &sectors, sizeof(sectors)) ||
@@ -107,6 +122,7 @@ bool yogaUsbStart(const char **reason)
         *reason = "Yoga USB root extent exceeds the attached disk";
         return false;
     }
+    storageReady = true;
     printf("Yoga USB: right xHCI ready, %u sectors, root [%llu, %llu)\n",
            storage.sectors, (unsigned long long)firstSector, (unsigned long long)endSector);
     return true;
@@ -114,7 +130,7 @@ bool yogaUsbStart(const char **reason)
 
 bool yogaUsbRootRange(uint64_t *first, uint64_t *last, const char **reason)
 {
-    if (!storage.sectors || endSector > storage.sectors) {
+    if (!storageReady) {
         *reason = "Yoga USB root extent is unavailable";
         return false;
     }
@@ -127,11 +143,15 @@ IOReturn yogaUsbRead4k(uint8_t lun, uint64_t lba, uint32_t blocks, void *buffer)
 {
     const uint64_t sector = lba * kSectorsPerBlock;
     const uint64_t count = static_cast<uint64_t>(blocks) * kSectorsPerBlock;
-    if (lun || !blocks || !buffer || lba > UINT32_MAX / kSectorsPerBlock ||
+    if (!storageReady || lun || !blocks || !buffer || lba > UINT32_MAX / kSectorsPerBlock ||
         sector < firstSector || sector >= endSector || count > endSector - sector) {
         return kIOReturnBadArgument;
     }
     IOLockLock(ioLock);
+    if (!claimBus()) {
+        IOLockUnlock(ioLock);
+        return kIOReturnBusy;
+    }
     IOReturn result = kIOReturnSuccess;
     auto *out = static_cast<uint8_t *>(buffer);
     for (uint64_t offset = 0; offset != count;) {
@@ -146,6 +166,60 @@ IOReturn yogaUsbRead4k(uint8_t lun, uint64_t lba, uint32_t blocks, void *buffer)
         out += bytes;
         offset += chunk;
     }
+    releaseBus();
     IOLockUnlock(ioLock);
     return result;
+}
+
+bool yogaUsbLogOpen(uint64_t lba, uint32_t blocks, const uint8_t identity[16])
+{
+    const uint64_t sectors = static_cast<uint64_t>(blocks) * kSectorsPerBlock;
+    if (!storageReady || !lba || (lba % kSectorsPerBlock) || lba >= storage.sectors ||
+        sectors > storage.sectors - lba || (lba < endSector && firstSector < lba + sectors)) return false;
+    if (yoga_usb_msc_read(&storage, static_cast<uint32_t>(lba), kSectorsPerBlock) ||
+        memcmp(storage.buffer, "YOGALOG1", 8) || memcmp(storage.buffer + 8, identity, 16)) return false;
+    uint32_t declaredBlocks;
+    memcpy(&declaredBlocks, storage.buffer + 24, sizeof(declaredBlocks));
+    if (declaredBlocks != blocks) return false;
+    logSector = lba;
+    logBlocks = blocks;
+    return true;
+}
+
+bool yogaUsbLogLock(bool panic)
+{
+    if (!logBlocks) return false;
+    if (!panic) IOLockLock(ioLock);
+    if (claimBus()) return true;
+    if (!panic) IOLockUnlock(ioLock);
+    return false;
+}
+
+void yogaUsbLogUnlock(bool panic)
+{
+    releaseBus();
+    if (!panic) IOLockUnlock(ioLock);
+}
+
+bool yogaUsbLogRead(uint32_t block, uint8_t *bytes, uint32_t count)
+{
+    if (!count || block >= logBlocks || count > logBlocks - block || count > YOGA_USB_READ_BYTES / 4096 ||
+        yoga_usb_msc_read(&storage, static_cast<uint32_t>(logSector + block * kSectorsPerBlock),
+                          count * kSectorsPerBlock)) return false;
+    memcpy(bytes, storage.buffer, count * 4096);
+    return true;
+}
+
+bool yogaUsbLogWrite(uint32_t block, const uint8_t *bytes, uint32_t count)
+{
+    if (!block || !count || block >= logBlocks || count > logBlocks - block ||
+        count > YOGA_USB_READ_BYTES / 4096) return false;
+    memcpy(storage.buffer, bytes, count * 4096);
+    return yoga_usb_msc_write(&storage, static_cast<uint32_t>(logSector + block * kSectorsPerBlock),
+                              count * kSectorsPerBlock) == 0;
+}
+
+bool yogaUsbLogSync()
+{
+    return yoga_usb_msc_sync(&storage) == 0;
 }

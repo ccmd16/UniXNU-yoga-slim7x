@@ -1,0 +1,172 @@
+// SPDX-License-Identifier: MIT
+#include "YogaUsbTransport.h"
+#include "usb_msc.h"
+
+#include <IOKit/IOLib.h>
+#include <kern/thread.h>
+#include <pexpert/pexpert.h>
+
+namespace {
+constexpr unsigned kBlockBytes = 4096;
+constexpr unsigned kHalfBytes = 1024 * 1024;
+constexpr unsigned kLogBytes = 2 * kHalfBytes;
+constexpr unsigned kSlotBlocks = 1 + kLogBytes / kBlockBytes;
+constexpr unsigned kFileBlocks = 1 + 2 * kSlotBlocks;
+constexpr unsigned kChunkBytes = YOGA_USB_READ_BYTES;
+
+struct Snapshot {
+    char magic[8];
+    uint64_t sequence;
+    uint64_t total;
+    uint32_t bytes;
+    uint32_t crc;
+    uint32_t panic;
+    uint32_t reserved;
+};
+static_assert(sizeof(Snapshot) == 40, "USB log snapshot header size changed");
+
+uint8_t capture[kLogBytes];
+alignas(8) uint8_t transfer[kChunkBytes];
+uint64_t total;
+uint64_t nextSequence = 1;
+uint64_t lastSaved;
+bool ready;
+
+int hexDigit(char ch)
+{
+    if (ch >= '0' && ch <= '9') return ch - '0';
+    if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+    return -1;
+}
+
+uint32_t crcUpdate(uint32_t crc, const uint8_t *data, size_t size)
+{
+    static constexpr uint32_t table[] = {
+        0x00000000, 0x1db71064, 0x3b6e20c8, 0x26d930ac,
+        0x76dc4190, 0x6b6b51f4, 0x4db26158, 0x5005713c,
+        0xedb88320, 0xf00f9344, 0xd6d6a3e8, 0xcb61b38c,
+        0x9b64c2b0, 0x86d3d2d4, 0xa00ae278, 0xbdbdf21c,
+    };
+    for (size_t i = 0; i < size; ++i) {
+        crc ^= data[i];
+        crc = (crc >> 4) ^ table[crc & 15];
+        crc = (crc >> 4) ^ table[crc & 15];
+    }
+    return crc;
+}
+
+void save(bool panic)
+{
+    if (!__atomic_load_n(&ready, __ATOMIC_ACQUIRE) || !yogaUsbLogLock(panic)) return;
+    const uint64_t end = __atomic_load_n(&total, __ATOMIC_ACQUIRE);
+    const uint32_t bytes = end > kLogBytes ? kLogBytes : static_cast<uint32_t>(end);
+    const uint64_t skipped = end - bytes;
+    const uint32_t slot = 1 + ((nextSequence - 1) & 1) * kSlotBlocks;
+    const uint64_t deadline = xhci_now_us() + 2000000;
+    uint32_t crc = UINT32_MAX;
+    bool complete = bytes && (panic || end != lastSaved);
+
+    for (uint32_t offset = 0; complete && offset < bytes; offset += kChunkBytes) {
+        const uint32_t count = bytes - offset < kChunkBytes ? bytes - offset : kChunkBytes;
+        const uint32_t blocks = (count + kBlockBytes - 1) / kBlockBytes;
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t output = offset + i;
+            const uint64_t index = output < kHalfBytes ? output : output + skipped;
+            const uint32_t at = index < kHalfBytes ? static_cast<uint32_t>(index) :
+                                kHalfBytes + (index - kHalfBytes) % kHalfBytes;
+            transfer[i] = __atomic_load_n(capture + at, __ATOMIC_RELAXED);
+        }
+        memset(transfer + count, 0, blocks * kBlockBytes - count);
+        crc = crcUpdate(crc, transfer, count);
+        complete = xhci_now_us() < deadline &&
+                   yogaUsbLogWrite(slot + 1 + offset / kBlockBytes, transfer, blocks);
+    }
+    if (complete) {
+        Snapshot snapshot = {{'Y','O','G','A','S','N','P','1'}, nextSequence, end,
+                             bytes, ~crc, static_cast<uint32_t>(panic), 0};
+        memset(transfer, 0, kBlockBytes);
+        memcpy(transfer, &snapshot, sizeof(snapshot));
+        if (yogaUsbLogSync() && yogaUsbLogWrite(slot, transfer, 1) && yogaUsbLogSync()) {
+            lastSaved = end;
+            ++nextSequence;
+        }
+    }
+    yogaUsbLogUnlock(panic);
+}
+
+bool validSnapshot(uint32_t slot, const Snapshot &old)
+{
+    if (memcmp(old.magic, "YOGASNP1", 8) || !old.sequence || old.sequence == UINT64_MAX ||
+        !old.bytes || old.bytes > kLogBytes || old.bytes > old.total) return false;
+    uint32_t crc = UINT32_MAX;
+    for (uint32_t offset = 0; offset < old.bytes; offset += kChunkBytes) {
+        const uint32_t bytes = old.bytes - offset < kChunkBytes ? old.bytes - offset : kChunkBytes;
+        if (!yogaUsbLogRead(slot + 1 + offset / kBlockBytes, transfer, (bytes + kBlockBytes - 1) / kBlockBytes)) {
+            return false;
+        }
+        crc = crcUpdate(crc, transfer, bytes);
+    }
+    return ~crc == old.crc;
+}
+
+void worker(void *, wait_result_t)
+{
+    for (;;) {
+        IOSleep(2000);
+        save(false);
+    }
+}
+}
+
+extern "C" void yoga_bootlog_putc(char value)
+{
+    if (!value || value == '\r') return;
+    const uint64_t index = __atomic_fetch_add(&total, 1, __ATOMIC_RELAXED);
+    const uint32_t at = index < kHalfBytes ? static_cast<uint32_t>(index) :
+                        kHalfBytes + (index - kHalfBytes) % kHalfBytes;
+    __atomic_store_n(capture + at, static_cast<uint8_t>(value), __ATOMIC_RELAXED);
+}
+
+extern "C" void yoga_bootlog_start(void)
+{
+    uint64_t lba = 0;
+    char id[33] = {};
+    uint8_t identity[16];
+    if (!PE_parse_boot_argn("yoga-usb-log-lba", &lba, sizeof(lba)) ||
+        !PE_parse_boot_arg_str("yoga-usb-log-id", id, sizeof(id)) ||
+        id[32] != '\0') return;
+    for (unsigned i = 0; i < sizeof(identity); ++i) {
+        const int high = hexDigit(id[2 * i]);
+        const int low = hexDigit(id[2 * i + 1]);
+        if (high < 0 || low < 0) return;
+        identity[i] = static_cast<uint8_t>((high << 4) | low);
+    }
+    const char *reason = "";
+    if (!yogaUsbStart(&reason) || !yogaUsbLogOpen(lba, kFileBlocks, identity)) {
+        printf("Yoga boot log: external save unavailable (%s)\n", *reason ? reason : "invalid log region");
+        return;
+    }
+    // Read the committed headers before writing a new generation.
+    constexpr uint32_t slots[] = {1, 1 + kSlotBlocks};
+    for (uint32_t slot : slots) {
+        if (!yogaUsbLogRead(slot, transfer, 1)) {
+            printf("Yoga boot log: could not read the snapshot headers\n");
+            return;
+        }
+        Snapshot old;
+        memcpy(&old, transfer, sizeof(old));
+        if (old.sequence >= nextSequence && validSnapshot(slot, old)) {
+            nextSequence = old.sequence + 1;
+        }
+    }
+    __atomic_store_n(&ready, true, __ATOMIC_RELEASE);
+    printf("Yoga boot log: verified external log region\n");
+    save(false);
+    thread_t thread;
+    if (kernel_thread_start(worker, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+}
+
+extern "C" void yoga_bootlog_panic(void)
+{
+    save(true);
+}

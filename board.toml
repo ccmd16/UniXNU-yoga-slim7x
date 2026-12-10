@@ -57,6 +57,8 @@ kernel_args = [
   "armcpu-self-ipi=1",
   # Keep the cold-boot mapping within the native 4 KiB bootstrap table budget.
   "window-auto=0",
+  # Native 4 KiB lockdown must keep the early mappings' contiguous hint consistent.
+  "use_contiguous_hint=0",
 ]
 
 [package]

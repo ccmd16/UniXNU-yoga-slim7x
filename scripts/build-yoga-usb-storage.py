@@ -90,7 +90,7 @@ def main():
     includes += ['-I', str(yoga)]
     sources = [base, adapted / 'NativeUfs.cpp', ROOT / 'drivers/RamBlock/NativeRamBlock.cpp',
                adapted / 'SourceStorage.cpp', adapted / 'SourceRootPolicies.cpp',
-               reference / 'SourceRootBinding.cpp', yoga / 'YogaUsbTransport.cpp',
+               reference / 'SourceRootBinding.cpp', yoga / 'YogaUsbTransport.cpp', yoga / 'YogaBootLog.cpp',
                yoga / 'xhci.c', yoga / 'usb_msc.c', ROOT / 'kits/VerifiedRoot/src/verified_root.c',
                ROOT / 'kits/VerifiedRoot/adapters/xnu_crypto.c', anchor]
     latency = None
