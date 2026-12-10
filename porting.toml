@@ -114,7 +114,10 @@ inputs = ["Yoga right-side USB 1 SS2, the 26C5035r IPSW System and cryptex volum
 configuration = ["Use the right xHCI controller with 512-byte logical USB sectors, the verified System and cryptex windows, and a packed APFS Data seed held in RAM."]
 procedure = ["Build and verify the root windows, confirm the physical external USB sector ranges, and publish the System and Data devices from the native USB transport."]
 findings = ["The native xHCI kernel runtime uses the port and controller from Snapintosh-X1E a33e9de7dcdf7f6b5615c5b37a60a2cfacfb90a8. It publishes the signed root and cryptex windows through source IOStorageFamily and APFS.", "tools/build-usb-root.py writes and verifies the three read-only APFS windows using the profile digests and the existing SHNGROOT format.", "The Yoga Data seed uses the macOS template, a fixed APFS volume UUID d6b9737f-ddf2-4d54-b58c-0c465914aa11 and a 64 GiB logical capacity. Setup Assistant remains enabled.", "On the Yoga USB, the 17466130432-byte root image and the packed Data seed each occupy one exFAT extent. The first block of each file matched a read from its external disk LBA.", "The controller opens the distinct external log file only after verifying its provisioned identity and sector range."]
-evidence = [{ kind = "source", reference = "package/yoga-usb/xhci.c", result = "Right-port enumeration keeps an enabled SuperSpeed link and has the Snapintosh warm reset fallback. ARM64 syntax checking succeeded." }]
+evidence = [
+  { kind = "source", reference = "package/yoga-usb/xhci.c", result = "Right-port enumeration keeps an enabled SuperSpeed link and has the Snapintosh warm reset fallback. ARM64 syntax checking succeeded." },
+  { kind = "source", reference = "package/yoga-usb/YogaBootLog.cpp", result = "The host harness produced boot and panic snapshots with the same writer. The decoder verified the snapshot CRC and selected the panic record." },
+]
 completion = ["APFS System + Data volumes mount and launchd starts."]
 limits = ["Native xHCI and APFS publication need hardware validation. Data changes are kept in memory during this bring-up."]
 next_action = ["Verify right-side xHCI reset, USB mass storage enumeration, signed root publication, System and Data mounts, and launchd on the same hardware boot."]
@@ -235,6 +238,7 @@ findings = [
   "The USB root kernel prints xHCI and BOT initialization stages, the attached disk capacity, and the selected external extent on the GOP console.",
   "The ca4bdc3 boot reached the corecrypto self-tests. The panic PC symbolicated to IODTGetICellCounts + 0x34 during IOKit interrupt mapping, with a fault address of zero.",
   "XNU collects native console characters from the start and snapshots them to the external USB before BSD root selection. The panic path attempts a final polled snapshot while the controller is idle.",
+  "The early console uses a 256 KiB static prefix. The snapshot workspace and the rest of the 2 MiB capture are allocated on the boot thread to fit the native prelink segment.",
 ]
 completion = ["Early boot logs captured cleanly for every stage."]
 limits = ["XNU USB persistence depends on the controller and the external log extent becoming available. The writer preserves the first and last MiB if the log exceeds 2 MiB."]

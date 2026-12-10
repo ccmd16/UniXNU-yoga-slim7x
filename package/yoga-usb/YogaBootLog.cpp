@@ -8,6 +8,7 @@
 
 namespace {
 constexpr unsigned kBlockBytes = 4096;
+constexpr unsigned kEarlyBytes = 256 * 1024;
 constexpr unsigned kHalfBytes = 1024 * 1024;
 constexpr unsigned kLogBytes = 2 * kHalfBytes;
 constexpr unsigned kSlotBlocks = 1 + kLogBytes / kBlockBytes;
@@ -25,9 +26,11 @@ struct Snapshot {
 };
 static_assert(sizeof(Snapshot) == 40, "USB log snapshot header size changed");
 
-uint8_t capture[kLogBytes];
-alignas(8) uint8_t transfer[kChunkBytes];
+uint8_t earlyCapture[kEarlyBytes];
+uint8_t *captureTail;
+uint8_t *transfer;
 uint64_t total;
+uint64_t earlyDropped;
 uint64_t nextSequence = 1;
 uint64_t lastSaved;
 bool ready;
@@ -74,7 +77,9 @@ void save(bool panic)
             const uint64_t index = output < kHalfBytes ? output : output + skipped;
             const uint32_t at = index < kHalfBytes ? static_cast<uint32_t>(index) :
                                 kHalfBytes + (index - kHalfBytes) % kHalfBytes;
-            transfer[i] = __atomic_load_n(capture + at, __ATOMIC_RELAXED);
+            const uint8_t *source = at < kEarlyBytes ? earlyCapture + at :
+                                    captureTail + at - kEarlyBytes;
+            transfer[i] = __atomic_load_n(source, __ATOMIC_RELAXED);
         }
         memset(transfer + count, 0, blocks * kBlockBytes - count);
         crc = crcUpdate(crc, transfer, count);
@@ -124,7 +129,16 @@ extern "C" void yoga_bootlog_putc(char value)
     const uint64_t index = __atomic_fetch_add(&total, 1, __ATOMIC_RELAXED);
     const uint32_t at = index < kHalfBytes ? static_cast<uint32_t>(index) :
                         kHalfBytes + (index - kHalfBytes) % kHalfBytes;
-    __atomic_store_n(capture + at, static_cast<uint8_t>(value), __ATOMIC_RELAXED);
+    uint8_t *destination = at < kEarlyBytes ? earlyCapture + at : nullptr;
+    if (!destination) {
+        uint8_t *tail = __atomic_load_n(&captureTail, __ATOMIC_ACQUIRE);
+        if (tail) destination = tail + at - kEarlyBytes;
+    }
+    if (destination) {
+        __atomic_store_n(destination, static_cast<uint8_t>(value), __ATOMIC_RELAXED);
+    } else {
+        __atomic_fetch_add(&earlyDropped, 1, __ATOMIC_RELAXED);
+    }
 }
 
 extern "C" void yoga_bootlog_start(void)
@@ -141,6 +155,18 @@ extern "C" void yoga_bootlog_start(void)
         if (high < 0 || low < 0) return;
         identity[i] = static_cast<uint8_t>((high << 4) | low);
     }
+    // The native kernel's prelink segment cannot fit a multi-MiB static console buffer.
+    transfer = static_cast<uint8_t *>(IOMalloc(kChunkBytes));
+    auto *tail = static_cast<uint8_t *>(IOMallocZero(kLogBytes - kEarlyBytes));
+    if (!tail || !transfer) {
+        if (tail) IOFree(tail, kLogBytes - kEarlyBytes);
+        if (transfer) IOFree(transfer, kChunkBytes);
+        printf("Yoga boot log: could not allocate log buffers\n");
+        return;
+    }
+    __atomic_store_n(&captureTail, tail, __ATOMIC_RELEASE);
+    const uint64_t skipped = __atomic_load_n(&earlyDropped, __ATOMIC_RELAXED);
+    if (skipped) printf("Yoga boot log: %llu early bytes exceeded the static buffer\n", (unsigned long long)skipped);
     const char *reason = "";
     if (!yogaUsbStart(&reason) || !yogaUsbLogOpen(lba, kFileBlocks, identity)) {
         printf("Yoga boot log: external save unavailable (%s)\n", *reason ? reason : "invalid log region");
