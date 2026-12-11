@@ -121,6 +121,7 @@ evidence = [
   { kind = "source", reference = "package/yoga-usb/YogaBootLog.cpp", result = "The host harness produced boot and panic snapshots with the same writer. The decoder verified the snapshot CRC and selected the panic record." },
   { kind = "source", reference = "package/yoga-usb/YogaBootLog.cpp", result = "A panic snapshot reports success after the data and commit header are synchronized. The left CDC drain reports success after the connected host completes the queued transfers. The console uses these results to decide when to hold the panic on screen." },
   { kind = "source", reference = "patches/xnu/defer-early-media-publication.patch", result = "Yoga 1fb9bdf stopped at IOService.cpp:5399 while the IOMedia metaclass was absent. The verified kernel contains IOStorageFamily and APFS. A publication request with no parent now waits for a later registry quiet transition if the metaclass is absent." },
+  { kind = "source", reference = "package/yoga-usb/usb_msc.c", result = "Yoga be61b52 reached BSD root storage setup and APFS module start. The first panic maps to memcpy from the BOT command builder with an unaligned destination at offset 15. The SCSI descriptor now uses byte stores for that DMA mapping." },
 ]
 completion = ["APFS System + Data volumes mount and launchd starts."]
 limits = ["Native xHCI and APFS publication need hardware validation. Data changes are kept in memory during this bring-up."]
@@ -249,6 +250,7 @@ findings = [
   "Framebuffer panic reports retain the last stage and the first six logical lines of the first formatted panic at four times normal glyph size on Yoga. Default stage records cover IOKit, VM finalization, BSD entry, and the return from its root storage startup.",
   "Yoga WSL QEMU 8.2.2 with Cortex-A710 reproduced arm_vm_init.c:1376 with use_contiguous_hint=1. The same kernel returned from arm_vm_prot_finalize with use_contiguous_hint=0. Hardware confirmation is pending.",
   "Yoga 1fb9bdf displayed stage 04 and the first panic at IOService.cpp:5399 on its panel. Windows found two empty USB snapshot slots. The x86 monitor captured zero CDC bytes.",
+  "Yoga be61b52 displayed stage 10 and the first six logical lines of the alignment panic. Stage 10 establishes that page-table finalization returned and BSD startup reached the root transport.",
 ]
 completion = ["Early boot logs captured cleanly for every stage."]
 limits = ["XNU USB persistence depends on the controller and the external log extent becoming available. The writer preserves the first and last MiB if the log exceeds 2 MiB. CDC preserves console output from before enumeration once the native poller starts; failures before that startup point cannot be transmitted by the poller."]
