@@ -1,11 +1,10 @@
 diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
 --- a/osfmk/kern/startup.c
 +++ b/osfmk/kern/startup.c
-@@ -197,3 +197,30 @@
+@@ -197,3 +197,29 @@
 +const char *yoga_boot_stage_current(void);
++void yoga_boot_stage(const char *stage);
 +extern void yoga_bootlog_putc(char);
-+extern bool yoga_cdc_active(void);
-+extern bool yoga_bootlog_ready(void);
 +
 +static const char *yoga_boot_stage_name = "00 Early XNU";
 +
@@ -15,7 +14,7 @@ diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
 +	return __atomic_load_n(&yoga_boot_stage_name, __ATOMIC_ACQUIRE);
 +}
 +
-+static void
++void
 +yoga_boot_stage(const char *stage)
 +{
 +	__atomic_store_n(&yoga_boot_stage_name, stage, __ATOMIC_RELEASE);
@@ -32,7 +31,7 @@ diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
  uintptr_t yoga_cdc_map_mmio(uintptr_t base, size_t size);
  uint64_t yoga_cdc_dma_address(const void *address);
  
-@@ -829,5 +829,7 @@
+@@ -799,5 +825,7 @@
  #ifdef  IOKIT
  	kernel_bootstrap_log("PE_init_iokit");
 +	yoga_boot_stage("01 IOKit init");
@@ -40,20 +39,44 @@ diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
 +	yoga_boot_stage("02 IOKit ready");
  #endif
  
-@@ -837,2 +837,3 @@
- 	extern void yoga_cdc_start(void);
-+	yoga_boot_stage("03 Left CDC init");
- 	yoga_cdc_start();
-@@ -840,4 +840,7 @@
- 	extern void yoga_bootlog_start(void);
--	yoga_bootlog_start();
-+	yoga_boot_stage(yoga_cdc_active() ? "04 Right USB init (CDC started)" :
-+	    "04 Right USB init (CDC unavailable)");
-+	yoga_bootlog_start();
-+	yoga_boot_stage(yoga_bootlog_ready() ? "05 Right USB log ready" : "05 Right USB log unavailable");
- 
+@@ -807,6 +835,7 @@
  	/*
-@@ -913,4 +913,6 @@
+ 	 * Past this point, kernel subsystems that expect to operate with
+ 	 * interrupts or preemption enabled may begin enforcement.
+ 	 */
++	yoga_boot_stage("03 Early startup callbacks");
+ 	kernel_startup_initialize_upto(STARTUP_SUB_EARLY_BOOT);
+ 
+@@ -817,4 +846,16 @@
+ 	(void) spllo();         /* Allow interruptions */
+ 
++	/* Bring-up defaults to the framebuffer until BSD requests the root disk. */
++	unsigned int yoga_early_usb_debug = 0;
++	if (PE_parse_boot_argn("yoga-early-usb-debug", &yoga_early_usb_debug,
++	    sizeof(yoga_early_usb_debug)) && yoga_early_usb_debug == 1) {
++		extern void yoga_cdc_start(void);
++		extern void yoga_bootlog_start(void);
++		yoga_boot_stage("Optional CDC diagnostics");
++		yoga_cdc_start();
++		yoga_boot_stage("Optional external log diagnostics");
++		yoga_bootlog_start();
++	}
++
+ 	/*
+ 	 * This will start displaying progress to the user, start as early as possible
+@@ -830,4 +871,5 @@
+ #if CONFIG_MACF
+ 	kernel_bootstrap_log("mac_policy_initmach");
++	yoga_boot_stage("04 MAC policy init");
+ 	mac_policy_initmach();
+ #if CONFIG_VNGUARD
+@@ -867,4 +909,5 @@
+ 	trust_cache_runtime_init();
+ 
+ 	/* Load the static and engineering trust caches */
++	yoga_boot_stage("05 Static trust cache");
+ 	load_static_trust_cache();
+@@ -889,4 +932,6 @@
  	kernel_bootstrap_log("machine_lockdown");
 -	machine_lockdown();
 +	yoga_boot_stage("06 Page table finalize");
@@ -61,15 +84,21 @@ diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
 +	yoga_boot_stage("07 Page table finalized");
  
  #ifdef CONFIG_XNUPOST
-@@ -932,3 +932,4 @@
+@@ -902,3 +947,4 @@
  #ifdef  IOKIT
 +	yoga_boot_stage("08 IOKit lockdown");
  	kernel_bootstrap_log("PE_lockdown_iokit");
  	PE_lockdown_iokit();
+@@ -920,4 +966,5 @@
+ 	 */
+ #ifdef  MACH_BSD
++	yoga_boot_stage("09 BSD entry");
+ 	bsd_init();
+ #endif
 diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
 --- a/osfmk/kern/debug.c
 +++ b/osfmk/kern/debug.c
-@@ -1248,4 +1248,51 @@
+@@ -1248,4 +1248,54 @@
 +extern const char *yoga_boot_stage_current(void);
 +extern bool yoga_panic_screen(const char *, const char *);
 +extern bool yoga_cdc_active(void);
@@ -79,7 +108,7 @@ diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
 +
 +static unsigned int yoga_panic_state;
 +static const char *yoga_first_panic_stage;
-+static char yoga_first_panic[768];
++static char yoga_first_panic[1536];
 +
 +static void
 +yoga_record_first_panic(const char *format, va_list *args)
@@ -96,9 +125,12 @@ diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
 +	vsnprintf(yoga_first_panic, sizeof(yoga_first_panic), format, copy);
 +	va_end(copy);
 +
-+	/* Preserve the summary line before a nested panic can change it. */
++	/* Retain the start of the first panic, including its register details. */
++	unsigned int lines = 0;
 +	for (char *p = yoga_first_panic; *p; ++p) {
-+		if (*p == '\r' || *p == '\n') {
++		if (*p == '\r' || *p == '	') {
++			*p = ' ';
++		} else if (*p == '\n' && ++lines == 6) {
 +			*p = '\0';
 +			break;
 +		}
@@ -121,7 +153,7 @@ diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
  #pragma clang diagnostic ignored "-Wmissing-noreturn"
  __mockable void
  panic_trap_to_debugger(const char *panic_format_str, va_list *panic_args, unsigned int reason, void *ctx,
-@@ -1258,3 +1258,11 @@
+@@ -1258,3 +1308,11 @@
  #pragma clang diagnostic pop
  
 +	if (panic_format_str && panic_args) {
@@ -133,7 +165,7 @@ diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
 +
 +
  #if defined(__x86_64__) && (DEVELOPMENT || DEBUG)
-@@ -1534,8 +1534,8 @@
+@@ -1534,8 +1592,8 @@
  		SavePanicInfo(debugger_message, debugger_panic_data, debugger_panic_options, debugger_panic_initiator);
 -		extern void yoga_cdc_panic(void);
 -		yoga_cdc_panic();
@@ -150,7 +182,7 @@ diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
 diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
 --- a/osfmk/console/video_console.c
 +++ b/osfmk/console/video_console.c
-@@ -1230,3 +1230,59 @@
+@@ -1230,3 +1230,62 @@
 +bool yoga_panic_screen(const char *stage, const char *message);
 +
 +bool
@@ -185,7 +217,7 @@ diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
 +					row[x] = 0;
 +				}
 +			}
-+			for (uint32_t x = margin; *text && x + cell <= width - margin; x += cell) {
++			for (uint32_t x = margin; *text && *text != '\n' && x + cell <= width - margin; x += cell) {
 +				const unsigned char ch = *text++;
 +				const unsigned char *glyph = iso_font +
 +				    (ch >= 32 && ch < 127 ? ch : '?') * ISO_CHAR_HEIGHT;
@@ -198,6 +230,9 @@ diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
 +						}
 +					}
 +				}
++			}
++			if (*text == '\n') {
++				++text;
 +			}
 +			y += line;
 +		} while (*text);
