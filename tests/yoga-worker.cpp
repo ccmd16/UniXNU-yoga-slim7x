@@ -4,7 +4,10 @@
 #include "transport.cpp"
 #include "YogaBootLog.cpp"
 
+static unsigned displayReports, powerReports;
 extern "C" {
+void yoga_display_report() { ++displayReports; }
+void yoga_gpu_power_report() { ++powerReports; }
 volatile uint64_t native_data_io_reads, native_data_io_writes, native_ram_block_failures;
 volatile uint64_t ml_cpu_up_processors = 4095;
 volatile uint32_t armcpu_core_timer[12], armcpu_core_sgi[12], armcpu_cpu_init_completed;
@@ -52,6 +55,7 @@ int main(int argc, char **argv) {
     yoga_bootlog_putc('x');
     try { worker(nullptr, 0); } catch (Finished &) {}
     assert(ticks == 241 && collecting && maps == 4 && reads == 61 * 33);
+    assert(displayReports == 34 && powerReports == 8);
     assert(queued == 129 && tries == 0 && syncs == 258);
     assert(!yogaUsbLogLock(false) && tries == 1);
     assert(claimBus() && !yoga_bootlog_panic());

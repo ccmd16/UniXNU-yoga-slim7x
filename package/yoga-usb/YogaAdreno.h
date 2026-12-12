@@ -31,12 +31,15 @@ struct YogaAdreno {
 
     // Snapintosh-X1E 9a2bc41, compat/adreno.h (A7xx). Only read CX
     // unless firmware left it powered. No assumption of q1n1 ring ownership.
+    template<class Read> static const char *cxPhase(Read rd, uint32_t &cx) {
+        if (!rd(0x03d99108, cx) || cx == ~0u) return "cx-unavailable";
+        return (cx & (1u << 31)) ? nullptr : "cx-off";
+    }
     struct State {
         uint32_t cx, gx, ahb, status, sqe, control, read, write, words;
         template<class Read> const char *sample(Read rd) {
             *this = {};
-            if (!rd(0x03d99108, cx) || cx == ~0u) return "cx-unavailable";
-            if (!(cx & (1u << 31))) return "cx-off";
+            if (const char *phase = cxPhase(rd, cx)) return phase;
             if (!rd(0x03d7e340, gx) || gx == ~0u) return "gx-unavailable";
             if (gx & 3) return "gx-clock-off";
             if (!rd(0x03d8ec4c, ahb) || (ahb & 1)) return "ahb-fenced";

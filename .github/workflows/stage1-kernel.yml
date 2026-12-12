@@ -71,6 +71,9 @@ jobs:
         working-directory: UniXNU
         run: python3 scripts/porting-record.py check --device ../UniXNU-yoga-slim7x
 
+      - name: Test initial Data policy and copied launchd metadata
+        run: python3 UniXNU-yoga-slim7x/tests/yoga-launch-policy.py UniXNU
+
       - name: Resolve defconfig, fetch components & IPSW members, assemble tree
         working-directory: UniXNU
         run: |

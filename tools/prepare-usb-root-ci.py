@@ -109,22 +109,34 @@ def yoga_seed_builder():
     helper = """
 def yoga_watchdog_policy(volume, verify):
     path = volume / 'private/var/db/com.apple.xpc.launchd/disabled.plist'
+    # Same first-install layout as sheng 00ba909 BootWatchdogPolicy.c.
+    # Without the migration marker the override alone did not stop watchdogd.
+    marker = path.with_name('disabled.migrated')
     for parent in path.relative_to(volume).parents:
         if (volume / parent).is_symlink():
             raise SystemExit('Unexpected Data policy directory symlink')
-    if path.is_symlink() or (path.exists() and (not path.is_file() or path.stat().st_nlink != 1)):
-        raise SystemExit('Unexpected Data policy target')
+    for item in (path, marker):
+        if item.is_symlink() or (item.exists() and (not item.is_file() or item.stat().st_nlink != 1)):
+            raise SystemExit('Unexpected Data policy target')
+    if marker.exists() and marker.stat().st_size:
+        raise SystemExit('Unexpected nonempty launchd migration marker')
     policy = plistlib.loads(path.read_bytes()) if path.exists() else {}
     if not isinstance(policy, dict):
         raise SystemExit('Expected a launchd disabled dictionary')
     if not verify:
         policy['com.apple.watchdogd'] = True
         write_root(path, plistlib.dumps(policy, fmt=plistlib.FMT_XML), 0o644)
-    if (not path.exists() or path.stat().st_uid or path.stat().st_gid or
-            path.stat().st_mode & 0o777 != 0o644 or
-            plistlib.loads(path.read_bytes()).get('com.apple.watchdogd') is not True):
+        if not marker.exists():
+            write_root(marker, b'', 0o644)
+    for item in (path, marker):
+        if not item.is_file():
+            raise SystemExit('Missing launchd policy file: ' + item.name)
+        info = item.stat()
+        if info.st_uid or info.st_gid or info.st_mode & 0o7777 != 0o644 or info.st_nlink != 1:
+            raise SystemExit('Wrong launchd policy metadata: ' + item.name)
+    if marker.stat().st_size or plistlib.loads(path.read_bytes()).get('com.apple.watchdogd') is not True:
         raise SystemExit('Development launch policy readback failed')
-    print('Yoga development Data only, watchdogd disabled, verified', verify)
+    print('Yoga development Data: watchdogd override and migration marker checked', verify)
 """
     for volume, indent, verify in [('scratch', 12, False), ('mount', 16, True)]:
         anchor = ' ' * indent + f'remove_volume_logs({volume})'

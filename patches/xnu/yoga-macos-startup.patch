@@ -131,7 +131,7 @@ diff --git a/bsd/kern/kern_newsysctl.c b/bsd/kern/kern_newsysctl.c
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -8413,28 +8413,32 @@
+@@ -8413,28 +8413,37 @@
  }
  #if XNU_TARGET_OS_OSX
  #include <sys/xattr.h>   /* XATTR_NOSECURITY */
@@ -163,11 +163,16 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	if (source) vnode_put(source);
  	native_owner_hardware_volume_status = error;
 -	printf("owner Data: /System/Volumes/Hardware -> /private/var/db/hardware-volume: %d\n", error);
-+	const char *paths[] = { "/dev/random", "/dev/urandom", "/private/var/db/prng.seed" };
-+	for (unsigned i = 0; i < 3; ++i) {
++	const char *paths[] = {
++		"/dev/random", "/dev/urandom", "/private/var/db/prng.seed",
++		"/private/var/db/com.apple.xpc.launchd/disabled.plist",
++		"/private/var/db/com.apple.xpc.launchd/disabled.migrated"
++	};
++	for (unsigned i = 0; i < sizeof(paths) / sizeof(paths[0]); ++i) {
 +		vnode_t vp = NULLVP;
 +		int lookup = vnode_lookup(paths[i], VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
-+		printf("Yoga PRNG: lookup %s result=%d\n", paths[i], lookup);
++		printf("Yoga %s: lookup %s result=%d\n",
++		    i < 3 ? "PRNG" : "launchd", paths[i], lookup);
 +		if (vp) vnode_put(vp);
 +	}
 +	printf("owner Data: /System/Volumes/Hardware -> /private/var/db/Hardware: %d\n", error);

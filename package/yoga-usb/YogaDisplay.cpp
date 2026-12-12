@@ -13,12 +13,15 @@
 #include <pexpert/pexpert.h>
 #include <mach/kmod.h>
 #include <machine/machine_routines.h>
+#include <sys/proc.h>
 
 namespace {
 IOService *pending;
 bool initialized;
 PE_Video panel;
 unsigned offered, retired, copied, rejected, faults, clients, stage, lastHz;
+unsigned opens, validated, invalidSurfaces, powerEvents, vsyncs, missed;
+unsigned lastPower = UINT32_MAX;
 bool valid(const PE_Video &v) {
     return v.v_baseAddr && v.v_width && v.v_height && v.v_depth == 32 &&
            !v.v_rotate && v.v_width <= 16384 && v.v_height <= 16384 &&
@@ -142,21 +145,39 @@ void native_legacy_transfer_observed(IOReturn rc, const void *, uint64_t bytes) 
 }
 void native_legacy_registration_observed(IOService *) { IOLog("Yoga FB: registered\n"); }
 void native_legacy_swap_stage(unsigned s) { __atomic_store_n(&stage, s, __ATOMIC_RELAXED); }
-void native_legacy_client_enter(task_t, uint32_t) {}
-void native_legacy_client_observed(IOReturn rc, IOUserClient *) {
-    if (count(clients) <= 4) IOLog("Yoga FB: open=%x\n", (unsigned)rc);
+void native_legacy_client_enter(task_t, uint32_t type) {
+    if (count(opens) <= 12)
+        IOLog("Yoga FB: request pid=%d type=%u\n", (int)proc_selfpid(), (unsigned)type);
 }
-void native_legacy_pm_observed(unsigned, IOReturn, unsigned long) {}
+void native_legacy_client_observed(IOReturn rc, IOUserClient *) {
+    if (!rc) count(clients);
+    if (sample(opens) <= 12) IOLog("Yoga FB: open=%x pid=%d\n", (unsigned)rc, (int)proc_selfpid());
+}
+void native_legacy_pm_observed(unsigned event, IOReturn rc, unsigned long ordinal) {
+    if (event == 4 && !rc) __atomic_store_n(&lastPower, (unsigned)ordinal, __ATOMIC_RELAXED);
+    if (count(powerEvents) <= 8)
+        IOLog("Yoga FB: pm event=%u ordinal=%lu result=%x\n", event, ordinal, (unsigned)rc);
+}
 void native_legacy_frame_observed(unsigned,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t) {}
 void native_legacy_frame_colors_observed(const uint32_t *,const uint64_t *,uint64_t) {}
 void native_legacy_swap_validation_observed(bool ok,unsigned why,const void *,const void *) {
+    if (ok) count(validated);
     if (!ok && count(rejected) <= 3) IOLog("Yoga FB: rejected swap reason=%u\n", why);
 }
-void native_legacy_surface_rejected(uint64_t,uint64_t,uint32_t,uint32_t,uint64_t,uint64_t,uint64_t) {}
+void native_legacy_surface_rejected(uint64_t w, uint64_t h, uint32_t fmt, uint32_t planes,
+                                    uint64_t stride, uint64_t allocation, uint64_t bytes) {
+    if (count(invalidSurfaces) <= 3)
+        IOLog("Yoga FB: rejected surface %llux%llu fmt=%x planes=%u stride=%llu allocation=%llu bytes=%llu\n",
+              w, h, fmt, planes, stride, allocation, bytes);
+}
 void native_legacy_copy_timing_observed(uint64_t,uint64_t) {}
 void native_legacy_retirement_observed(IOService *) { count(retired); }
 void native_legacy_gpu_fallback_observed(int) { count(faults); }
-void native_legacy_vsync_observed(unsigned,unsigned hz) { __atomic_store_n(&lastHz,hz,__ATOMIC_RELAXED); }
+void native_legacy_vsync_observed(unsigned event,unsigned hz) {
+    if (event == 1) count(vsyncs);
+    if (event == 3) count(missed);
+    __atomic_store_n(&lastHz,hz,__ATOMIC_RELAXED);
+}
 __attribute__((noreturn)) void native_legacy_backend_guard(unsigned slot,void *,void *) {
     panic("Yoga FB: unsupported Legacy slot %u", slot);
 }
@@ -174,5 +195,7 @@ void native_gpu_trace_record(uint32_t,uint32_t,const uint64_t *,uint32_t) {}
 void yoga_display_report(void) {
     IOLog("Yoga FB: clients=%u offers=%u copies=%u retired=%u rejected=%u errors=%u stage=%u hz=%u\n",
           sample(clients),sample(offered),sample(copied),sample(retired),sample(rejected),sample(faults),sample(stage),sample(lastHz));
+    IOLog("Yoga FB: requests=%u power=%u vsync=%u late=%u validated=%u invalidSurfaces=%u\n",
+          sample(opens),sample(lastPower),sample(vsyncs),sample(missed),sample(validated),sample(invalidSurfaces));
 }
 }
