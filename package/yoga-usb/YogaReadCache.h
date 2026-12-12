@@ -24,7 +24,7 @@ struct YogaReadCache {
             const uint64_t at = block + done;
             const unsigned slot = at % slots;
             if (data && tags[slot] == at + 1) {
-                memcpy(out + done * 4096ULL, data + slot * 4096, 4096);
+                __builtin_memcpy(out + done * 4096ULL, data + slot * 4096, 4096);
                 ++done;
                 __atomic_fetch_add(&hits, 1, __ATOMIC_RELAXED);
                 continue;
@@ -38,13 +38,13 @@ struct YogaReadCache {
             if (!fetch(at, n)) return done;
             __atomic_fetch_add(&fetched, n, __ATOMIC_RELAXED);
             __atomic_fetch_add(&speculative, n - need, __ATOMIC_RELAXED);
-            memcpy(out + done * 4096ULL, dma, need * 4096);
+            __builtin_memcpy(out + done * 4096ULL, dma, need * 4096);
             // Keep small demand blocks and the unused tail. Avoid a second
             // copy of large one-pass reads which would evict metadata.
             if (data) {
                 for (unsigned j = need <= 4 ? 0 : need; j < n; ++j) {
                     unsigned index = (at + j) % slots;
-                    memcpy(data + index * 4096, dma + j * 4096, 4096);
+                    __builtin_memcpy(data + index * 4096, dma + j * 4096, 4096);
                     tags[index] = at + j + 1;
                 }
             }
