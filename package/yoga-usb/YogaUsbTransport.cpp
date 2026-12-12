@@ -212,13 +212,24 @@ bool yogaUsbLogOpen(uint64_t lba, uint32_t blocks, const uint8_t identity[16])
     return true;
 }
 
-bool yogaUsbLogLock(bool panic)
+bool yogaUsbLogLock(bool panic, bool queue)
 {
     if (!logBlocks) return false;
-    // A periodic snapshot can retry on the next tick. Never queue it behind root I/O.
-    if (!panic && !IOLockTryLock(ioLock)) return false;
+    if (panic) {
+        // The owner may already be stopped. Never sleep, steal its DMA
+        // buffer or wait indefinitely for a transfer to complete.
+        for (unsigned i = 0; i < 100; ++i) {
+            if (claimBus()) return true;
+            IODelay(50);
+        }
+        return claimBus();
+    }
+    // Only the dedicated snapshot thread may queue behind normal I/O.
+    // The critical-exit hook has its own bounded try-lock budget.
+    if (queue) IOLockLock(ioLock);
+    else if (!IOLockTryLock(ioLock)) return false;
     if (claimBus()) return true;
-    if (!panic) IOLockUnlock(ioLock);
+    IOLockUnlock(ioLock);
     return false;
 }
 
@@ -411,16 +422,18 @@ extern "C" void yoga_clock_sample(void)
 
 void yogaSampleReport()
 {
-    static unsigned reports;
+    static uint64_t reports;
     if (!reports) {
         yogaProbeGraphics();
+        // The boot log worker runs for the lifetime of the transport. Keep
+        // its four read-only maps across the switch to slow sampling.
         // X1E80100 TM0..2, CPU top/bottom channels 1..8 and CPUSS 9..10.
         // Snapintosh run173 LEVEL_GET is a raw level, not a frequency.
         for (unsigned c = 0; c < 3; ++c) sensors[c] = mapStatus(0x0c271000 + 4096 * c);
         channel = mapStatus(0x17430000);
         __atomic_store_n(&collecting, true, __ATOMIC_RELEASE);
     }
-    if (reports % 10 == 0) {
+    if (reports % 10 == 0 || reports == 45) {
         if (yoga_display_report) yoga_display_report();
         printf("Yoga services: IOWatchdog=%d IOMobileFramebuffer=%d\n",
                yogaServiceCount("IOWatchdog"), yogaServiceCount("IOMobileFramebuffer"));
@@ -477,9 +490,7 @@ void yogaSampleReport()
     printf("Yoga READ10: cbw_us=%llu payload_us=%llu csw_us=%llu\n",
            YOGA_COUNT(storage.read_commands), YOGA_COUNT(storage.read_payload), YOGA_COUNT(storage.read_status));
 #undef YOGA_COUNT
-    if (++reports == 45) {
-        __atomic_store_n(&collecting, false, __ATOMIC_RELEASE);
-        for (auto &sensor : sensors) if (sensor) sensor->release();
-        if (channel) channel->release();
-    }
+    ++reports;
+    if (reports == 46 || reports % 10 == 0)
+        printf("Yoga sampler: report=%llu complete\n", (unsigned long long)reports);
 }

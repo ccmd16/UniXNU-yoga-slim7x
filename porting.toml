@@ -89,6 +89,7 @@ inputs = ["Yoga firmware MADT: 12 Oryon v1 cores in three four-core clusters, GI
 configuration = ["ArmCpu and ArmDTPlatform with the SM8750 Oryon fragment, Hamoa affinity support, timebase-hz=19200000, smp=1 and armcpu-self-ipi=1."]
 procedure = ["Verify single-core and SMP bring-up at EL1 with native 4 KiB translation tables."]
 findings = [
+  "Keep AMU collection active while the sampler runs at the slower cadence. No scheduler or clock policy changes.",
   "Display ABI only. Keep symmetric CPU scheduling and timers unchanged.",
 
   "Sparse reporting continues beyond 180 seconds. Frequency policy unchanged.",
@@ -113,6 +114,7 @@ completion = ["All 12 Oryon cores initialize and timer/IPI delivery is stable."]
 limits = ["Steady-state parallel throughput remains unverified."]
 next_action = ["Check simultaneous up=0xfff, timer and IPI bitmaps and sched=1."]
 evidence = [
+  { kind = "device", revision = "b1ca560dfd6bdb962d684af0c09c3575c925ffac", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48976315703", result = "Snapshot 91 reported up, timer and IPI masks of 0xfff and sched=1 at 123.16 s." },
   { kind = "device", revision = "c6e22669293c04f00480060a5fb8030efd4dfa23", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48965226815", result = "Twelve CPU online bits, timer and IPI masks complete in 32 of 34 samples. Only cluster zero had sustained busy samples at 2976 MHz." },
 
   { kind = "device", revision = "1775a1aa3242b709509a3957d55893b42af4ea66", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48942388663", result = "All twelve online bits were present, with timer and IPI coverage across all twelve cores in 34 of 36 reports." },
@@ -131,6 +133,7 @@ inputs = ["UEFI GOP framebuffer for 14.5-inch 2944x1840 OLED eDP panel."]
 configuration = ["Stage 1 uses macos-verbose-text-console (vc-text=1) on DarwinBoot GOP PE_state.video; GopFramebuffer is enabled for the IOBSD transition."]
 procedure = ["Confirm vc-text=1 kernel console renders on panel during Stage 1 boot."]
 findings = [
+  "Check the first slow sample for display clients and completed transfers as well as service presence.",
   "Pin the separate sheng 632d260 display ABI and matching queue accessor for GopFramebuffer 2bb3503. Validate slot 461 and use the upstream release notification. The original collection digest is unchanged. The GPU fence hooks explicitly report unavailable without ownership.",
 
   "Batch full-screen text scrolls in 24-line steps while retaining the previous lines, narrow regions and the independent raw console stream. QEMU simulated 79 scrolls for 2000 lines at 115 rows.",
@@ -157,6 +160,7 @@ completion = ["Kernel console and macOS WindowServer scanout present cleanly."]
 limits = ["GOP text and panic output are available. Desktop scanout, IOSurface and graphics acceleration remain unverified."]
 next_action = ["Check Yoga FB start, first copy, retired swaps, physical panel and interaction separately."]
 evidence = [
+  { kind = "device", revision = "b1ca560dfd6bdb962d684af0c09c3575c925ffac", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48976315703", result = "The default 2944x1840 surface was valid and IOMobileFramebuffer was present. The last display sample at 86 s still had zero clients and copies. No later GUI evidence survived." },
   { kind = "device", revision = "9b49c6c1bedfb1e7a3dbeaf8654850f666b4bf84", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48969832531", result = "WindowServer and loginwindow executed at about 176 s. No framebuffer or proof of panel content." },
 ]
 
@@ -169,6 +173,7 @@ inputs = ["Yoga right-side USB 1 SS2, the 26C5035r IPSW System and cryptex volum
 configuration = ["Use the right xHCI controller with 512-byte logical USB sectors, the verified System and cryptex windows, and a packed APFS Data seed held in RAM."]
 procedure = ["Build and verify the root windows, confirm the physical external USB sector ranges, and publish the System and Data devices from the native USB transport."]
 findings = [
+  "Queue the periodic writer on the normal USB lock. The critical exit path retains its bounded try-lock. Panic polls only for DMA ownership for up to 100 delays of 50 us and never takes over another transfer.",
   "Retain the existing signed window and journal implementation when selecting a separate display checkout.",
 
   "Provide an availability-only AKS user client using UniXNU AppleKeyStoreState 309cf58 selector numbers. Only a valid connection handshake succeeds. Missing keybag queries report NotFound. Wrap and unwrap stay unavailable. No device-ID derived keys.",
@@ -184,6 +189,7 @@ findings = [
   "Use a gated 512 MiB bounded volatile copy-on-write layer on the 64 GiB packed Data seed. The verified USB source stays read-only. Cross-boot persistence is not implemented.",
 "The native xHCI kernel runtime uses the port and controller from Snapintosh-X1E a33e9de7dcdf7f6b5615c5b37a60a2cfacfb90a8. It publishes the signed root and cryptex windows through source IOStorageFamily and APFS.", "tools/build-usb-root.py writes and verifies the three read-only APFS windows using the profile digests and the existing SHNGROOT format.", "The Yoga Data seed uses the macOS template, a fixed APFS volume UUID d6b9737f-ddf2-4d54-b58c-0c465914aa11 and a 64 GiB logical capacity. Setup Assistant remains enabled.", "On the Yoga USB, the 17466130432-byte root image and the packed Data seed each occupy one exFAT extent. The first block of each file matched a read from its external disk LBA.", "The controller opens the distinct external log file only after verifying its provisioned identity and sector range.", "The early console buffer supplies both the right USB snapshot writer and the left USB CDC stream. The default boot reaches BSD before starting the right-side root transport."]
 evidence = [
+  { kind = "device", revision = "b1ca560dfd6bdb962d684af0c09c3575c925ffac", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48976315703", result = "Data mounted at 5.46 s and Hardware at 120.81 s. At 123.17 s the root and Data error counters were zero. Both CRC-valid slots predated the photographed panic." },
   { kind = "device", revision = "9b49c6c1bedfb1e7a3dbeaf8654850f666b4bf84", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48969832531", result = "Hardware mounted and APFS flushed Data. Prior journal contained 5282 verified records through page 61646. A post-panic Data error coincided with the snapshot path." },
 
   { kind = "device", revision = "c6e22669293c04f00480060a5fb8030efd4dfa23", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48965226815", result = "Both mount phases passed, xART and iSC Preboot mounted, Hardware lookup used hardware-volume and failed with ENOENT. Data journal replay was enabled. ASP to dyld took 107.52 seconds." },
@@ -218,6 +224,7 @@ inputs = ["Qualcomm Adreno X1-85 (chip_id 0x43050c01, A7xx architecture)."]
 configuration = ["Target UniXNU/Adreno740 + UniXNU/NativeMetal (A740/A750 lineage) in Stage 3."]
 procedure = ["Adapt Adreno740 GMU/HFI/SMMU and NativeMetal to X1-85 register/firmware layout."]
 findings = [
+  "Sample display and provider counters at report 46 without starting the GPU or altering rail state.",
   "Do not report a zero or retired fence on an unowned ring. Only the GOP path can currently retire a copied surface.",
 
   "Confirmed CP_MEM_WRITE header against UniXNU AdrenoPM4 282606b in ARM64 QEMU. Packet encoding is not a physical completion test.",
@@ -232,6 +239,7 @@ completion = ["Hardware-accelerated Metal WindowServer desktop on Adreno X1-85."
 limits = ["Resource validation only. No GMU boot, SMMU mapping or acceleration yet."]
 next_action = ["Measure ring state. Establish GMU/HFI firmware, clocks and private SMMU mappings before a live fence. Validate A7xx sysmem rendering and disable FS prefetch and UBO mirror in an eventual plugin."]
 evidence = [
+  { kind = "device", revision = "b1ca560dfd6bdb962d684af0c09c3575c925ffac", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48976315703", result = "The GPU probe reported cx-off and no owned ring. Adreno resources registered but no IOGPU iterator was available." },
   { kind = "device", revision = "9b49c6c1bedfb1e7a3dbeaf8654850f666b4bf84", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48969832531", result = "Adreno resource service present, IOSurfaceRoot present. No IOGPU iterator." },
 
   { kind = "device", revision = "c6e22669293c04f00480060a5fb8030efd4dfa23", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48965226815", result = "The X1-85 descriptor matched. IOSurfaceRoot was present, framebuffer and accelerator queries had no iterator." },
@@ -327,6 +335,7 @@ inputs = ["Qualcomm PMIC / ADSP GLINK battery and thermal telemetry."]
 configuration = ["Read-only diagnostics only."]
 procedure = ["Integrate battery telemetry and CPU DVFS/thermal limits."]
 findings = [
+  "Keep the three read-only TSENS maps and the channel map for the lifetime of the worker. The previous 45-report teardown no longer matched the continuing schedule.",
   "The ABI revision does not change clock or panel power configuration.",
 
   "Read the X1E GPU_CC_CX_GDSCR power bit before GMU status, and reject GX clock-off or a fenced AHB before accessing CP. No clock or voltage writes.",
@@ -341,8 +350,9 @@ findings = [
 "Snapintosh a33e9de7 and Linux v6.16 x1e80100.dtsi supply reference addresses."]
 completion = ["Accurate battery status and thermal management."]
 limits = ["Read-only diagnostics only."]
-next_action = ["Validate demand against duty, thermal headroom and firmware OPP and readback before any frequency request."]
+next_action = ["Confirm reports 46 and 50 complete with fresh frequency and temperature values before considering policy changes."]
 evidence = [
+  { kind = "device", revision = "b1ca560dfd6bdb962d684af0c09c3575c925ffac", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48976315703", result = "Three clusters reported active samples through report 30. The photographed panic PC mapped to yogaSampleReport + 0x9e4 and the return address to worker + 0x54 in the matching native symbols." },
   { kind = "device", revision = "c6e22669293c04f00480060a5fb8030efd4dfa23", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48965226815", result = "SCMI level zero on every domain with active peaks of 2976, 3417 and 3418 MHz. No sustained cluster one or two result." },
 
   { kind = "device", revision = "1775a1aa3242b709509a3957d55893b42af4ea66", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48942388663", result = "Active peaks reached 2978, 3420 and 3420 MHz. A zero level readback did not identify a usable performance table." },
@@ -354,11 +364,12 @@ evidence = [
 id = "diagnostics"
 status = "planned"
 components = []
-paths = ["package/yoga-usb/YogaKeySession.h", "patches/xnu/yoga-console-scroll.patch", "patches/xnu/yoga-macos-startup.patch", "package/yoga-usb/YogaKeyEvents.cpp", "patches/xnu/yoga-launch-progress.patch", "package/yoga-usb/YogaBootLog.cpp", "scripts/*diag*", "tools/patch-darwinboot-el2.py", "tools/pack-stage1-esp.py", "tools/read-yoga-boot-log.py", "tools/capture-yoga-cdc.ps1", "package/yoga-cdc/*", "patches/unixnu/**", "patches/xnu/series", "patches/xnu/yoga-arm-init-markers.patch", "patches/xnu/yoga-early-boot-log.patch", "patches/xnu/yoga-boot-diagnostics.patch"]
+paths = ["tests/yoga-worker*", "package/yoga-usb/YogaKeySession.h", "patches/xnu/yoga-console-scroll.patch", "patches/xnu/yoga-macos-startup.patch", "package/yoga-usb/YogaKeyEvents.cpp", "patches/xnu/yoga-launch-progress.patch", "package/yoga-usb/YogaBootLog.cpp", "scripts/*diag*", "tools/patch-darwinboot-el2.py", "tools/pack-stage1-esp.py", "tools/read-yoga-boot-log.py", "tools/capture-yoga-cdc.ps1", "package/yoga-cdc/*", "patches/unixnu/**", "patches/xnu/series", "patches/xnu/yoga-arm-init-markers.patch", "patches/xnu/yoga-early-boot-log.patch", "patches/xnu/yoga-boot-diagnostics.patch"]
 inputs = ["GOP vc-text=1 framebuffer console and USB CDC serial logging."]
 configuration = ["Select the GOP text console with -v serial=0 vc-text=1."]
 procedure = ["Capture early DarwinBoot and XNU console output on screen and serial."]
 findings = [
+  "Save report 46 immediately at tick 90 and retain both CRC slots. Run python3 tests/yoga-worker.py to simulate continued sampling, lock contention, failed writes and corrupt newest snapshots.",
   "Release notifications use the real binding and frame counters stay distinct from GPU activity.",
 
   "Report bounded AKS selector IDs and calling PIDs without key or request contents. No state, identity or credential is fabricated.",
@@ -400,8 +411,9 @@ findings = [
 ]
 completion = ["Early boot logs captured cleanly for every stage."]
 limits = ["XNU USB persistence depends on the controller and the external log extent becoming available. The writer preserves the first and last MiB if the log exceeds 2 MiB. CDC preserves console output from before enumeration once the native poller starts; failures before that startup point cannot be transmitted by the poller."]
-next_action = ["Identify the process and first failing method. Check keystore-init and APFS volume keybag separately."]
+next_action = ["Verify a newer snapshot past report 46, then check WindowServer, loginwindow, display clients and AKS selectors. Keep the panic photo if the shared USB bus is unavailable."]
 evidence = [
+  { kind = "device", revision = "b1ca560dfd6bdb962d684af0c09c3575c925ffac", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48976315703", result = "Snapshots 90 and 91 passed CRC with panic=0. Early boot completed at 125.19 s and the last line was PID 36 at 125.23 s. A separate screen photo recorded PID 212 and a DA pointer authentication fault. The last saved report cannot establish the exact failing tick." },
   { kind = "device", revision = "9b49c6c1bedfb1e7a3dbeaf8654850f666b4bf84", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48969832531", result = "The keystore-init process left at 151.30 s. The first recorded AKS open refusal was later at 179.47 s." },
 
   { kind = "device", revision = "9b49c6c1bedfb1e7a3dbeaf8654850f666b4bf84", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48969832531", result = "User reseed count is readable. Scheduled counter and seed file absent. Notification-only AKS does not implement key operations." },

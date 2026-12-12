@@ -8,7 +8,7 @@ bool yogaUsbStart(const char **reason);
 bool yogaUsbRootRange(uint64_t *first, uint64_t *last, const char **reason);
 IOReturn yogaUsbRead4k(uint8_t lun, uint64_t lba, uint32_t blocks, void *buffer);
 bool yogaUsbLogOpen(uint64_t lba, uint32_t blocks, const uint8_t identity[16]);
-bool yogaUsbLogLock(bool panic);
+bool yogaUsbLogLock(bool panic, bool queue = false);
 void yogaUsbLogUnlock(bool panic);
 bool yogaUsbLogRead(uint32_t block, uint8_t *bytes, uint32_t count);
 bool yogaUsbLogWrite(uint32_t block, const uint8_t *bytes, uint32_t count);

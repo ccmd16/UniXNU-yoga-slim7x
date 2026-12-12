@@ -61,9 +61,9 @@ uint32_t crcUpdate(uint32_t crc, const uint8_t *data, size_t size)
     return crc;
 }
 
-bool save(bool panic, bool *acquired = nullptr)
+bool save(bool panic, bool *acquired = nullptr, bool queue = false)
 {
-    if (!__atomic_load_n(&ready, __ATOMIC_ACQUIRE) || !yogaUsbLogLock(panic)) return false;
+    if (!__atomic_load_n(&ready, __ATOMIC_ACQUIRE) || !yogaUsbLogLock(panic, queue)) return false;
     if (acquired) *acquired = true;
     if (__atomic_load_n(&panicSaved, __ATOMIC_ACQUIRE)) {
         yogaUsbLogUnlock(panic);
@@ -128,9 +128,10 @@ bool validSnapshot(uint32_t slot, const Snapshot &old)
 
 void worker(void *, wait_result_t)
 {
-    for (unsigned tick = 0; ; ) {
+    for (uint64_t tick = 0; ; ) {
         if (tick % (tick < 90 ? 2 : 10) == 0) yogaSampleReport();
-        if (tick < 90 || tick % 4 == 0) save(false);
+        // Persist the first slow sample immediately, then every fourth tick.
+        if (tick <= 90 || tick % 4 == 0) save(false, nullptr, true);
         ++tick;
         IOSleep(2000);
     }
