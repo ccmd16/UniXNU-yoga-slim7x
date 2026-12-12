@@ -157,10 +157,20 @@ void native_legacy_copy_timing_observed(uint64_t,uint64_t) {}
 void native_legacy_retirement_observed(IOService *) { count(retired); }
 void native_legacy_gpu_fallback_observed(int) { count(faults); }
 void native_legacy_vsync_observed(unsigned,unsigned hz) { __atomic_store_n(&lastHz,hz,__ATOMIC_RELAXED); }
-IOReturn native_legacy_relbufinfo_notify_dispatch(void *,uint32_t,uint64_t,uint64_t) { return kIOReturnUnsupported; }
 __attribute__((noreturn)) void native_legacy_backend_guard(unsigned slot,void *,void *) {
     panic("Yoga FB: unsupported Legacy slot %u", slot);
 }
+// No Adreno740 service owns X1E fences. Static kernel links have no
+// dynamic optional imports. Return "unavailable", never an idle timeline.
+struct NativeAdrenoSurfaceFenceInfo;
+bool native_adreno_fences(uint32_t *,uint32_t *) { return false; }
+bool native_adreno_fences_detail(uint32_t *,uint32_t *,uint32_t *) { return false; }
+bool native_adreno_surface_fence(uint64_t,uint64_t,uint64_t,NativeAdrenoSurfaceFenceInfo *) { return false; }
+void native_adreno_register_display_wake(void (*)(void *),void *) {}
+void native_adreno_arm_display_watch(uint32_t,uint32_t,uint32_t,bool) {}
+void native_adreno_disarm_display_watch(void) {}
+int native_gpu_trace_enabled(void) { return 0; }
+void native_gpu_trace_record(uint32_t,uint32_t,const uint64_t *,uint32_t) {}
 void yoga_display_report(void) {
     IOLog("Yoga FB: clients=%u offers=%u copies=%u retired=%u rejected=%u errors=%u stage=%u hz=%u\n",
           sample(clients),sample(offered),sample(copied),sample(retired),sample(rejected),sample(faults),sample(stage),sample(lastHz));

@@ -15,6 +15,8 @@ inputs = ["Lenovo Yoga Slim 7x (Qualcomm Snapdragon X Elite X1E-78-100, 12x Oryo
 configuration = ["Format 2 board.toml targets macos-27.3-26C5035r with yoga_slim7x_macos_defconfig and the verified source storage runtime."]
 procedure = ["Validate configuration with ./unixnu defconfig yoga_slim7x_macos_defconfig -D ../UniXNU-yoga-slim7x and porting-record.py check."]
 findings = [
+  "The 00ba909 storage build remains pinned. Its display generator lacked queuedAfter and finfoSupportIOSharedQueue in CI 51. Pair display with the corresponding ABI fixture instead.",
+
   "Apply the console batch patch after the earlier panic and serial log taps.",
 
   "Select GopFramebuffer and validate the fixed macOS IOSurface and IOMobileGraphicsFamily closure. Keep the CPU copy as the unowned GPU ring fallback.",
@@ -85,6 +87,8 @@ inputs = ["Yoga firmware MADT: 12 Oryon v1 cores in three four-core clusters, GI
 configuration = ["ArmCpu and ArmDTPlatform with the SM8750 Oryon fragment, Hamoa affinity support, timebase-hz=19200000, smp=1 and armcpu-self-ipi=1."]
 procedure = ["Verify single-core and SMP bring-up at EL1 with native 4 KiB translation tables."]
 findings = [
+  "Display ABI only. Keep symmetric CPU scheduling and timers unchanged.",
+
   "Sparse reporting continues beyond 180 seconds. Frequency policy unchanged.",
 
   "Compare busy intervals separately from isolated active MHz samples. Do not infer a sustained all-core frequency.",
@@ -125,6 +129,8 @@ inputs = ["UEFI GOP framebuffer for 14.5-inch 2944x1840 OLED eDP panel."]
 configuration = ["Stage 1 uses macos-verbose-text-console (vc-text=1) on DarwinBoot GOP PE_state.video; GopFramebuffer is enabled for the IOBSD transition."]
 procedure = ["Confirm vc-text=1 kernel console renders on panel during Stage 1 boot."]
 findings = [
+  "Pin the separate sheng 632d260 display ABI and matching queue accessor for GopFramebuffer 2bb3503. Validate slot 461 and use the upstream release notification. The original collection digest is unchanged. The GPU fence hooks explicitly report unavailable without ownership.",
+
   "Batch full-screen text scrolls in 24-line steps while retaining the previous lines, narrow regions and the independent raw console stream. QEMU simulated 79 scrolls for 2000 lines at 115 rows.",
 
   "Build the pinned macOS Legacy ABI subset for real GOP, register after IOBSD and report opens, IOSurface offers, copies and retirements. No SM8550 DPU or fake completion.",
@@ -161,6 +167,8 @@ inputs = ["Yoga right-side USB 1 SS2, the 26C5035r IPSW System and cryptex volum
 configuration = ["Use the right xHCI controller with 512-byte logical USB sectors, the verified System and cryptex windows, and a packed APFS Data seed held in RAM."]
 procedure = ["Build and verify the root windows, confirm the physical external USB sector ranges, and publish the System and Data devices from the native USB transport."]
 findings = [
+  "Retain the existing signed window and journal implementation when selecting a separate display checkout.",
+
   "Provide an availability-only AKS user client using UniXNU AppleKeyStoreState 309cf58 selector numbers. Only a valid connection handshake succeeds. Missing keybag queries report NotFound. Wrap and unwrap stay unavailable. No device-ID derived keys.",
 
   "New versions use a 1 GiB external append journal with immutable end anchors. Bound normal I/O wait for the panic snapshot and coalesce payload with its zero tail before durable header commit. QEMU replay at block 268912 returned 16384 bytes with two writes with and without simulated contention.",
@@ -208,6 +216,8 @@ inputs = ["Qualcomm Adreno X1-85 (chip_id 0x43050c01, A7xx architecture)."]
 configuration = ["Target UniXNU/Adreno740 + UniXNU/NativeMetal (A740/A750 lineage) in Stage 3."]
 procedure = ["Adapt Adreno740 GMU/HFI/SMMU and NativeMetal to X1-85 register/firmware layout."]
 findings = [
+  "Do not report a zero or retired fence on an unowned ring. Only the GOP path can currently retire a copied surface.",
+
   "Confirmed CP_MEM_WRITE header against UniXNU AdrenoPM4 282606b in ARM64 QEMU. Packet encoding is not a physical completion test.",
 
   "Snapintosh-X1E 9a2bc41 A7xx CX, GX, AHB, SQE and ring checks run without power writes. Exercise CP_MEM_WRITE token plus RPTR matching in host tests. Adreno740 uses SM8550 power and firmware. The Metal bridge expects an active Turnip user client. No GPU submissions or accelerated device advertised.",
@@ -404,6 +414,8 @@ inputs = ["UniXNU Format 2 packaging and macos-26 GitHub Actions CI."]
 configuration = ["stage1-kernel.yml validates the porting record, signs and validates the pinned IPSW windows, prelinks the native EL1 4 KiB kernel, and packages it with the EFI loaders, verified policy bundle and Data seed."]
 procedure = ["Run stage1-kernel.yml and porting-record.yml on every push to main."]
 findings = [
+  "Use the upstream 26C5035r release-buffer notification binding. Remove the temporary opt-out from boot arguments.",
+
   "Keep the key session in the deferred YogaKeyEvents unit and preserve the prior external version. Hardware: NOT RUN for this change.",
 
   "Apply and verify a single launchd override for com.apple.watchdogd on the new development Data seed only. This loses the userspace watchdog until a hardware provider is implemented. Do not modify system binaries or old installations. Hardware: NOT RUN for this change.",

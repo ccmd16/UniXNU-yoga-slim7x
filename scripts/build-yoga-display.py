@@ -8,7 +8,7 @@ import sys
 
 tree = Path(__file__).resolve().parents[1]
 device = Path(os.environ['UNIXNU_DEVICE']).resolve()
-ref = Path(os.environ['YOGA_STORAGE_REFERENCE']).resolve() / 'scripts'
+ref = Path(os.environ['YOGA_DISPLAY_REFERENCE']).resolve() / 'scripts'
 builder = ref / 'build-gop-legacy-display-27.py'
 abi_path = ref / 'legacy-display-26C5035r.json'
 probe = device / 'package/yoga-usb/YogaDisplay.cpp'
@@ -16,7 +16,11 @@ if json.loads(abi_path.read_text())['kernelcache_sha256'] != 'd1003b5143ffd88439
     raise SystemExit('Wrong 26C5035r display fixture')
 # Keep the public GopFramebuffer build and fixed ABI bindings. The rest of
 # this board-specific script builds unrelated peripherals for SM8550.
+fixture = json.loads(abi_path.read_text())
 recipe = builder.read_text()
+if ('queuedAfter(' not in recipe or fixture['methods'].get('finfoSupportIOSharedQueue') != 461
+        or '_native_legacy_relbufinfo_notify_dispatch' not in fixture['bindings']):
+    raise SystemExit('Display queue ABI mismatch')
 recipe = recipe[:recipe.index('# The keystore state service')]
 for old, new in [
     ("Path(__file__).resolve().with_name(f'legacy-display-{BUILD}.json')", "yoga_abi"),
