@@ -13,7 +13,7 @@ volatile uint64_t ml_cpu_up_processors = 4095;
 volatile uint32_t armcpu_core_timer[12], armcpu_core_sgi[12], armcpu_cpu_init_completed;
 }
 static uint8_t media[kFileBlocks * 4096], dma[kChunkBytes];
-static unsigned ticks, syncs;
+static unsigned ticks, syncs, sampled;
 static bool fail;
 void unlockDMA() { releaseBus(); }
 bool PE_parse_boot_argn(const char *, void *, unsigned) { return false; }
@@ -32,11 +32,21 @@ int yoga_usb_msc_sync(yoga_usb_msc *) { ++syncs; return 0; }
 
 struct Finished {};
 void IOSleep(unsigned ms) {
+    if (ms != 2000) {
+        ++sampled;
+        assert(ms == (sampled < 46 ? 4000u : 20000u));
+        assert(progress == (uint64_t(sampled) << 8));
+        if (sampled == 46) assert(collecting && maps == 4 && reads == 46 * 33);
+        if (sampled == 61) throw Finished{};
+        return;
+    }
     assert(ms == 2000 && !busy);
     if (ticks == 90) {
-        assert(collecting && maps == 4 && reads == 46 * 33);
+        // Simulate a sampler stuck inside the first slow CPU0 print.
+        yogaSampleProgress(46, 11);
         assert(queued == 91 && syncs == 182);
     }
+    if (ticks == 94) assert(queued == 95 && syncs == 190);
     if (++ticks == 241) throw Finished{};
     yoga_bootlog_putc('x');
 }
@@ -54,9 +64,11 @@ int main(int argc, char **argv) {
     deny = true; // Simulate constant contention on the opportunistic path.
     yoga_bootlog_putc('x');
     try { worker(nullptr, 0); } catch (Finished &) {}
+    assert(ticks == 241 && sampled == 0 && reads == 0);
+    try { sampler(nullptr, 0); } catch (Finished &) {}
     assert(ticks == 241 && collecting && maps == 4 && reads == 61 * 33);
     assert(displayReports == 34 && powerReports == 8);
-    assert(queued == 129 && tries == 0 && syncs == 258);
+    assert(queued == 145 && tries == 0 && syncs == 290);
     assert(!yogaUsbLogLock(false) && tries == 1);
     assert(claimBus() && !yoga_bootlog_panic());
     assert(busy && pauses == 100 && tries == 1);
@@ -66,7 +78,7 @@ int main(int argc, char **argv) {
     fail = false;
     for (char ch : "\nYoga first panic: host sample\n") yoga_bootlog_putc(ch);
     assert(yoga_bootlog_panic() && yoga_bootlog_panic());
-    assert(syncs == 260 && !busy && panicSaved);
+    assert(syncs == 292 && !busy && panicSaved);
     FILE *out = fopen(argv[1], "wb");
     assert(out && fwrite(media, 1, sizeof(media), out) == sizeof(media));
     assert(fclose(out) == 0);

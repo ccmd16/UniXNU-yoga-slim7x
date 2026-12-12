@@ -6,6 +6,8 @@
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 
+extern "C" void yoga_bootlog_putc(char);
+
 namespace {
 constexpr unsigned kBlockBytes = 4096;
 constexpr unsigned kEarlyBytes = 256 * 1024;
@@ -126,16 +128,57 @@ bool validSnapshot(uint32_t slot, const Snapshot &old)
     return ~crc == old.crc;
 }
 
+// Only the sampler writes progress. A single word keeps report and phase
+// coherent even when a reader preempts a stalled printf or registry query.
+uint64_t progress;
+void sampler(void *, wait_result_t)
+{
+    for (uint64_t report = 1; ; ++report) {
+        yogaSampleReport();
+        IOSleep(report < 46 ? 4000 : 20000);
+    }
+}
+
+void decimal(uint64_t value)
+{
+    char digits[20];
+    unsigned n = 0;
+    do {
+        digits[n++] = '0' + value % 10;
+        value /= 10;
+    } while (value);
+    while (n) yoga_bootlog_putc(digits[--n]);
+}
+
+void checkpoint(uint64_t tick)
+{
+    // Do not enter the console or IOKit from this heartbeat.
+    const uint64_t state = __atomic_load_n(&progress, __ATOMIC_ACQUIRE);
+    for (const char *p = "\nYoga writer: tick="; *p; ++p) yoga_bootlog_putc(*p);
+    decimal(tick);
+    for (const char *p = " report="; *p; ++p) yoga_bootlog_putc(*p);
+    decimal(state >> 8);
+    for (const char *p = " phase="; *p; ++p) yoga_bootlog_putc(*p);
+    decimal(state & 255);
+    yoga_bootlog_putc('\n');
+}
+
 void worker(void *, wait_result_t)
 {
-    for (uint64_t tick = 0; ; ) {
-        if (tick % (tick < 90 ? 2 : 10) == 0) yogaSampleReport();
-        // Persist the first slow sample immediately, then every fourth tick.
-        if (tick <= 90 || tick % 4 == 0) save(false, nullptr, true);
-        ++tick;
+    for (uint64_t tick = 0; ; ++tick) {
+        // Keep two-second coverage through the first two slow reports.
+        if (tick <= 112 || tick % 4 == 0) {
+            if (tick >= 60) checkpoint(tick);
+            save(false, nullptr, true);
+        }
         IOSleep(2000);
     }
 }
+}
+
+void yogaSampleProgress(uint64_t report, uint8_t phase)
+{
+    __atomic_store_n(&progress, (report << 8) | phase, __ATOMIC_RELEASE);
 }
 
 static void appendByte(char value)
@@ -269,6 +312,11 @@ extern "C" void yoga_bootlog_start(void)
         thread_deallocate(thread);
     } else {
         printf("Yoga boot log: could not start the snapshot worker\n");
+    }
+    if (kernel_thread_start(sampler, nullptr, &thread) == KERN_SUCCESS) {
+        thread_deallocate(thread);
+    } else {
+        printf("Yoga boot log: could not start the sampler\n");
     }
 }
 

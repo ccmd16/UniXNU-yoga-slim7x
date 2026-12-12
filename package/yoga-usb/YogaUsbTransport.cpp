@@ -424,9 +424,11 @@ extern "C" void yoga_clock_sample(void)
 void yogaSampleReport()
 {
     static uint64_t reports;
+    const uint64_t current = reports + 1;
+    yogaSampleProgress(current, 1);
     if (!reports) {
         yogaProbeGraphics();
-        // The boot log worker runs for the lifetime of the transport. Keep
+        // The sampler runs for the lifetime of the transport. Keep
         // its four read-only maps across the switch to slow sampling.
         // X1E80100 TM0..2, CPU top/bottom channels 1..8 and CPUSS 9..10.
         // Snapintosh run173 LEVEL_GET is a raw level, not a frequency.
@@ -436,10 +438,13 @@ void yogaSampleReport()
     }
     // GUI processes first opened the display between two 40 s service
     // sweeps. Read the cheap counters each tick from that window onwards.
+    yogaSampleProgress(current, 2);
     if ((reports >= 30 || reports % 10 == 0) && yoga_display_report)
         yoga_display_report();
+    yogaSampleProgress(current, 3);
     if (reports >= 30 && (reports == 31 || reports % 5 == 0))
         yoga_gpu_power_report();
+    yogaSampleProgress(current, 4);
     if (reports % 10 == 0 || reports == 45) {
         printf("Yoga services: IOWatchdog=%d IOMobileFramebuffer=%d\n",
                yogaServiceCount("IOWatchdog"), yogaServiceCount("IOMobileFramebuffer"));
@@ -452,6 +457,7 @@ void yogaSampleReport()
     }
     const uint64_t now = xhci_now_us();
     for (unsigned c = 0; c < 3; ++c) {
+        yogaSampleProgress(current, 10 + 2 * c);
         int peak = -9999;
         unsigned valid = 0, active = 0, fastest = 0, busiest = 0;
         if (sensors[c]) {
@@ -472,12 +478,15 @@ void yogaSampleReport()
             if (mhz > fastest) fastest = mhz;
         }
         const unsigned n = busy >> 32;
+        const unsigned level = channel ? readStatus(channel, 0x118 + c * 8) : UINT32_MAX;
+        yogaSampleProgress(current, 11 + 2 * c);
         printf("Yoga CPU%u: level=%u max_active_MHz=%u samples=%u peak_dC=%d sensors=%u duty_pct=%u demand=%d busy_avg_MHz=%u busy_n=%u\n",
-               c, channel ? readStatus(channel, 0x118 + c * 8) : UINT32_MAX,
+               c, level,
                fastest, active, peak, valid, busiest, policy[c].update(busiest, active, valid, peak),
                n ? static_cast<unsigned>(busy) / n : 0, n);
     }
 #define YOGA_COUNT(x) static_cast<unsigned long long>(__atomic_load_n(&(x), __ATOMIC_RELAXED))
+    yogaSampleProgress(current, 20);
     unsigned timer = 0, ipi = 0;
     for (unsigned i = 0; i < 12; ++i) {
         if (armcpu_core_timer[i]) timer |= 1u << i;
@@ -499,4 +508,5 @@ void yogaSampleReport()
     ++reports;
     if (reports == 46 || reports % 10 == 0)
         printf("Yoga sampler: report=%llu complete\n", (unsigned long long)reports);
+    yogaSampleProgress(current, 0);
 }

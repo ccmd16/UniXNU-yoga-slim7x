@@ -33,7 +33,10 @@ with tempfile.TemporaryDirectory() as temp:
     assert b"Yoga sampler: report=46 complete" in output
     data = bytearray(log.read_bytes())
     seq, panic, text = read_log(data)
-    assert (seq, panic) == (130, 1) and b"Yoga first panic: host sample" in text
+    assert (seq, panic) == (146, 1) and b"Yoga first panic: host sample" in text
     data[515 * 4096] ^= 1
-    assert read_log(data)[:2] == (129, 0)
-    print("PASS: 61 samples, queued saves, bounded panic retry, write failure and CRC recovery")
+    seq, panic, text = read_log(data)
+    assert (seq, panic) == (145, 0)
+    assert b"Yoga writer: tick=94 report=46 phase=11" in text
+    assert b"Yoga writer: tick=240 report=46 phase=11" in text
+    print("PASS: independent writer during stalled report 46, 61 samples, panic retry and CRC recovery")

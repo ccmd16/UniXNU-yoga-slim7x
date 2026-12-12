@@ -74,6 +74,9 @@ jobs:
       - name: Test initial Data policy and copied launchd metadata
         run: python3 UniXNU-yoga-slim7x/tests/yoga-launch-policy.py UniXNU
 
+      - name: Check snapshot progress during a stalled telemetry report
+        run: python3 UniXNU-yoga-slim7x/tests/yoga-worker.py
+
       - name: Resolve defconfig, fetch components & IPSW members, assemble tree
         working-directory: UniXNU
         run: |
