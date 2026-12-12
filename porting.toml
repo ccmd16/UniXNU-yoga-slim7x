@@ -15,7 +15,7 @@ inputs = ["Lenovo Yoga Slim 7x (Qualcomm Snapdragon X Elite X1E-78-100, 12x Oryo
 configuration = ["Format 2 board.toml targets macos-27.3-26C5035r with yoga_slim7x_macos_defconfig and the verified source storage runtime."]
 procedure = ["Validate configuration with ./unixnu defconfig yoga_slim7x_macos_defconfig -D ../UniXNU-yoga-slim7x and porting-record.py check."]
 findings = [
-  "CI builds a new blank ISC in runner scratch space. Add the adapted source directory to the include search for its generated seed. Require the X1-85 chip ID in the packed ADT.",
+  "CI creates the empty ISC in runner scratch and compares all encoded pages with that disk. Add the adapted source directory to the include search for its generated seed. Require the X1-85 chip ID in the packed ADT.",
 
   "Yoga Slim 7x ships standard ARM64 UEFI with GOP framebuffer, removing the need for a Mu-Silicium UEFI port.",
   "The Stage 1 configuration reuses the SM8750 Oryon kernel fragment pinned by the Xiaomi Pad 8 Pro macOS port. Hardware nodes stay in the X1E-78-100 DTS.",
@@ -47,6 +47,8 @@ inputs = ["Stock Lenovo ARM64 UEFI firmware with GOP 2944x1840 eDP scanout and e
 configuration = ["Boot UniXNU.efi / Payloads/DarwinBoot.efi directly from external USB ESP without modifying internal NVMe."]
 procedure = ["Build DarwinBoot.efi and verify UEFI handoff to EL1 kernel entry."]
 findings = [
+  "The packed ADT must identify the Hamoa GPU under chosen and retain exactly one TrustCache slot. No GPU firmware is installed.",
+
   "8e34b7d handed off 451264 trust bytes at EL1. XNU sequence 14 loaded external modules 0, 1 and 2 and completed static trust initialization.",
   "Stock UEFI provides GOP and GetMemoryMap() directly; payload loader set to payload for ESP-loaded DarwinBoot.efi.",
   "Updated dts/yoga_slim7x.dts GICv3 node to unixnu,adt-name = \"intc\" and verified Hamoa GIC addresses (GICD 0x17000000, GICR 0x17080000 len 0x300000, stride 0x40000) for ArmDTPlatform/AppleARMPE.",
@@ -109,6 +111,8 @@ inputs = ["UEFI GOP framebuffer for 14.5-inch 2944x1840 OLED eDP panel."]
 configuration = ["Stage 1 uses macos-verbose-text-console (vc-text=1) on DarwinBoot GOP PE_state.video; GopFramebuffer C++ kext deferred to Stage 2."]
 procedure = ["Confirm vc-text=1 kernel console renders on panel during Stage 1 boot."]
 findings = [
+  "The new GPU resource check leaves the GOP console active. Service counts distinguish framebuffer registration from WindowServer progress.",
+
   "EFI on 8e34b7d reported 2944x1840, stride 11776 bytes, depth 32. This describes GOP only.",
   "The prelinked USB bundle retains the GOP console and source arm_init markers.",
   "Stock UEFI leaves GOP framebuffer active across ExitBootServices.",
@@ -137,7 +141,7 @@ inputs = ["Yoga right-side USB 1 SS2, the 26C5035r IPSW System and cryptex volum
 configuration = ["Use the right xHCI controller with 512-byte logical USB sectors, the verified System and cryptex windows, and a packed APFS Data seed held in RAM."]
 procedure = ["Build and verify the root windows, confirm the physical external USB sector ranges, and publish the System and Data devices from the native USB transport."]
 findings = [
-  "Build against the generated ISC seed header and publish a separate blank volatile ISC GPT before root windows, with independent xART, Preboot and Hardware roles. Check both GPTs and bound writes to the APFS partition. Honor SuperSpeed bulk companion burst limits and remove a duplicate polling delay.",
+  "Build against the generated ISC seed header and publish a separate blank volatile ISC GPT before root windows, with independent xART, Preboot and Hardware roles. Check both GPTs and bound writes to the APFS partition. Reconstruct each immutable page under the block lock and compare all stored pages to the formatter output in CI. Honor SuperSpeed bulk companion burst limits and remove a duplicate polling delay.",
 
   "Use compiler byte copies in the cache header independently of IOKit include order (Actions 48940798520). Cache signed root transport reads with bounded stream lookahead. Replay a separate seed-bound Data file before publishing packed media. Commit payload and SHA256 header with separate syncs, reject corruption and stop on exhaustion. No compaction.",
 
@@ -190,7 +194,7 @@ inputs = ["Yoga with 34359738368 bytes of installed LPDDR5X. Windows reports 336
 configuration = ["Base memory node in dts/yoga_slim7x.dts updated at boot by DarwinBoot."]
 procedure = ["Verify full physical RAM visibility under EL1 4 KiB XNU."]
 findings = [
-  "Budget up to 64 MiB of separate volatile ISC pages including lookup tables.",
+  "Budget up to 64 MiB of separate volatile ISC pages including lookup tables. Compress seed runs by page to keep prelink space available.",
 
   "Test 47-bit TTBR0 signing width with a single populated outer entry, unchanged software range and TTBR1. No high-address alias. Check T0SZ on unresolved PID1 abort.",
 
@@ -340,7 +344,7 @@ inputs = ["UniXNU Format 2 packaging and macos-26 GitHub Actions CI."]
 configuration = ["stage1-kernel.yml validates the porting record, signs and validates the pinned IPSW windows, prelinks the native EL1 4 KiB kernel, and packages it with the EFI loaders, verified policy bundle and Data seed."]
 procedure = ["Run stage1-kernel.yml and porting-record.yml on every push to main."]
 findings = [
-  "Pin the CrossDarwin macOS-ForSheng prepare_qemu_isc.py formatter by revision and digest. Validate sparse disk geometry and APFS identities. Run host codesign checks against read-only OS files in addition to the three pinned trust caches.",
+  "Verify the run-length encoded pages before prelink. Report strict resource-rule diagnostics and ordinary verification separately for the original loginwindow. Pin the CrossDarwin macOS-ForSheng prepare_qemu_isc.py formatter by revision and digest. Validate sparse disk geometry and APFS identities. Run host codesign checks against read-only OS files in addition to the three pinned trust caches.",
 
   "EnableDataJournal optionally provisions a revision-specific 256 MiB external file. Validate extent isolation and both raw anchors before publishing the two menu arguments.",
 

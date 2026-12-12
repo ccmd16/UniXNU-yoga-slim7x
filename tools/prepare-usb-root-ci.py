@@ -54,9 +54,17 @@ def audit_boot_signatures(system):
             result = subprocess.run(['/usr/bin/codesign', '--verify', '--strict',
                                      '--all-architectures', component], capture_output=True, text=True)
             print('Yoga signature:', rel, 'codesign rc', result.returncode, result.stderr.strip()[:256])
-            if result.returncode and (rel == 'sbin/launchd' or
-                                      'invalid signature' in result.stderr.lower() or
-                                      'not signed at all' in result.stderr.lower()):
+            if result.returncode:
+                if (rel.endswith('/loginwindow') and
+                        'resource envelope is obsolete (custom omit rules)' in result.stderr):
+                    # Report both results for this stock OS bundle. Never re-sign
+                    # or relax guest policy, even on a host-only strict warning.
+                    baseline = subprocess.run(['/usr/bin/codesign', '--verify', '--all-architectures',
+                                               component], capture_output=True, text=True)
+                    print('Yoga signature: loginwindow standard verification rc', baseline.returncode,
+                          baseline.stderr.strip()[:256])
+                    if not baseline.returncode:
+                        continue
                 raise ValueError('signature verification failed for ' + rel)
 
 

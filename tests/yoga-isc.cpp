@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <cassert>
 #include <cstdlib>
+#include <cstdio>
 #include <cstdint>
 #include <cstring>
 static void *IOMallocZero(size_t n) { return calloc(1, n); }
@@ -13,8 +14,21 @@ struct Buffer {
     size_t writeBytes(size_t at, const void *p, size_t n) { memcpy(data + at, p, n); return n; }
 };
 
-int main() {
+int main(int argc, char **argv) {
     YogaIscSeed seed;
+    if (argc == 2) {
+        auto *file = fopen(argv[1], "rb");
+        assert(file);
+        uint8_t raw[4096];
+        for (unsigned i = 0; i < seed.pages; ++i) {
+            assert(!fseek(file, static_cast<long>(yogaIscIndex[i]) * 4096L, SEEK_SET));
+            assert(fread(raw, 1, sizeof(raw), file) == sizeof(raw));
+            const auto *decoded = seed.find(yogaIscIndex[i]);
+            assert(decoded && !memcmp(raw, decoded, sizeof(raw)));
+        }
+        assert(!fclose(file));
+        puts("ISC nonzero pages match formatter output");
+    }
     YogaDataOverlay cow;
     bool oom = false;
     Buffer io;

@@ -69,6 +69,55 @@ def sparse(raw):
             yield at // BLOCK, data
 
 
+def encode(page):
+    # One control byte: low 7 bits store length minus one. High bit means
+    # repeat the next byte. Literal spans and runs never cross a page.
+    result = bytearray()
+    literals = bytearray()
+
+    def flush():
+        if literals:
+            result.append(len(literals) - 1)
+            result.extend(literals)
+            literals.clear()
+
+    i = 0
+    while i < len(page):
+        n = 1
+        while n < 128 and i + n < len(page) and page[i + n] == page[i]:
+            n += 1
+        if n >= 3:
+            flush()
+            result.extend((128 + n - 1, page[i]))
+            i += n
+        else:
+            literals.append(page[i])
+            if len(literals) == 128:
+                flush()
+            i += 1
+    flush()
+    return result
+
+
+def write_header(pages, dest):
+    offsets = [0]
+    encoded = bytearray()
+    for _, page in pages:
+        encoded.extend(encode(page))
+        offsets.append(len(encoded))
+    check(len(encoded) <= 128 * 1024, 'compressed ISC exceeds prelink budget')
+    with dest.open('w', encoding='ascii') as h:
+        h.write('static constexpr uint64_t yogaIscBytes = %dULL;\n' % TOTAL)
+        for name, values in [('Index', [i for i, _ in pages]), ('Offset', offsets)]:
+            h.write('static constexpr uint32_t yogaIsc%s[] = {' % name)
+            h.write(','.join(map(str, values)) + '};\n')
+        h.write('static const uint8_t yogaIscData[] = {\n')
+        for i in range(0, len(encoded), 48):
+            h.write(','.join(map(str, encoded[i:i + 48])) + ',\n')
+        h.write('};\n')
+    print('Yoga ISC encoded bytes', len(encoded))
+
+
 def generate(directory, dest):
     info = json.loads((directory / 'isc.json').read_text())
     with (directory / 'isc.raw').open('rb') as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as disk:
@@ -76,14 +125,7 @@ def generate(directory, dest):
         pages = list(sparse(disk))
         check(0 < len(pages) <= 3072, 'ISC seed exceeds kernel payload budget')
     dest.parent.mkdir(parents=True, exist_ok=True)
-    with dest.open('w', encoding='ascii') as h:
-        h.write('static constexpr uint64_t yogaIscBytes = %dULL;\n' % TOTAL)
-        h.write('static constexpr uint32_t yogaIscIndex[] = {')
-        h.write(','.join(str(i) for i, _ in pages))
-        h.write('};\nalignas(8) static const uint8_t yogaIscPages[][4096] = {\n')
-        for _, data in pages:
-            h.write('{' + ','.join(map(str, data.rstrip(b'\0'))) + '},\n')
-        h.write('};\n')
+    write_header(pages, dest)
     print('Yoga ISC verified GPT, xART, Preboot, Hardware. Sparse pages', len(pages))
 
 
