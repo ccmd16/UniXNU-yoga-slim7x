@@ -32,8 +32,8 @@ findings = [
   "The USB workflow bundles the unchanged 26C5035r Static, System and App caches in that order. Their source hashes were checked against the k114cap Erase BuildManifest on the local IPSW.",
 ]
 completion = ["Source pins resolve cleanly, porting-record check passes, and Stage 1 macOS 27.3 kernel builds in CI."]
-limits = ["The first PID 1 exec failed on 8134a67. A stable userspace and an interactive display are unverified."]
-next_action = ["Check original cache delivery and the launchd mount tasks before adding userspace services."]
+limits = ["PID 1 reached dyld on 8e34b7d. Stable services and interactive display remain unverified."]
+next_action = ["Confirm the live TTBR sizes and inspect child execs and mount task exits."]
 evidence = []
 
 [[area]]
@@ -45,6 +45,7 @@ inputs = ["Stock Lenovo ARM64 UEFI firmware with GOP 2944x1840 eDP scanout and e
 configuration = ["Boot UniXNU.efi / Payloads/DarwinBoot.efi directly from external USB ESP without modifying internal NVMe."]
 procedure = ["Build DarwinBoot.efi and verify UEFI handoff to EL1 kernel entry."]
 findings = [
+  "8e34b7d handed off 451264 trust bytes at EL1. XNU sequence 14 loaded external modules 0, 1 and 2 and completed static trust initialization.",
   "Stock UEFI provides GOP and GetMemoryMap() directly; payload loader set to payload for ESP-loaded DarwinBoot.efi.",
   "Updated dts/yoga_slim7x.dts GICv3 node to unixnu,adt-name = \"intc\" and verified Hamoa GIC addresses (GICD 0x17000000, GICR 0x17080000 len 0x300000, stride 0x40000) for ArmDTPlatform/AppleARMPE.",
   "Added tools/patch-darwinboot-el2.py so DarwinBoot accepts CurrentEL == 8 from stock Yoga Slim 7x ARM64 UEFI and drops cleanly from EL2 to EL1h (configuring HCR_EL2.RW, CNTHCTL_EL2, CPTR_EL2, and ICC_SRE_EL2) before entering XNU.",
@@ -59,8 +60,8 @@ findings = [
   "The USB bundle uses DarwinBoot's standard fileset, RootPolicies and PackedRAMDisk handoffs. It stages a new payload folder on the same USB disk and only switches the menu after readback.",
 ]
 completion = ["DarwinBoot validates kernel/ADT/trustcache and hands off at EL1 with GOP framebuffer active."]
-limits = ["EFI validation does not establish that XNU consumed the three modules."]
-next_action = ["Compare trust-bytes=451264 with the static cache startup log and the PID 1 signature verdict."]
+limits = ["Consumption confirmed on 26C5035r only."]
+next_action = ["Retain the three original modules and check for signature errors on subsequent execs."]
 evidence = []
 
 [[area]]
@@ -94,6 +95,7 @@ inputs = ["UEFI GOP framebuffer for 14.5-inch 2944x1840 OLED eDP panel."]
 configuration = ["Stage 1 uses macos-verbose-text-console (vc-text=1) on DarwinBoot GOP PE_state.video; GopFramebuffer C++ kext deferred to Stage 2."]
 procedure = ["Confirm vc-text=1 kernel console renders on panel during Stage 1 boot."]
 findings = [
+  "EFI on 8e34b7d reported 2944x1840, stride 11776 bytes, depth 32. This describes GOP only.",
   "The prelinked USB bundle retains the GOP console and source arm_init markers.",
   "Stock UEFI leaves GOP framebuffer active across ExitBootServices.",
   "Stage 1 kernel uses built-in vc-text=1 without GopFramebuffer C++ kext dependency.",
@@ -122,6 +124,7 @@ configuration = ["Use the right xHCI controller with 512-byte logical USB sector
 procedure = ["Build and verify the root windows, confirm the physical external USB sector ranges, and publish the System and Data devices from the native USB transport."]
 findings = ["The native xHCI kernel runtime uses the port and controller from Snapintosh-X1E a33e9de7dcdf7f6b5615c5b37a60a2cfacfb90a8. It publishes the signed root and cryptex windows through source IOStorageFamily and APFS.", "tools/build-usb-root.py writes and verifies the three read-only APFS windows using the profile digests and the existing SHNGROOT format.", "The Yoga Data seed uses the macOS template, a fixed APFS volume UUID d6b9737f-ddf2-4d54-b58c-0c465914aa11 and a 64 GiB logical capacity. Setup Assistant remains enabled.", "On the Yoga USB, the 17466130432-byte root image and the packed Data seed each occupy one exFAT extent. The first block of each file matched a read from its external disk LBA.", "The controller opens the distinct external log file only after verifying its provisioned identity and sector range.", "The early console buffer supplies both the right USB snapshot writer and the left USB CDC stream. The default boot reaches BSD before starting the right-side root transport."]
 evidence = [
+  { kind = "device", revision = "8e34b7d9c248a7c539f42bf8a0333333c0d8f462", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48928727156", result = "CRC-valid sequence 14 recorded root disk7s1, SystemOS disk3s1, Data disk2s1 and App disk5s1 mount completion. PID 1 mapped the dyld cache before the VA panic. No launchd child was recorded." },
   { kind = "source", reference = "package/yoga-usb/xhci.c", result = "Right-port enumeration keeps an enabled SuperSpeed link and has the Snapintosh warm reset fallback. ARM64 syntax checking succeeded." },
   { kind = "source", reference = "package/yoga-usb/YogaBootLog.cpp", result = "The host harness produced boot and panic snapshots with the same writer. The decoder verified the snapshot CRC and selected the panic record." },
   { kind = "source", reference = "package/yoga-usb/YogaBootLog.cpp", result = "A panic snapshot reports success after the data and commit header are synchronized. The left CDC drain reports success after the connected host completes the queued transfers. The console uses these results to decide when to hold the panic on screen." },
@@ -154,11 +157,12 @@ evidence = []
 id = "memory"
 status = "planned"
 components = []
-paths = ["board.toml", "dts/**"]
+paths = ["board.toml", "dts/**", "patches/xnu/yoga-macos-4k-va.patch", "tests/va39-qemu.sh"]
 inputs = ["Yoga with 34359738368 bytes of installed LPDDR5X. Windows reports 33626505216 bytes of usable physical memory."]
 configuration = ["Base memory node in dts/yoga_slim7x.dts updated at boot by DarwinBoot."]
 procedure = ["Verify full physical RAM visibility under EL1 4 KiB XNU."]
 findings = [
+  "The pinned 4K user pmap derives its bound from T0SZ_BOOT. The old 256-entry root covered 256 GiB despite a 47-bit VM limit. Use a full L1 for both TTBRs and a matching 512 GiB exclusive user limit. No physical window or reservation changes. Run bash tests/va39-qemu.sh for the diskless EL1 comparison.",
   "Eliminates Snapintosh EL2 memory window restriction.",
   "Cleaned /soc node unit-address warning in yoga_slim7x.dts so dtc compiles with zero warnings.",
   "Configured [payload.adt] in board.toml with owned_memory_size=0x180000000 (6 GiB window), excluded/outside range slots (64), and loader_inputs=true alongside the Stage 1 DTS memory map.",
@@ -173,8 +177,10 @@ findings = [
 ]
 completion = ["Full physical RAM reported by sysctl hw.memsize."]
 limits = ["The page adoption count has not been reconciled with the firmware ranges or final memory totals."]
-next_action = ["Compare the EFI window and offered byte counts with XNU vm.outside_memory and hw.memsize after adoption."]
-evidence = []
+next_action = ["Verify T0SZ and T1SZ are 25, TG0 is 0 and TG1 is 2. Check the first userspace children. Reconcile physical memory separately."]
+evidence = [
+  { kind = "device", revision = "8e34b7d9c248a7c539f42bf8a0333333c0d8f462", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48928727156", result = "Sequence 14 first panic was pmap_enter_options_internal illegal VA 0x750a000000 after dyld cache mapping. This needs L1 entry 468. The failing pmap owner was not recorded." },
+]
 
 [[area]]
 id = "input"
@@ -241,6 +247,7 @@ inputs = ["GOP vc-text=1 framebuffer console and USB CDC serial logging."]
 configuration = ["Select the GOP text console with -v serial=0 vc-text=1."]
 procedure = ["Capture early DarwinBoot and XNU console output on screen and serial."]
 findings = [
+  "Log live TCR fields after finalization and include pmap bounds and kernel identity in the existing illegal VA panic. Require a CRC-valid sequence above 14, PID 1 activity after dyld and real mount results.",
   "vc-text=1 gives immediate visual feedback on Yoga's eDP panel.",
   "EFI/UniXNU/yoga-boot.log records watchdog decisions, firmware time when available, the physical counter, and the selected handoff memory layout and CPU.",
   "Three early-reset handoffs recorded apss=not-el2 on this Yoga. Two earlier regular entries requested a return to Windows in firmware for the same reason.",

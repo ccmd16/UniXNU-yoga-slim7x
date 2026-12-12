@@ -5,3 +5,4 @@ yoga-usb-storage-runtime.patch
 yoga-early-boot-log.patch
 yoga-boot-diagnostics.patch
 defer-early-media-publication.patch
+yoga-macos-4k-va.patch

@@ -73,20 +73,24 @@ diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
  	/* Load the static and engineering trust caches */
 +	yoga_boot_stage("05 Static trust cache");
  	load_static_trust_cache();
-@@ -889,4 +929,6 @@
+@@ -889,4 +929,10 @@
  	kernel_bootstrap_log("machine_lockdown");
 -	machine_lockdown();
 +	yoga_boot_stage("06 Page table finalize");
 +	machine_lockdown();
 +	yoga_boot_stage("07 Page table finalized");
++	uint64_t yoga_tcr;
++	__asm__ volatile("mrs %0, tcr_el1" : "=r"(yoga_tcr));
++	printf("Yoga VA: T0SZ=%u T1SZ=%u TG0=%u TG1=%u\n", (unsigned)(yoga_tcr & 63),
++	    (unsigned)((yoga_tcr >> 16) & 63), (unsigned)((yoga_tcr >> 14) & 3), (unsigned)((yoga_tcr >> 30) & 3));
  
  #ifdef CONFIG_XNUPOST
-@@ -902,3 +944,4 @@
+@@ -902,3 +948,4 @@
  #ifdef  IOKIT
 +	yoga_boot_stage("08 IOKit lockdown");
  	kernel_bootstrap_log("PE_lockdown_iokit");
  	PE_lockdown_iokit();
-@@ -920,4 +963,5 @@
+@@ -920,4 +967,5 @@
  	 */
  #ifdef  MACH_BSD
 +	yoga_boot_stage("09 BSD entry");
