@@ -34,6 +34,9 @@ uint64_t earlyDropped;
 uint64_t nextSequence = 1;
 uint64_t lastSaved;
 bool ready;
+bool panicSaved;
+bool lineStart = true;
+uint64_t firstUs;
 
 int hexDigit(char ch)
 {
@@ -58,9 +61,14 @@ uint32_t crcUpdate(uint32_t crc, const uint8_t *data, size_t size)
     return crc;
 }
 
-bool save(bool panic)
+bool save(bool panic, bool *acquired = nullptr)
 {
     if (!__atomic_load_n(&ready, __ATOMIC_ACQUIRE) || !yogaUsbLogLock(panic)) return false;
+    if (acquired) *acquired = true;
+    if (__atomic_load_n(&panicSaved, __ATOMIC_ACQUIRE)) {
+        yogaUsbLogUnlock(panic);
+        return panic;
+    }
     const uint64_t end = __atomic_load_n(&total, __ATOMIC_ACQUIRE);
     const uint32_t bytes = end > kLogBytes ? kLogBytes : static_cast<uint32_t>(end);
     const uint64_t skipped = end - bytes;
@@ -95,6 +103,7 @@ bool save(bool panic)
         if (yogaUsbLogSync() && yogaUsbLogWrite(slot, transfer, 1) && yogaUsbLogSync()) {
             lastSaved = end;
             ++nextSequence;
+            if (panic) __atomic_store_n(&panicSaved, true, __ATOMIC_RELEASE);
             committed = true;
         }
     }
@@ -119,16 +128,16 @@ bool validSnapshot(uint32_t slot, const Snapshot &old)
 
 void worker(void *, wait_result_t)
 {
-    for (;;) {
+    for (unsigned tick = 0; ; ) {
+        if (tick < 90 && tick++ % 2 == 0) yogaSampleReport();
         save(false);
         IOSleep(2000);
     }
 }
 }
 
-extern "C" void yoga_bootlog_putc(char value)
+static void appendByte(char value)
 {
-    if (!value || value == '\r') return;
     const uint64_t index = __atomic_fetch_add(&total, 1, __ATOMIC_RELAXED);
     const uint32_t at = index < kHalfBytes ? static_cast<uint32_t>(index) :
                         kHalfBytes + (index - kHalfBytes) % kHalfBytes;
@@ -141,6 +150,46 @@ extern "C" void yoga_bootlog_putc(char value)
         __atomic_store_n(destination, static_cast<uint8_t>(value), __ATOMIC_RELAXED);
     } else {
         __atomic_fetch_add(&earlyDropped, 1, __ATOMIC_RELAXED);
+    }
+}
+
+// Use the same counter throughout boot, independent of CPU speed. Keep the
+// console itself untouched. No formatting calls or allocation on this path.
+extern "C" void yoga_bootlog_putc(char value)
+{
+    if (!value || value == '\r') return;
+    if (__atomic_exchange_n(&lineStart, value == '\n', __ATOMIC_RELAXED) && value != '\n') {
+        const uint64_t now = xhci_now_us();
+        uint64_t origin = 0;
+        if (__atomic_compare_exchange_n(&firstUs, &origin, now, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            origin = now;
+        uint64_t delta = now >= origin ? now - origin : 0;
+        char reverse[20];
+        unsigned count = 0;
+        do {
+            reverse[count++] = static_cast<char>('0' + delta % 10);
+            delta /= 10;
+        } while (delta);
+        appendByte('[');
+        while (count) appendByte(reverse[--count]);
+        appendByte('u');
+        appendByte('s');
+        appendByte(']');
+        appendByte(' ');
+    }
+    appendByte(value);
+}
+
+extern "C" void yoga_bootlog_critical(void)
+{
+    if (!__atomic_load_n(&ready, __ATOMIC_ACQUIRE)) return;
+    // Still in normal thread context. Retry contention, never loop on a bad disk.
+    const uint64_t start = xhci_now_us();
+    for (unsigned attempt = 0; attempt < 21; ++attempt) {
+        bool acquired = false;
+        if (save(false, &acquired) || acquired) return;
+        if (xhci_now_us() - start >= 200000) break;
+        IOSleep(10);
     }
 }
 

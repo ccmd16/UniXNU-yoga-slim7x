@@ -68,11 +68,13 @@ evidence = []
 id = "cpu"
 status = "planned"
 components = ["ArmCpu", "ArmDTPlatform"]
-paths = ["board.toml", "feeds.toml", "dts/yoga_slim7x.dts", "configs/yoga_slim7x_macos_defconfig", "patches/xnu/hamoa*", "patches/armcpu/**"]
+paths = ["package/yoga-usb/YogaTelemetry.h", "patches/xnu/yoga-launch-progress.patch", "board.toml", "feeds.toml", "dts/yoga_slim7x.dts", "configs/yoga_slim7x_macos_defconfig", "patches/xnu/hamoa*", "patches/armcpu/**"]
 inputs = ["Yoga firmware MADT: 12 Oryon v1 cores in three four-core clusters, GIC distributor at 0x17000000, and GIC redistributors at 0x17080000 with 0x40000 stride. GTDT virtual timer PPI 27, logged counter frequency 19.2 MHz and FADT PSCI via SMC."]
 configuration = ["ArmCpu and ArmDTPlatform with the SM8750 Oryon fragment, Hamoa affinity support, timebase-hz=19200000, smp=1 and armcpu-self-ipi=1."]
 procedure = ["Verify single-core and SMP bring-up at EL1 with native 4 KiB translation tables."]
 findings = [
+  "Sample per-core active cycles versus the constant AMU counter on timer interrupts for up to 45 reports. Zero samples means no recent valid measurement.",
+
   "The SM8750 kernel fragment enables the architectural timer, native PAN and the device-tree panic region.",
   "The Hamoa patch adapts the SM8750 affinity logic: core in Aff1, cluster in Aff2, no Apple CPU_OVRD access, and a single Clutch processor set. XNU now allows 12 cores across three clusters.",
   "The Stage 1 ADT advertises all 12 firmware-listed affinities. ArmCpu uses 12 logical slots, preserves Aff2 during CPU_ON validation, and logs the running count after the PSCI startup calls.",
@@ -84,7 +86,9 @@ findings = [
 completion = ["All 12 Oryon cores initialize and timer/IPI delivery is stable."]
 limits = ["The early sample does not establish steady-state online cores or IPI delivery."]
 next_action = ["Verify CPU_ON and timer/IPI activity across all three clusters before qualifying 12 running cores."]
-evidence = []
+evidence = [
+  { kind = "device", revision = "aed92f2f6a611d0bc3955121a52a7660930da4da", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48932926399", result = "The initial PSCI report counted 10/12 running cores. This is not a steady-state count." },
+]
 
 [[area]]
 id = "display"
@@ -118,12 +122,16 @@ evidence = []
 id = "storage"
 status = "planned"
 components = ["ShengUfs", "RamBlock", "VerifiedRoot", "VirtioMmioBlock"]
-paths = ["package/**", ".github/workflows/macos-data-seed.yml", "tools/build-usb-root.py", "tools/prepare-usb-root-ci.py", "tools/deploy-usb-root.ps1", "scripts/build-yoga-usb-storage.py", "patches/xnu/yoga-usb-storage-runtime.patch", "patches/xnu/defer-early-media-publication.patch"]
+paths = ["tests/yoga-data-telemetry.cpp", "package/**", ".github/workflows/macos-data-seed.yml", "tools/build-usb-root.py", "tools/prepare-usb-root-ci.py", "tools/deploy-usb-root.ps1", "scripts/build-yoga-usb-storage.py", "patches/xnu/yoga-usb-storage-runtime.patch", "patches/xnu/defer-early-media-publication.patch"]
 inputs = ["Yoga right-side USB 1 SS2, the 26C5035r IPSW System and cryptex volumes, and the APFS Data seed."]
 configuration = ["Use the right xHCI controller with 512-byte logical USB sectors, the verified System and cryptex windows, and a packed APFS Data seed held in RAM."]
 procedure = ["Build and verify the root windows, confirm the physical external USB sector ranges, and publish the System and Data devices from the native USB transport."]
-findings = ["The native xHCI kernel runtime uses the port and controller from Snapintosh-X1E a33e9de7dcdf7f6b5615c5b37a60a2cfacfb90a8. It publishes the signed root and cryptex windows through source IOStorageFamily and APFS.", "tools/build-usb-root.py writes and verifies the three read-only APFS windows using the profile digests and the existing SHNGROOT format.", "The Yoga Data seed uses the macOS template, a fixed APFS volume UUID d6b9737f-ddf2-4d54-b58c-0c465914aa11 and a 64 GiB logical capacity. Setup Assistant remains enabled.", "On the Yoga USB, the 17466130432-byte root image and the packed Data seed each occupy one exFAT extent. The first block of each file matched a read from its external disk LBA.", "The controller opens the distinct external log file only after verifying its provisioned identity and sector range.", "The early console buffer supplies both the right USB snapshot writer and the left USB CDC stream. The default boot reaches BSD before starting the right-side root transport."]
+findings = [
+  "Use a gated 512 MiB bounded volatile copy-on-write layer on the 64 GiB packed Data seed. The verified USB source stays read-only. Cross-boot persistence is not implemented.",
+"The native xHCI kernel runtime uses the port and controller from Snapintosh-X1E a33e9de7dcdf7f6b5615c5b37a60a2cfacfb90a8. It publishes the signed root and cryptex windows through source IOStorageFamily and APFS.", "tools/build-usb-root.py writes and verifies the three read-only APFS windows using the profile digests and the existing SHNGROOT format.", "The Yoga Data seed uses the macOS template, a fixed APFS volume UUID d6b9737f-ddf2-4d54-b58c-0c465914aa11 and a 64 GiB logical capacity. Setup Assistant remains enabled.", "On the Yoga USB, the 17466130432-byte root image and the packed Data seed each occupy one exFAT extent. The first block of each file matched a read from its external disk LBA.", "The controller opens the distinct external log file only after verifying its provisioned identity and sector range.", "The early console buffer supplies both the right USB snapshot writer and the left USB CDC stream. The default boot reaches BSD before starting the right-side root transport."]
 evidence = [
+  { kind = "device", revision = "aed92f2f6a611d0bc3955121a52a7660930da4da", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48932926399", result = "Snapshot 20 shows signed mounts and dyld mapping followed by PID 1 signal 11 and disk2 not ready on sync." },
+
   { kind = "device", revision = "8e34b7d9c248a7c539f42bf8a0333333c0d8f462", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48928727156", result = "CRC-valid sequence 14 recorded root disk7s1, SystemOS disk3s1, Data disk2s1 and App disk5s1 mount completion. PID 1 mapped the dyld cache before the VA panic. No launchd child was recorded." },
   { kind = "source", reference = "package/yoga-usb/xhci.c", result = "Right-port enumeration keeps an enabled SuperSpeed link and has the Snapintosh warm reset fallback. ARM64 syntax checking succeeded." },
   { kind = "source", reference = "package/yoga-usb/YogaBootLog.cpp", result = "The host harness produced boot and panic snapshots with the same writer. The decoder verified the snapshot CRC and selected the panic record." },
@@ -137,7 +145,7 @@ evidence = [
 ]
 completion = ["APFS System + Data volumes mount and launchd starts."]
 limits = ["Data is RAM-backed. APFS mount completion does not establish successful launchd mount phases or persistence."]
-next_action = ["Verify PID 1 survives, inspect mount task exits and confirm the role paths on the read-only layout. Keep the original signed executables and report actual failures."]
+next_action = ["Check first volatile write, completion failures, APFS sync and child execs. Qualify persistent storage separately."]
 
 [[area]]
 id = "gpu"
@@ -228,25 +236,29 @@ evidence = []
 id = "power"
 status = "planned"
 components = []
-paths = ["package/*Power*"]
+paths = ["package/yoga-usb/YogaTelemetry.h", "package/yoga-usb/YogaUsbTransport.cpp", "package/*Power*"]
 inputs = ["Qualcomm PMIC / ADSP GLINK battery and thermal telemetry."]
-configuration = ["Deferred to Stage 4."]
+configuration = ["Read-only diagnostics only."]
 procedure = ["Integrate battery telemetry and CPU DVFS/thermal limits."]
-findings = ["Not yet implemented."]
+findings = [
+  "Read X1E TM0..2 channels 1..10 and raw SCMI LEVEL_GET per cluster. No frequency or thermal control writes. First EL1 readings pending.",
+"Snapintosh a33e9de7 and Linux v6.16 x1e80100.dtsi supply reference addresses."]
 completion = ["Accurate battery status and thermal management."]
-limits = ["Deferred to Stage 4."]
-next_action = ["Implement after Stage 2 userland boot."]
+limits = ["Read-only diagnostics only."]
+next_action = ["Correlate USB wait time with AMU, raw levels and valid sensor counts before considering frequency changes."]
 evidence = []
 
 [[area]]
 id = "diagnostics"
 status = "planned"
 components = []
-paths = ["scripts/*diag*", "tools/patch-darwinboot-el2.py", "tools/pack-stage1-esp.py", "tools/read-yoga-boot-log.py", "tools/capture-yoga-cdc.ps1", "package/yoga-cdc/*", "patches/unixnu/**", "patches/xnu/series", "patches/xnu/yoga-arm-init-markers.patch", "patches/xnu/yoga-early-boot-log.patch", "patches/xnu/yoga-boot-diagnostics.patch"]
+paths = ["patches/xnu/yoga-launch-progress.patch", "package/yoga-usb/YogaBootLog.cpp", "scripts/*diag*", "tools/patch-darwinboot-el2.py", "tools/pack-stage1-esp.py", "tools/read-yoga-boot-log.py", "tools/capture-yoga-cdc.ps1", "package/yoga-cdc/*", "patches/unixnu/**", "patches/xnu/series", "patches/xnu/yoga-arm-init-markers.patch", "patches/xnu/yoga-early-boot-log.patch", "patches/xnu/yoga-boot-diagnostics.patch"]
 inputs = ["GOP vc-text=1 framebuffer console and USB CDC serial logging."]
 configuration = ["Select the GOP text console with -v serial=0 vc-text=1."]
 procedure = ["Capture early DarwinBoot and XNU console output on screen and serial."]
 findings = [
+  "Timestamp the captured console in microseconds since its first line. Capture unresolved PID 1 aborts, checkpoint before sync, then attempt one panic commit with a debugger retry if needed. Hardware: NOT RUN.",
+
   "Log live TCR fields after finalization and include pmap bounds and kernel identity in the existing illegal VA panic. Require a CRC-valid sequence above 14, PID 1 activity after dyld and real mount results.",
   "vc-text=1 gives immediate visual feedback on Yoga's eDP panel.",
   "EFI/UniXNU/yoga-boot.log records watchdog decisions, firmware time when available, the physical counter, and the selected handoff memory layout and CPU.",
@@ -274,8 +286,10 @@ findings = [
 ]
 completion = ["Early boot logs captured cleanly for every stage."]
 limits = ["XNU USB persistence depends on the controller and the external log extent becoming available. The writer preserves the first and last MiB if the log exceeds 2 MiB. CDC preserves console output from before enumeration once the native poller starts; failures before that startup point cannot be transmitted by the poller."]
-next_action = ["Require a newer CRC-valid snapshot than the previous boot. Use the enlarged panic screen for failures before log storage is ready."]
-evidence = []
+next_action = ["Compare sequences above 20, PID1 abort and critical records, the first panic, AMU validity and root IO deltas."]
+evidence = [
+  { kind = "device", revision = "aed92f2f6a611d0bc3955121a52a7660930da4da", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48932926399", result = "CRC-valid 19 ended near ASP AMFI initialization. Snapshot 20 recorded launchd signal 11 after dyld. Neither carried a panic flag." },
+]
 
 [[area]]
 id = "packaging"

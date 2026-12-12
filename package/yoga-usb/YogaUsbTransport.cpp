@@ -26,6 +26,7 @@ bool storageReady;
 bool busy;
 uint64_t logSector;
 uint32_t logBlocks;
+uint64_t readCount, readBytes, readTime, readWait, readErrors;
 
 bool claimBus()
 {
@@ -150,7 +151,9 @@ IOReturn yogaUsbRead4k(uint8_t lun, uint64_t lba, uint32_t blocks, void *buffer)
         sector < firstSector || sector >= endSector || count > endSector - sector) {
         return kIOReturnBadArgument;
     }
+    const uint64_t entered = xhci_now_us();
     IOLockLock(ioLock);
+    const uint64_t acquired = xhci_now_us();
     if (!claimBus()) {
         IOLockUnlock(ioLock);
         return kIOReturnBusy;
@@ -169,6 +172,11 @@ IOReturn yogaUsbRead4k(uint8_t lun, uint64_t lba, uint32_t blocks, void *buffer)
         out += bytes;
         offset += chunk;
     }
+    __atomic_fetch_add(&readCount, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&readBytes, static_cast<uint64_t>(out - static_cast<uint8_t *>(buffer)), __ATOMIC_RELAXED);
+    __atomic_fetch_add(&readWait, acquired - entered, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&readTime, xhci_now_us() - acquired, __ATOMIC_RELAXED);
+    if (result) __atomic_fetch_add(&readErrors, 1, __ATOMIC_RELAXED);
     releaseBus();
     IOLockUnlock(ioLock);
     return result;
@@ -230,4 +238,98 @@ bool yogaUsbLogWrite(uint32_t block, const uint8_t *bytes, uint32_t count)
 bool yogaUsbLogSync()
 {
     return yoga_usb_msc_sync(&storage) == 0;
+}
+
+#include "YogaTelemetry.h"
+
+extern "C" {
+extern volatile uint64_t native_data_io_reads, native_data_io_writes, native_ram_block_failures;
+}
+
+namespace {
+YogaCoreSample samples[3][4];
+bool collecting;
+IOMemoryMap *sensors[3];
+IOMemoryMap *channel;
+
+IOMemoryMap *mapStatus(IOPhysicalAddress base)
+{
+    auto *descriptor = IODeviceMemory::withRange(base, 4096);
+    if (!descriptor) return nullptr;
+    auto *mapping = descriptor->map(kIOMapAnywhere | kIOMapInhibitCache | kIOMapReadOnly);
+    descriptor->release();
+    return mapping;
+}
+
+uint32_t readStatus(IOMemoryMap *mapping, unsigned offset)
+{
+    return *reinterpret_cast<const volatile uint32_t *>(mapping->getVirtualAddress() + offset);
+}
+}
+
+// rtclock_intr runs on the sampled CPU with IRQs masked. Never enable counters
+// here. Absent AMU or frozen firmware counters produce no MHz sample.
+extern "C" void yoga_clock_sample(void)
+{
+    if (!__atomic_load_n(&collecting, __ATOMIC_RELAXED)) return;
+    uint64_t id, features;
+    asm volatile("mrs %0, mpidr_el1" : "=r"(id));
+    unsigned cluster = (id >> 16) & 255, core = (id >> 8) & 255;
+    if (cluster >= 3 || core >= 4) return;
+    auto &sample = samples[cluster][core];
+    const uint64_t now = xhci_now_us();
+    if (now - sample.previous < 50000) return;
+    asm volatile("mrs %0, id_aa64pfr0_el1" : "=r"(features));
+    if (((features >> 44) & 15) == 0) {
+        sample.previous = now;
+        return;
+    }
+    uint64_t cycles, reference;
+    asm volatile("mrs %0, S3_3_C13_C4_0\n\tmrs %1, S3_3_C13_C4_1"
+                 : "=r"(cycles), "=r"(reference));
+    sample.update(now, cycles, reference);
+}
+
+void yogaSampleReport()
+{
+    static unsigned reports;
+    if (!reports) {
+        // X1E80100 TM0..2, CPU top/bottom channels 1..8 and CPUSS 9..10.
+        // Snapintosh run173 LEVEL_GET is a raw level, not a frequency.
+        for (unsigned c = 0; c < 3; ++c) sensors[c] = mapStatus(0x0c271000 + 4096 * c);
+        channel = mapStatus(0x17430000);
+        __atomic_store_n(&collecting, true, __ATOMIC_RELEASE);
+    }
+    const uint64_t now = xhci_now_us();
+    for (unsigned c = 0; c < 3; ++c) {
+        int peak = -9999;
+        unsigned valid = 0, active = 0, fastest = 0;
+        if (sensors[c]) {
+            for (unsigned s = 1; s <= 10; ++s) {
+                int dc;
+                if (!yogaTemperature(readStatus(sensors[c], 0xa0 + 4 * s), dc)) continue;
+                ++valid;
+                if (dc > peak) peak = dc;
+            }
+        }
+        for (const auto &sample : samples[c]) {
+            const unsigned mhz = sample.recent(now);
+            if (mhz) ++active;
+            if (mhz > fastest) fastest = mhz;
+        }
+        printf("Yoga CPU%u: level=%u max_active_MHz=%u samples=%u peak_dC=%d sensors=%u\n",
+               c, channel ? readStatus(channel, 0x118 + c * 8) : UINT32_MAX,
+               fastest, active, peak, valid);
+    }
+#define YOGA_COUNT(x) static_cast<unsigned long long>(__atomic_load_n(&(x), __ATOMIC_RELAXED))
+    printf("Yoga IO: root_reads=%llu bytes=%llu read_us=%llu wait_us=%llu errors=%llu data_reads=%llu writes=%llu failures=%llu\n",
+           YOGA_COUNT(readCount), YOGA_COUNT(readBytes), YOGA_COUNT(readTime), YOGA_COUNT(readWait),
+           YOGA_COUNT(readErrors), YOGA_COUNT(native_data_io_reads), YOGA_COUNT(native_data_io_writes),
+           YOGA_COUNT(native_ram_block_failures));
+#undef YOGA_COUNT
+    if (++reports == 45) {
+        __atomic_store_n(&collecting, false, __ATOMIC_RELEASE);
+        for (auto &sensor : sensors) if (sensor) sensor->release();
+        if (channel) channel->release();
+    }
 }

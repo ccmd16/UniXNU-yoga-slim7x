@@ -119,6 +119,31 @@ def adapt_transport():
     (OUTPUT / 'RootLayout.h').write_text(layout)
 
 
+def adapt_ram_block(native):
+    native = replace(native, '#include "SparseDisk.h"',
+                     '#include "SparseDisk.h"\n#include "YogaDataOverlay.h"')
+    native = replace(native, '  bool isBig = false;', '  bool isBig = false;\n  YogaDataOverlay yogaData;')
+    start = native.index('  if(isBig && !direct) {')
+    end = native.index('  if(sparse.pages||isBig){', start)
+    if 'return kIOReturnNotReady;' not in native[start:end]:
+        raise ValueError('Unexpected packed seed write policy')
+    native = native[:start] + '''  bool firstWrite = false;
+  if (isBig && !direct) {
+    const bool write = buffer->getDirection() == kIODirectionOut;
+    actual = yogaData.transfer(big, buffer, write, block * 512, bytes, noMemory);
+    firstWrite = write && actual == bytes && !yogaData.reported;
+    if (firstWrite) yogaData.reported = true;
+    __atomic_fetch_add(write ? &native_ram_block_writes : &native_ram_block_reads, 1, __ATOMIC_RELAXED);
+    native_ram_block_resident_bytes = big.resident + yogaData.resident;
+  } else ''' + native[end:].lstrip()
+    native = replace(native, '  completion->action(completion->target, completion->parameter, status, actual);',
+                     '''  if (firstWrite) printf("Yoga Data: first volatile write completed, %llu bytes\\n", (unsigned long long)actual);
+  if (status) printf("Yoga Data: block=%llu actual=%llu/%llu status=0x%x\\n",
+                     (unsigned long long)block, (unsigned long long)actual, (unsigned long long)bytes, (unsigned)status);
+  completion->action(completion->target, completion->parameter, status, actual);''')
+    return replace(native, 'void NativeRamBlock::free()\n{', 'void NativeRamBlock::free()\n{\n  yogaData.clear();')
+
+
 def adapt_runtime():
     runtime = (REFERENCE / 'package/SourceStorage.cpp').read_text()
     start = runtime.index('// Starts the log writer')
@@ -137,6 +162,8 @@ def adapt_runtime():
 
 def main():
     adapt_transport()
+    ram = (TREE / 'drivers/RamBlock/NativeRamBlock.cpp').read_text()
+    (OUTPUT / 'NativeRamBlock.cpp').write_text(adapt_ram_block(ram))
     adapt_runtime()
     reference_builder = TREE / 'scripts/build-sheng-source-storage.py'
     script = reference_builder.read_text()
@@ -148,8 +175,8 @@ def main():
     cdc = device / 'package/yoga-cdc'
     adapted = tree / 'build/yoga-usb-sources'
     reference = Path(os.environ['YOGA_STORAGE_REFERENCE']) / 'package'
-    includes += ['-I', str(yoga)]
-    sources = [base, adapted / 'NativeUfs.cpp', ROOT / 'drivers/RamBlock/NativeRamBlock.cpp',
+    includes += ['-I', str(yoga), '-I', str(ROOT / 'drivers/RamBlock')]
+    sources = [base, adapted / 'NativeUfs.cpp', adapted / 'NativeRamBlock.cpp',
                adapted / 'SourceStorage.cpp', adapted / 'SourceRootPolicies.cpp',
                reference / 'SourceRootBinding.cpp', yoga / 'YogaUsbTransport.cpp', yoga / 'YogaBootLog.cpp',
                cdc / 'YogaUsbConsole.cpp', cdc / 'qcom-dwc3.c',
