@@ -15,6 +15,7 @@ inputs = ["Lenovo Yoga Slim 7x (Qualcomm Snapdragon X Elite X1E-78-100, 12x Oryo
 configuration = ["Format 2 board.toml targets macos-27.3-26C5035r with yoga_slim7x_macos_defconfig and the verified source storage runtime."]
 procedure = ["Validate configuration with ./unixnu defconfig yoga_slim7x_macos_defconfig -D ../UniXNU-yoga-slim7x and porting-record.py check."]
 findings = [
+  "The stage1 USB workflow now exercises the detached snapshot writer under simulated telemetry stalls before fetching IPSW components. This test does not establish live scheduler or USB progress.",
   "Test the first-install launchd policy with the pinned builder before assembling the kernel. Log both policy lookups in the existing owner Data startup hook.",
   "The 00ba909 storage build remains pinned. Its display generator lacked queuedAfter and finfoSupportIOSharedQueue in CI 51. Pair display with the corresponding ABI fixture instead.",
 
