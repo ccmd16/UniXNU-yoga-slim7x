@@ -138,21 +138,43 @@ int main() {
     assert(session.request(11,2,0,true,false,true) == K::NotReady);
     for (unsigned i=1; i<256; ++i)
         assert(session.request(i,0,0,false,false,false) != K::Connected);
+    YogaOpenPacer pacer{};
+    for (unsigned i=0; i<8; ++i) assert(!pacer.burst(112, 900000));
+    for (unsigned i=0; i<100; ++i) assert(pacer.burst(112, 999999));
+    assert(!pacer.burst(113, 999999) && pacer.burst(112, 999999));
+    assert(!pacer.burst(144, 999999) && !pacer.burst(112, 999999));
+    for (unsigned i=0; i<8; ++i) pacer.burst(112, 999999);
+    assert(!pacer.burst(112, 1000000));
     YogaAdreno::State state{};
-    uint32_t regs[] = {0,0,0,0,1,0x20c,3,3};
+    constexpr uint32_t on = 1u << 31;
+    uint32_t regs[] = {0x22f801, 0, 1, 1, on, 0, 0, 0, 1, 0x20c, 3, 3};
+    const uint32_t addresses[] = {0x03d99108,0x03d9953c,0x03d9911c,0x03d9913c,
+        0x03d9953c,0x03d7e340,0x03d8ec4c,0x03d00840,0x03d02020,0x03d02008,0x03d02018,0x03d0201c};
     unsigned index = 0;
     auto gpuSample = [&]() {
         index = 0;
-        return state.sample([&](uint32_t, uint32_t &v){ assert(index < 8); v=regs[index++]; return true; });
+        return state.sample([&](uint32_t a, uint32_t &v){
+            assert(index < 12 && a == addresses[index]); v=regs[index++]; return true;
+        });
     };
-    assert(!strcmp(gpuSample(), "cx-off") && index==1);
-    regs[0]=1u<<31; regs[1]=2;
-    assert(!strcmp(gpuSample(), "gx-clock-off") && index==2);
-    regs[1]=0; regs[2]=1;
-    assert(!strcmp(gpuSample(), "ahb-fenced") && index==3);
-    regs[2]=0;
+    assert(!strcmp(gpuSample(), "cx-off") && index==2);
+    regs[1]=~0u;
+    assert(!strcmp(gpuSample(), "cx-unavailable") && index==2);
+    regs[1]=on;
+    assert(!strcmp(gpuSample(), "cx-external") && index==2);
+    regs[0]=on; regs[2]=on;
+    assert(!strcmp(gpuSample(), "clocks-halted") && index==4);
+    regs[2]=1; regs[3]=0;
+    assert(!strcmp(gpuSample(), "clocks-unvoted") && index==4);
+    regs[3]=1; regs[4]=0;
+    assert(!strcmp(gpuSample(), "cx-changing") && index==5);
+    regs[4]=on; regs[5]=2;
+    assert(!strcmp(gpuSample(), "gx-clock-off") && index==6);
+    regs[5]=0; regs[6]=1;
+    assert(!strcmp(gpuSample(), "ahb-fenced") && index==7);
+    regs[6]=0;
     assert(!strcmp(gpuSample(), "ring-idle-unowned") && state.words==8192);
-    regs[7]=8192;
+    regs[11]=8192;
     assert(!strcmp(gpuSample(), "bad-pointer"));
     YogaAdreno::Fence f{};
     assert(f.encode(0x400000, 7, 8188, 8192) && f.packet[0]==0x703d8003);

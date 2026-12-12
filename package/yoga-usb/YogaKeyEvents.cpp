@@ -6,6 +6,14 @@
 #include <sys/proc.h>
 #include "YogaKeySession.h"
 
+extern "C" uint64_t xhci_now_us(void);
+static YogaOpenPacer pacer;
+static unsigned paced;
+extern "C" unsigned yoga_paced_opens(void);
+extern "C" unsigned yoga_paced_opens(void) {
+    return __atomic_load_n(&paced, __ATOMIC_RELAXED);
+}
+
 class YogaKeyClient final : public IOUserClient {
     OSDeclareDefaultStructors(YogaKeyClient)
     YogaKeySession session;
@@ -47,6 +55,14 @@ class AppleKeyStore final : public IOService {
         if (!out) return kIOReturnBadArgument;
         *out = nullptr;
         if (!task || isInactive()) return kIOReturnNotReady;
+        // This is the synchronous open path, before allocation/attach.
+        // Yield on retry storms. Every attempt still reaches the normal
+        // IOKit checks and returns its own error, including MACF denials.
+        if (pacer.burst((uint32_t)proc_selfpid(), xhci_now_us())) {
+            __atomic_fetch_add(&paced, 1u, __ATOMIC_RELAXED);
+            IOSleep(100);
+            if (isInactive()) return kIOReturnNotReady;
+        }
         auto *client = OSTypeAlloc(YogaKeyClient);
         if (!client) return kIOReturnNoMemory;
         bool linked = client->initWithTask(task, security, type, props) && client->attach(this);

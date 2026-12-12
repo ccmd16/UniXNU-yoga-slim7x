@@ -2,6 +2,7 @@
 // Host-only test. The wrapper substitutes a clock and masks the ARM-only IRQ hook.
 #include "yoga-worker-mock.h"
 #include "transport.cpp"
+extern "C" unsigned yoga_paced_opens(void) { return 23; }
 #include "YogaBootLog.cpp"
 
 static unsigned displayReports, powerReports;
@@ -64,6 +65,7 @@ int main(int argc, char **argv) {
     deny = true; // Simulate constant contention on the opportunistic path.
     yoga_bootlog_putc('x');
     try { worker(nullptr, 0); } catch (Finished &) {}
+    assert(yogaWriterProgress() == (240ull << 8));
     assert(ticks == 241 && sampled == 0 && reads == 0);
     try { sampler(nullptr, 0); } catch (Finished &) {}
     assert(ticks == 241 && collecting && maps == 4 && reads == 61 * 33);

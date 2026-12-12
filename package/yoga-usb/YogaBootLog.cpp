@@ -7,6 +7,8 @@
 #include <pexpert/pexpert.h>
 
 extern "C" void yoga_bootlog_putc(char);
+extern "C" unsigned yoga_paced_opens(void);
+static void storeByte(uint64_t index, char value);
 
 namespace {
 constexpr unsigned kBlockBytes = 4096;
@@ -131,6 +133,10 @@ bool validSnapshot(uint32_t slot, const Snapshot &old)
 // Only the sampler writes progress. A single word keeps report and phase
 // coherent even when a reader preempts a stalled printf or registry query.
 uint64_t progress;
+uint64_t writerState;
+void writerStage(uint64_t tick, unsigned stage) {
+    __atomic_store_n(&writerState, (tick << 8) | stage, __ATOMIC_RELEASE);
+}
 void sampler(void *, wait_result_t)
 {
     for (uint64_t report = 1; ; ++report) {
@@ -139,41 +145,57 @@ void sampler(void *, wait_result_t)
     }
 }
 
-void decimal(uint64_t value)
+void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
 {
-    char digits[20];
-    unsigned n = 0;
-    do {
-        digits[n++] = '0' + value % 10;
-        value /= 10;
-    } while (value);
-    while (n) yoga_bootlog_putc(digits[--n]);
-}
-
-void checkpoint(uint64_t tick)
-{
-    // Do not enter the console or IOKit from this heartbeat.
+    // Single reservation. A console producer can interrupt this writer
+    // without splitting a heartbeat or disturbing the console timestamp.
+    char line[224];
+    unsigned used = 0;
+    auto literal = [&](const char *s) { while (*s && used < sizeof(line)) line[used++] = *s++; };
+    auto decimal = [&](uint64_t v) {
+        char digits[20];
+        unsigned n = 0;
+        do { digits[n++] = '0' + v % 10; v /= 10; } while (v);
+        while (n && used < sizeof(line)) line[used++] = digits[--n];
+    };
     const uint64_t state = __atomic_load_n(&progress, __ATOMIC_ACQUIRE);
-    for (const char *p = "\nYoga writer: tick="; *p; ++p) yoga_bootlog_putc(*p);
-    decimal(tick);
-    for (const char *p = " report="; *p; ++p) yoga_bootlog_putc(*p);
-    decimal(state >> 8);
-    for (const char *p = " phase="; *p; ++p) yoga_bootlog_putc(*p);
-    decimal(state & 255);
-    yoga_bootlog_putc('\n');
+    const uint64_t now = xhci_now_us();
+    const uint64_t origin = __atomic_load_n(&firstUs, __ATOMIC_RELAXED);
+    literal("\n["); decimal(now >= origin ? now - origin : 0);
+    literal("us] Yoga writer: tick="); decimal(tick);
+    literal(" report="); decimal(state >> 8);
+    literal(" phase="); decimal(state & 255);
+    literal(" aks_paced="); decimal(yoga_paced_opens());
+    literal(" missed="); decimal(failures);
+    literal(" prev_save_us="); decimal(elapsed);
+    literal("\n");
+    const uint64_t pos = __atomic_fetch_add(&total, used, __ATOMIC_RELAXED);
+    for (unsigned i = 0; i < used; ++i) storeByte(pos + i, line[i]);
 }
 
 void worker(void *, wait_result_t)
 {
+    unsigned failures = 0;
+    uint64_t elapsed = 0;
     for (uint64_t tick = 0; ; ++tick) {
         // Keep two-second coverage through the first two slow reports.
         if (tick <= 112 || tick % 4 == 0) {
-            if (tick >= 60) checkpoint(tick);
-            save(false, nullptr, true);
+            writerStage(tick, 1);
+            if (tick >= 60) checkpoint(tick, failures, elapsed);
+            const uint64_t start = xhci_now_us();
+            writerStage(tick, 2);
+            if (!save(false, nullptr, true) && tick >= 60) ++failures;
+            elapsed = xhci_now_us() - start;
+            writerStage(tick, 0);
         }
         IOSleep(2000);
     }
 }
+}
+
+uint64_t yogaWriterProgress()
+{
+    return __atomic_load_n(&writerState, __ATOMIC_ACQUIRE);
 }
 
 void yogaSampleProgress(uint64_t report, uint8_t phase)
@@ -183,7 +205,11 @@ void yogaSampleProgress(uint64_t report, uint8_t phase)
 
 static void appendByte(char value)
 {
-    const uint64_t index = __atomic_fetch_add(&total, 1, __ATOMIC_RELAXED);
+    storeByte(__atomic_fetch_add(&total, 1, __ATOMIC_RELAXED), value);
+}
+
+static void storeByte(uint64_t index, char value)
+{
     const uint32_t at = index < kHalfBytes ? static_cast<uint32_t>(index) :
                         kHalfBytes + (index - kHalfBytes) % kHalfBytes;
     uint8_t *destination = at < kEarlyBytes ? earlyCapture + at : nullptr;

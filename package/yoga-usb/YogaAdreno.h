@@ -29,17 +29,32 @@ struct YogaAdreno {
         return nullptr;
     }
 
-    // Snapintosh-X1E 9a2bc41, compat/adreno.h (A7xx). Only read CX
-    // unless firmware left it powered. No assumption of q1n1 ring ownership.
-    template<class Read> static const char *cxPhase(Read rd, uint32_t &cx) {
-        if (!rd(0x03d99108, cx) || cx == ~0u) return "cx-unavailable";
-        return (cx & (1u << 31)) ? nullptr : "cx-off";
-    }
-    struct State {
-        uint32_t cx, gx, ahb, status, sqe, control, read, write, words;
+    // X1E80100 GPUCC: 0x9108 is our software vote. gdsc_check_status
+    // polls the separate gds_hw_ctrl (0x953c) for this votable domain.
+    // A rail held up by another client is not a lease to inspect the CP.
+    struct Power {
+        uint32_t cx, hw, busClock, gmuClock;
+        template<class Read> const char *power(Read rd) {
+            *this = {};
+            constexpr uint32_t on = 1u << 31;
+            if (!rd(0x03d99108, cx) || cx == ~0u ||
+                !rd(0x03d9953c, hw) || hw == ~0u) return "cx-unavailable";
+            if (!(hw & on)) return "cx-off";
+            if ((cx & 1) || !(cx & on)) return "cx-external";
+            if (!rd(0x03d9911c, busClock) || busClock == ~0u ||
+                !rd(0x03d9913c, gmuClock) || gmuClock == ~0u) return "clocks-unavailable";
+            if ((busClock | gmuClock) & on) return "clocks-halted";
+            if (!(busClock & gmuClock & 1)) return "clocks-unvoted";
+            uint32_t confirm;
+            if (!rd(0x03d9953c, confirm) || confirm != hw) return "cx-changing";
+            return nullptr;
+        }
+    };
+    struct State : Power {
+        uint32_t gx, ahb, status, sqe, control, read, write, words;
         template<class Read> const char *sample(Read rd) {
             *this = {};
-            if (const char *phase = cxPhase(rd, cx)) return phase;
+            if (const char *phase = power(rd)) return phase;
             if (!rd(0x03d7e340, gx) || gx == ~0u) return "gx-unavailable";
             if (gx & 3) return "gx-clock-off";
             if (!rd(0x03d8ec4c, ahb) || (ahb & 1)) return "ahb-fenced";

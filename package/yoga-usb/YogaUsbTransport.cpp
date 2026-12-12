@@ -426,6 +426,11 @@ void yogaSampleReport()
     static uint64_t reports;
     const uint64_t current = reports + 1;
     yogaSampleProgress(current, 1);
+    if (current >= 30) {
+        const uint64_t writer = yogaWriterProgress();
+        printf("Yoga live: report=%llu writer=%llu stage=%u\n",
+               (unsigned long long)current, (unsigned long long)(writer >> 8), (unsigned)(writer & 255));
+    }
     if (!reports) {
         yogaProbeGraphics();
         // The sampler runs for the lifetime of the transport. Keep

@@ -1,0 +1,76 @@
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -2728,6 +2728,49 @@
+ 	return internal_io_service_match_property_table(service, matching, matchingCnt, matches);
+ }
+
++/* Observe actual GUI lookups separately from helper opens. No request
++ * bodies, property values, port names, task addresses or entitlement data. */
++static void
++yoga_gui_service(OSDictionary *matching, IOService *service, const char *op, IOReturn result)
++{
++	char name[32] = {};
++	proc_selfname(name, sizeof(name));
++	bool ws = !strncmp(name, "WindowServer", sizeof(name));
++	if (!ws && strncmp(name, "loginwindow", sizeof(name))) {
++		return;
++	}
++	static unsigned counts[2][2];
++	unsigned *counter = &counts[ws ? 1 : 0][matching ? 0 : 1];
++	if (__atomic_load_n(counter, __ATOMIC_RELAXED) >= 48) {
++		return;
++	}
++	const char *provider = nullptr;
++	if (matching) {
++		OSString *key = OSDynamicCast(OSString, matching->getObject("IOProviderClass"));
++		if (!key || !key->getLength() || key->getLength() > 63) {
++			return;
++		}
++		provider = key->getCStringNoCopy();
++		for (unsigned i = 0; i < key->getLength(); ++i) {
++			char c = provider[i];
++			if (!(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') &&
++			    !(c >= '0' && c <= '9') && c != '_') {
++				return;
++			}
++		}
++	} else {
++		provider = service->getMetaClass()->getClassName();
++	}
++	if (__atomic_fetch_add(counter, 1u, __ATOMIC_RELAXED) >= 48) {
++		return;
++	}
++	if (matching && !service && !strncmp(op, "query-many", 11)) {
++		IOLog("Yoga GUI: %s query-many %s\n", name, provider);
++	} else {
++		IOLog("Yoga GUI: %s %s %s result=%x\n", name, op, provider, (unsigned)result);
++	}
++}
++
+ static kern_return_t
+ internal_io_service_get_matching_services(
+ 	mach_port_t main_port,
+@@ -2747,6 +2790,7 @@
+ 	obj = OSUnserializeXML(matching, matching_size);
+
+ 	if ((dict = OSDynamicCast( OSDictionary, obj))) {
++		yoga_gui_service(dict, nullptr, "query-many", 0);
+ 		IOTaskRegistryCompatibilityMatching(current_task(), dict);
+ 		*existing = IOUserIterator::withIterator(IOService::getMatchingServices( dict ));
+ 		kr = kIOReturnSuccess;
+@@ -2833,6 +2877,7 @@
+ 		IOTaskRegistryCompatibilityMatching(current_task(), dict);
+ 		*service = IOService::copyMatchingService( dict );
+ 		kr = *service ? kIOReturnSuccess : kIOReturnNotFound;
++		yoga_gui_service(dict, nullptr, "lookup", kr);
+ 	} else {
+ 		kr = kIOReturnBadArgument;
+ 	}
+@@ -4602,5 +4647,6 @@
+ 		}
+ 	}while (false);
+
++	yoga_gui_service(nullptr, service, "open", res);
+ 	*connection = client;
+ 	*result = res;

@@ -31,9 +31,10 @@ extern "C" void yoga_gpu_power_report(void);
 extern "C" void yoga_gpu_power_report(void)
 {
     if (!__atomic_load_n(&yogaGpuReadyForProbe, __ATOMIC_ACQUIRE)) return;
-    uint32_t cx = 0;
-    const char *phase = YogaAdreno::cxPhase(yogaReadGpuStatus, cx);
-    IOLog("Yoga GPU: userspace %s cx=%x owned=0\n", phase ? phase : "cx-on", cx);
+    YogaAdreno::Power p = {};
+    const char *phase = p.power(yogaReadGpuStatus);
+    IOLog("Yoga GPU: userspace %s cx=%x hw=%x busclk=%x gmuclk=%x owned=0\n",
+          phase ? phase : "cx-on", p.cx, p.hw, p.busClock, p.gmuClock);
 }
 
 class YogaAdrenoPlatform final : public IOService {
@@ -82,8 +83,9 @@ public:
         const char *phase = state.sample(yogaReadGpuStatus);
         __atomic_store_n(&yogaGpuReadyForProbe, true, __ATOMIC_RELEASE);
         setProperty("PowerAndRingState", phase);
-        IOLog("Yoga GPU: %s cx=%x gx=%x ahb=%x rbbm=%x sqe=%x rb=%x r=%u w=%u words=%u owned=0\n",
-              phase, state.cx, state.gx, state.ahb, state.status, state.sqe,
+        IOLog("Yoga GPU: %s cx=%x hw=%x busclk=%x gmuclk=%x gx=%x ahb=%x rbbm=%x sqe=%x rb=%x r=%u w=%u words=%u owned=0\n",
+              phase, state.cx, state.hw, state.busClock, state.gmuClock,
+              state.gx, state.ahb, state.status, state.sqe,
               state.control, state.read, state.write, state.words);
         setName("Yoga Adreno X1-85 platform");
         registerService();

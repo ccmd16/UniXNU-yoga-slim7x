@@ -38,5 +38,5 @@ with tempfile.TemporaryDirectory() as temp:
     seq, panic, text = read_log(data)
     assert (seq, panic) == (145, 0)
     assert b"Yoga writer: tick=94 report=46 phase=11" in text
-    assert b"Yoga writer: tick=240 report=46 phase=11" in text
+    assert b"Yoga writer: tick=240 report=46 phase=11 aks_paced=23 missed=0 prev_save_us=0" in text
     print("PASS: independent writer during stalled report 46, 61 samples, panic retry and CRC recovery")
