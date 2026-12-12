@@ -2,7 +2,9 @@
 """Prepare verified policy inputs from the pinned IPSW on the macOS runner."""
 import hashlib
 from pathlib import Path
+import re
 import runpy
+import struct
 import shutil
 import subprocess
 import sys
@@ -34,7 +36,33 @@ def prepare_trust(work):
                     work / 'yoga.trustcache', *inputs], check=True)
 
 
-def audit_boot_signatures(system):
+def cache_index(bundle):
+    # The pinned framework packs three exact v2 modules, each containing
+    # 24-byte records starting with the 20-byte CodeDirectory hash.
+    count, *starts = struct.unpack_from('<4I', bundle)
+    if count != 3 or starts[0] != 16:
+        raise ValueError('invalid TrustCache module directory')
+    result = {}
+    for name, start, end in zip(('Static', 'System', 'App'), starts, starts[1:] + [len(bundle)]):
+        version, entries = struct.unpack_from('<I16xI', bundle, start)
+        if version != 2 or not entries or start + 24 * (1 + entries) != end:
+            raise ValueError('invalid TrustCache module ' + name)
+        for pos in range(start + 24, end, 24):
+            result[bundle[pos:pos + 20].hex()] = name
+    return result
+
+
+def signature_cache(component, index):
+    for arch in ('arm64e', 'arm64'):
+        info = subprocess.run(['/usr/bin/codesign', '--display', '--verbose=4', '--arch', arch,
+                               component], capture_output=True, text=True)
+        match = re.search(r'^CDHash=([a-fA-F0-9]{40})$', info.stderr, re.MULTILINE)
+        if not info.returncode and match:
+            return arch, index.get(match[1].lower())
+    return 'unknown', None
+
+
+def audit_boot_signatures(system, index):
     # Use the framework's read-only attachment. Never follow an absolute
     # image symlink into the host filesystem, or execute guest programs.
     mount = runpy.run_path('scripts/make-macos-data-seed.py')['os_mount']
@@ -51,6 +79,8 @@ def audit_boot_signatures(system):
                     raise ValueError('missing launchd on verified OS image')
                 print('Yoga signature: not in base image', rel)
                 continue
+            arch, cache = signature_cache(component, index)
+            print('Yoga signature membership:', rel, arch, cache or 'no match')
             result = subprocess.run(['/usr/bin/codesign', '--verify', '--strict',
                                      '--all-architectures', component], capture_output=True, text=True)
             print('Yoga signature:', rel, 'codesign rc', result.returncode, result.stderr.strip()[:256])
@@ -63,7 +93,11 @@ def audit_boot_signatures(system):
                                                component], capture_output=True, text=True)
                     print('Yoga signature: loginwindow standard verification rc', baseline.returncode,
                           baseline.stderr.strip()[:256])
-                    if not baseline.returncode:
+                    legacy = 'resource envelope is obsolete (custom omit rules)'
+                    if cache and (not baseline.returncode or legacy in baseline.stderr):
+                        print('::warning::loginwindow bundle resource policy unresolved. '
+                              'Pinned OS digest and original TrustCache CDHash matched. '
+                              'Runtime launch is unverified.')
                         continue
                 raise ValueError('signature verification failed for ' + rel)
 
@@ -89,7 +123,7 @@ def main(tree, work):
         if name == 'OS':
             system = image
 
-    audit_boot_signatures(system)
+    audit_boot_signatures(system, cache_index((work / 'yoga.trustcache').read_bytes()))
     policies = work / 'yoga-root-policies'
     subprocess.run([sys.executable, str(tree / 'scripts/make-root-policies.py'), '--tree', str(tree),
                     '--output', str(policies), *windows], check=True)

@@ -141,7 +141,7 @@ inputs = ["Yoga right-side USB 1 SS2, the 26C5035r IPSW System and cryptex volum
 configuration = ["Use the right xHCI controller with 512-byte logical USB sectors, the verified System and cryptex windows, and a packed APFS Data seed held in RAM."]
 procedure = ["Build and verify the root windows, confirm the physical external USB sector ranges, and publish the System and Data devices from the native USB transport."]
 findings = [
-  "Build against the generated ISC seed header and publish a separate blank volatile ISC GPT before root windows, with independent xART, Preboot and Hardware roles. Check both GPTs and bound writes to the APFS partition. Reconstruct each immutable page under the block lock and compare all stored pages to the formatter output in CI. Honor SuperSpeed bulk companion burst limits and remove a duplicate polling delay.",
+  "Build against the generated ISC seed header and publish a separate blank volatile ISC GPT before root windows, with independent xART, Preboot and Hardware roles. Check both GPTs and bound writes to the APFS partition. Use only original IPSW trust modules to check ARM boot component CDHashes. Reconstruct each immutable page under the block lock and compare all stored pages to the formatter output in CI. Honor SuperSpeed bulk companion burst limits and remove a duplicate polling delay.",
 
   "Use compiler byte copies in the cache header independently of IOKit include order (Actions 48940798520). Cache signed root transport reads with bounded stream lookahead. Replay a separate seed-bound Data file before publishing packed media. Commit payload and SHA256 header with separate syncs, reject corruption and stop on exhaustion. No compaction.",
 
@@ -344,7 +344,7 @@ inputs = ["UniXNU Format 2 packaging and macos-26 GitHub Actions CI."]
 configuration = ["stage1-kernel.yml validates the porting record, signs and validates the pinned IPSW windows, prelinks the native EL1 4 KiB kernel, and packages it with the EFI loaders, verified policy bundle and Data seed."]
 procedure = ["Run stage1-kernel.yml and porting-record.yml on every push to main."]
 findings = [
-  "Verify the run-length encoded pages before prelink. Report strict resource-rule diagnostics and ordinary verification separately for the original loginwindow. Pin the CrossDarwin macOS-ForSheng prepare_qemu_isc.py formatter by revision and digest. Validate sparse disk geometry and APFS identities. Run host codesign checks against read-only OS files in addition to the three pinned trust caches.",
+  "Verify the run-length encoded pages before prelink. Report both host resource-rule failures separately from ARM CodeDirectory membership for stock loginwindow. The host custom omit diagnostic is unresolved and guest launch remains unverified. Pin the CrossDarwin macOS-ForSheng prepare_qemu_isc.py formatter by revision and digest. Validate sparse disk geometry and APFS identities. Run host codesign checks against read-only OS files in addition to the three pinned trust caches.",
 
   "EnableDataJournal optionally provisions a revision-specific 256 MiB external file. Validate extent isolation and both raw anchors before publishing the two menu arguments.",
 
