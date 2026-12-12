@@ -89,6 +89,6 @@ extern "C" IOService *yoga_keyevents_allocate(void);
 extern "C" void yoga_start_services(IOService *, bool);
 extern "C" void yoga_start_services(IOService *provider, bool events)
 {
-    if (events) yogaPublishPlatform(provider, yoga_keyevents_allocate(), "AKS notifications only");
+    if (events) yogaPublishPlatform(provider, yoga_keyevents_allocate(), "AKS availability client");
     yogaPublishPlatform(provider, OSTypeAlloc(YogaAdrenoPlatform), "GPU resources only");
 }

@@ -10,11 +10,13 @@ summary = "Lenovo Yoga Slim 7x (X1E-78-100, Adreno X1-85): Stage 1 Format 2 macO
 id = "configuration"
 status = "planned"
 components = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "DarwinBoot"]
-paths = ["patches/xnu/yoga-macos-startup.patch", "board.toml", "feeds.toml", "configs/**", ".github/**", ".gitignore", "scripts/build-yoga-stage1-stubs.py", "patches/xnu/macos-4k-stack-alignment.patch"]
+paths = ["patches/xnu/series", "patches/xnu/yoga-macos-startup.patch", "board.toml", "feeds.toml", "configs/**", ".github/**", ".gitignore", "scripts/build-yoga-stage1-stubs.py", "patches/xnu/macos-4k-stack-alignment.patch"]
 inputs = ["Lenovo Yoga Slim 7x (Qualcomm Snapdragon X Elite X1E-78-100, 12x Oryon, Adreno X1-85 0x43050c01, 32 GiB RAM, stock ARM64 UEFI + GOP)."]
 configuration = ["Format 2 board.toml targets macos-27.3-26C5035r with yoga_slim7x_macos_defconfig and the verified source storage runtime."]
 procedure = ["Validate configuration with ./unixnu defconfig yoga_slim7x_macos_defconfig -D ../UniXNU-yoga-slim7x and porting-record.py check."]
 findings = [
+  "Apply the console batch patch after the earlier panic and serial log taps.",
+
   "Select GopFramebuffer and validate the fixed macOS IOSurface and IOMobileGraphicsFamily closure. Keep the CPU copy as the unowned GPU ring fallback.",
 
   "Apply the Darwin 26 startup changes after the profile Hardware patch. Preserve signed payloads, root policies and boot arguments.",
@@ -118,11 +120,13 @@ evidence = [
 id = "display"
 status = "planned"
 components = ["GopFramebuffer"]
-paths = ["package/yoga-usb/YogaDisplay.cpp", "scripts/build-yoga-display.py", "dts/yoga_slim7x.dts", "tools/pack-stage1-esp.py", "tools/uefi-font/**", "patches/unixnu/**", "patches/xnu/yoga-arm-init-markers.patch"]
+paths = ["patches/xnu/yoga-console-scroll.patch", "package/yoga-usb/YogaDisplay.cpp", "scripts/build-yoga-display.py", "dts/yoga_slim7x.dts", "tools/pack-stage1-esp.py", "tools/uefi-font/**", "patches/unixnu/**", "patches/xnu/yoga-arm-init-markers.patch"]
 inputs = ["UEFI GOP framebuffer for 14.5-inch 2944x1840 OLED eDP panel."]
 configuration = ["Stage 1 uses macos-verbose-text-console (vc-text=1) on DarwinBoot GOP PE_state.video; GopFramebuffer is enabled for the IOBSD transition."]
 procedure = ["Confirm vc-text=1 kernel console renders on panel during Stage 1 boot."]
 findings = [
+  "Batch full-screen text scrolls in 24-line steps while retaining the previous lines, narrow regions and the independent raw console stream. QEMU simulated 79 scrolls for 2000 lines at 115 rows.",
+
   "Build the pinned macOS Legacy ABI subset for real GOP, register after IOBSD and report opens, IOSurface offers, copies and retirements. No SM8550 DPU or fake completion.",
 
   "The new GPU resource check leaves the GOP console active. Service counts distinguish framebuffer registration from WindowServer progress.",
@@ -157,6 +161,8 @@ inputs = ["Yoga right-side USB 1 SS2, the 26C5035r IPSW System and cryptex volum
 configuration = ["Use the right xHCI controller with 512-byte logical USB sectors, the verified System and cryptex windows, and a packed APFS Data seed held in RAM."]
 procedure = ["Build and verify the root windows, confirm the physical external USB sector ranges, and publish the System and Data devices from the native USB transport."]
 findings = [
+  "Provide an availability-only AKS user client using UniXNU AppleKeyStoreState 309cf58 selector numbers. Only a valid connection handshake succeeds. Missing keybag queries report NotFound. Wrap and unwrap stay unavailable. No device-ID derived keys.",
+
   "New versions use a 1 GiB external append journal with immutable end anchors. Bound normal I/O wait for the panic snapshot and coalesce payload with its zero tail before durable header commit. QEMU replay at block 268912 returned 16384 bytes with two writes with and without simulated contention.",
 
   "Preserve the exact Hardware basename across the Data firmlink to allow apfs_boot_util to resolve the mount. The iSC image remains volatile. Use a 16 MiB four-way cache for small reads and prefetch tails. Split misses before resident pages and count single and full BOT requests.",
@@ -202,6 +208,8 @@ inputs = ["Qualcomm Adreno X1-85 (chip_id 0x43050c01, A7xx architecture)."]
 configuration = ["Target UniXNU/Adreno740 + UniXNU/NativeMetal (A740/A750 lineage) in Stage 3."]
 procedure = ["Adapt Adreno740 GMU/HFI/SMMU and NativeMetal to X1-85 register/firmware layout."]
 findings = [
+  "Confirmed CP_MEM_WRITE header against UniXNU AdrenoPM4 282606b in ARM64 QEMU. Packet encoding is not a physical completion test.",
+
   "Snapintosh-X1E 9a2bc41 A7xx CX, GX, AHB, SQE and ring checks run without power writes. Exercise CP_MEM_WRITE token plus RPTR matching in host tests. Adreno740 uses SM8550 power and firmware. The Metal bridge expects an active Turnip user client. No GPU submissions or accelerated device advertised.",
 
   "Start a platform service after validating all 13 X1-85 ADT fields. Register GPU, GMU and SMMU device memory descriptors without mapping registers or claiming acceleration.",
@@ -330,11 +338,13 @@ evidence = [
 id = "diagnostics"
 status = "planned"
 components = []
-paths = ["patches/xnu/yoga-macos-startup.patch", "package/yoga-usb/YogaKeyEvents.cpp", "patches/xnu/yoga-launch-progress.patch", "package/yoga-usb/YogaBootLog.cpp", "scripts/*diag*", "tools/patch-darwinboot-el2.py", "tools/pack-stage1-esp.py", "tools/read-yoga-boot-log.py", "tools/capture-yoga-cdc.ps1", "package/yoga-cdc/*", "patches/unixnu/**", "patches/xnu/series", "patches/xnu/yoga-arm-init-markers.patch", "patches/xnu/yoga-early-boot-log.patch", "patches/xnu/yoga-boot-diagnostics.patch"]
+paths = ["package/yoga-usb/YogaKeySession.h", "patches/xnu/yoga-console-scroll.patch", "patches/xnu/yoga-macos-startup.patch", "package/yoga-usb/YogaKeyEvents.cpp", "patches/xnu/yoga-launch-progress.patch", "package/yoga-usb/YogaBootLog.cpp", "scripts/*diag*", "tools/patch-darwinboot-el2.py", "tools/pack-stage1-esp.py", "tools/read-yoga-boot-log.py", "tools/capture-yoga-cdc.ps1", "package/yoga-cdc/*", "patches/unixnu/**", "patches/xnu/series", "patches/xnu/yoga-arm-init-markers.patch", "patches/xnu/yoga-early-boot-log.patch", "patches/xnu/yoga-boot-diagnostics.patch"]
 inputs = ["GOP vc-text=1 framebuffer console and USB CDC serial logging."]
 configuration = ["Select the GOP text console with -v serial=0 vc-text=1."]
 procedure = ["Capture early DarwinBoot and XNU console output on screen and serial."]
 findings = [
+  "Report bounded AKS selector IDs and calling PIDs without key or request contents. No state, identity or credential is fabricated.",
+
   "Record actual random read and reseed results without payloads and unsupported AKS client type. No synthetic entropy, scheduled count or key responses.",
 
   "Expose the public read-only alias for the existing Lockdown Mode state. Trace bounded PID 1 sysctl errors and SIGABRT provenance. Publish real successful random write counts only if absent. Report random device and seed path lookup status without content. Add optional AKS matching notifications with no key backend and no user clients.",
@@ -372,8 +382,10 @@ findings = [
 ]
 completion = ["Early boot logs captured cleanly for every stage."]
 limits = ["XNU USB persistence depends on the controller and the external log extent becoming available. The writer preserves the first and last MiB if the log exceeds 2 MiB. CDC preserves console output from before enumeration once the native poller starts; failures before that startup point cannot be transmitted by the poller."]
-next_action = ["Check PID 1 queries, seedctl status, actual key service availability and the next launchd milestone. No SEP, keybag or virtual entropy device is supplied."]
+next_action = ["Identify the process and first failing method. Check keystore-init and APFS volume keybag separately."]
 evidence = [
+  { kind = "device", revision = "9b49c6c1bedfb1e7a3dbeaf8654850f666b4bf84", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48969832531", result = "The keystore-init process left at 151.30 s. The first recorded AKS open refusal was later at 179.47 s." },
+
   { kind = "device", revision = "9b49c6c1bedfb1e7a3dbeaf8654850f666b4bf84", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48969832531", result = "User reseed count is readable. Scheduled counter and seed file absent. Notification-only AKS does not implement key operations." },
 
   { kind = "device", revision = "c6e22669293c04f00480060a5fb8030efd4dfa23", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48965226815", result = "launchd logged both mount phases then PID 1 exited by SIGABRT after init_exclavekit. applekeystored exited 0x100 and prng_seedctl 0xd00." },
@@ -392,6 +404,8 @@ inputs = ["UniXNU Format 2 packaging and macos-26 GitHub Actions CI."]
 configuration = ["stage1-kernel.yml validates the porting record, signs and validates the pinned IPSW windows, prelinks the native EL1 4 KiB kernel, and packages it with the EFI loaders, verified policy bundle and Data seed."]
 procedure = ["Run stage1-kernel.yml and porting-record.yml on every push to main."]
 findings = [
+  "Keep the key session in the deferred YogaKeyEvents unit and preserve the prior external version. Hardware: NOT RUN for this change.",
+
   "Apply and verify a single launchd override for com.apple.watchdogd on the new development Data seed only. This loses the userspace watchdog until a hardware provider is implemented. Do not modify system binaries or old installations. Hardware: NOT RUN for this change.",
 
   "Link YogaKeyEvents as a separate deferred initializer only used when no AKS class exists. Keep platform resources in the deferred storage translation unit. Hardware: NOT RUN for this change.",

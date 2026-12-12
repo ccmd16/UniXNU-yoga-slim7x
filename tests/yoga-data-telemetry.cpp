@@ -14,6 +14,7 @@ static void IOFree(void *p, size_t) { --allocated; free(p); }
 #include "YogaDataOverlay.h"
 #include "YogaTelemetry.h"
 #include "YogaAdreno.h"
+#include "YogaKeySession.h"
 #include "YogaBurst.h"
 struct Seed {
     uint64_t bytes = 64ULL << 30;
@@ -124,6 +125,19 @@ static void cacheTests() {
     assert(!d.update(98, 4, 0, -9999) && d.update(97, 4, 10, 810) == -1);
 }
 int main() {
+    using K = YogaKeySession;
+    K session{};
+    assert(session.request(17,0,0,false,false,false) == K::NotReady);
+    assert(session.request(0,0,0,false,false,true) == K::Invalid);
+    assert(session.request(0,0,0,false,false,false) == K::Connected);
+    assert(session.request(14,0,1,false,true,false) == K::Missing);
+    assert(session.request(7,1,1,false,true,false) == K::Invalid);
+    assert(session.request(7,1,1,true,true,false) == K::Missing);
+    assert(session.request(35,1,0,true,false,true) == K::Missing);
+    assert(session.request(10,2,1,true,true,true) == K::NotReady);
+    assert(session.request(11,2,0,true,false,true) == K::NotReady);
+    for (unsigned i=1; i<256; ++i)
+        assert(session.request(i,0,0,false,false,false) != K::Connected);
     YogaAdreno::State state{};
     uint32_t regs[] = {0,0,0,0,1,0x20c,3,3};
     unsigned index = 0;

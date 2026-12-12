@@ -1,0 +1,36 @@
+diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
+--- a/osfmk/console/video_console.c
++++ b/osfmk/console/video_console.c
+@@ -860,4 +860,16 @@
+ }
+
++/* Batch full-screen boot scrolling. Keep at least 24 lines visible, and
++ * preserve one-line behaviour for explicit terminal scroll regions.
++ * The independent serial_console tap still records every character. */
++static void
++yoga_console_advance(void)
++{
++	unsigned int lines = (gc_scrreg_top == 0 && gc_scrreg_bottom == gc_buffer_rows &&
++	    gc_scrreg_bottom >= 48) ? 24 : 1;
++	gc_scroll_up((int)lines, gc_scrreg_top, gc_scrreg_bottom);
++	gc_y = gc_scrreg_bottom - lines;
++}
++
+ static void
+ gc_putc_normal(unsigned char ch)
+@@ -889,6 +901,5 @@
+ 	case '\n':              /* Line feed		 */
+ 		if (gc_y >= gc_scrreg_bottom - 1) {
+-			gc_scroll_up(1, gc_scrreg_top, gc_scrreg_bottom);
+-			gc_y = gc_scrreg_bottom - 1;
++			yoga_console_advance();
+ 		} else {
+ 			gc_y++;
+@@ -918,6 +929,5 @@
+ 				gc_x = 0;
+ 				if (gc_y >= gc_scrreg_bottom - 1) {
+-					gc_scroll_up(1, gc_scrreg_top, gc_scrreg_bottom);
+-					gc_y = gc_scrreg_bottom - 1;
++					yoga_console_advance();
+ 				} else {
+ 					gc_y++;
