@@ -196,7 +196,8 @@ bool yogaUsbLogOpen(uint64_t lba, uint32_t blocks, const uint8_t identity[16])
 bool yogaUsbLogLock(bool panic)
 {
     if (!logBlocks) return false;
-    if (!panic) IOLockLock(ioLock);
+    // A periodic snapshot can retry on the next tick. Never queue it behind root I/O.
+    if (!panic && !IOLockTryLock(ioLock)) return false;
     if (claimBus()) return true;
     if (!panic) IOLockUnlock(ioLock);
     return false;

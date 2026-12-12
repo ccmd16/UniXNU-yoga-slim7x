@@ -28,6 +28,7 @@ findings = [
   "The ESP workflow pins the UniXNU ADT generator that exports Apple interrupt-controller phandles.",
   "The native USB root payload requests contiguous-hint handling suitable for the 4 KiB lockdown mappings.",
   "The default startup uses the framebuffer. The native SS1 CDC console is available with yoga-early-usb-debug=1 and yoga-usb-cdc=1.",
+  "X1E lacks Apple CTRR. Supply the four-byte zero capability in /chosen so ml_unsafe_kernel_text_init records the actual hardware state. Enable root and process diagnostics and the macOS SystemOS union mount mode.",
 ]
 completion = ["Source pins resolve cleanly, porting-record check passes, and Stage 1 macOS 27.3 kernel builds in CI."]
 limits = ["Initial Stage 1 bring-up; storage, GPU, Wi-Fi/BT, and I2C-HID are staged for subsequent milestones."]
@@ -75,9 +76,10 @@ findings = [
   "The USB root profile continues to use all 12 affinity entries and the 19.2 MHz counter. The transport uses that counter for polling timeouts.",
   "The optional early CDC console runs after IOKit initializes and local interrupts are enabled. Right USB storage and log setup run when BSD requests the root disk.",
   "The CDC takeover and final polled panic drain use the same 19.2 MHz architectural counter for their time limits.",
+  "4ded231 reported 10 of 12 cores at the PSCI return snapshot. The count after secondary startup is unknown.",
 ]
 completion = ["All 12 Oryon cores initialize and timer/IPI delivery is stable."]
-limits = ["Pending Stage 1 hardware boot."]
+limits = ["The early sample does not establish steady-state online cores or IPI delivery."]
 next_action = ["Verify CPU_ON and timer/IPI activity across all three clusters before qualifying 12 running cores."]
 evidence = []
 
@@ -123,10 +125,12 @@ evidence = [
   { kind = "source", reference = "patches/xnu/defer-early-media-publication.patch", result = "Yoga 1fb9bdf stopped at IOService.cpp:5399 while the IOMedia metaclass was absent. The verified kernel contains IOStorageFamily and APFS. A publication request with no parent now waits for a later registry quiet transition if the metaclass is absent." },
   { kind = "source", reference = "package/yoga-usb/usb_msc.c", result = "Yoga be61b52 reached BSD root storage setup and APFS module start. The first panic maps to memcpy from the BOT command builder with an unaligned destination at offset 15. The SCSI descriptor now uses byte stores for that DMA mapping." },
   { kind = "source", reference = "package/yoga-usb/YogaUsbTransport.cpp", result = "Yoga 0ed4a2c read the right USB disk capacity and started the SourceStorage and Data block devices. NativeUfs timed out waiting for signed SystemOS volume discovery. The transport now validates the dedicated external log region before handing off to media publication." },
+  { kind = "device", revision = "4ded231bec36f94cf84aaa1f95eeaf047a9baa9a", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48722065271", result = "Both snapshots passed CRC. Sequence 2 recorded SystemOS publication, Data device startup and stage 11 followed by the _unsafe_kernel_text_initialized assertion. No signed media match or mount was established." },
+  { kind = "source", reference = "scripts/build-yoga-usb-storage.py", result = "startRoot owns the single IOService start. Observe first completions, verified reads, matching UUID candidates and their ancestry without changing the signed publication gate or triggering a diagnostic panic. Periodic snapshots skip a busy USB lock." },
 ]
 completion = ["APFS System + Data volumes mount and launchd starts."]
 limits = ["Right USB capacity and Data block device startup are verified on hardware. Signed SystemOS volume discovery and APFS mounts are pending. Data changes are kept in memory during this bring-up."]
-next_action = ["Read the external XNU snapshot after reboot and verify signed root discovery, System and Data mounts, and launchd."]
+next_action = ["Compare SystemOS, App and OS completion status, UUID candidates and ancestry. Verify BSD root, Data, mounted SystemOS and App cryptex before qualifying launchd."]
 
 [[area]]
 id = "gpu"
@@ -157,13 +161,14 @@ findings = [
   "The pinned DarwinBoot may auto-expand that window to 16 GiB. Native 4 KiB XNU reserves 16 bootstrap pages for both mappings and stops before enabling the MMU if that pool is exhausted.",
   "Stage 1 sets window-auto=0 so DarwinBoot uses the 6 GiB bootstrap window. The loader still describes usable memory outside that window.",
   "The firmware log records the outside-window bytes offered to XNU before ExitBootServices. The upstream EARLY_BOOT adoption path probes each offered page and exports the accepted and refused counts.",
+  "4ded231 recorded 274016 pages adopted and zero refused outside the span. This does not measure the final hw.memsize.",
   "Build 9923e78e1987 offered 6 GiB within the window and 25.065 GiB across 14 outside ranges. The run reached magenta and was manually restarted. XNU memory adoption remains unmeasured.",
   "DarwinBoot hands off the packed APFS Data seed and signed hash tables with the USB fileset inside the existing boot window.",
   "After correcting the interrupt provider, Yoga reached MAC policy initialization and hit the arm_vm_init contiguous-hint assertion. The next payload sets use_contiguous_hint=0 during this 4 KiB bring-up.",
   "The repeated Cortex-A710 comparison in Yoga WSL QEMU reproduced arm_vm_init.c:1376 with the hint enabled and returned from arm_vm_prot_finalize with it disabled. The 1fb9bdf hardware run panicked during IOMedia publication before page-table finalization.",
 ]
 completion = ["Full physical RAM reported by sysctl hw.memsize."]
-limits = ["Pending Stage 1 hardware boot."]
+limits = ["The page adoption count has not been reconciled with the firmware ranges or final memory totals."]
 next_action = ["Compare the EFI window and offered byte counts with XNU vm.outside_memory and hw.memsize after adoption."]
 evidence = []
 
@@ -253,10 +258,11 @@ findings = [
   "Yoga 1fb9bdf displayed stage 04 and the first panic at IOService.cpp:5399 on its panel. Windows found two empty USB snapshot slots. The x86 monitor captured zero CDC bytes.",
   "Yoga be61b52 displayed stage 10 and the first six logical lines of the alignment panic. Stage 10 establishes that page-table finalization returned and BSD startup reached the root transport.",
   "Yoga 0ed4a2c continued printing normal console characters across the enlarged panic text. The panic screen now takes ownership before the pinned boot progress redirect and normal framebuffer output. The first formatted panic is appended explicitly to the captured console stream.",
+  "4ded231 yielded two CRC-valid external snapshots including the first panic. exec-log=1 is selected to distinguish image activation and early exits once root mounting succeeds.",
 ]
 completion = ["Early boot logs captured cleanly for every stage."]
 limits = ["XNU USB persistence depends on the controller and the external log extent becoming available. The writer preserves the first and last MiB if the log exceeds 2 MiB. CDC preserves console output from before enumeration once the native poller starts; failures before that startup point cannot be transmitted by the poller."]
-next_action = ["Confirm that the external log snapshot can be decoded after a Yoga reboot. Use the enlarged panic screen for failures before log storage is ready."]
+next_action = ["Require a newer CRC-valid snapshot than the previous boot. Use the enlarged panic screen for failures before log storage is ready."]
 evidence = []
 
 [[area]]

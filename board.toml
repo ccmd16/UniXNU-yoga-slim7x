@@ -41,6 +41,10 @@ RamBlock = "build-yoga-usb-storage.py"
 source = "device:dts/yoga_slim7x.dts"
 include_dirs = ["device:dts"]
 
+[adt.chosen.u32]
+# X1E has no Apple CTRR. XNU requires the explicit 32-bit capability at TUNABLES.
+kernel-ctrr-to-be-enabled = 0
+
 [payload]
 volume = "YOGA7X"
 size_mib = 200
@@ -59,6 +63,8 @@ kernel_args = [
   "window-auto=0",
   # Native 4 KiB lockdown must keep the early mappings' contiguous hint consistent.
   "use_contiguous_hint=0",
+  "native-ufs-diagnostics=1",
+  "exec-log=1",
   # CDC can be enabled by adding yoga-early-usb-debug=1 to this boot entry.
   "yoga-usb-cdc=1",
 ]

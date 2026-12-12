@@ -30,6 +30,61 @@ def body(source, signature, implementation):
     return result
 
 
+def adapt_diagnostics(native):
+    # Keep failures visible without turning an optional diagnostic into a panic.
+    # Only the publisher formats the shared registry buffer, never a read worker.
+    native = replace(native, '  panic ("%s", gRootDiagnosticText);',
+                     r'  IOLog ("Yoga root: %s\n", gRootDiagnosticText);')
+    native = replace(native, '  char label[32] = {};', '''  char label[32] = {};
+  uint32_t yogaReadSeen = 0;
+  uint32_t yogaReadError = 0;''')
+    native = replace(native, '    rootDiagnosticFailure ("root window read failed");',
+                     r'''    native_ufs_root_failure = "root window read failed";
+    __atomic_store_n (&yogaReadError, static_cast<uint32_t> (result), __ATOMIC_RELAXED);
+  }
+  if (gRootDiagnosticEnabled && !__atomic_exchange_n (&yogaReadSeen, 1u, __ATOMIC_RELAXED)) {
+    IOLog ("Yoga root: %s first completion sector=%llu count=%llu done=%llu status=0x%x\n",
+           windowLabel (), static_cast<unsigned long long> (block), static_cast<unsigned long long> (count),
+           static_cast<unsigned long long> (done), static_cast<unsigned> (result));''')
+    native = replace(native, '  const char *windowLabel () const { return label; }',
+                     '''  const char *windowLabel () const { return label; }
+  uint32_t lastReadError () const { return __atomic_load_n (&yogaReadError, __ATOMIC_RELAXED); }''')
+    native = replace(native, 'static bool mediaWithUuidExists (const char *uuid, NativeUfsBlock *window)',
+                     'static bool mediaWithUuidExists (const char *uuid, NativeUfsBlock *window, unsigned &candidates)')
+    native = replace(native, '        if (!media) break;', '''        if (!media) break;
+        ++candidates;''')
+    native = replace(native, '        ready = mediaWithUuidExists (uuid, device);',
+                     r'''        unsigned candidates = 0;
+        ready = mediaWithUuidExists (uuid, device, candidates);
+        if (gRootDiagnosticEnabled && (ready || tick % 50 == 0)) {
+          IOLog ("Yoga root: window=%u %s tick=%u uuid_matches=%u ancestor=%u published=%u "
+                 "total_requests=%llu bytes=%llu verified=%llu failures=%llu integrity=%u last_read_error=0x%x\n",
+                 index, device->windowLabel (), tick, candidates, ready ? 1u : 0u,
+                 static_cast<unsigned> (native_ufs_blocks_published),
+                 static_cast<unsigned long long> (__atomic_load_n (&gWindowRequests, __ATOMIC_RELAXED)),
+                 static_cast<unsigned long long> (__atomic_load_n (&gWindowBytes, __ATOMIC_RELAXED)),
+                 static_cast<unsigned long long> (__atomic_load_n (&native_ufs_verified_blocks, __ATOMIC_RELAXED)),
+                 static_cast<unsigned long long> (__atomic_load_n (&native_ufs_block_failures, __ATOMIC_RELAXED)),
+                 __atomic_load_n (&native_ufs_integrity_failures, __ATOMIC_RELAXED), device->lastReadError ());
+        }''')
+    # Properties may be replaced while IOKit matching progresses.
+    native = replace(native, '''    OSString *id = OSDynamicCast (OSString, entry->getProperty ("UUID"));
+    OSString *bsd = OSDynamicCast (OSString, entry->getProperty (kIOBSDNameKey));''',
+                     '''    OSObject *idValue = entry->copyProperty ("UUID");
+    OSObject *bsdValue = entry->copyProperty (kIOBSDNameKey);
+    OSString *id = OSDynamicCast (OSString, idValue);
+    OSString *bsd = OSDynamicCast (OSString, bsdValue);
+    IORegistryEntry *parent = entry->copyParentEntry (gIOServicePlane);''')
+    native = replace(native, r'uuid=%.36s\n",', r'uuid=%.36s parent=%.32s\n",')
+    native = replace(native, '                      id ? id->getCStringNoCopy () : "-");',
+                     '''                      id ? id->getCStringNoCopy () : "-",
+                      parent ? parent->getMetaClass ()->getClassName () : "-");
+    OSSafeReleaseNULL (parent);
+    OSSafeReleaseNULL (bsdValue);
+    OSSafeReleaseNULL (idValue);''')
+    return native
+
+
 def adapt_transport():
     upstream = TREE / 'drivers/ShengUfs'
     OUTPUT.mkdir(parents=True, exist_ok=True)
@@ -41,8 +96,13 @@ def adapt_transport():
     native = body(native, 'static unsigned storeMode (', '  return 0;')
     native = body(native, 'bool NativeUfs::start (', '''  unsigned enabled = 0;
   if (!PE_parse_boot_argn ("yoga-usb-root", &enabled, sizeof (enabled)) || enabled != 1 ||
-      !OSDynamicCast (IOPlatformExpertDevice, provider) || !IOService::start (provider)) return false;
+      !OSDynamicCast (IOPlatformExpertDevice, provider)) return false;
+  unsigned diagnostic = 0;
+  PE_parse_boot_argn ("native-ufs-diagnostics", &diagnostic, sizeof (diagnostic));
+  gRootDiagnosticEnabled = diagnostic == 1;
+  // startRoot owns the single IOService::start call and its failure unwind.
   return startRoot (provider);''')
+    native = adapt_diagnostics(native)
     (OUTPUT / 'NativeUfs.cpp').write_text(native)
 
     commands = (upstream / 'RootCommands.h').read_text()
