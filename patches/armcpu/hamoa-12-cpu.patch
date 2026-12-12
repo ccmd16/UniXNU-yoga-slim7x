@@ -10,10 +10,11 @@ Size the pinned ArmCpu driver for Hamoa's 12 logical CPUs and retain the full MP
  #include <libkern/c++/OSData.h>
  #include <libkern/c++/OSSymbol.h>
  #include <libkern/libkern.h>
-@@ -22,6 +23,9 @@
+@@ -22,6 +23,10 @@
  extern "C" thread_t current_thread (void);
  extern "C" kern_return_t thread_terminate (thread_t);
 
++extern "C" volatile uint64_t ml_cpu_up_processors;
 +static constexpr unsigned kArmCpuSlots = 12;
 +static constexpr uint64_t kMpidrAffinityMask = 0xff00ffffffULL;
 +
@@ -161,18 +162,26 @@ Size the pinned ArmCpu driver for Hamoa's 12 logical CPUs and retain the full MP
    perfmon_interrupt_handler_func pmi = nullptr;
    kern_return_t status = ml_processor_register (&info, &machProcessor, &ipi_handler, &pmi);
    if (status != KERN_SUCCESS) { armcpu_smp_fail[logicalId] = 4; return false; }
-@@ -746,9 +754,14 @@
+@@ -746,9 +755,21 @@
    // own consistency check, which the kernel now reports instead of asserting.
-   unsigned edge = 0;
+-  unsigned edge = 0;
++  unsigned edge = 1;
    PE_parse_boot_argn ("armcpu-edge", &edge, sizeof (edge));
 -  if (__atomic_add_fetch (&started, 1U, __ATOMIC_ACQ_REL) + 1 == ml_get_topology_info ()->num_cpus && edge != 0) {
 -    ml_cpu_init_completed ();
 -    armcpu_cpu_init_completed = 1;
 +  const unsigned expected = ml_get_topology_info ()->num_cpus;
 +  if (__atomic_add_fetch (&started, 1U, __ATOMIC_ACQ_REL) + 1 == expected) {
-+    const unsigned running = __atomic_load_n (&armcpu_smp_running, __ATOMIC_ACQUIRE) + 1;
-+    IOLog ("ArmCpu: %u/%u cores running after PSCI startup calls\n", running, expected);
-+    if (edge != 0) {
++    uint64_t online = 0;
++    unsigned running = 0;
++    for (unsigned tick = 0; tick <= 200; ++tick) {
++      online = __atomic_load_n (&ml_cpu_up_processors, __ATOMIC_ACQUIRE);
++      running = __atomic_load_n (&armcpu_smp_running, __ATOMIC_ACQUIRE) + 1;
++      if ((running == expected && online == 0xfff) || tick == 200) break;
++      IOSleep (10);
++    }
++    IOLog ("ArmCpu: %u/%u running, up=0x%llx after PSCI startup\n", running, expected, (unsigned long long)online);
++    if (edge != 0 && expected == kArmCpuSlots && running == expected && online == 0xfff) {
 +      ml_cpu_init_completed ();
 +      armcpu_cpu_init_completed = 1;
 +    }

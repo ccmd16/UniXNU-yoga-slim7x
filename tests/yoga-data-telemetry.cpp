@@ -32,7 +32,80 @@ struct Descriptor {
         return n;
     }
 };
+#include "YogaReadCache.h"
+// Deterministic test digest for fault injection only. Kernel uses libkern SHA256.
+struct SHA256_CTX { uint32_t x; };
+static void SHA256_Init(SHA256_CTX *c) { c->x = 1; }
+static void SHA256_Update(SHA256_CTX *c, const void *p, size_t n) {
+    for (size_t i = 0; i < n; ++i) c->x = 33 * c->x + static_cast<const uint8_t *>(p)[i];
+}
+static void SHA256_Final(uint8_t *p, SHA256_CTX *c) { memset(p, 0, 32); memcpy(p, c, 4); }
+#include "YogaDataJournal.h"
+static uint8_t disk[32][4096];
+static int fail = -1;
+bool yogaJournalOpen(bool &enabled) { enabled = true; return true; }
+bool yogaJournalIO(bool write, uint32_t block, uint8_t *p, uint32_t n) {
+    assert(block && n && n <= 16 && block + n <= 32);
+    if (write && int(block) == fail) return false;
+    if (write) memcpy(disk[block], p, n * 4096);
+    else memcpy(p, disk[block], n * 4096);
+    return true;
+}
+
+static void journalTests() {
+    Seed s = {};
+    uint8_t id[32] = {};
+    Descriptor b;
+    YogaDataOverlay cow;
+    bool oom = false;
+    budget = 100;
+    auto boot = [&](bool valid) {
+        YogaDataJournal j;
+        assert(j.open(s, cow, id) == valid);
+        if (valid && j.cursor == 1) {
+            memset(b.data, 7, sizeof(b.data));
+            assert(j.transfer(s, cow, id, &b, true, 3584, 1024, oom) == 1024);
+            fail = 3;
+            assert(!j.transfer(s, cow, id, &b, true, 8192, 8192, oom));
+            assert(!j.transfer(s, cow, id, &b, false, 0, 512, oom));
+        } else if (valid) {
+            assert(j.cursor == 3);
+            assert(j.transfer(s, cow, id, &b, false, 0, 8192, oom) == 8192);
+            assert(!b.data[3583] && b.data[3584] == 7 && b.data[4607] == 7 && !b.data[4608]);
+            j.cursor = 65534;
+            assert(!j.transfer(s, cow, id, &b, true, 0, 512, oom));
+        }
+        cow.clear(); j.clear();
+        assert(!allocated);
+    };
+    boot(true); boot(true);
+    id[1] = 1; boot(false);
+    id[1] = 0; disk[2][0] ^= 1; boot(false);
+}
+static void cacheTests() {
+    static uint8_t cache[4096 * YogaReadCache::slots], dma[65536], out[4096];
+    YogaReadCache c = {};
+    c.data = cache;
+    auto fetch = [](uint64_t at, unsigned n) {
+        assert(n && n <= 16 && at + n <= 164);
+        for (unsigned i = 0; i < n; ++i) memset(dma + 4096 * i, at + i, 4096);
+        return at != 25;
+    };
+    for (unsigned i = 100; i < 164; ++i) {
+        assert(c.read(i, 1, 164, out, dma, fetch) == 1 && out[4095] == i);
+    }
+    assert(c.commands == 5 && c.fetched == 64 && c.hits == 59);
+    assert(!c.read(164, 1, 164, out, dma, fetch));
+    assert(!c.read(25, 1, 164, out, dma, fetch));
+    assert(!c.read(25, 1, 164, out, dma, fetch));
+    assert(c.read(100, 1, 164, out, dma, fetch) == 1 && out[0] == 100);
+    YogaDemand d;
+    assert(!d.update(90, 4, 10, 570) && d.update(90, 4, 10, 570) == 1);
+    assert(!d.update(98, 4, 0, -9999) && d.update(97, 4, 10, 810) == -1);
+}
 int main() {
+    cacheTests(); journalTests();
+    puts("Journal recovery, cache and governor PASS");
     Seed seed;
     memset(seed.first, 42, 4096);
     Descriptor b;

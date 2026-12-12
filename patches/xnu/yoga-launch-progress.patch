@@ -18,17 +18,19 @@ diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
 diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
 --- a/osfmk/arm64/sleh.c
 +++ b/osfmk/arm64/sleh.c
-@@ -2079,6 +2079,14 @@
+@@ -2079,6 +2079,16 @@
  	}
  #endif /* __has_feature(ptrauth_calls) */
 
 +	/* Only unresolved EL0 aborts reach this point. Preserve normal triage. */
 +	extern int proc_selfpid(void);
 +	if (proc_selfpid() == 1) {
-+		printf("Yoga PID1 abort: pc=0x%llx lr=0x%llx sp=0x%llx far=0x%llx esr=0x%llx code=0x%llx\n",
++		uint64_t tcr;
++		__asm__ volatile ("mrs %0, tcr_el1" : "=r"(tcr));
++		printf("Yoga PID1 abort: pc=0x%llx lr=0x%llx sp=0x%llx far=0x%llx esr=0x%llx code=0x%llx T0SZ=%u\n",
 +		    (unsigned long long)get_saved_state_pc(state), (unsigned long long)get_saved_state_lr(state),
 +		    (unsigned long long)get_saved_state_sp(state), (unsigned long long)fault_addr,
-+		    (unsigned long long)esr, (unsigned long long)codes[0]);
++		    (unsigned long long)esr, (unsigned long long)codes[0], (unsigned)(tcr & 63));
 +	}
  	boot_progress_user_abort(state, esr, fault_addr);
  	const self_restrict_mode_t self_restrict_mode = user_fault_in_self_restrict_mode(thread);

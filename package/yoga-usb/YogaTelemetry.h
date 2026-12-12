@@ -8,25 +8,46 @@ struct YogaCoreSample {
     uint64_t packed = 0;
 
     void update(uint64_t us, uint64_t core, uint64_t constant) {
-        unsigned mhz = 0;
+        unsigned mhz = 0, duty = 0;
         if (previous && us > previous && us - previous <= 2000000 &&
             core > cycles && constant > reference) {
             const uint64_t dc = core - cycles, dr = constant - reference;
             if (dc <= 12000000000ULL && dr >= 19200 && dr <= 40000000) {
                 const uint64_t value = (dc * 96 + dr * 2) / (dr * 5);
-                if (value <= 5000) mhz = static_cast<unsigned>(value);
+                const uint64_t pct = (dr * 125 + 12 * (us - previous)) / (24 * (us - previous));
+                if (value <= 5000 && pct <= 101) {
+                    mhz = static_cast<unsigned>(value);
+                    duty = pct > 100 ? 100 : static_cast<unsigned>(pct);
+                }
             }
         }
         previous = us;
         cycles = core;
         reference = constant;
-        __atomic_store_n(&packed, (us << 16) | mhz, __ATOMIC_RELEASE);
+        __atomic_store_n(&packed, (us << 20) | (duty << 13) | mhz, __ATOMIC_RELEASE);
     }
 
-    unsigned recent(uint64_t us) const {
+    unsigned recent(uint64_t us, unsigned *duty = nullptr) const {
         const uint64_t sample = __atomic_load_n(&packed, __ATOMIC_ACQUIRE);
-        const uint64_t stamp = sample >> 16;
-        return us >= stamp && us - stamp <= 2000000 ? sample & 0xffff : 0;
+        const uint64_t stamp = sample >> 20;
+        const bool fresh = us >= stamp && us - stamp <= 2000000;
+        if (duty) *duty = fresh ? (sample >> 13) & 127 : 0;
+        return fresh ? sample & 8191 : 0;
+    }
+};
+
+// Shadow policy only. "demand" is a direction, never a firmware level.
+// Require two hot-load samples for up and three quiet samples for down.
+struct YogaDemand {
+    unsigned hot = 0, quiet = 0;
+    int update(unsigned duty, unsigned cores, unsigned sensors, int peak) {
+        if (sensors < 10 || !cores || peak >= 750) {
+            hot = quiet = 0;
+            return peak >= 800 ? -1 : 0;
+        }
+        hot = duty >= 85 ? hot + 1 : 0;
+        quiet = cores == 4 && duty < 25 ? quiet + 1 : 0;
+        return hot >= 2 ? 1 : quiet >= 3 ? -1 : 0;
     }
 };
 

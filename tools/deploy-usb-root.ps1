@@ -2,7 +2,8 @@ param(
     [Parameter(Mandatory = $true)][string]$Bundle,
     [Parameter(Mandatory = $true)][ValidatePattern('^[A-Za-z]$')][string]$DataDrive,
     [Parameter(Mandatory = $true)][Guid]$EspId,
-    [Parameter(Mandatory = $true)][ValidatePattern('^[0-9a-f]{7,40}$')][string]$Revision
+    [Parameter(Mandatory = $true)][ValidatePattern('^[0-9a-f]{7,40}$')][string]$Revision,
+    [switch]$EnableDataJournal
 )
 
 $ErrorActionPreference = 'Stop'
@@ -127,6 +128,50 @@ try {
     }
     $logLba = [uint64]($logOffset / 512)
     $logId = [BitConverter]::ToString($logHeader, 8, 16).Replace('-', '').ToLowerInvariant()
+    if ($EnableDataJournal) {
+        $dataPath = Join-Path $media "data-journal-$Revision.bin"
+        $dataBlocks = 65536
+        $dataLength = $dataBlocks * 4096
+        $anchor = New-Object byte[] 4096
+        if (-not [IO.File]::Exists($dataPath)) {
+            [Text.Encoding]::ASCII.GetBytes('YOGADAT1').CopyTo($anchor, 0)
+            [Guid]::NewGuid().ToByteArray().CopyTo($anchor, 8)
+            [BitConverter]::GetBytes([uint32]$dataBlocks).CopyTo($anchor, 24)
+            $file = [IO.FileStream]::new($dataPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+            try {
+                $zero = New-Object byte[] 1048576
+                $file.Write($anchor, 0, 4096)
+                for ($remaining = $dataLength - 8192; $remaining -gt 0; $remaining -= $zero.Length) {
+                    $file.Write($zero, 0, [Math]::Min([int]$remaining, $zero.Length))
+                }
+                $file.Write($anchor, 0, 4096)
+                $file.Flush($true)
+            } finally { $file.Dispose() }
+        }
+        $file = [IO.File]::OpenRead($dataPath)
+        try {
+            if ($file.Length -ne $dataLength -or $file.Read($anchor, 0, 4096) -ne 4096 -or
+                [Text.Encoding]::ASCII.GetString($anchor, 0, 8) -cne 'YOGADAT1' -or
+                [BitConverter]::ToUInt32($anchor, 24) -ne $dataBlocks) { throw 'Invalid Data journal.' }
+        } finally { $file.Dispose() }
+        $dataCluster = Get-ContiguousCluster $dataPath $dataLength
+        $dataOffset = [uint64]($partition.Offset + $heap + $dataCluster * $clusterBytes)
+        if ($dataOffset % 4096 -or $dataOffset + $dataLength -gt $partition.Offset + $partition.Size -or
+            ($dataOffset -lt $offset + $length -and $offset -lt $dataOffset + $dataLength) -or
+            ($dataOffset -lt $logOffset + $logLength -and $logOffset -lt $dataOffset + $dataLength)) {
+            throw 'Unsafe Data journal extent.'
+        }
+        foreach ($pos in @($dataOffset, ($dataOffset + $dataLength - 4096))) {
+            $null = $raw.Seek([int64]$pos, [IO.SeekOrigin]::Begin)
+            if ($raw.Read($first, 0, 4096) -ne 4096 -or
+                [Convert]::ToBase64String($first) -cne [Convert]::ToBase64String($anchor)) {
+                throw 'Data journal anchor mismatch.'
+            }
+        }
+        $dataLba = [uint64]($dataOffset / 512)
+        $dataId = [BitConverter]::ToString($anchor, 8, 16).Replace('-', '').ToLowerInvariant()
+        Write-Output "Verified external 256 MiB Data journal for $Revision."
+    }
 } finally { $raw.Dispose() }
 
 $bundleRoot = (Resolve-Path -LiteralPath $Bundle).ProviderPath
@@ -156,6 +201,7 @@ $config = $config.Replace('Payloads/', ($deployment.Replace('\', '/') + '/'))
 $arg = 'args = "' + $manifest.boot_args + '"'
 if ([regex]::Matches($config, [regex]::Escape($arg)).Count -ne 1) { throw 'Unexpected CI boot arguments.' }
 $storageArgs = "yoga-usb-root-lba=$lba yoga-usb-root-sectors=$sectors yoga-usb-log-lba=$logLba yoga-usb-log-id=$logId"
+if ($EnableDataJournal) { $storageArgs += " yoga-data-lba=$dataLba yoga-data-id=$dataId" }
 $config = $config.Replace($arg, ('args = "' + $manifest.boot_args + ' ' + $storageArgs + '"'))
 
 $null = [IO.Directory]::CreateDirectory($installed)

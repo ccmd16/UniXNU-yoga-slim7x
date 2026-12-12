@@ -30,7 +30,9 @@ static int bulk(struct yoga_usb_msc *m, uint32_t endpoint, uint8_t *data, uint32
     do {
         const int result = xhci_reap(x, d, endpoint, bytes);
         if (result) return result;
-        xhci_delay_us(xhci_now_us() - start < 100 ? 5 : 50);
+        // Most CBW/CSW completions are short. Back off on long device stalls.
+        const uint64_t elapsed = xhci_now_us() - start;
+        xhci_delay_us(elapsed < 100 ? 1 : elapsed < 2500 ? 8 : 50);
     } while (xhci_now_us() < deadline);
     return -1;
 }

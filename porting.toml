@@ -73,6 +73,8 @@ inputs = ["Yoga firmware MADT: 12 Oryon v1 cores in three four-core clusters, GI
 configuration = ["ArmCpu and ArmDTPlatform with the SM8750 Oryon fragment, Hamoa affinity support, timebase-hz=19200000, smp=1 and armcpu-self-ipi=1."]
 procedure = ["Verify single-core and SMP bring-up at EL1 with native 4 KiB translation tables."]
 findings = [
+  "Only the last PSCI helper may report scheduler initialization, after all twelve XNU online bits and secondary starts agree. Retain armcpu-edge=0 as opt-out.",
+
   "Sample per-core active cycles versus the constant AMU counter on timer interrupts for up to 45 reports. Zero samples means no recent valid measurement.",
 
   "The SM8750 kernel fragment enables the architectural timer, native PAN and the device-tree panic region.",
@@ -85,8 +87,10 @@ findings = [
 ]
 completion = ["All 12 Oryon cores initialize and timer/IPI delivery is stable."]
 limits = ["The early sample does not establish steady-state online cores or IPI delivery."]
-next_action = ["Verify CPU_ON and timer/IPI activity across all three clusters before qualifying 12 running cores."]
+next_action = ["Check simultaneous up=0xfff, timer and IPI bitmaps and sched=1."]
 evidence = [
+  { kind = "device", revision = "f32c94597f9e4fa0018ed202b243e7d1e715f78c", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48937257942", result = "PSCI returned with 10/12 running, AMU sampled four cores in each cluster at different times." },
+
   { kind = "device", revision = "aed92f2f6a611d0bc3955121a52a7660930da4da", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48932926399", result = "The initial PSCI report counted 10/12 running cores. This is not a steady-state count." },
 ]
 
@@ -127,9 +131,13 @@ inputs = ["Yoga right-side USB 1 SS2, the 26C5035r IPSW System and cryptex volum
 configuration = ["Use the right xHCI controller with 512-byte logical USB sectors, the verified System and cryptex windows, and a packed APFS Data seed held in RAM."]
 procedure = ["Build and verify the root windows, confirm the physical external USB sector ranges, and publish the System and Data devices from the native USB transport."]
 findings = [
+  "Cache signed root transport reads with bounded stream lookahead. Replay a separate seed-bound Data file before publishing packed media. Commit payload and SHA256 header with separate syncs, reject corruption and stop on exhaustion. No compaction.",
+
   "Use a gated 512 MiB bounded volatile copy-on-write layer on the 64 GiB packed Data seed. The verified USB source stays read-only. Cross-boot persistence is not implemented.",
 "The native xHCI kernel runtime uses the port and controller from Snapintosh-X1E a33e9de7dcdf7f6b5615c5b37a60a2cfacfb90a8. It publishes the signed root and cryptex windows through source IOStorageFamily and APFS.", "tools/build-usb-root.py writes and verifies the three read-only APFS windows using the profile digests and the existing SHNGROOT format.", "The Yoga Data seed uses the macOS template, a fixed APFS volume UUID d6b9737f-ddf2-4d54-b58c-0c465914aa11 and a 64 GiB logical capacity. Setup Assistant remains enabled.", "On the Yoga USB, the 17466130432-byte root image and the packed Data seed each occupy one exFAT extent. The first block of each file matched a read from its external disk LBA.", "The controller opens the distinct external log file only after verifying its provisioned identity and sector range.", "The early console buffer supplies both the right USB snapshot writer and the left USB CDC stream. The default boot reaches BSD before starting the right-side root transport."]
 evidence = [
+  { kind = "device", revision = "f32c94597f9e4fa0018ed202b243e7d1e715f78c", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48937257942", result = "Data mounted and first 4 KiB volatile write completed during sync. Cache load interval 108.66 s, about 22.72 MiB/s with no transport errors." },
+
   { kind = "device", revision = "aed92f2f6a611d0bc3955121a52a7660930da4da", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48932926399", result = "Snapshot 20 shows signed mounts and dyld mapping followed by PID 1 signal 11 and disk2 not ready on sync." },
 
   { kind = "device", revision = "8e34b7d9c248a7c539f42bf8a0333333c0d8f462", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48928727156", result = "CRC-valid sequence 14 recorded root disk7s1, SystemOS disk3s1, Data disk2s1 and App disk5s1 mount completion. PID 1 mapped the dyld cache before the VA panic. No launchd child was recorded." },
@@ -145,7 +153,7 @@ evidence = [
 ]
 completion = ["APFS System + Data volumes mount and launchd starts."]
 limits = ["Data is RAM-backed. APFS mount completion does not establish successful launchd mount phases or persistence."]
-next_action = ["Check first volatile write, completion failures, APFS sync and child execs. Qualify persistent storage separately."]
+next_action = ["Compare ASP to cache mapping, BOT commands and hits. Confirm durable write then replay with identical seed on next boot."]
 
 [[area]]
 id = "gpu"
@@ -165,11 +173,13 @@ evidence = []
 id = "memory"
 status = "planned"
 components = []
-paths = ["board.toml", "dts/**", "patches/xnu/yoga-macos-4k-va.patch", "tests/va39-qemu.sh"]
+paths = ["patches/xnu/yoga-user-l0.patch", "tests/user-l0-qemu.sh", "board.toml", "dts/**", "patches/xnu/yoga-macos-4k-va.patch", "tests/va39-qemu.sh"]
 inputs = ["Yoga with 34359738368 bytes of installed LPDDR5X. Windows reports 33626505216 bytes of usable physical memory."]
 configuration = ["Base memory node in dts/yoga_slim7x.dts updated at boot by DarwinBoot."]
 procedure = ["Verify full physical RAM visibility under EL1 4 KiB XNU."]
 findings = [
+  "Test 47-bit TTBR0 signing width with a single populated outer entry, unchanged software range and TTBR1. No high-address alias. Check T0SZ on unresolved PID1 abort.",
+
   "The pinned 4K user pmap derives its bound from T0SZ_BOOT. The old 256-entry root covered 256 GiB despite a 47-bit VM limit. Use a full L1 for both TTBRs and a matching 512 GiB exclusive user limit. No physical window or reservation changes. Run bash tests/va39-qemu.sh for the diskless EL1 comparison.",
   "Eliminates Snapintosh EL2 memory window restriction.",
   "Cleaned /soc node unit-address warning in yoga_slim7x.dts so dtc compiles with zero warnings.",
@@ -185,8 +195,10 @@ findings = [
 ]
 completion = ["Full physical RAM reported by sysctl hw.memsize."]
 limits = ["The page adoption count has not been reconciled with the firmware ranges or final memory totals."]
-next_action = ["Verify T0SZ and T1SZ are 25, TG0 is 0 and TG1 is 2. Check the first userspace children. Reconcile physical memory separately."]
+next_action = ["Compare T0SZ, FAR and launchd main marker. Hardware: NOT RUN for outer root."]
 evidence = [
+  { kind = "device", revision = "f32c94597f9e4fa0018ed202b243e7d1e715f78c", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48937257942", result = "After dyld mapped the shared cache, PID1 took an EL0 translation fault with nonzero bits above bit 38 and exited before main." },
+
   { kind = "device", revision = "8e34b7d9c248a7c539f42bf8a0333333c0d8f462", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48928727156", result = "Sequence 14 first panic was pmap_enter_options_internal illegal VA 0x750a000000 after dyld cache mapping. This needs L1 entry 468. The failing pmap owner was not recorded." },
 ]
 
@@ -241,12 +253,16 @@ inputs = ["Qualcomm PMIC / ADSP GLINK battery and thermal telemetry."]
 configuration = ["Read-only diagnostics only."]
 procedure = ["Integrate battery telemetry and CPU DVFS/thermal limits."]
 findings = [
+  "Estimate AMU reference duty per core and derive a shadow per-cluster demand with sensor gating and hysteresis. Firmware retains DVFS ownership.",
+
   "Read X1E TM0..2 channels 1..10 and raw SCMI LEVEL_GET per cluster. No frequency or thermal control writes. First EL1 readings pending.",
 "Snapintosh a33e9de7 and Linux v6.16 x1e80100.dtsi supply reference addresses."]
 completion = ["Accurate battery status and thermal management."]
 limits = ["Read-only diagnostics only."]
-next_action = ["Correlate USB wait time with AMU, raw levels and valid sensor counts before considering frequency changes."]
-evidence = []
+next_action = ["Validate demand against duty, thermal headroom and firmware OPP and readback before any frequency request."]
+evidence = [
+  { kind = "device", revision = "f32c94597f9e4fa0018ed202b243e7d1e715f78c", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48937257942", result = "AMU peak active MHz 2976/3420/3420, temperatures about 40 to 51 C, raw LEVEL_GET zero on all clusters." },
+]
 
 [[area]]
 id = "diagnostics"
@@ -257,6 +273,8 @@ inputs = ["GOP vc-text=1 framebuffer console and USB CDC serial logging."]
 configuration = ["Select the GOP text console with -v serial=0 vc-text=1."]
 procedure = ["Capture early DarwinBoot and XNU console output on screen and serial."]
 findings = [
+  "Record T0SZ on PID1 faults, simultaneous online and interrupt masks, cache and journal status.",
+
   "Timestamp the captured console in microseconds since its first line. Capture unresolved PID 1 aborts, checkpoint before sync, then attempt one panic commit with a debugger retry if needed. Hardware: NOT RUN.",
 
   "Log live TCR fields after finalization and include pmap bounds and kernel identity in the existing illegal VA panic. Require a CRC-valid sequence above 14, PID 1 activity after dyld and real mount results.",
@@ -286,8 +304,10 @@ findings = [
 ]
 completion = ["Early boot logs captured cleanly for every stage."]
 limits = ["XNU USB persistence depends on the controller and the external log extent becoming available. The writer preserves the first and last MiB if the log exceeds 2 MiB. CDC preserves console output from before enumeration once the native poller starts; failures before that startup point cannot be transmitted by the poller."]
-next_action = ["Compare sequences above 20, PID1 abort and critical records, the first panic, AMU validity and root IO deltas."]
+next_action = ["Check CRC and sequence above 28, main, first durable write and shutdown."]
 evidence = [
+  { kind = "device", revision = "f32c94597f9e4fa0018ed202b243e7d1e715f78c", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48937257942", result = "Snapshot 28 marked panic, PID1 main=0 signal=11. First panic persisted at about 132 seconds." },
+
   { kind = "device", revision = "aed92f2f6a611d0bc3955121a52a7660930da4da", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48932926399", result = "CRC-valid 19 ended near ASP AMFI initialization. Snapshot 20 recorded launchd signal 11 after dyld. Neither carried a panic flag." },
 ]
 
@@ -300,6 +320,8 @@ inputs = ["UniXNU Format 2 packaging and macos-26 GitHub Actions CI."]
 configuration = ["stage1-kernel.yml validates the porting record, signs and validates the pinned IPSW windows, prelinks the native EL1 4 KiB kernel, and packages it with the EFI loaders, verified policy bundle and Data seed."]
 procedure = ["Run stage1-kernel.yml and porting-record.yml on every push to main."]
 findings = [
+  "EnableDataJournal optionally provisions a revision-specific 256 MiB external file. Validate extent isolation and both raw anchors before publishing the two menu arguments.",
+
   "macos-26 hosted runner starts immediately without queue delay.",
   "The USB root ESP requires a successful prelink. CI seals the fileset and includes the owner policy bundle and packed Data on the ESP. DarwinBoot accepts the complete policy bundle for this profile.",
   "The 26C5035r USB archive must carry kernel.macho.trustcache with the three original IPSW modules (451264 bytes). The deployment script checks the pinned digest and verifies the file beside the selected kernel before switching the menu.",
