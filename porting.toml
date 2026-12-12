@@ -10,11 +10,13 @@ summary = "Lenovo Yoga Slim 7x (X1E-78-100, Adreno X1-85): Stage 1 Format 2 macO
 id = "configuration"
 status = "planned"
 components = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "DarwinBoot"]
-paths = ["board.toml", "feeds.toml", "configs/**", ".github/**", ".gitignore", "scripts/build-yoga-stage1-stubs.py", "patches/xnu/macos-4k-stack-alignment.patch"]
+paths = ["patches/xnu/yoga-macos-startup.patch", "board.toml", "feeds.toml", "configs/**", ".github/**", ".gitignore", "scripts/build-yoga-stage1-stubs.py", "patches/xnu/macos-4k-stack-alignment.patch"]
 inputs = ["Lenovo Yoga Slim 7x (Qualcomm Snapdragon X Elite X1E-78-100, 12x Oryon, Adreno X1-85 0x43050c01, 32 GiB RAM, stock ARM64 UEFI + GOP)."]
 configuration = ["Format 2 board.toml targets macos-27.3-26C5035r with yoga_slim7x_macos_defconfig and the verified source storage runtime."]
 procedure = ["Validate configuration with ./unixnu defconfig yoga_slim7x_macos_defconfig -D ../UniXNU-yoga-slim7x and porting-record.py check."]
 findings = [
+  "Apply the Darwin 26 startup changes after the profile Hardware patch. Preserve signed payloads, root policies and boot arguments.",
+
   "CI creates the empty ISC in runner scratch and compares all encoded pages with that disk. Add the adapted source directory to the include search for its generated seed. Require the X1-85 chip ID in the packed ADT.",
 
   "Yoga Slim 7x ships standard ARM64 UEFI with GOP framebuffer, removing the need for a Mu-Silicium UEFI port.",
@@ -77,6 +79,8 @@ inputs = ["Yoga firmware MADT: 12 Oryon v1 cores in three four-core clusters, GI
 configuration = ["ArmCpu and ArmDTPlatform with the SM8750 Oryon fragment, Hamoa affinity support, timebase-hz=19200000, smp=1 and armcpu-self-ipi=1."]
 procedure = ["Verify single-core and SMP bring-up at EL1 with native 4 KiB translation tables."]
 findings = [
+  "Compare busy intervals separately from isolated active MHz samples. Do not infer a sustained all-core frequency.",
+
   "AMU sampling now reports a per-cluster mean and sample count for intervals with at least 85 percent duty alongside the active peak.",
 
   "Only the last PSCI helper may report scheduler initialization, after all twelve XNU online bits and secondary starts agree. Retain armcpu-edge=0 as opt-out.",
@@ -95,6 +99,8 @@ completion = ["All 12 Oryon cores initialize and timer/IPI delivery is stable."]
 limits = ["Steady-state parallel throughput remains unverified."]
 next_action = ["Check simultaneous up=0xfff, timer and IPI bitmaps and sched=1."]
 evidence = [
+  { kind = "device", revision = "c6e22669293c04f00480060a5fb8030efd4dfa23", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48965226815", result = "Twelve CPU online bits, timer and IPI masks complete in 32 of 34 samples. Only cluster zero had sustained busy samples at 2976 MHz." },
+
   { kind = "device", revision = "1775a1aa3242b709509a3957d55893b42af4ea66", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48942388663", result = "All twelve online bits were present, with timer and IPI coverage across all twelve cores in 34 of 36 reports." },
 
   { kind = "device", revision = "f32c94597f9e4fa0018ed202b243e7d1e715f78c", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48937257942", result = "PSCI returned with 10/12 running, AMU sampled four cores in each cluster at different times." },
@@ -136,11 +142,13 @@ evidence = []
 id = "storage"
 status = "planned"
 components = ["ShengUfs", "RamBlock", "VerifiedRoot", "VirtioMmioBlock"]
-paths = ["tests/yoga-isc.cpp", "tools/pack-yoga-isc.py", "tests/yoga-data-telemetry.cpp", "package/**", ".github/workflows/macos-data-seed.yml", "tools/build-usb-root.py", "tools/prepare-usb-root-ci.py", "tools/deploy-usb-root.ps1", "scripts/build-yoga-usb-storage.py", "patches/xnu/yoga-usb-storage-runtime.patch", "patches/xnu/defer-early-media-publication.patch"]
+paths = ["patches/xnu/yoga-macos-startup.patch", "tests/yoga-isc.cpp", "tools/pack-yoga-isc.py", "tests/yoga-data-telemetry.cpp", "package/**", ".github/workflows/macos-data-seed.yml", "tools/build-usb-root.py", "tools/prepare-usb-root-ci.py", "tools/deploy-usb-root.ps1", "scripts/build-yoga-usb-storage.py", "patches/xnu/yoga-usb-storage-runtime.patch", "patches/xnu/defer-early-media-publication.patch"]
 inputs = ["Yoga right-side USB 1 SS2, the 26C5035r IPSW System and cryptex volumes, and the APFS Data seed."]
 configuration = ["Use the right xHCI controller with 512-byte logical USB sectors, the verified System and cryptex windows, and a packed APFS Data seed held in RAM."]
 procedure = ["Build and verify the root windows, confirm the physical external USB sector ranges, and publish the System and Data devices from the native USB transport."]
 findings = [
+  "Preserve the exact Hardware basename across the Data firmlink to allow apfs_boot_util to resolve the mount. The iSC image remains volatile. Use a 16 MiB four-way cache for small reads and prefetch tails. Split misses before resident pages and count single and full BOT requests.",
+
   "Build against the generated ISC seed header and publish a separate blank volatile ISC GPT before root windows, with independent xART, Preboot and Hardware roles. Check both GPTs and bound writes to the APFS partition. Use only original IPSW trust modules to check ARM boot component CDHashes. Reconstruct each immutable page under the block lock and compare all stored pages to the formatter output in CI. Honor SuperSpeed bulk companion burst limits and remove a duplicate polling delay.",
 
   "Use compiler byte copies in the cache header independently of IOKit include order (Actions 48940798520). Cache signed root transport reads with bounded stream lookahead. Replay a separate seed-bound Data file before publishing packed media. Commit payload and SHA256 header with separate syncs, reject corruption and stop on exhaustion. No compaction.",
@@ -148,6 +156,8 @@ findings = [
   "Use a gated 512 MiB bounded volatile copy-on-write layer on the 64 GiB packed Data seed. The verified USB source stays read-only. Cross-boot persistence is not implemented.",
 "The native xHCI kernel runtime uses the port and controller from Snapintosh-X1E a33e9de7dcdf7f6b5615c5b37a60a2cfacfb90a8. It publishes the signed root and cryptex windows through source IOStorageFamily and APFS.", "tools/build-usb-root.py writes and verifies the three read-only APFS windows using the profile digests and the existing SHNGROOT format.", "The Yoga Data seed uses the macOS template, a fixed APFS volume UUID d6b9737f-ddf2-4d54-b58c-0c465914aa11 and a 64 GiB logical capacity. Setup Assistant remains enabled.", "On the Yoga USB, the 17466130432-byte root image and the packed Data seed each occupy one exFAT extent. The first block of each file matched a read from its external disk LBA.", "The controller opens the distinct external log file only after verifying its provisioned identity and sector range.", "The early console buffer supplies both the right USB snapshot writer and the left USB CDC stream. The default boot reaches BSD before starting the right-side root transport."]
 evidence = [
+  { kind = "device", revision = "c6e22669293c04f00480060a5fb8030efd4dfa23", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48965226815", result = "Both mount phases passed, xART and iSC Preboot mounted, Hardware lookup used hardware-volume and failed with ENOENT. Data journal replay was enabled. ASP to dyld took 107.52 seconds." },
+
   { kind = "device", revision = "1775a1aa3242b709509a3957d55893b42af4ea66", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48942388663", result = "The verified OS reached launchd. The first mount phase timed out on missing iSC role 256 after fsck completed. Data committed 29 validated journal entries." },
 
   { kind = "device", revision = "f32c94597f9e4fa0018ed202b243e7d1e715f78c", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48937257942", result = "Data mounted and first 4 KiB volatile write completed during sync. Cache load interval 108.66 s, about 22.72 MiB/s with no transport errors." },
@@ -167,23 +177,27 @@ evidence = [
 ]
 completion = ["APFS System + Data volumes mount and launchd starts."]
 limits = ["Data replay across boots is seed-specific and needs hardware validation. The auxiliary ISC is volatile and has no SEP backing."]
-next_action = ["Confirm ISC partition matching, role discovery and the next launchd phase on hardware."]
+next_action = ["Check mount-phase-1 Hardware result and Data replay. Compare the same ASP to dyld interval with BOT transfer sizes, failures and verified reads."]
 
 [[area]]
 id = "gpu"
 status = "planned"
 components = []
-paths = ["package/yoga-usb/YogaAdreno.h", "package/yoga-usb/YogaUsbTransport.cpp", "board.toml", "package/*Adreno*"]
+paths = ["package/yoga-usb/YogaPlatform.h", "package/yoga-usb/YogaAdreno.h", "package/yoga-usb/YogaUsbTransport.cpp", "board.toml", "package/*Adreno*"]
 inputs = ["Qualcomm Adreno X1-85 (chip_id 0x43050c01, A7xx architecture)."]
 configuration = ["Target UniXNU/Adreno740 + UniXNU/NativeMetal (A740/A750 lineage) in Stage 3."]
 procedure = ["Adapt Adreno740 GMU/HFI/SMMU and NativeMetal to X1-85 register/firmware layout."]
 findings = [
+  "Start a platform service after validating all 13 X1-85 ADT fields. Register GPU, GMU and SMMU device memory descriptors without mapping registers or claiming acceleration.",
+
   "Check Hamoa X1-85 GPU, GMU and SMMU apertures, interrupts and stream IDs in the ADT against the board profile before considering hardware access. Record graphics service availability.",
 "Prior hardware testing confirmed X1-85 requires A7xx sysmem buffers_location and disabled FS tex prefetch."]
 completion = ["Hardware-accelerated Metal WindowServer desktop on Adreno X1-85."]
 limits = ["Resource validation only. No GMU boot, SMMU mapping or acceleration yet."]
-next_action = ["Validate the resource probe and establish Yoga firmware and power prerequisites for GMU initialization."]
-evidence = []
+next_action = ["Check YogaAdrenoPlatform registration separately from IOGPU and IOAccelerator. Verify firmware and power dependencies before MMIO."]
+evidence = [
+  { kind = "device", revision = "c6e22669293c04f00480060a5fb8030efd4dfa23", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48965226815", result = "The X1-85 descriptor matched. IOSurfaceRoot was present, framebuffer and accelerator queries had no iterator." },
+]
 
 [[area]]
 id = "memory"
@@ -271,6 +285,8 @@ inputs = ["Qualcomm PMIC / ADSP GLINK battery and thermal telemetry."]
 configuration = ["Read-only diagnostics only."]
 procedure = ["Integrate battery telemetry and CPU DVFS/thermal limits."]
 findings = [
+  "Retain raw SCMI status and separate sustained samples. Service scans now report unavailable iterators explicitly.",
+
   "Measure high-load AMU samples independently of SCMI level readback. Keep firmware in control until level table, ownership, acknowledgement and rollback are established.",
 
   "Estimate AMU reference duty per core and derive a shadow per-cluster demand with sensor gating and hysteresis. Firmware retains DVFS ownership.",
@@ -281,6 +297,8 @@ completion = ["Accurate battery status and thermal management."]
 limits = ["Read-only diagnostics only."]
 next_action = ["Validate demand against duty, thermal headroom and firmware OPP and readback before any frequency request."]
 evidence = [
+  { kind = "device", revision = "c6e22669293c04f00480060a5fb8030efd4dfa23", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48965226815", result = "SCMI level zero on every domain with active peaks of 2976, 3417 and 3418 MHz. No sustained cluster one or two result." },
+
   { kind = "device", revision = "1775a1aa3242b709509a3957d55893b42af4ea66", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48942388663", result = "Active peaks reached 2978, 3420 and 3420 MHz. A zero level readback did not identify a usable performance table." },
 
   { kind = "device", revision = "f32c94597f9e4fa0018ed202b243e7d1e715f78c", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48937257942", result = "AMU peak active MHz 2976/3420/3420, temperatures about 40 to 51 C, raw LEVEL_GET zero on all clusters." },
@@ -290,11 +308,13 @@ evidence = [
 id = "diagnostics"
 status = "planned"
 components = []
-paths = ["patches/xnu/yoga-launch-progress.patch", "package/yoga-usb/YogaBootLog.cpp", "scripts/*diag*", "tools/patch-darwinboot-el2.py", "tools/pack-stage1-esp.py", "tools/read-yoga-boot-log.py", "tools/capture-yoga-cdc.ps1", "package/yoga-cdc/*", "patches/unixnu/**", "patches/xnu/series", "patches/xnu/yoga-arm-init-markers.patch", "patches/xnu/yoga-early-boot-log.patch", "patches/xnu/yoga-boot-diagnostics.patch"]
+paths = ["patches/xnu/yoga-macos-startup.patch", "package/yoga-usb/YogaKeyEvents.cpp", "patches/xnu/yoga-launch-progress.patch", "package/yoga-usb/YogaBootLog.cpp", "scripts/*diag*", "tools/patch-darwinboot-el2.py", "tools/pack-stage1-esp.py", "tools/read-yoga-boot-log.py", "tools/capture-yoga-cdc.ps1", "package/yoga-cdc/*", "patches/unixnu/**", "patches/xnu/series", "patches/xnu/yoga-arm-init-markers.patch", "patches/xnu/yoga-early-boot-log.patch", "patches/xnu/yoga-boot-diagnostics.patch"]
 inputs = ["GOP vc-text=1 framebuffer console and USB CDC serial logging."]
 configuration = ["Select the GOP text console with -v serial=0 vc-text=1."]
 procedure = ["Capture early DarwinBoot and XNU console output on screen and serial."]
 findings = [
+  "Expose the public read-only alias for the existing Lockdown Mode state. Trace bounded PID 1 sysctl errors and SIGABRT provenance. Publish real successful random write counts only if absent. Report random device and seed path lookup status without content. Add optional AKS matching notifications with no key backend and no user clients.",
+
   "Record READ10 command, payload and status latency separately and report graphics and AppleKeyStore service counts.",
 
   "Record T0SZ on PID1 faults, simultaneous online and interrupt masks, cache and journal status.",
@@ -328,8 +348,10 @@ findings = [
 ]
 completion = ["Early boot logs captured cleanly for every stage."]
 limits = ["XNU USB persistence depends on the controller and the external log extent becoming available. The writer preserves the first and last MiB if the log exceeds 2 MiB. CDC preserves console output from before enumeration once the native poller starts; failures before that startup point cannot be transmitted by the poller."]
-next_action = ["Check CRC and sequence above 28, main, first durable write and shutdown."]
+next_action = ["Check PID 1 queries, seedctl status, actual key service availability and the next launchd milestone. No SEP, keybag or virtual entropy device is supplied."]
 evidence = [
+  { kind = "device", revision = "c6e22669293c04f00480060a5fb8030efd4dfa23", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48965226815", result = "launchd logged both mount phases then PID 1 exited by SIGABRT after init_exclavekit. applekeystored exited 0x100 and prng_seedctl 0xd00." },
+
   { kind = "device", revision = "f32c94597f9e4fa0018ed202b243e7d1e715f78c", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48937257942", result = "Snapshot 28 marked panic, PID1 main=0 signal=11. First panic persisted at about 132 seconds." },
 
   { kind = "device", revision = "aed92f2f6a611d0bc3955121a52a7660930da4da", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48932926399", result = "CRC-valid 19 ended near ASP AMFI initialization. Snapshot 20 recorded launchd signal 11 after dyld. Neither carried a panic flag." },
@@ -339,11 +361,13 @@ evidence = [
 id = "packaging"
 status = "planned"
 components = ["XnuPrelink"]
-paths = ["tools/pack-yoga-isc.py", "scripts/package.sh", ".github/workflows/package.yml", ".github/workflows/stage1-kernel.yml", "tools/**", "patches/armcpu/**", "patches/unixnu/**"]
+paths = ["scripts/build-yoga-usb-storage.py", "tools/pack-yoga-isc.py", "scripts/package.sh", ".github/workflows/package.yml", ".github/workflows/stage1-kernel.yml", "tools/**", "patches/armcpu/**", "patches/unixnu/**"]
 inputs = ["UniXNU Format 2 packaging and macos-26 GitHub Actions CI."]
 configuration = ["stage1-kernel.yml validates the porting record, signs and validates the pinned IPSW windows, prelinks the native EL1 4 KiB kernel, and packages it with the EFI loaders, verified policy bundle and Data seed."]
 procedure = ["Run stage1-kernel.yml and porting-record.yml on every push to main."]
 findings = [
+  "Link YogaKeyEvents as a separate deferred initializer only used when no AKS class exists. Keep platform resources in the deferred storage translation unit. Hardware: NOT RUN for this change.",
+
   "Verify the run-length encoded pages before prelink. Report both host resource-rule failures separately from ARM CodeDirectory membership for stock loginwindow. The host custom omit diagnostic is unresolved and guest launch remains unverified. Pin the CrossDarwin macOS-ForSheng prepare_qemu_isc.py formatter by revision and digest. Validate sparse disk geometry and APFS identities. Run host codesign checks against read-only OS files in addition to the three pinned trust caches.",
 
   "EnableDataJournal optionally provisions a revision-specific 256 MiB external file. Validate extent isolation and both raw anchors before publishing the two menu arguments.",

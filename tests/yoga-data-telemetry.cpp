@@ -85,7 +85,7 @@ static void journalTests() {
     id[1] = 0; disk[2][0] ^= 1; boot(false);
 }
 static void cacheTests() {
-    static uint8_t cache[4096 * YogaReadCache::slots], dma[65536], out[4096];
+    static uint8_t cache[4096 * YogaReadCache::slots], dma[65536], out[65536];
     YogaReadCache c = {};
     c.data = cache;
     auto fetch = [](uint64_t at, unsigned n) {
@@ -101,6 +101,21 @@ static void cacheTests() {
     assert(!c.read(25, 1, 164, out, dma, fetch));
     assert(!c.read(25, 1, 164, out, dma, fetch));
     assert(c.read(100, 1, 164, out, dma, fetch) == 1 && out[0] == 100);
+    assert(c.read(98, 5, 164, out, dma, fetch) == 5);
+    assert(c.fetched == 66 && c.hits == 63 && c.full == 3);
+    for (unsigned i = 0; i < 5; ++i) assert(out[i * 4096] == i + 98);
+    auto alias = [](uint64_t at, unsigned n) {
+        assert(n == 1);
+        memset(dma, at / YogaReadCache::sets, 4096);
+        return true;
+    };
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        for (unsigned i = 0; i < 4; ++i) {
+            assert(c.read(400 + i * YogaReadCache::sets, 1, 5000, out, dma, alias) == 1);
+            assert(out[4095] == i);
+        }
+    }
+    assert(c.fetched == 70 && c.hits == 67);
     YogaDemand d;
     assert(!d.update(90, 4, 10, 570) && d.update(90, 4, 10, 570) == 1);
     assert(!d.update(98, 4, 0, -9999) && d.update(97, 4, 10, 810) == -1);

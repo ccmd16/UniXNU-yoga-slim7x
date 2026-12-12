@@ -170,7 +170,7 @@ def adapt_transport():
   return startRoot (provider);''')
     shutil.copyfile(os.environ['YOGA_ISC_HEADER'], OUTPUT / 'YogaIscSeed.h')
     native = adapt_isc(adapt_diagnostics(native))
-    (OUTPUT / 'NativeUfs.cpp').write_text(native)
+    (OUTPUT / 'NativeUfs.cpp').write_text(native + '\n#include "YogaPlatform.h"\n')
 
     commands = (upstream / 'RootCommands.h').read_text()
     commands = body(commands, 'static IOReturn hostRead4k (', '  return yogaUsbRead4k (lun, lba, blocks, dst);')
@@ -225,6 +225,23 @@ def adapt_runtime():
     runtime = runtime[:start] + runtime[end:]
     runtime = runtime[:runtime.index('    // The UFS log area exists from here on')] + '}\n'
     runtime = runtime.replace('"SourceStorage: UFS ', '"SourceStorage: Yoga USB ')
+    # Keep the optional notification metaclass separate from mandatory storage.
+    runtime = '''extern "C" void yoga_events_init(void) __asm__("__GLOBAL__sub_I_YogaKeyEvents.cpp");
+''' + runtime
+    runtime = replace(runtime, '    start_data_disk(provider);', r'''    start_data_disk(provider);
+    bool events = false;
+    const OSSymbol *aks = OSSymbol::withCString("AppleKeyStore");
+    if (aks && !OSMetaClass::getMetaClassWithName(aks)) {
+        void *optional = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+        if (optional) {
+            yoga_events_init();
+            events = OSMetaClass::postModLoad(optional) == kOSReturnSuccess;
+        }
+    }
+    if (aks) aks->release();
+    yoga_start_services(provider, events);''')
+    runtime = replace(runtime, 'static const OSMetaClass *storageParent;',
+                      'extern "C" void yoga_start_services(IOService *, bool);\nstatic const OSMetaClass *storageParent;')
     (OUTPUT / 'SourceStorage.cpp').write_text(runtime)
 
     policy = (REFERENCE / 'package/SourceRootPolicies.cpp').read_text()
@@ -252,12 +269,13 @@ def main():
     includes += ['-I', str(adapted), '-I', str(yoga), '-I', str(ROOT / 'drivers/RamBlock')]
     sources = [base, adapted / 'NativeUfs.cpp', adapted / 'NativeRamBlock.cpp',
                adapted / 'SourceStorage.cpp', adapted / 'SourceRootPolicies.cpp',
-               reference / 'SourceRootBinding.cpp', yoga / 'YogaUsbTransport.cpp', yoga / 'YogaBootLog.cpp',
+               reference / 'SourceRootBinding.cpp', yoga / 'YogaUsbTransport.cpp', yoga / 'YogaBootLog.cpp', yoga / 'YogaKeyEvents.cpp',
                cdc / 'YogaUsbConsole.cpp', cdc / 'qcom-dwc3.c',
                yoga / 'xhci.c', yoga / 'usb_msc.c', ROOT / 'kits/VerifiedRoot/src/verified_root.c',
                ROOT / 'kits/VerifiedRoot/adapters/xnu_crypto.c', anchor]
     latency = None
 ''' + script[last:]
+    script = replace(script, "'NativeRamBlock.cpp'):", "'NativeRamBlock.cpp', 'YogaKeyEvents.cpp'):")
     script = replace(script, '        if source == base:\n',
                      "        if source in (base, adapted / 'NativeUfs.cpp'):\n")
     script = replace(script, "    (out / 'root-policies.bin').write_bytes(bundle)",

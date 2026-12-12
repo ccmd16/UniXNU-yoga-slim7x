@@ -327,12 +327,12 @@ static void yogaProbeGraphics()
     else printf("Yoga GPU: X1-85 43050c01 ADT matched, GMU/SMMU not started\n");
 }
 
-static unsigned yogaServiceCount(const char *name)
+static int yogaServiceCount(const char *name)
 {
     OSDictionary *matching = IOService::serviceMatching(name);
     OSIterator *it = matching ? IOService::getMatchingServices(matching) : nullptr;
     if (matching) matching->release();
-    if (!it) return UINT32_MAX;
+    if (!it) return -1;
     unsigned count = 0;
     while (it->getNextObject()) ++count;
     it->release();
@@ -402,9 +402,12 @@ void yogaSampleReport()
         __atomic_store_n(&collecting, true, __ATOMIC_RELEASE);
     }
     if (reports % 10 == 0) {
-        printf("Yoga services: AppleKeyStore=%u IOSurfaceRoot=%u IOFramebuffer=%u IOAccelerator=%u\n",
+        printf("Yoga services: AppleKeyStore=%d IOSurfaceRoot=%d IOFramebuffer=%d IOAccelerator=%d\n",
                yogaServiceCount("AppleKeyStore"), yogaServiceCount("IOSurfaceRoot"),
                yogaServiceCount("IOFramebuffer"), yogaServiceCount("IOAccelerator"));
+        printf("Yoga providers: Adreno=%d IOGPU=%d AppleVirtIOEntropy=%d (-1=no iterator)\n",
+               yogaServiceCount("YogaAdrenoPlatform"), yogaServiceCount("IOGPU"),
+               yogaServiceCount("AppleVirtIOEntropy"));
     }
     const uint64_t now = xhci_now_us();
     for (unsigned c = 0; c < 3; ++c) {
@@ -445,9 +448,10 @@ void yogaSampleReport()
            YOGA_COUNT(readCount), YOGA_COUNT(readBytes), YOGA_COUNT(readTime), YOGA_COUNT(readWait),
            YOGA_COUNT(readErrors), YOGA_COUNT(native_data_io_reads), YOGA_COUNT(native_data_io_writes),
            YOGA_COUNT(native_ram_block_failures));
-    printf("Yoga BOT: reads=%llu blocks=%llu ahead=%llu hits=%llu\n",
+    printf("Yoga BOT: reads=%llu blocks=%llu ahead=%llu hits=%llu single=%llu full=%llu\n",
            YOGA_COUNT(readCache.commands), YOGA_COUNT(readCache.fetched),
-           YOGA_COUNT(readCache.speculative), YOGA_COUNT(readCache.hits));
+           YOGA_COUNT(readCache.speculative), YOGA_COUNT(readCache.hits),
+           YOGA_COUNT(readCache.singles), YOGA_COUNT(readCache.full));
     printf("Yoga READ10: cbw_us=%llu payload_us=%llu csw_us=%llu\n",
            YOGA_COUNT(storage.read_commands), YOGA_COUNT(storage.read_payload), YOGA_COUNT(storage.read_status));
 #undef YOGA_COUNT
