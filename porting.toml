@@ -55,6 +55,8 @@ inputs = ["Stock Lenovo ARM64 UEFI firmware with GOP 2944x1840 eDP scanout and e
 configuration = ["Boot UniXNU.efi / Payloads/DarwinBoot.efi directly from external USB ESP without modifying internal NVMe."]
 procedure = ["Build DarwinBoot.efi and verify UEFI handoff to EL1 kernel entry."]
 findings = [
+  "Use the pinned matching framebuffer bindings without altering firmware or the original collection.",
+
   "Use the firmware GOP extent only if stable at IOBSD. There is no q1n1 GMU, SQE or GPU SMMU handoff on stock UEFI.",
 
   "The packed ADT must identify the Hamoa GPU under chosen and retain exactly one TrustCache slot. No GPU firmware is installed.",
@@ -244,6 +246,8 @@ inputs = ["Yoga with 34359738368 bytes of installed LPDDR5X. Windows reports 336
 configuration = ["Base memory node in dts/yoga_slim7x.dts updated at boot by DarwinBoot."]
 procedure = ["Verify full physical RAM visibility under EL1 4 KiB XNU."]
 findings = [
+  "No change to memory ownership. The queue helper reads the next link offset from the exact 26C5035r request layout.",
+
   "Check GOP dimensions, stride and mapping extent twice. The GPU sample accesses only read-only register pages and cannot initiate DMA.",
 
   "Budget up to 64 MiB of separate volatile ISC pages including lookup tables. Compress seed runs by page to keep prelink space available.",
@@ -323,6 +327,8 @@ inputs = ["Qualcomm PMIC / ADSP GLINK battery and thermal telemetry."]
 configuration = ["Read-only diagnostics only."]
 procedure = ["Integrate battery telemetry and CPU DVFS/thermal limits."]
 findings = [
+  "The ABI revision does not change clock or panel power configuration.",
+
   "Read the X1E GPU_CC_CX_GDSCR power bit before GMU status, and reject GX clock-off or a fenced AHB before accessing CP. No clock or voltage writes.",
 
   "Retain raw SCMI status and separate sustained samples. Service scans now report unavailable iterators explicitly.",
@@ -353,6 +359,8 @@ inputs = ["GOP vc-text=1 framebuffer console and USB CDC serial logging."]
 configuration = ["Select the GOP text console with -v serial=0 vc-text=1."]
 procedure = ["Capture early DarwinBoot and XNU console output on screen and serial."]
 findings = [
+  "Release notifications use the real binding and frame counters stay distinct from GPU activity.",
+
   "Report bounded AKS selector IDs and calling PIDs without key or request contents. No state, identity or credential is fabricated.",
 
   "Record actual random read and reseed results without payloads and unsupported AKS client type. No synthetic entropy, scheduled count or key responses.",
