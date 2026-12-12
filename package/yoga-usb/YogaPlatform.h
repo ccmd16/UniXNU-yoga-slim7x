@@ -49,6 +49,26 @@ public:
             IOService::stop(provider);
             return false;
         }
+        YogaAdreno::State state = {};
+        const char *phase = state.sample([](uint32_t pa, uint32_t &value) {
+            uint32_t checked;
+            uint32_t base = pa < 0x03d6a000 ? 0x03d00000 : 0x03d6a000;
+            if (!YogaAdreno::registerAddress(base, pa - base, checked)) return false;
+            auto *page = IODeviceMemory::withRange(checked & ~4095u, 4096);
+            auto *map = page ? page->map(kIOMapAnywhere | kIOMapInhibitCache | kIOMapReadOnly) : nullptr;
+            if (page) page->release();
+            if (!map) return false;
+            bool valid = map->getVirtualAddress() && map->getLength() == 4096 &&
+                         map->getPhysicalAddress() == (checked & ~4095u);
+            if (valid) value = *reinterpret_cast<volatile const uint32_t *>(
+                map->getVirtualAddress() + (checked & 4095));
+            map->release();
+            return valid;
+        });
+        setProperty("PowerAndRingState", phase);
+        IOLog("Yoga GPU: %s cx=%x gx=%x ahb=%x rbbm=%x sqe=%x rb=%x r=%u w=%u words=%u owned=0\n",
+              phase, state.cx, state.gx, state.ahb, state.status, state.sqe,
+              state.control, state.read, state.write, state.words);
         setName("Yoga Adreno X1-85 platform");
         registerService();
         return true;

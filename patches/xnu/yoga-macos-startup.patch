@@ -29,13 +29,27 @@ diff --git a/bsd/kern/kern_sig.c b/bsd/kern/kern_sig.c
 diff --git a/bsd/dev/random/randomdev.c b/bsd/dev/random/randomdev.c
 --- a/bsd/dev/random/randomdev.c
 +++ b/bsd/dev/random/randomdev.c
-@@ -194,6 +194,10 @@
+@@ -194,6 +194,12 @@
  			break;
  		}
  		retCode = write_random(rdBuffer, (u_int)bytesToInput);
 +		if (!retCode) {
 +			extern uint64_t yoga_user_reseeds;
-+			__atomic_fetch_add(&yoga_user_reseeds, 1, __ATOMIC_RELAXED);
++			if (!__atomic_fetch_add(&yoga_user_reseeds, 1, __ATOMIC_RELAXED)) {
++				printf("Yoga PRNG: first successful device reseed\n");
++			}
++		}
+ 		if (retCode != 0) {
+ 			break;
+ 		}
+@@ -217,6 +223,11 @@
+ 		read_random(buffer, (u_int)bytesToRead);
+
+ 		retCode = uiomove(buffer, (int)bytesToRead, uio);
++		static unsigned int yoga_read_once;
++		if (!__atomic_exchange_n(&yoga_read_once, 1, __ATOMIC_RELAXED)) {
++			printf("Yoga PRNG: first random device read result=%d bytes=%u\n",
++			    retCode, retCode ? 0u : (unsigned)bytesToRead);
 +		}
  		if (retCode != 0) {
  			break;

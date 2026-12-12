@@ -6,11 +6,11 @@
 
 class AppleKeyStore final : public IOService {
     OSDeclareDefaultStructors(AppleKeyStore)
-    static IOReturn unavailable(IOUserClient **client) {
+    static IOReturn unavailable(UInt32 type, IOUserClient **client) {
         if (client) *client = nullptr;
         static unsigned reports;
         if (__atomic_fetch_add(&reports, 1, __ATOMIC_RELAXED) < 4)
-            IOLog("Yoga AKS: user client unavailable, no key backend\n");
+            IOLog("Yoga AKS: type=%u not ready, no key backend\n", (unsigned)type);
         return kIOReturnNotReady;
     }
 public:
@@ -25,11 +25,11 @@ public:
         registerService();
         return true;
     }
-    IOReturn newUserClient(task_t, void *, UInt32, OSDictionary *, IOUserClient **out) override {
-        return unavailable(out);
+    IOReturn newUserClient(task_t, void *, UInt32 type, OSDictionary *, IOUserClient **out) override {
+        return unavailable(type, out);
     }
-    IOReturn newUserClient(task_t, void *, UInt32, IOUserClient **out) override {
-        return unavailable(out);
+    IOReturn newUserClient(task_t, void *, UInt32 type, IOUserClient **out) override {
+        return unavailable(type, out);
     }
 };
 OSDefineMetaClassAndStructors(AppleKeyStore, IOService)

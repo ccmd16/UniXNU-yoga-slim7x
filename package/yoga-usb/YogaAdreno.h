@@ -29,6 +29,48 @@ struct YogaAdreno {
         return nullptr;
     }
 
+    // Snapintosh-X1E 9a2bc41, compat/adreno.h (A7xx). Only read CX
+    // unless firmware left it powered. No assumption of q1n1 ring ownership.
+    struct State {
+        uint32_t cx, gx, ahb, status, sqe, control, read, write, words;
+        template<class Read> const char *sample(Read rd) {
+            *this = {};
+            if (!rd(0x03d99108, cx) || cx == ~0u) return "cx-unavailable";
+            if (!(cx & (1u << 31))) return "cx-off";
+            if (!rd(0x03d7e340, gx) || gx == ~0u) return "gx-unavailable";
+            if (gx & 3) return "gx-clock-off";
+            if (!rd(0x03d8ec4c, ahb) || (ahb & 1)) return "ahb-fenced";
+            if (!rd(0x03d00840, status) || status == ~0u ||
+                !rd(0x03d02020, sqe) || sqe == ~0u) return "cp-unavailable";
+            if (!(sqe & 1)) return "sqe-stopped";
+            if (!rd(0x03d02008, control) || (control & 63) > 19 ||
+                !rd(0x03d02018, read) || !rd(0x03d0201c, write)) return "bad-ring";
+            words = 2u << (control & 63);
+            if (read >= words || write >= words) return "bad-pointer";
+            return read == write ? "ring-idle-unowned" : "ring-in-use";
+        }
+    };
+
+    // A7xx CP_MEM_WRITE fence, one word in the driver's own 4K mapping.
+    // The command processor can consume a packet before its write is visible.
+    struct Fence {
+        uint32_t packet[4], target;
+        bool encode(uint64_t page, uint32_t token, uint32_t wptr, uint32_t words) {
+            *this = {};
+            if (!page || page & 4095 || page >= (1ULL << 32) || !token ||
+                words < 8 || (words & (words - 1)) || wptr > words - 4) return false;
+            packet[0] = 0x703d8003; // UniXNU AdrenoPM4Type7(0x3d, 3)
+            packet[1] = static_cast<uint32_t>(page);
+            packet[2] = static_cast<uint32_t>(page >> 32);
+            packet[3] = token;
+            target = (wptr + 4) & (words - 1);
+            return true;
+        }
+        bool complete(uint32_t observed, uint32_t rptr) const {
+            return packet[3] && observed == packet[3] && rptr == target;
+        }
+    };
+
     // Reject incorrect apertures before any future ioremap or register access.
     static bool registerAddress(uint32_t base, uint32_t offset, uint32_t &address) {
         if ((offset & 3) || (base != 0x03d00000 && base != 0x03d6a000 && base != 0x03da0000) ||

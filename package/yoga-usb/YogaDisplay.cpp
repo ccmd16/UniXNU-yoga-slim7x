@@ -1,0 +1,168 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Board lifecycle for UniXNU GopFramebuffer on macOS 26C5035r.
+// Based on UniXNU-sheng LegacyDisplayProbe.cpp, without the SM8550 DPU.
+#include <IOKit/IOPlatformExpert.h>
+#include <IOKit/IODeviceMemory.h>
+#include <IOKit/IODeviceTreeSupport.h>
+#include <IOKit/IOLib.h>
+#include <IOKit/IOUserClient.h>
+#include <libkern/c++/OSMetaClass.h>
+#include <libkern/c++/OSArray.h>
+#include <libkern/c++/OSData.h>
+#include <libkern/c++/OSDictionary.h>
+#include <pexpert/pexpert.h>
+#include <mach/kmod.h>
+#include <machine/machine_routines.h>
+
+namespace {
+IOService *pending;
+bool initialized;
+PE_Video panel;
+unsigned offered, retired, copied, rejected, faults, clients, stage, lastHz;
+bool valid(const PE_Video &v) {
+    return v.v_baseAddr && v.v_width && v.v_height && v.v_depth == 32 &&
+           !v.v_rotate && v.v_width <= 16384 && v.v_height <= 16384 &&
+           v.v_rowBytes >= 4 * v.v_width && v.v_rowBytes <= 131072 &&
+           v.v_baseAddr <= UINT64_MAX - uint64_t(v.v_rowBytes) * v.v_height;
+}
+unsigned count(unsigned &counter) { return __atomic_add_fetch(&counter, 1u, __ATOMIC_RELAXED); }
+unsigned sample(const unsigned &counter) { return __atomic_load_n(&counter, __ATOMIC_RELAXED); }
+}
+
+extern "C" {
+extern kmod_info_t g_kernel_kmod_info;
+extern kern_return_t OSKextLoadKextWithIdentifier(const char *);
+void native_legacy_display_static_init(void) __asm__("__GLOBAL__sub_I_NativeLegacyDisplay.cpp");
+IOService *native_legacy_display_allocate(void);
+
+void native_legacy_display_probe(void) {
+    if (initialized) return;
+    initialized = true;
+    void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+    if (!handle) { IOLog("Yoga FB: no loader context\n"); return; }
+    native_legacy_display_static_init();
+    auto rc = OSMetaClass::postModLoad(handle);
+    if (rc || PE_current_console(&panel) || !valid(panel)) {
+        IOLog("Yoga FB: registration=%x or unsupported GOP\n", (unsigned)rc);
+        return;
+    }
+    IOService *display = native_legacy_display_allocate();
+    if (!display || !display->metaCast("IOMobileFramebufferLegacy") ||
+        !display->metaCast("IOMobileFramebuffer") || !display->init()) {
+        if (display) display->release();
+        IOLog("Yoga FB: display init failed\n");
+        return;
+    }
+    pending = display;
+    IOLog("Yoga FB: pending %ux%u stride=%u\n", (unsigned)panel.v_width,
+          (unsigned)panel.v_height, (unsigned)panel.v_rowBytes);
+}
+
+void native_legacy_display_late_probe(void) {
+    IOService *display = pending;
+    if (!display) { IOLog("Yoga FB: no pending display at IOBSD\n"); return; }
+    pending = nullptr;
+    auto rc = OSKextLoadKextWithIdentifier("com.apple.iokit.IOSurface");
+    auto *match = IOService::serviceMatching("IOSurfaceRoot");
+    auto *root = match ? IOService::waitForMatchingService(match, 5000000000ULL) : nullptr;
+    if (match) match->release();
+    PE_Video v = {};
+    if (rc || !root || PE_current_console(&v) || !valid(v) ||
+        panel.v_baseAddr != v.v_baseAddr || panel.v_rowBytes != v.v_rowBytes ||
+        panel.v_width != v.v_width || panel.v_height != v.v_height) {
+        IOLog("Yoga FB: check IOSurface=%x root=%u and GOP handoff\n", (unsigned)rc, unsigned(root != nullptr));
+        if (root) root->release();
+        display->release();
+        return;
+    }
+    root->release();
+    auto *parent = IOService::getResourceService();
+    auto *tree = IORegistryEntry::fromPath("/arm-io", gIODTPlane);
+    auto *nub = new IOService;
+    auto *mem = IODeviceMemory::withRange(v.v_baseAddr, uint64_t(v.v_rowBytes) * v.v_height);
+    auto *array = OSArray::withCapacity(1);
+    const char type[] = "display-subsystem";
+    auto *data = OSData::withBytes(type, sizeof(type));
+    bool attached = false, running = false, dt = false, matched = false, linked = false;
+    if (parent && tree && nub && mem && array && data && nub->init() &&
+        array->setObject(mem) && nub->setProperty("device_type", data)) {
+        nub->setDeviceMemory(array);
+        nub->setName("NativeGOPFramebuffer");
+        if (v.v_width == 2944 && v.v_height == 1840) {
+            uint32_t dpi = 239;
+            nub->setProperty("dot-pitch", &dpi, sizeof(dpi));
+        }
+        attached = nub->attach(parent);
+        running = attached && nub->start(parent);
+        if (running) {
+            nub->setName("gop-display", gIODTPlane);
+            dt = nub->attachToParent(tree, gIODTPlane);
+            SInt32 score = 0;
+            matched = dt && display->probe(nub, &score) == display;
+            linked = matched && display->attach(nub);
+        }
+    }
+    bool started = linked && display->start(nub);
+    IOLog("Yoga FB: IOSurface ready nub=%u dt=%u match=%u start=%u\n",
+          unsigned(running), unsigned(dt), unsigned(matched), unsigned(started));
+    if (!started) {
+        if (linked) display->detach(nub);
+        if (dt) nub->detachFromParent(tree, gIODTPlane);
+        if (running) nub->stop(parent);
+        if (attached) nub->detach(parent);
+        display->release();
+        if (nub) nub->release();
+    }
+    if (tree) tree->release();
+    if (mem) mem->release();
+    if (array) array->release();
+    if (data) data->release();
+}
+
+bool native_legacy_gop_mapping_observed(IOService *, IOMemoryMap *map, uint32_t w, uint32_t h) {
+    return map && w == panel.v_width && h == panel.v_height &&
+        map->getPhysicalAddress() == panel.v_baseAddr && map->getVirtualAddress() &&
+        map->getLength() == uint64_t(panel.v_rowBytes) * h;
+}
+bool native_legacy_prepare_scanout(void) {
+    return !ml_at_interrupt_context() && ml_get_interrupts_enabled();
+}
+bool native_legacy_gpu_offer(void *, IOMemoryDescriptor *mem, uint64_t stride,
+                             uint32_t w, uint32_t h, uint32_t fmt) {
+    if (count(offered) == 1)
+        IOLog("Yoga GPU: IOSurface %ux%u fmt=%x stride=%llu bytes=%llu no owned ring, CPU fallback\n",
+              w, h, fmt, stride, mem ? (uint64_t)mem->getLength() : 0ULL);
+    // Never acknowledge a GPU handoff without a mapped surface and a completion path.
+    return false;
+}
+void native_legacy_transfer_observed(IOReturn rc, const void *, uint64_t bytes) {
+    if (rc || !bytes) {
+        if (count(faults) <= 3) IOLog("Yoga FB: transfer=%x bytes=%llu\n", (unsigned)rc, bytes);
+    } else if (count(copied) == 1) IOLog("Yoga FB: first GOP copy bytes=%llu\n", bytes);
+}
+void native_legacy_registration_observed(IOService *) { IOLog("Yoga FB: registered\n"); }
+void native_legacy_swap_stage(unsigned s) { __atomic_store_n(&stage, s, __ATOMIC_RELAXED); }
+void native_legacy_client_enter(task_t, uint32_t) {}
+void native_legacy_client_observed(IOReturn rc, IOUserClient *) {
+    if (count(clients) <= 4) IOLog("Yoga FB: open=%x\n", (unsigned)rc);
+}
+void native_legacy_pm_observed(unsigned, IOReturn, unsigned long) {}
+void native_legacy_frame_observed(unsigned,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t) {}
+void native_legacy_frame_colors_observed(const uint32_t *,const uint64_t *,uint64_t) {}
+void native_legacy_swap_validation_observed(bool ok,unsigned why,const void *,const void *) {
+    if (!ok && count(rejected) <= 3) IOLog("Yoga FB: rejected swap reason=%u\n", why);
+}
+void native_legacy_surface_rejected(uint64_t,uint64_t,uint32_t,uint32_t,uint64_t,uint64_t,uint64_t) {}
+void native_legacy_copy_timing_observed(uint64_t,uint64_t) {}
+void native_legacy_retirement_observed(IOService *) { count(retired); }
+void native_legacy_gpu_fallback_observed(int) { count(faults); }
+void native_legacy_vsync_observed(unsigned,unsigned hz) { __atomic_store_n(&lastHz,hz,__ATOMIC_RELAXED); }
+IOReturn native_legacy_relbufinfo_notify_dispatch(void *,uint32_t,uint64_t,uint64_t) { return kIOReturnUnsupported; }
+__attribute__((noreturn)) void native_legacy_backend_guard(unsigned slot,void *,void *) {
+    panic("Yoga FB: unsupported Legacy slot %u", slot);
+}
+void yoga_display_report(void) {
+    IOLog("Yoga FB: clients=%u offers=%u copies=%u retired=%u rejected=%u errors=%u stage=%u hz=%u\n",
+          sample(clients),sample(offered),sample(copied),sample(retired),sample(rejected),sample(faults),sample(stage),sample(lastHz));
+}
+}

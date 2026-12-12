@@ -66,7 +66,9 @@ static void journalTests() {
         assert(j.open(s, cow, id) == valid);
         if (valid && j.cursor == 1) {
             memset(b.data, 7, sizeof(b.data));
+            disk[3][0] = 42;
             assert(j.transfer(s, cow, id, &b, true, 3584, 1024, oom) == 1024);
+            assert(!disk[3][0]);
             fail = 3;
             assert(!j.transfer(s, cow, id, &b, true, 8192, 8192, oom));
             assert(!j.transfer(s, cow, id, &b, false, 0, 512, oom));
@@ -74,7 +76,8 @@ static void journalTests() {
             assert(j.cursor == 3);
             assert(j.transfer(s, cow, id, &b, false, 0, 8192, oom) == 8192);
             assert(!b.data[3583] && b.data[3584] == 7 && b.data[4607] == 7 && !b.data[4608]);
-            j.cursor = 65534;
+            static_assert(YogaDataJournal::end == 262143, "1 GiB with trailing anchor");
+            j.cursor = YogaDataJournal::end - 1;
             assert(!j.transfer(s, cow, id, &b, true, 0, 512, oom));
         }
         cow.clear(); j.clear();
@@ -121,6 +124,27 @@ static void cacheTests() {
     assert(!d.update(98, 4, 0, -9999) && d.update(97, 4, 10, 810) == -1);
 }
 int main() {
+    YogaAdreno::State state{};
+    uint32_t regs[] = {0,0,0,0,1,0x20c,3,3};
+    unsigned index = 0;
+    auto gpuSample = [&]() {
+        index = 0;
+        return state.sample([&](uint32_t, uint32_t &v){ assert(index < 8); v=regs[index++]; return true; });
+    };
+    assert(!strcmp(gpuSample(), "cx-off") && index==1);
+    regs[0]=1u<<31; regs[1]=2;
+    assert(!strcmp(gpuSample(), "gx-clock-off") && index==2);
+    regs[1]=0; regs[2]=1;
+    assert(!strcmp(gpuSample(), "ahb-fenced") && index==3);
+    regs[2]=0;
+    assert(!strcmp(gpuSample(), "ring-idle-unowned") && state.words==8192);
+    regs[7]=8192;
+    assert(!strcmp(gpuSample(), "bad-pointer"));
+    YogaAdreno::Fence f{};
+    assert(f.encode(0x400000, 7, 8188, 8192) && f.packet[0]==0x703d8003);
+    assert(!f.complete(6,0) && !f.complete(7,8191) && f.complete(7,0));
+    assert(!f.encode(1,1,0,8192) && !f.complete(7,0));
+    assert(!f.encode(4096,1,8190,8192));
     uint8_t companion[] = {6, 0x30, 15, 0, 0, 0};
     assert(yogaBulkBurst(companion, 6, 4, 1024) == 15);
     assert(!yogaBulkBurst(companion, 5, 4, 1024));

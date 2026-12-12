@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
-// Dedicated, contiguous exFAT file. Blocks 0 and 65535 are immutable anchors.
+// Dedicated, contiguous exFAT file. Blocks 0 and 262143 are immutable anchors.
 // A record is committed by its header, after the payload has reached media.
 // Never reuse space or quietly reset a damaged or foreign journal.
 bool yogaJournalOpen(bool &enabled);
@@ -15,7 +15,7 @@ struct YogaDataJournal {
         uint8_t seed[32], digest[32];
     };
     static_assert(sizeof(Header) == 88, "journal format");
-    static constexpr unsigned end = 65535, chunk = 65536, allocation = chunk + 4096;
+    static constexpr unsigned end = 262143, chunk = 65536, allocation = chunk + 8192;
     uint8_t *stage = nullptr;
     uint32_t cursor = 1;
     bool enabled = false, failed = false;
@@ -90,15 +90,19 @@ struct YogaDataJournal {
             h.length = len - at > chunk ? chunk : static_cast<uint32_t>(len - at);
             memcpy(h.seed, id, 32);
             const unsigned pages = (h.length + 4095) / 4096;
-            memset(stage, 0, 4096 + pages * 4096);
+            memset(stage, 0, 8192 + pages * 4096);
             if (cow.transfer(disk, &bytes, false, h.offset, h.length, oom) != h.length) return 0;
             // After a crash there may be uncommitted payload beyond the
             // first empty block. Seal its tail before resuming shorter writes.
-            if (cursor + 1 + pages < end &&
-                !yogaJournalIO(true, cursor + 1 + pages, stage, 1)) return 0;
+            // Include the zero tail in the same durable write where possible.
+            unsigned batch = pages;
+            if (cursor + 1 + pages < end) {
+                if (pages < chunk / 4096) ++batch;
+                else if (!yogaJournalIO(true, cursor + 1 + pages, stage, 1)) return 0;
+            }
             hash(h, h.digest);
             memcpy(stage, &h, sizeof(h));
-            if (!yogaJournalIO(true, cursor + 1, bytes.p, pages) ||
+            if (!yogaJournalIO(true, cursor + 1, bytes.p, batch) ||
                 !yogaJournalIO(true, cursor, stage, 1)) return 0;
             cursor += pages + 1;
             at += h.length;

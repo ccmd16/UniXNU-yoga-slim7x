@@ -10,6 +10,7 @@
 #include <pexpert/pexpert.h>
 
 extern "C" void yoga_bootlog_start(void);
+extern "C" void yoga_display_report(void) __attribute__((weak));
 
 namespace {
 constexpr IOPhysicalAddress kRightXhciBase = 0x0a000000;
@@ -34,6 +35,17 @@ uint64_t readCount, readBytes, readTime, readWait, readErrors;
 bool claimBus()
 {
     return !__atomic_exchange_n(&busy, true, __ATOMIC_ACQUIRE);
+}
+
+// Normal I/O holds ioLock. Only the nonblocking panic snapshot can still
+// own the DMA buffer, and that path never waits for ioLock.
+bool claimNormalBus()
+{
+    for (unsigned ms = 0; ms < 1500; ++ms) {
+        if (claimBus()) return true;
+        IOSleep(1);
+    }
+    return claimBus();
 }
 
 void releaseBus()
@@ -160,7 +172,7 @@ IOReturn yogaUsbRead4k(uint8_t lun, uint64_t lba, uint32_t blocks, void *buffer)
     const uint64_t entered = xhci_now_us();
     IOLockLock(ioLock);
     const uint64_t acquired = xhci_now_us();
-    if (!claimBus()) {
+    if (!claimNormalBus()) {
         IOLockUnlock(ioLock);
         return kIOReturnBusy;
     }
@@ -241,7 +253,7 @@ bool yogaUsbLogSync()
 
 namespace {
 uint64_t journalSector;
-constexpr uint32_t journalBlocks = 65536;
+constexpr uint32_t journalBlocks = 262144;
 }
 
 bool yogaJournalOpen(bool &enabled)
@@ -254,12 +266,12 @@ bool yogaJournalOpen(bool &enabled)
     if (!arg && !key) return true;
     constexpr uint64_t sectors = journalBlocks * kSectorsPerBlock;
     if (!storageReady || !logBlocks || !arg || !key || !lba || lba % kSectorsPerBlock ||
-        id[32] || lba >= storage.sectors || sectors > storage.sectors - lba ||
+        id[32] || lba > UINT32_MAX - (sectors - 1) || lba >= storage.sectors || sectors > storage.sectors - lba ||
         (lba < endSector && firstSector < lba + sectors) ||
         (lba < logSector + logBlocks * kSectorsPerBlock && logSector < lba + sectors)) return false;
 
     IOLockLock(ioLock);
-    if (!claimBus()) { IOLockUnlock(ioLock); return false; }
+    if (!claimNormalBus()) { IOLockUnlock(ioLock); return false; }
     bool ok = true;
     for (unsigned i = 0; i < 2 && ok; ++i) {
         const auto at = static_cast<uint32_t>(lba + i * (sectors - kSectorsPerBlock));
@@ -286,12 +298,19 @@ bool yogaJournalIO(bool write, uint32_t block, uint8_t *data, uint32_t count)
     if (!journalSector || !block || !count || !data || block >= journalBlocks - 1 ||
         count > journalBlocks - 1 - block || count > YOGA_USB_READ_BYTES / 4096) return false;
     IOLockLock(ioLock);
-    if (!claimBus()) { IOLockUnlock(ioLock); return false; }
+    if (!claimNormalBus()) { IOLockUnlock(ioLock); return false; }
     const auto lba = static_cast<uint32_t>(journalSector + block * kSectorsPerBlock);
     bool ok;
     if (write) {
         memcpy(storage.buffer, data, count * 4096);
-        ok = !yoga_usb_msc_write(&storage, lba, count * kSectorsPerBlock) && !yoga_usb_msc_sync(&storage);
+        const auto start = xhci_now_us();
+        const int rc = yoga_usb_msc_write(&storage, lba, count * kSectorsPerBlock);
+        const int sync = rc ? 0 : yoga_usb_msc_sync(&storage);
+        ok = !rc && !sync;
+        const auto elapsed = xhci_now_us() - start;
+        if (!ok || elapsed > 1000000)
+            printf("Yoga journal: page=%u n=%u write=%d sync=%d us=%llu\n",
+                   block, count, rc, sync, (unsigned long long)elapsed);
     } else {
         ok = !yoga_usb_msc_read(&storage, lba, count * kSectorsPerBlock);
         if (ok) memcpy(data, storage.buffer, count * 4096);
@@ -402,6 +421,9 @@ void yogaSampleReport()
         __atomic_store_n(&collecting, true, __ATOMIC_RELEASE);
     }
     if (reports % 10 == 0) {
+        if (yoga_display_report) yoga_display_report();
+        printf("Yoga services: IOWatchdog=%d IOMobileFramebuffer=%d\n",
+               yogaServiceCount("IOWatchdog"), yogaServiceCount("IOMobileFramebuffer"));
         printf("Yoga services: AppleKeyStore=%d IOSurfaceRoot=%d IOFramebuffer=%d IOAccelerator=%d\n",
                yogaServiceCount("AppleKeyStore"), yogaServiceCount("IOSurfaceRoot"),
                yogaServiceCount("IOFramebuffer"), yogaServiceCount("IOAccelerator"));

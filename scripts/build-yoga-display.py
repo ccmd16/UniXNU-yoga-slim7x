@@ -1,0 +1,46 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Reuse the pinned sheng display ABI recipe and build only the Yoga backend."""
+import json
+import os
+from pathlib import Path
+import sys
+
+tree = Path(__file__).resolve().parents[1]
+device = Path(os.environ['UNIXNU_DEVICE']).resolve()
+ref = Path(os.environ['YOGA_STORAGE_REFERENCE']).resolve() / 'scripts'
+builder = ref / 'build-gop-legacy-display-27.py'
+abi_path = ref / 'legacy-display-26C5035r.json'
+probe = device / 'package/yoga-usb/YogaDisplay.cpp'
+if json.loads(abi_path.read_text())['kernelcache_sha256'] != 'd1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9':
+    raise SystemExit('Wrong 26C5035r display fixture')
+# Keep the public GopFramebuffer build and fixed ABI bindings. The rest of
+# this board-specific script builds unrelated peripherals for SM8550.
+recipe = builder.read_text()
+recipe = recipe[:recipe.index('# The keystore state service')]
+for old, new in [
+    ("Path(__file__).resolve().with_name(f'legacy-display-{BUILD}.json')", "yoga_abi"),
+    ("ROOT / 'kits/sheng/LegacyDisplayProbe.cpp'", "yoga_probe"),
+]:
+    if recipe.count(old) != 1:
+        raise SystemExit('Unexpected display recipe ' + old)
+    recipe = recipe.replace(old, new)
+sys.path.insert(0, str(tree / 'scripts'))
+ctx = dict(__file__=str(tree / 'scripts/build-yoga-display.py'), yoga_abi=abi_path, yoga_probe=probe)
+exec(compile(recipe, str(builder), 'exec'), ctx)
+out = ctx['OUT']
+archive = out / 'libNativeLegacyDisplay.late.a'
+archive.unlink(missing_ok=True)
+ctx['run'](['xcrun', 'ar', 'rcs', archive, ctx['late'], out / 'original-bindings.o',
+            out / 'original-addresses.o', out / 'LegacyDisplayProbe.o', out / 'LegacyDisplaySupport27.o'])
+sources = [builder, abi_path, probe, Path(__file__).resolve(), *sorted((tree / 'drivers/GopFramebuffer').glob('*.h')),
+           tree / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp']
+sha = ctx['sha']
+report = dict(source_sha256={str(p): sha(p) for p in sources},
+              archive_sha256=sha(archive), kernelcache_sha256=ctx['abi']['kernelcache_sha256'],
+              generated_abi_sha256=sha(out / 'OriginalLegacyFramebufferABI.h'),
+              compiled_object_sha256=sha(ctx['obj']), bindings={n: hex(v) for n, v in ctx['bindings'].items()},
+              virtual_entries=len(ctx['slots']), owned_entries=ctx['owned'], inherited_native_entries=ctx['native'],
+              original_bindings='fixed-collection-addresses', original_instructions_modified=False)
+(out / 'build-report.json').write_text(json.dumps(report, indent=2) + '\n')
+print('Yoga GOP framebuffer archive', sha(archive))

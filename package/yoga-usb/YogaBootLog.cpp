@@ -129,8 +129,9 @@ bool validSnapshot(uint32_t slot, const Snapshot &old)
 void worker(void *, wait_result_t)
 {
     for (unsigned tick = 0; ; ) {
-        if (tick < 90 && tick++ % 2 == 0) yogaSampleReport();
-        save(false);
+        if (tick % (tick < 90 ? 2 : 10) == 0) yogaSampleReport();
+        if (tick < 90 || tick % 4 == 0) save(false);
+        ++tick;
         IOSleep(2000);
     }
 }

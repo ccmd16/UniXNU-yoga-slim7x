@@ -102,6 +102,45 @@ def audit_boot_signatures(system, index):
                 raise ValueError('signature verification failed for ' + rel)
 
 
+def yoga_seed_builder():
+    """Set the launchd override on the new development Data volume only."""
+    source = Path('scripts/make-macos-data-seed.py')
+    script = source.read_text()
+    helper = """
+def yoga_watchdog_policy(volume, verify):
+    path = volume / 'private/var/db/com.apple.xpc.launchd/disabled.plist'
+    for parent in path.relative_to(volume).parents:
+        if (volume / parent).is_symlink():
+            raise SystemExit('Unexpected Data policy directory symlink')
+    if path.is_symlink() or (path.exists() and (not path.is_file() or path.stat().st_nlink != 1)):
+        raise SystemExit('Unexpected Data policy target')
+    policy = plistlib.loads(path.read_bytes()) if path.exists() else {}
+    if not isinstance(policy, dict):
+        raise SystemExit('Expected a launchd disabled dictionary')
+    if not verify:
+        policy['com.apple.watchdogd'] = True
+        write_root(path, plistlib.dumps(policy, fmt=plistlib.FMT_XML), 0o644)
+    if (not path.exists() or path.stat().st_uid or path.stat().st_gid or
+            path.stat().st_mode & 0o777 != 0o644 or
+            plistlib.loads(path.read_bytes()).get('com.apple.watchdogd') is not True):
+        raise SystemExit('Development launch policy readback failed')
+    print('Yoga development Data only, watchdogd disabled, verified', verify)
+"""
+    for volume, indent, verify in [('scratch', 12, False), ('mount', 16, True)]:
+        anchor = ' ' * indent + f'remove_volume_logs({volume})'
+        if script.count(anchor) != 1:
+            raise SystemExit('Unexpected seed builder layout')
+        script = script.replace(anchor, ' ' * indent + f'yoga_watchdog_policy({volume}, {verify})\n' + anchor)
+    anchor = 'def write_root('
+    if script.count(anchor) != 1:
+        raise SystemExit('Unexpected seed writer layout')
+    target = source.with_name('make-yoga-data-seed.py')
+    script = script.replace(anchor, helper + '\n' + anchor)
+    compile(script, str(target), 'exec')
+    target.write_text(script)
+    return str(target)
+
+
 def main(tree, work):
     sys.path.insert(0, str(Path.cwd() / 'scripts'))
     from unixnu.ipsw import decrypt_aea
@@ -131,7 +170,7 @@ def main(tree, work):
         manifest = tree / f'build/verified-root-{name}/manifest.bin'
         shutil.copyfile(manifest, policies / name / manifest.name)
 
-    subprocess.run(['sudo', sys.executable, 'scripts/make-macos-data-seed.py', str(system),
+    subprocess.run(['sudo', sys.executable, yoga_seed_builder(), str(system),
                     str(work / 'yoga-data.dbr'), '--gib', '64',
                     '--volume-uuid', 'D6B9737F-DDF2-4D54-B58C-0C465914AA11'], check=True)
 
