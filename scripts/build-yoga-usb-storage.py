@@ -249,7 +249,7 @@ def main():
     cdc = device / 'package/yoga-cdc'
     adapted = tree / 'build/yoga-usb-sources'
     reference = Path(os.environ['YOGA_STORAGE_REFERENCE']) / 'package'
-    includes += ['-I', str(yoga), '-I', str(ROOT / 'drivers/RamBlock')]
+    includes += ['-I', str(adapted), '-I', str(yoga), '-I', str(ROOT / 'drivers/RamBlock')]
     sources = [base, adapted / 'NativeUfs.cpp', adapted / 'NativeRamBlock.cpp',
                adapted / 'SourceStorage.cpp', adapted / 'SourceRootPolicies.cpp',
                reference / 'SourceRootBinding.cpp', yoga / 'YogaUsbTransport.cpp', yoga / 'YogaBootLog.cpp',
