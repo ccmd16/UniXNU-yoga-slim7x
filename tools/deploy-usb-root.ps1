@@ -136,10 +136,14 @@ $deployment = 'Payloads\UsbRoot-' + $Revision
 $installed = $espRoot + 'EFI\UniXNU\' + $deployment
 $source = Join-Path $bundleRoot 'esp\EFI\UniXNU\Payloads'
 $configSource = Join-Path $bundleRoot 'esp\EFI\UniXNU\unixnu.toml'
-$files = @('DarwinBoot.efi', 'kernel.macho', 'kernel.macho.adt', 'kernel.macho.crypto-hmac.json',
+$files = @('DarwinBoot.efi', 'kernel.macho', 'kernel.macho.adt', 'kernel.macho.trustcache', 'kernel.macho.crypto-hmac.json',
            'kernel.macho.vroot', 'scratch-data.img')
 foreach ($name in $files) {
     $property = $manifest.sha256.PSObject.Properties["esp/EFI/UniXNU/Payloads/$name"]
+    if ($name -eq 'kernel.macho.trustcache' -and
+        $property.Value -ne '002db2e6ee9000c891bad43247bfa9c55ad6d3b2ee62e6c0b9e1965e78926da6') {
+        throw 'Expected the unchanged 26C5035r Static, System and App trust caches.'
+    }
     if (-not $property -or (Get-FileHash -LiteralPath (Join-Path $source $name)).Hash -ne $property.Value) {
         throw "CI artifact digest mismatch for $name."
     }

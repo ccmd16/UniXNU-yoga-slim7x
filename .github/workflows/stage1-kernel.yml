@@ -72,7 +72,7 @@ jobs:
           ./unixnu ipsw fetch
           ./unixnu tree
 
-      - name: Verify and sign the matching APFS windows and generate Data
+      - name: Bundle original IPSW trust caches, verify APFS windows and generate Data
         working-directory: UniXNU
         run: |
           set -euo pipefail
@@ -140,6 +140,7 @@ jobs:
             --kernel "$UNIXNU_OUT_DIR/kernel/kernel.macho" \
             --root-policies "$UNIXNU_OUT_DIR/tree/build/sheng-source-storage/root-policies.bin" \
             --data-seed "$RUNNER_TEMP/yoga-data.dbr" \
+            --trust-cache "$RUNNER_TEMP/yoga.trustcache" \
             --output-dir stage1-out
           mkdir -p stage1-out/logs
           find "$UNIXNU_OUT_DIR/logs" -maxdepth 2 -name '*.log' -exec cp {} stage1-out/logs/ \; || true

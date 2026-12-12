@@ -11,6 +11,38 @@ import sys
 import zipfile
 from pathlib import Path
 
+# Exact, unchanged Static + System + App bundle from the 26C5035r Erase identity.
+TRUST_SHA256 = '002db2e6ee9000c891bad43247bfa9c55ad6d3b2ee62e6c0b9e1965e78926da6'
+
+
+def check_trust_mapping(blob):
+    """Require a single empty address/length pair in /chosen/memory-map."""
+    slots = []
+
+    def visit(pos, path):
+        props, children = struct.unpack_from('<II', blob, pos)
+        pos += 8
+        attrs = {}
+        for _ in range(props):
+            name, length = struct.unpack_from('<32sI', blob, pos)
+            pos += 36
+            name = name.rstrip(b'\0')
+            length &= 0xffffff
+            if name in attrs or length > len(blob) - pos:
+                raise ValueError('Duplicate or truncated ADT property')
+            attrs[name] = blob[pos:pos + length]
+            pos += (length + 3) & ~3
+        path += (attrs[b'name'].rstrip(b'\0'),)
+        if b'TrustCache' in attrs:
+            slots.append((path, attrs[b'TrustCache']))
+        for _ in range(children):
+            pos = visit(pos, path)
+        return pos
+
+    if visit(0, ()) != len(blob) or slots != [((b'device-tree', b'chosen', b'memory-map'), bytes(16))]:
+        raise ValueError('Expected one empty /chosen/memory-map/TrustCache slot')
+
+
 DEPLOY_PS1 = r'''param(
     [Parameter(Mandatory = $true)]
     [ValidatePattern('^[A-Za-z]$')]
@@ -67,13 +99,17 @@ def main():
     parser.add_argument('--kernel', required=True, type=Path)
     parser.add_argument('--root-policies', type=Path)
     parser.add_argument('--data-seed', type=Path)
+    parser.add_argument('--trust-cache', type=Path)
     parser.add_argument('--output-dir', required=True, type=Path)
     parser.add_argument('--unique-chip-id', default='0x1122334455667788')
     args = parser.parse_args()
     usb_root = args.root_policies is not None
-    if usb_root != (args.data_seed is not None):
-        parser.error('--root-policies and --data-seed must be supplied together')
+    if usb_root != (args.data_seed is not None) or usb_root != (args.trust_cache is not None):
+        parser.error('--root-policies, --data-seed and --trust-cache must be supplied together')
     if usb_root:
+        trust = args.trust_cache.read_bytes()
+        if hashlib.sha256(trust).hexdigest() != TRUST_SHA256:
+            parser.error('Wrong, reordered or incomplete 26C5035r trust cache bundle')
         with args.kernel.open('rb') as kernel, args.root_policies.open('rb') as policies, args.data_seed.open('rb') as seed:
             mach_magic, cpu, _, kind = struct.unpack('<4I', kernel.read(16))
             if (mach_magic, cpu, kind) != (0xfeedfacf, 0x100000c, 12):
@@ -112,7 +148,7 @@ def main():
     from unixnu import devicetree  # noqa: E402
 
     adt_bytes = devicetree.generate(dtb_path, board_config, unique_chip_id=args.unique_chip_id,
-                                   root_policies=usb_root, data=usb_root)
+                                   root_policies=usb_root, data=usb_root, trust=usb_root)
 
     shutil.copy2(args.unixnu_efi, boot_dir / 'BOOTAA64.EFI')
     shutil.copy2(args.darwinboot_efi, payloads_dir / 'DarwinBoot.efi')
@@ -120,6 +156,9 @@ def main():
     payload_cfg = board_config.get('payload', {})
     kernel_args = ' '.join(str(x) for x in payload_cfg.get('kernel_args', ['-v', 'serial=3', 'vc-text=1', 'timebase-hz=19200000', 'debug=0x14e']))
     if usb_root:
+        check_trust_mapping(adt_bytes)
+        (payloads_dir / 'kernel.macho.trustcache').write_bytes(trust)
+        print(f'Apple TrustCache: {len(trust)} bytes, SHA256={TRUST_SHA256}, ADT slot checked')
         kernel_args += ' native-source-storage=1 yoga-usb-root=1'
         shutil.copy2(args.root_policies, payloads_dir / 'kernel.macho.vroot')
         shutil.copy2(args.data_seed, payloads_dir / 'scratch-data.img')

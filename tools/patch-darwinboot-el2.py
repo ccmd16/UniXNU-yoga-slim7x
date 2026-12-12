@@ -117,15 +117,26 @@ WATCHDOG_TEST = """  EarlyReset = DarwinBootArgDisabled (CommandLine, "yoga-earl
   Root = NULL;
   Image = NULL;"""
 
+TRUST_FREE = '    FreePool (TrustCaches); TrustCaches = NULL;'
+TRUST_READBACK = """    // Verify the final ADT pair and bytes while the source is still available.
+    if ((U64 ((UINT8 *)(UINTN)(TreeAddress + TrustCacheOffset)) != TrustCacheAddress) ||
+        (U64 ((UINT8 *)(UINTN)(TreeAddress + TrustCacheOffset + 8)) != TrustCacheSize) ||
+        (CompareMem ((VOID *)(UINTN)TrustCacheAddress, TrustCaches, TrustCacheSize) != 0)) {
+      Status = EFI_COMPROMISED_DATA;
+      goto Fail;
+    }
+""" + TRUST_FREE
+
 ENTRY_LOG = '  Print (L"DARWINBOOT: inputs validated; exiting boot services\\n");'
 ARM_WATCHDOG = """  // The explicit reset diagnostic can use APSS on firmware that starts at EL2.
   ApssResult = !EarlyReset ? 9 : ((DarwinCurrentEl () == 8) ? DarwinYogaArmWatchdog (28 * 32764) : 8);
   if (ApssResult == 0) { Print (L"YOGA: APSS armed, enable and bite read back (28 s)\\n"); }
   AsciiSPrint (WatchdogLog, sizeof (WatchdogLog),
-               "xnu handoff-attempt apss=%a recovery=%a el=%u midr=0x%Lx mpidr=0x%Lx va=0x%Lx pa=0x%Lx window=0x%Lx usable=0x%Lx outside=0x%Lx ranges=%Lu",
+               "xnu handoff-attempt apss=%a recovery=%a el=%u midr=0x%Lx mpidr=0x%Lx va=0x%Lx pa=0x%Lx window=0x%Lx usable=0x%Lx outside=0x%Lx ranges=%Lu trust-bytes=%Lu gop=%Lux%Lu row-bytes=%Lu bpp=%Lu",
                YogaApssResult (ApssResult), EarlyReset ? "psci-after-PE_init_platform" : "manual",
                (UINT32)(DarwinCurrentEl () >> 2), READ_SYSREG (midr_el1), READ_SYSREG (mpidr_el1),
-               Kernel.Base, Address, WindowSize, Args->MemorySizeActual, OutsideBytes, (UINT64)OutsideCount);
+               Kernel.Base, Address, WindowSize, Args->MemorySizeActual, OutsideBytes, (UINT64)OutsideCount,
+               (UINT64)TrustCacheSize, Video[3], Video[4], Video[2], Video[5]);
   Status = YogaAppendBootLog (Request->Volume, WatchdogLog);
   if (EFI_ERROR (Status)) { Print (L"YOGA: unable to persist handoff checkpoint: %r\\n", Status); }
   Print (L"DARWINBOOT: inputs validated; exiting boot services\\n");"""
@@ -330,6 +341,7 @@ def main():
         ('ReadFile (Root, TreePath, SIZE_128MB, &Policies, &PolicySize)',
          'ReadFile (Root, TreePath, 144 * SIZE_1MB, &Policies, &PolicySize)'),
         (BOOT_ARGS_END, WATCHDOG_TEST),
+        (TRUST_FREE, TRUST_READBACK),
         (ENTRY_LOG, ARM_WATCHDOG),
         (FAIL_LOG, FAIL_RESET),
         ('  UINT64                          VideoBytes;',
@@ -338,7 +350,7 @@ def main():
          '  EFI_STATUS                      FirmwareWatchdog;\n'
          '  UINT64                          ApssResult;\n'
          '  BOOLEAN                         EarlyReset;\n'
-         '  CHAR8                           WatchdogLog[288];'),
+         '  CHAR8                           WatchdogLog[328];'),
         ('  for (Attempt = 0; Attempt < 3; Attempt++) {\n    MapSize = Capacity;',
          '  Yellow = 0;\n'
          '  if ((VideoBytes != 0) && (Video[3] >= 156) && (Video[4] >= 48) &&\n'
