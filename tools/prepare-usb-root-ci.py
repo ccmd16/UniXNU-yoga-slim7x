@@ -2,6 +2,7 @@
 """Prepare verified policy inputs from the pinned IPSW on the macOS runner."""
 import hashlib
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
@@ -33,6 +34,32 @@ def prepare_trust(work):
                     work / 'yoga.trustcache', *inputs], check=True)
 
 
+def audit_boot_signatures(system):
+    # Use the framework's read-only attachment. Never follow an absolute
+    # image symlink into the host filesystem, or execute guest programs.
+    mount = runpy.run_path('scripts/make-macos-data-seed.py')['os_mount']
+    paths = ('sbin/launchd', 'sbin/mount', 'usr/lib/dyld',
+             'System/Library/Filesystems/apfs.fs/Contents/Resources/apfs_boot_util',
+             'System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow',
+             'System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/Resources/WindowServer')
+    with mount(system) as root:
+        root = root.resolve()
+        for rel in paths:
+            component = (root / rel).resolve()
+            if not component.is_relative_to(root) or not component.is_file():
+                if rel == 'sbin/launchd':
+                    raise ValueError('missing launchd on verified OS image')
+                print('Yoga signature: not in base image', rel)
+                continue
+            result = subprocess.run(['/usr/bin/codesign', '--verify', '--strict',
+                                     '--all-architectures', component], capture_output=True, text=True)
+            print('Yoga signature:', rel, 'codesign rc', result.returncode, result.stderr.strip()[:256])
+            if result.returncode and (rel == 'sbin/launchd' or
+                                      'invalid signature' in result.stderr.lower() or
+                                      'not signed at all' in result.stderr.lower()):
+                raise ValueError('signature verification failed for ' + rel)
+
+
 def main(tree, work):
     sys.path.insert(0, str(Path.cwd() / 'scripts'))
     from unixnu.ipsw import decrypt_aea
@@ -54,6 +81,7 @@ def main(tree, work):
         if name == 'OS':
             system = image
 
+    audit_boot_signatures(system)
     policies = work / 'yoga-root-policies'
     subprocess.run([sys.executable, str(tree / 'scripts/make-root-policies.py'), '--tree', str(tree),
                     '--output', str(policies), *windows], check=True)

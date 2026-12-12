@@ -129,8 +129,8 @@ bool yogaUsbStart(const char **reason)
         return false;
     }
     readCache.data = static_cast<uint8_t *>(IOMalloc(4096 * YogaReadCache::slots));
-    printf("Yoga USB: port speed ID=%u cache KiB=%u\n", storage.device.speed,
-           readCache.data ? 4u * YogaReadCache::slots : 0u);
+    printf("Yoga USB: port speed ID=%u cache KiB=%u burst_out=%u burst_in=%u\n", storage.device.speed,
+           readCache.data ? 4u * YogaReadCache::slots : 0u, storage.burst[0], storage.burst[1]);
     storageReady = true;
     printf("Yoga USB: right xHCI ready, %u sectors, root [%llu, %llu)\n",
            storage.sectors, (unsigned long long)firstSector, (unsigned long long)endSector);
@@ -302,6 +302,42 @@ bool yogaJournalIO(bool write, uint32_t block, uint8_t *data, uint32_t count)
 }
 
 #include "YogaTelemetry.h"
+#include "YogaAdreno.h"
+#include <IOKit/IODeviceTreeSupport.h>
+#include <IOKit/IOService.h>
+#include <libkern/c++/OSIterator.h>
+#include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSData.h>
+
+static void yogaProbeGraphics()
+{
+    auto *node = IORegistryEntry::fromPath("/chosen/yoga-gpu", gIODTPlane);
+    if (!node) {
+        printf("Yoga GPU: ADT resources absent\n");
+        return;
+    }
+    const char *invalid = YogaAdreno::probe([&](const char *key, uint32_t &value) {
+        auto *property = OSDynamicCast(OSData, node->getProperty(key));
+        if (!property || property->getLength() != sizeof(value)) return false;
+        memcpy(&value, property->getBytesNoCopy(), sizeof(value));
+        return true;
+    });
+    node->release();
+    if (invalid) printf("Yoga GPU: incompatible resource %s\n", invalid);
+    else printf("Yoga GPU: X1-85 43050c01 ADT matched, GMU/SMMU not started\n");
+}
+
+static unsigned yogaServiceCount(const char *name)
+{
+    OSDictionary *matching = IOService::serviceMatching(name);
+    OSIterator *it = matching ? IOService::getMatchingServices(matching) : nullptr;
+    if (matching) matching->release();
+    if (!it) return UINT32_MAX;
+    unsigned count = 0;
+    while (it->getNextObject()) ++count;
+    it->release();
+    return count;
+}
 
 extern "C" {
 extern volatile uint64_t ml_cpu_up_processors;
@@ -358,11 +394,17 @@ void yogaSampleReport()
 {
     static unsigned reports;
     if (!reports) {
+        yogaProbeGraphics();
         // X1E80100 TM0..2, CPU top/bottom channels 1..8 and CPUSS 9..10.
         // Snapintosh run173 LEVEL_GET is a raw level, not a frequency.
         for (unsigned c = 0; c < 3; ++c) sensors[c] = mapStatus(0x0c271000 + 4096 * c);
         channel = mapStatus(0x17430000);
         __atomic_store_n(&collecting, true, __ATOMIC_RELEASE);
+    }
+    if (reports % 10 == 0) {
+        printf("Yoga services: AppleKeyStore=%u IOSurfaceRoot=%u IOFramebuffer=%u IOAccelerator=%u\n",
+               yogaServiceCount("AppleKeyStore"), yogaServiceCount("IOSurfaceRoot"),
+               yogaServiceCount("IOFramebuffer"), yogaServiceCount("IOAccelerator"));
     }
     const uint64_t now = xhci_now_us();
     for (unsigned c = 0; c < 3; ++c) {
@@ -376,16 +418,20 @@ void yogaSampleReport()
                 if (dc > peak) peak = dc;
             }
         }
-        for (const auto &sample : samples[c]) {
+        uint64_t busy = 0;
+        for (auto &sample : samples[c]) {
+            busy += sample.takeHighLoad();
             unsigned duty = 0;
             const unsigned mhz = sample.recent(now, &duty);
             if (duty > busiest) busiest = duty;
             if (mhz) ++active;
             if (mhz > fastest) fastest = mhz;
         }
-        printf("Yoga CPU%u: level=%u max_active_MHz=%u samples=%u peak_dC=%d sensors=%u duty_pct=%u demand=%d\n",
+        const unsigned n = busy >> 32;
+        printf("Yoga CPU%u: level=%u max_active_MHz=%u samples=%u peak_dC=%d sensors=%u duty_pct=%u demand=%d busy_avg_MHz=%u busy_n=%u\n",
                c, channel ? readStatus(channel, 0x118 + c * 8) : UINT32_MAX,
-               fastest, active, peak, valid, busiest, policy[c].update(busiest, active, valid, peak));
+               fastest, active, peak, valid, busiest, policy[c].update(busiest, active, valid, peak),
+               n ? static_cast<unsigned>(busy) / n : 0, n);
     }
 #define YOGA_COUNT(x) static_cast<unsigned long long>(__atomic_load_n(&(x), __ATOMIC_RELAXED))
     unsigned timer = 0, ipi = 0;
@@ -402,6 +448,8 @@ void yogaSampleReport()
     printf("Yoga BOT: reads=%llu blocks=%llu ahead=%llu hits=%llu\n",
            YOGA_COUNT(readCache.commands), YOGA_COUNT(readCache.fetched),
            YOGA_COUNT(readCache.speculative), YOGA_COUNT(readCache.hits));
+    printf("Yoga READ10: cbw_us=%llu payload_us=%llu csw_us=%llu\n",
+           YOGA_COUNT(storage.read_commands), YOGA_COUNT(storage.read_payload), YOGA_COUNT(storage.read_status));
 #undef YOGA_COUNT
     if (++reports == 45) {
         __atomic_store_n(&collecting, false, __ATOMIC_RELEASE);

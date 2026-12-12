@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* BOT transport adapted from Snapintosh-X1E a33e9de7, q1n1/platform/uefi/usb-msc-log.c. */
 #include "usb_msc.h"
+#include "YogaBurst.h"
 
 void *memset(void *, int, size_t);
 
@@ -32,7 +33,9 @@ static int bulk(struct yoga_usb_msc *m, uint32_t endpoint, uint8_t *data, uint32
         if (result) return result;
         // Most CBW/CSW completions are short. Back off on long device stalls.
         const uint64_t elapsed = xhci_now_us() - start;
-        xhci_delay_us(elapsed < 100 ? 1 : elapsed < 2500 ? 8 : 50);
+        // Keep short completions off the scheduler timer path.
+        if (elapsed < 80) __asm__ volatile("yield");
+        else xhci_delay_us(elapsed < 2500 ? 8 : 50);
     } while (xhci_now_us() < deadline);
     return -1;
 }
@@ -49,10 +52,18 @@ static int command(struct yoga_usb_msc *m, const uint8_t *cdb, uint8_t length, u
     volatile uint8_t *cdb_bytes = m->command + 15;
     for (unsigned i = 0; i < length; ++i) cdb_bytes[i] = cdb[i];
 
+    const uint64_t start = xhci_now_us();
     if (bulk(m, m->out_endpoint, m->command, 31) != 31) return -1;
+    const uint64_t sent = xhci_now_us();
     int payload = bytes ? bulk(m, input ? m->in_endpoint : m->out_endpoint, m->buffer, bytes) : 0;
+    const uint64_t moved = xhci_now_us();
     if (payload < 0 || bulk(m, m->in_endpoint, m->status, 13) != 13 ||
         le32(m->status) != 0x53425355u || le32(m->status + 4) != m->tag) return -1;
+    if (cdb[0] == 0x28) {
+        __atomic_fetch_add(&m->read_commands, sent - start, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&m->read_payload, moved - sent, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&m->read_status, xhci_now_us() - moved, __ATOMIC_RELAXED);
+    }
     if (m->status[12]) return m->status[12] == 1 ? 1 : -1;
     return (uint32_t)payload == bytes && !le32(m->status + 8) ? 0 : -1;
 }
@@ -84,6 +95,8 @@ static int configure(struct yoga_usb_msc *m, uint8_t *description)
             if (endpoint && max_packet && max_packet <= 1024) {
                 dci[direction] = endpoint * 2 + direction;
                 packet[direction] = max_packet;
+                m->burst[direction] = yogaBulkBurst(description + at + size, bytes - at - size,
+                                                    d->speed, max_packet);
             }
         }
         at += size;
@@ -91,7 +104,7 @@ static int configure(struct yoga_usb_msc *m, uint8_t *description)
     const uint32_t type[2] = {2, 6};
     if (!configuration || !dci[0] || !dci[1] ||
         xhci_control(x, d, 0, 9, configuration, 0, NULL, 0, 2000) < 0 ||
-        xhci_configure_endpoints(x, d, dci, type, packet, 2)) return -1;
+        xhci_configure_endpoints(x, d, dci, type, packet, m->burst, 2)) return -1;
     m->out_endpoint = dci[0];
     m->in_endpoint = dci[1];
     return 0;

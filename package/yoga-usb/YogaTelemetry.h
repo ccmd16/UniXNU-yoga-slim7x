@@ -6,6 +6,11 @@
 struct YogaCoreSample {
     uint64_t previous = 0, cycles = 0, reference = 0;
     uint64_t packed = 0;
+    // Atomic pair of sample count and sum of MHz for high duty intervals.
+    uint64_t highLoad = 0;
+    uint64_t takeHighLoad() {
+        return __atomic_exchange_n(&highLoad, 0, __ATOMIC_RELAXED);
+    }
 
     void update(uint64_t us, uint64_t core, uint64_t constant) {
         unsigned mhz = 0, duty = 0;
@@ -21,6 +26,8 @@ struct YogaCoreSample {
                 }
             }
         }
+        if (mhz && duty >= 85)
+            __atomic_fetch_add(&highLoad, (1ULL << 32) + mhz, __ATOMIC_RELAXED);
         previous = us;
         cycles = core;
         reference = constant;

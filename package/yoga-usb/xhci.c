@@ -199,6 +199,9 @@ static int await_event(struct xhci *x, uint32_t type, uint64_t trb,
             }
             defer(x, &event);
         }
+        // A zero-timeout reap is a poll. BOT supplies its own deadline and
+        // pacing, including for short command and status transactions.
+        if (!timeout_ms) break;
         xhci_delay_us(50);
     } while (xhci_now_us() < deadline);
     return 0;
@@ -458,7 +461,7 @@ int xhci_address_device(struct xhci *x, struct xhci_device *d, uint32_t port)
 }
 
 int xhci_configure_endpoints(struct xhci *x, struct xhci_device *d, const uint32_t *dci,
-                             const uint32_t *type, const uint32_t *packet, uint32_t count)
+                             const uint32_t *type, const uint32_t *packet, const uint32_t *burst, uint32_t count)
 {
     struct xhci_event event;
     uint32_t add = 1;               /* A0: the slot context changes too */
@@ -476,7 +479,7 @@ int xhci_configure_endpoints(struct xhci *x, struct xhci_device *d, const uint32
 
         volatile uint32_t *endpoint = (volatile uint32_t *)input_slot(x, d, dci[n]);
         endpoint[0] = 0;
-        endpoint[1] = (3u << 1) | (type[n] << 3) | (packet[n] << 16);
+        endpoint[1] = (3u << 1) | (type[n] << 3) | ((burst[n] & 15u) << 8) | (packet[n] << 16);
         endpoint[2] = (uint32_t)dma_address(x, ring) | 1u;
         endpoint[3] = (uint32_t)(dma_address(x, ring) >> 32);
         endpoint[4] = packet[n];

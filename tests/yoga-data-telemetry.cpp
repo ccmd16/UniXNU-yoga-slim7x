@@ -13,6 +13,8 @@ static void *IOMallocZero(size_t n) {
 static void IOFree(void *p, size_t) { --allocated; free(p); }
 #include "YogaDataOverlay.h"
 #include "YogaTelemetry.h"
+#include "YogaAdreno.h"
+#include "YogaBurst.h"
 struct Seed {
     uint64_t bytes = 64ULL << 30;
     uint8_t first[4096];
@@ -104,6 +106,18 @@ static void cacheTests() {
     assert(!d.update(98, 4, 0, -9999) && d.update(97, 4, 10, 810) == -1);
 }
 int main() {
+    uint8_t companion[] = {6, 0x30, 15, 0, 0, 0};
+    assert(yogaBulkBurst(companion, 6, 4, 1024) == 15);
+    assert(!yogaBulkBurst(companion, 5, 4, 1024));
+    assert(!yogaBulkBurst(companion, 6, 3, 512));
+    companion[2] = 16;
+    assert(!yogaBulkBurst(companion, 6, 4, 1024));
+    uint32_t addr = 0;
+    assert(YogaAdreno::registerAddress(0x03d6a000, 0x34ffc, addr) && addr == 0x03d9effc);
+    assert(!YogaAdreno::registerAddress(0x03d6a000, 0x35000, addr));
+    assert(!YogaAdreno::registerAddress(0x03d00000, 1, addr));
+    assert(!YogaAdreno::registerAddress(0, 0, addr));
+    assert(!strcmp(YogaAdreno::probe([](const char *, uint32_t &) { return false; }), "chip-id"));
     cacheTests(); journalTests();
     puts("Journal recovery, cache and governor PASS");
     Seed seed;
@@ -136,5 +150,9 @@ int main() {
     assert(sample.recent(100002) == 2700 && !sample.recent(2300000));
     sample.update(200001, 270000100, 1920200);
     assert(!sample.recent(200002));
+    assert(sample.takeHighLoad() == (1ULL << 32) + 2700);
+    assert(!sample.takeHighLoad());
+    sample.update(300001, 405000100, 2880200);
+    assert(sample.recent(300002) == 2700 && !sample.takeHighLoad());
     puts("Data COW and telemetry PASS");
 }

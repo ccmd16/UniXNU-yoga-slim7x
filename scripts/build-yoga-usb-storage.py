@@ -85,6 +85,72 @@ def adapt_diagnostics(native):
     return native
 
 
+def adapt_isc(native):
+    # Keep auxiliary media outside the signed root publication plan. It has
+    # no vr_view and cannot satisfy a verified System/App/OS UUID query.
+    anchor = 'class NativeUfsBlock : public IOBlockStorageDevice {'
+    native = replace(native, anchor, '#include "YogaIsc.h"\n' + anchor)
+    native = replace(native, '  char label[32] = {};', '''  char label[32] = {};
+  YogaDataOverlay iscStorage;
+  YogaDataOverlay *isc = nullptr;
+  YogaIscSeed seed;
+  bool iscFailed = false;''')
+    native = replace(native, '  const char *windowLabel () const', '''  bool configureIsc () {
+    if (bytes || online || isc) return false;
+    windowLock = IOLockAlloc ();
+    if (!windowLock) return false;
+    isc = &iscStorage;
+    isc->limit = 64ULL << 20;
+    bytes = YogaIscSeed::bytes;
+    strlcpy (label, "Yoga ISC", sizeof (label));
+    return true;
+  }
+  const char *windowLabel () const''')
+    native = replace(native, 'if (!bounceFree || !windowLock || !IOBlockStorageDevice::start (provider))',
+                     'if ((!isc && !bounceFree) || !windowLock || !IOBlockStorageDevice::start (provider))')
+    native = replace(native, '*value = true; return kIOReturnSuccess; }', '*value = !isc; return kIOReturnSuccess; }')
+    native = replace(native, 'return const_cast<char *> ("UFS LUN 0 userdata window, read-only");',
+                     'return const_cast<char *> (isc ? "ISC volatile RAM" : "UFS LUN 0 userdata window, read-only");')
+    native = replace(native, 'void NativeUfsBlock::free ()\n{', '''void NativeUfsBlock::free ()
+{
+  if (isc) {
+    isc->clear ();
+    isc = nullptr;
+  }''')
+    native = replace(native, '  if (buffer->getDirection () != kIODirectionIn) {', r'''  if (isc) {
+    if (!online) return kIOReturnNotReady;
+    const bool writing = buffer->getDirection () == kIODirectionOut;
+    if (!writing && buffer->getDirection () != kIODirectionIn) return kIOReturnBadArgument;
+    if (writing && !seed.writable (block * 512, count * 512)) return kIOReturnNotWritable;
+    bool oom = false;
+    IOLockLock (windowLock);
+    const uint64_t actual = iscFailed ? 0 : isc->transfer (seed, buffer, writing, block * 512, count * 512, oom);
+    const IOReturn result = actual == count * 512 ? kIOReturnSuccess : (oom ? kIOReturnNoMemory : kIOReturnIOError);
+    if (writing && result) iscFailed = true;
+    const bool report = !isc->reported && writing && !result;
+    if (report) isc->reported = true;
+    IOLockUnlock (windowLock);
+    if (report || result)
+      IOLog ("Yoga ISC: write=%u lba=%llu actual=%llu status=0x%x\n", (unsigned)writing,
+             (unsigned long long)block, (unsigned long long)actual, (unsigned)result);
+    completion->action (completion->target, completion->parameter, result, actual);
+    return kIOReturnSuccess;
+  }
+  if (buffer->getDirection () != kIODirectionIn) {''')
+    return replace(native, 'static void publishThread (void *, wait_result_t)\n{', r'''static void publishThread (void *, wait_result_t)
+{
+  NativeUfsBlock *aux = OSTypeAlloc (NativeUfsBlock);
+  const bool attached = aux && aux->init (static_cast<OSDictionary *> (nullptr)) &&
+                        aux->configureIsc () && aux->attach (gPendingProvider);
+  if (attached && aux->start (gPendingProvider)) {
+    IOLog ("Yoga ISC: published GPT, %u sparse pages, 64 MiB volatile overlay\n", YogaIscSeed::pages);
+  } else {
+    if (attached) aux->detach (gPendingProvider);
+    IOLog ("Yoga ISC: publication failed\n");
+  }
+  if (aux) aux->release ();''')
+
+
 def adapt_transport():
     upstream = TREE / 'drivers/ShengUfs'
     OUTPUT.mkdir(parents=True, exist_ok=True)
@@ -102,7 +168,8 @@ def adapt_transport():
   gRootDiagnosticEnabled = diagnostic == 1;
   // startRoot owns the single IOService::start call and its failure unwind.
   return startRoot (provider);''')
-    native = adapt_diagnostics(native)
+    shutil.copyfile(os.environ['YOGA_ISC_HEADER'], OUTPUT / 'YogaIscSeed.h')
+    native = adapt_isc(adapt_diagnostics(native))
     (OUTPUT / 'NativeUfs.cpp').write_text(native)
 
     commands = (upstream / 'RootCommands.h').read_text()

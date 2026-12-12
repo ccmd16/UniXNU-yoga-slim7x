@@ -91,7 +91,7 @@ uint32_t xhci_portsc(struct xhci *x, uint32_t port);
 int xhci_address_device(struct xhci *x, struct xhci_device *d, uint32_t port);
 int xhci_configure_endpoints(struct xhci *x, struct xhci_device *d,
                              const uint32_t *dci, const uint32_t *type,
-                             const uint32_t *packet, uint32_t count);
+                             const uint32_t *packet, const uint32_t *burst, uint32_t count);
 void xhci_release(struct xhci *x, struct xhci_device *d);
 
 /* Control transfer on EP0. `length` bytes move through `buffer`, which must be

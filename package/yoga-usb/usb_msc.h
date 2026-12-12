@@ -15,6 +15,8 @@ struct yoga_usb_msc {
     struct xhci controller;
     struct xhci_device device;
     uint32_t in_endpoint, out_endpoint, tag, sectors, step;
+    uint32_t burst[2];
+    uint64_t read_commands, read_payload, read_status;
     uint8_t *command, *status, *buffer;
 };
 

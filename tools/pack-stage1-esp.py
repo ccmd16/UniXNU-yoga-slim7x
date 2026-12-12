@@ -18,6 +18,7 @@ TRUST_SHA256 = '002db2e6ee9000c891bad43247bfa9c55ad6d3b2ee62e6c0b9e1965e78926da6
 def check_trust_mapping(blob):
     """Require a single empty address/length pair in /chosen/memory-map."""
     slots = []
+    gpu = []
 
     def visit(pos, path):
         props, children = struct.unpack_from('<II', blob, pos)
@@ -33,6 +34,8 @@ def check_trust_mapping(blob):
             attrs[name] = blob[pos:pos + length]
             pos += (length + 3) & ~3
         path += (attrs[b'name'].rstrip(b'\0'),)
+        if path == (b'device-tree', b'chosen', b'yoga-gpu'):
+            gpu.append(attrs.get(b'chip-id'))
         if b'TrustCache' in attrs:
             slots.append((path, attrs[b'TrustCache']))
         for _ in range(children):
@@ -41,6 +44,8 @@ def check_trust_mapping(blob):
 
     if visit(0, ()) != len(blob) or slots != [((b'device-tree', b'chosen', b'memory-map'), bytes(16))]:
         raise ValueError('Expected one empty /chosen/memory-map/TrustCache slot')
+    if gpu != [struct.pack('<I', 0x43050c01)]:
+        raise ValueError('Missing or unexpected Yoga GPU chip ID')
 
 
 DEPLOY_PS1 = r'''param(

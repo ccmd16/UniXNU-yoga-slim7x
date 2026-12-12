@@ -45,6 +45,23 @@ include_dirs = ["device:dts"]
 # X1E has no Apple CTRR. XNU requires the explicit 32-bit capability at TUNABLES.
 kernel-ctrr-to-be-enabled = 0
 
+# Passive X1-85 resource discovery under /chosen keeps the active GIC
+# arm-io translation window unchanged. No SM8550 register programming.
+[adt.chosen.yoga-gpu.u32]
+chip-id = 0x43050c01
+gpu-base = 0x03d00000
+gpu-size = 0x40000
+gmu-base = 0x03d6a000
+gmu-size = 0x35000
+smmu-base = 0x03da0000
+smmu-size = 0x40000
+gpu-spi = 300
+hfi-spi = 304
+gmu-spi = 305
+gpu-sid = 0
+lpac-sid = 1
+gmu-sid = 5
+
 [payload]
 volume = "YOGA7X"
 size_mib = 200

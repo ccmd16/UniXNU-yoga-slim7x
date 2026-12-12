@@ -5,7 +5,7 @@
 // All pages, including page tables, count against the wired memory budget.
 struct YogaDataOverlay {
     static constexpr uint64_t pageSize = 4096;
-    static constexpr uint64_t limit = 512 * 1024 * 1024;
+    uint64_t limit = 512 * 1024 * 1024;
     struct Leaf { uint8_t *page[512]; };
     struct Branch { Leaf *leaf[512]; };
     Branch *root[512] = {};
