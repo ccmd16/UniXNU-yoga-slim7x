@@ -1,8 +1,8 @@
 diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
-index 0401bba..7638c3f 100644
+index 0401bba..cfedba7 100644
 --- a/osfmk/arm64/sleh.c
 +++ b/osfmk/arm64/sleh.c
-@@ -599,6 +599,101 @@ kernel_integrity_error_handler(uint64_t esr, vm_offset_t far)
+@@ -599,6 +599,114 @@ kernel_integrity_error_handler(uint64_t esr, vm_offset_t far)
  #pragma clang diagnostic pop
  #endif
  
@@ -25,18 +25,10 @@ index 0401bba..7638c3f 100644
 +bool yoga_safe_mmio_rd32(const volatile uint32_t *addr, uint32_t *out, uint64_t *fault_esr);
 +bool yoga_safe_mmio_wr32(volatile uint32_t *addr, uint32_t val, uint64_t *fault_esr);
 +
-+__attribute__((noinline, used))
-+bool
-+yoga_safe_mmio_rd32(const volatile uint32_t *addr, uint32_t *out, uint64_t *fault_esr)
++static __attribute__((noinline, optnone)) uint32_t
++yoga_mmio_rd32_raw(const volatile uint32_t *addr)
 +{
 +	uint32_t val = 0;
-+	boolean_t prev = ml_set_interrupts_enabled(FALSE);
-+	const unsigned int cid = getCpuDatap()->cpu_number;
-+	if (cid < YOGA_MMIO_GUARD_CPUS) {
-+		yoga_mmio_fault_flag[cid] = 0;
-+		yoga_mmio_fault_esr[cid] = 0;
-+		yoga_mmio_fault_far[cid] = 0;
-+	}
 +	__asm__ volatile (
 +		".globl _yoga_mmio_rd32_insn\n"
 +		"_yoga_mmio_rd32_insn:\n"
@@ -49,6 +41,38 @@ index 0401bba..7638c3f 100644
 +		: [addr] "r"(addr)
 +		: "memory"
 +	);
++	return val;
++}
++
++static __attribute__((noinline, optnone)) void
++yoga_mmio_wr32_raw(volatile uint32_t *addr, uint32_t val)
++{
++	__asm__ volatile (
++		".globl _yoga_mmio_wr32_insn\n"
++		"_yoga_mmio_wr32_insn:\n"
++		"str %w[val], [%[addr]]\n"
++		"dsb sy\n"
++		"isb\n"
++		".globl _yoga_mmio_wr32_end\n"
++		"_yoga_mmio_wr32_end:\n"
++		:
++		: [val] "r"(val), [addr] "r"(addr)
++		: "memory"
++	);
++}
++
++__attribute__((noinline, used))
++bool
++yoga_safe_mmio_rd32(const volatile uint32_t *addr, uint32_t *out, uint64_t *fault_esr)
++{
++	boolean_t prev = ml_set_interrupts_enabled(FALSE);
++	const unsigned int cid = getCpuDatap()->cpu_number;
++	if (cid < YOGA_MMIO_GUARD_CPUS) {
++		yoga_mmio_fault_flag[cid] = 0;
++		yoga_mmio_fault_esr[cid] = 0;
++		yoga_mmio_fault_far[cid] = 0;
++	}
++	const uint32_t val = yoga_mmio_rd32_raw(addr);
 +	uint32_t fault = 0;
 +	uint64_t esr = 0;
 +	if (cid < YOGA_MMIO_GUARD_CPUS) {
@@ -76,18 +100,7 @@ index 0401bba..7638c3f 100644
 +		yoga_mmio_fault_esr[cid] = 0;
 +		yoga_mmio_fault_far[cid] = 0;
 +	}
-+	__asm__ volatile (
-+		".globl _yoga_mmio_wr32_insn\n"
-+		"_yoga_mmio_wr32_insn:\n"
-+		"str %w[val], [%[addr]]\n"
-+		"dsb sy\n"
-+		"isb\n"
-+		".globl _yoga_mmio_wr32_end\n"
-+		"_yoga_mmio_wr32_end:\n"
-+		:
-+		: [val] "r"(val), [addr] "r"(addr)
-+		: "memory"
-+	);
++	yoga_mmio_wr32_raw(addr, val);
 +	uint32_t fault = 0;
 +	uint64_t esr = 0;
 +	if (cid < YOGA_MMIO_GUARD_CPUS) {
@@ -104,7 +117,7 @@ index 0401bba..7638c3f 100644
  static void
  arm64_platform_error(arm_saved_state_t *state, uint64_t esr, vm_offset_t far, platform_error_source_t source)
  {
-@@ -619,6 +714,25 @@ arm64_platform_error(arm_saved_state_t *state, uint64_t esr, vm_offset_t far, pl
+@@ -619,6 +727,25 @@ arm64_platform_error(arm_saved_state_t *state, uint64_t esr, vm_offset_t far, pl
  		return;
  	}
  
