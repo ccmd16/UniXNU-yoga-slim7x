@@ -1,5 +1,5 @@
 diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
-index 0401bba..0c8047f 100644
+index 0401bba..7638c3f 100644
 --- a/osfmk/arm64/sleh.c
 +++ b/osfmk/arm64/sleh.c
 @@ -599,6 +599,101 @@ kernel_integrity_error_handler(uint64_t esr, vm_offset_t far)
@@ -31,8 +31,8 @@ index 0401bba..0c8047f 100644
 +{
 +	uint32_t val = 0;
 +	boolean_t prev = ml_set_interrupts_enabled(FALSE);
-+	const int cid = getCpuDatap()->cpu_id;
-+	if (cid >= 0 && cid < YOGA_MMIO_GUARD_CPUS) {
++	const unsigned int cid = getCpuDatap()->cpu_number;
++	if (cid < YOGA_MMIO_GUARD_CPUS) {
 +		yoga_mmio_fault_flag[cid] = 0;
 +		yoga_mmio_fault_esr[cid] = 0;
 +		yoga_mmio_fault_far[cid] = 0;
@@ -51,7 +51,7 @@ index 0401bba..0c8047f 100644
 +	);
 +	uint32_t fault = 0;
 +	uint64_t esr = 0;
-+	if (cid >= 0 && cid < YOGA_MMIO_GUARD_CPUS) {
++	if (cid < YOGA_MMIO_GUARD_CPUS) {
 +		fault = yoga_mmio_fault_flag[cid];
 +		esr = yoga_mmio_fault_esr[cid];
 +	}
@@ -70,8 +70,8 @@ index 0401bba..0c8047f 100644
 +yoga_safe_mmio_wr32(volatile uint32_t *addr, uint32_t val, uint64_t *fault_esr)
 +{
 +	boolean_t prev = ml_set_interrupts_enabled(FALSE);
-+	const int cid = getCpuDatap()->cpu_id;
-+	if (cid >= 0 && cid < YOGA_MMIO_GUARD_CPUS) {
++	const unsigned int cid = getCpuDatap()->cpu_number;
++	if (cid < YOGA_MMIO_GUARD_CPUS) {
 +		yoga_mmio_fault_flag[cid] = 0;
 +		yoga_mmio_fault_esr[cid] = 0;
 +		yoga_mmio_fault_far[cid] = 0;
@@ -90,7 +90,7 @@ index 0401bba..0c8047f 100644
 +	);
 +	uint32_t fault = 0;
 +	uint64_t esr = 0;
-+	if (cid >= 0 && cid < YOGA_MMIO_GUARD_CPUS) {
++	if (cid < YOGA_MMIO_GUARD_CPUS) {
 +		fault = yoga_mmio_fault_flag[cid];
 +		esr = yoga_mmio_fault_esr[cid];
 +	}
@@ -113,8 +113,8 @@ index 0401bba..0c8047f 100644
 +		const bool in_rd = pc >= (uintptr_t)yoga_mmio_rd32_insn && pc < (uintptr_t)yoga_mmio_rd32_end;
 +		const bool in_wr = pc >= (uintptr_t)yoga_mmio_wr32_insn && pc < (uintptr_t)yoga_mmio_wr32_end;
 +		if (in_rd || in_wr) {
-+			const int cid = getCpuDatap()->cpu_id;
-+			if (cid >= 0 && cid < YOGA_MMIO_GUARD_CPUS) {
++			const unsigned int cid = getCpuDatap()->cpu_number;
++			if (cid < YOGA_MMIO_GUARD_CPUS) {
 +				yoga_mmio_fault_esr[cid] = esr;
 +				yoga_mmio_fault_far[cid] = far;
 +				yoga_mmio_fault_flag[cid] = (source == PLAT_ERR_SRC_SYNC) ? 1u : 2u;
