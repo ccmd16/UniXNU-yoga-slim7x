@@ -177,6 +177,7 @@ struct YogaGpuBringup {
     static constexpr uint32_t kRbA2dClearDw0 = 0x08c2cu;
     static constexpr uint32_t kSpA2dOutputInfo = 0x0a9bfu;
     static constexpr uint32_t kTpl1A2dBltCntl = 0x0b2d2u;
+    static constexpr uint32_t kRbbmSecvidTrust = 0x0f400u;
     static constexpr uint32_t kRbbmTsbBase = 0x0f800u;
     static constexpr uint32_t kRbbmTsbSize = 0x0f802u;
     static constexpr uint32_t kRbbmTsbCntl = 0x0f803u;
@@ -386,12 +387,15 @@ struct YogaGpuBringup {
                     ReadCmdDb safeReadCmdDb,
                     IcachePagePa icachePagePa,
                     CleanVa cleanVa, DelayUs delayUs,
-                    YogaGpuBringupReport &rep) {
+                    YogaGpuBringupReport &rep,
+                    bool keepGmuLive = false) {
         rep = {};
         if (!arena.cb1TablesVa || !arena.gmuMiscVa || !arena.icacheVa ||
-            arena.icacheBytes < kGmuIcacheSize || !arena.cb0TablesVa ||
-            !arena.sqeVa || !arena.rb0Va || !arena.memptrsVa || !arena.trapVa || !arena.rtVa ||
-            !gmuFw || gmuFwLen < 16u || !sqeFw || sqeFwLen <= 4u || sqeFwLen - 4u > 0x20000u) {
+            arena.icacheBytes < kGmuIcacheSize || !gmuFw || gmuFwLen < 16u ||
+            (!keepGmuLive &&
+             (!arena.cb0TablesVa || !arena.sqeVa || !arena.rb0Va ||
+              !arena.memptrsVa || !arena.trapVa || !arena.rtVa ||
+              !sqeFw || sqeFwLen <= 4u || sqeFwLen - 4u > 0x20000u))) {
             rep.phase = "bad-arena";
             return;
         }
@@ -908,6 +912,11 @@ struct YogaGpuBringup {
         rep.gxOn = true;
         rep.rbbmStatus = readGpu(kRbbmStatus);
 
+        if (keepGmuLive) {
+            rep.phase = "gx-live";
+            return;
+        }
+
         auto releaseOobAndQuiesce = [&]() {
             writeGpu(kGmuH2gIntrSet, 1u << 31);
             delayUs(5000u);
@@ -1068,6 +1077,8 @@ struct YogaGpuBringup {
         rep.sqeHwf = readGpu(kCpHwFault);
 
         if (rep.sqeFenceOk) {
+            // Drop secure mode before non-protected 2D writes (guarded).
+            writeGpu(kRbbmSecvidTrust, 0u);
             // 2D Engine offscreen 64x64 BGRA8 clear + readback verify
             constexpr uint32_t bltCntl = (1u << 7) | (48u << 8) | (0xfu << 20);
             constexpr uint32_t dstInfo = 48u | (0u << 8) | (1u << 10);

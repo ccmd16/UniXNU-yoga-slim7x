@@ -16,6 +16,8 @@ include = [
   "GopFramebuffer",
   "ShengUfs",
   "RamBlock",
+  "Adreno740",
+  "AdrenoMetal",
   "XnuPrelink",
   "DarwinBoot",
 ]
@@ -33,12 +35,15 @@ archives = [
   "build-yoga-stage1-stubs.py",
   "build-yoga-usb-storage.py",
   "build-yoga-display.py",
+  "build-yoga-adreno.py",
+  "build-adreno740-accelerator.py",
 ]
 
 [kernel.embedded_components]
 GopFramebuffer = "build-yoga-display.py"
 ShengUfs = "build-yoga-usb-storage.py"
 RamBlock = "build-yoga-usb-storage.py"
+Adreno740 = "build-yoga-adreno.py"
 
 [device_tree]
 source = "device:dts/yoga_slim7x.dts"
@@ -108,6 +113,13 @@ kernel_args = [
   "offline-iogpu-load=1",
   "yoga-cx-probe=1",
   "yoga-gpu-bringup=1",
+  "yoga-gpu-live=1",
+  "gpu-metal=1",
+  "no-lc=1",
+  "fb-bgra=1",
+  "ca-triple-buffer=1",
+  "ca-free-wakeup=1",
+  "ci-mps=0",
   "offline-legacy-register=1",
   "offline-legacy-gop=1",
   "offline-legacy-unit-scale=2",
@@ -119,6 +131,8 @@ kernel_args = [
   "fb-half=2",
   "vsync=60",
 ]
+# WindowServer 8-bit BGRA scanout fixup for macOS 27.3 26C5035r (matches sheng board.toml).
+text_fixups = ["dyld_shared_cache_arm64e.03,5de1134,08060037,1f2003d5"]
 
 [package]
 unixnu = "../UniXNU"

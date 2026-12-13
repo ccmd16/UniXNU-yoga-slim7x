@@ -1,0 +1,889 @@
+// SPDX-License-Identifier: MIT
+// Live EL1 Adreno X1-85 (X1E-78-100, chip_id 0x43050c01, gen70500 / ADRENO_7XX_GEN2)
+// runtime glue: keeps the verified Yoga X1E GPUCC/SMMU-CB1/GMU/HFI/OOB GX power-on
+// live and hands the active GPU directly to upstream UniXNU/Adreno740 (SMMU CB0 +
+// per-process TTBR0 switching + NativeAdrenoRing + NativeAdrenoSubmit +
+// native_adreno_publish + AGXAccelerator/IOAccelerator).
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOLib.h>
+#include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOService.h>
+#include <IOKit/IOUserClient.h>
+#include <kern/task.h>
+#include <libkern/c++/OSMetaClass.h>
+#include <libkern/c++/OSSymbol.h>
+#include <mach/kmod.h>
+#include <pexpert/pexpert.h>
+#include <stdint.h>
+#include <string.h>
+
+#include "AdrenoPM4.h"
+#include "NativeAdrenoA740HwInit.h"
+#include "NativeAdrenoABI.h"
+#include "NativeAdrenoCpInit.h"
+#include "NativeAdrenoGpuContext.h"
+#include "NativeAdrenoIrq.h"
+#include "NativeAdrenoKernelTime.h"
+#include "NativeAdrenoPwrup.h"
+#include "NativeAdrenoRing.h"
+#include "NativeAdrenoSubmit.h"
+#include "NativeAdrenoTimer.h"
+#include "NativeAdrenoUserClient.h"
+
+#include "YogaGen70500Fw.h"
+#include "YogaGpuBringup.h"
+
+extern "C" {
+extern kmod_info_t g_kernel_kmod_info;
+extern kern_return_t OSKextLoadKextWithIdentifier(const char *);
+extern bool yoga_safe_mmio_rd32(const volatile uint32_t *addr, uint32_t *out, uint64_t *fault_esr);
+extern bool yoga_safe_mmio_wr32(volatile uint32_t *addr, uint32_t val, uint64_t *fault_esr);
+
+// Defined here so NativeAdrenoService.cpp (SM8550-specific) is not needed.
+volatile uint64_t native_adreno_fence_phys = 0;
+
+// Symbols from NativeAdrenoPublish.cpp, NativeAdrenoUserClient.cpp, NativeAdrenoVm.cpp, NativeAdrenoSubmit.cpp
+extern volatile uint32_t native_adreno_wc_enabled;
+extern volatile uint32_t native_adreno_owned_coherent;
+extern volatile uint32_t native_adreno_io_coherent;
+extern volatile uint32_t native_adreno_diag;
+extern uint64_t (*native_adreno_vm_now_us)(void);
+extern volatile uint32_t native_adreno_table_switches[8];
+extern volatile uint32_t native_adreno_cp_aperture[4];
+
+struct YogaAdrenoMetalDiagView {
+    uint32_t opens, busy, bad, closes, reports, property_reads, foreign_opens, foreign_type;
+    uint32_t name_reads, calls, last_selector, last_status, ext_entries, ext_selector;
+    uint32_t ext_status, ext_in, ext_out, tunnel_calls, probes, sel_bits[8], mb_maps;
+    uint32_t mb_calls, marks_total, marks[16], chk_macf, chk_res, chk_type;
+    uint32_t type_pass_lo, type_pass_hi, attach_status, inflight, inflight_since_calls, forced_unmaps;
+    char opener[3][17];
+    char reader[3][17];
+    char name_reader[17];
+    char starter[3][17];
+    char report[64];
+    char report2[64];
+    uint32_t grants;
+};
+extern YogaAdrenoMetalDiagView native_adreno_metal_diag;
+
+extern IOReturn native_adreno_publish(NativeAdrenoVm *vm, NativeAdrenoSubmit *submit, NativeAdrenoRing *ring,
+    const NativeAdrenoRingClock *clock, const NativeAdrenoTimer *timer, const NativeAdrenoAbiDeviceInfo *info,
+    uint32_t input_bits, uint32_t output_bits);
+extern void native_adreno_set_restart(NativeAdrenoRestart restart, void *cookie);
+extern uint32_t native_adreno_publish_stats(uint32_t *closed);
+extern IOService *native_adreno_published_service(void);
+extern bool native_adreno_fences(uint32_t *submitted, uint32_t *retired);
+
+// Staged AGXAccelerator (build-adreno740-accelerator.py -> libAdreno740.a)
+void native_adreno_accelerator_static_init(void) __asm__("__GLOBAL__sub_I_NativeAdrenoAccelerator.cpp");
+IOService *native_adreno_accelerator_allocate(void);
+unsigned native_adreno_accelerator_instance_size(void);
+}
+
+namespace {
+
+constexpr uint32_t kGpuBase = 0x03d00000u;
+constexpr uint32_t kGpuSize = 0x00090000u;
+constexpr uint32_t kGpuccBase = 0x03d90000u;
+constexpr uint32_t kGpuccSize = 0x00010000u;
+constexpr uint32_t kSmmuBase = 0x03da0000u;
+constexpr uint32_t kSmmuSize = 0x00040000u;
+constexpr uint32_t kCmdDbBase = 0x81c60000u;
+constexpr uint32_t kCmdDbSize = 0x00020000u;
+constexpr uint32_t kGmuSptpracPwr = 0x1f8d0u;
+
+struct LiveDmaBuf {
+    IOBufferMemoryDescriptor *desc = nullptr;
+    uint8_t *va = nullptr;
+    uint64_t pa = 0;
+    uint32_t bytes = 0;
+
+    bool alloc(uint32_t size, bool contiguous) {
+        IOOptionBits opts = static_cast<IOOptionBits>(kIODirectionInOut) |
+                            static_cast<IOOptionBits>(kIOMemoryMapperNone);
+        if (contiguous) opts |= static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous);
+        desc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+            kernel_task, opts, size, UINT64_C(0xfffffffff000));
+        if (!desc) return false;
+        if (desc->prepare() != kIOReturnSuccess) {
+            desc->release();
+            desc = nullptr;
+            return false;
+        }
+        va = static_cast<uint8_t *>(desc->getBytesNoCopy());
+        if (!va || (reinterpret_cast<uintptr_t>(va) & 4095u) || desc->getLength() != size) {
+            free();
+            return false;
+        }
+        bytes = size;
+        if (contiguous) {
+            IOByteCount segLen = 0;
+            pa = desc->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
+            if (!pa || (pa & 4095u) || segLen < size || pa + size > (1ULL << 40)) {
+                free();
+                return false;
+            }
+        }
+        return true;
+    }
+
+    uint64_t pagePa(uint32_t off) const {
+        if (!desc || off >= bytes) return 0;
+        IOByteCount segLen = 0;
+        const uint64_t p = desc->getPhysicalSegment(off, &segLen, kIOMemoryMapperNone);
+        return (p && !(p & 4095u) && segLen >= 4096u && p < (1ULL << 40)) ? p : 0;
+    }
+
+    void free() {
+        if (desc) {
+            desc->complete();
+            desc->release();
+            desc = nullptr;
+        }
+        va = nullptr;
+        pa = 0;
+        bytes = 0;
+    }
+};
+
+IOMemoryMap *mapRange(uint32_t base, uint32_t size, IOOptionBits cacheMode, IOOptionBits opts) {
+    auto *page = IODeviceMemory::withRange(base, size);
+    auto *map = page ? page->map(kIOMapAnywhere | cacheMode | opts) : nullptr;
+    if (page) page->release();
+    if (!map || !map->getVirtualAddress() || map->getLength() != size ||
+        map->getPhysicalAddress() != base) {
+        if (map) map->release();
+        return nullptr;
+    }
+    return map;
+}
+
+void cleanVa(const void *va, size_t len) {
+    uintptr_t p = reinterpret_cast<uintptr_t>(va) & ~uintptr_t(63);
+    const uintptr_t end = (reinterpret_cast<uintptr_t>(va) + len + 63u) & ~uintptr_t(63);
+    while (p < end) {
+        __asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
+        p += 64u;
+    }
+    __asm__ volatile("dsb sy; isb" ::: "memory");
+}
+
+// Persistent live GPU state (must outlive bringup for the lifetime of the kernel).
+bool gAttempted = false;
+bool gLiveActive = false;
+bool gPublished = false;
+uint32_t gMetalStage = 0;
+uint32_t gMetalRegistered = 0;
+int gMetalKext = -99;
+IOReturn gMetalStatus = kIOReturnNotReady;
+uint32_t gRestartCount = 0;
+
+IOMemoryMap *gCcMap = nullptr;
+IOMemoryMap *gSmmuMap = nullptr;
+IOMemoryMap *gGpuMap = nullptr;
+volatile uint32_t *gCc = nullptr;
+volatile uint32_t *gSmmu = nullptr;
+volatile uint32_t *gGpu = nullptr;
+
+LiveDmaBuf gCb1Pt;
+LiveDmaBuf gGmuMisc;
+LiveDmaBuf gIcache;
+
+NativeAdrenoGmuContextReport gCtxReport{};
+NativeAdrenoGpuBuffer gGpuBuffers[GpuBufferCount]{};
+IOMemoryMap *gGpuMaps[GpuBufferCount]{};
+volatile uint8_t *gGpuCpu[GpuBufferCount]{};
+
+NativeAdrenoRing gRing;
+NativeAdrenoCpInit gCpInit;
+NativeAdrenoIrq gIrq;
+NativeAdrenoTimer gTimer;
+NativeAdrenoSubmit gSubmit;
+
+// Adreno X1-85 (0x43050c01, ADRENO_7XX_GEN2): Linux a7xx_catalog.c + ubwc_config.c (x1e80100).
+// 3 MiB GMEM, UBWC 4.0, swizzle levels 2+3 (0x6), highest bank bit 16, 8-channel macrotile.
+NativeAdrenoAbiDeviceInfo gYogaDeviceInfo = {
+    0x43050c01u,
+    3u << 20,
+    0x1000000ull,
+    0x1fffffffff000ull,
+    GpuClientVaStart,
+    0,
+    16u,
+    6u,
+    1u,
+    4u,
+    NativeAdrenoDeviceClientIova,
+    0u,
+};
+
+uint32_t gpuRd(uint32_t dw) {
+    if (!gGpu || (dw * 4u) >= kGpuSize) return 0xffffffffu;
+    uint32_t v = 0xffffffffu;
+    uint64_t esr = 0;
+    (void)yoga_safe_mmio_rd32(gGpu + dw, &v, &esr);
+    return v;
+}
+
+void gpuWr(uint32_t dw, uint32_t v) {
+    if (!gGpu || (dw * 4u) >= kGpuSize) return;
+    uint64_t esr = 0;
+    (void)yoga_safe_mmio_wr32(gGpu + dw, v, &esr);
+}
+
+void gpuWr64(uint32_t dw, uint64_t v) {
+    gpuWr(dw, static_cast<uint32_t>(v & 0xffffffffu));
+    gpuWr(dw + 1u, static_cast<uint32_t>(v >> 32));
+}
+
+int ringWrite(void *, uint32_t reg, uint32_t val) {
+    if (!gGpu || (reg * 4u) >= kGpuSize) return 1;
+    uint64_t esr = 0;
+    return yoga_safe_mmio_wr32(gGpu + reg, val, &esr) ? 0 : 1;
+}
+
+int ringRead(void *, uint32_t reg, uint32_t *val) {
+    if (!gGpu || !val || (reg * 4u) >= kGpuSize) return 1;
+    uint64_t esr = 0;
+    return yoga_safe_mmio_rd32(gGpu + reg, val, &esr) ? 0 : 1;
+}
+
+int ringBarrier(void *) {
+    __asm__ volatile("dsb sy" ::: "memory");
+    return 0;
+}
+
+int ringPublish(void *, const volatile uint32_t *, size_t) {
+    __asm__ volatile("dsb sy" ::: "memory");
+    return 0;
+}
+
+int ringAcquire(void *, volatile uint32_t *, size_t) {
+    __asm__ volatile("dsb sy" ::: "memory");
+    return 0;
+}
+
+uint64_t ringNow(void *) {
+    uint64_t us = 0;
+    NativeAdrenoKernelTime::now_us(nullptr, &us);
+    return us;
+}
+
+uint64_t vmNowUs(void) {
+    return ringNow(nullptr);
+}
+
+int ringIdle(void *) {
+    IODelay(25);
+    return 0;
+}
+
+int timerRead(void *, uint32_t reg, uint32_t *val) {
+    return ringRead(nullptr, reg, val);
+}
+
+uint32_t cb0Fsr() {
+    if (!gSmmu || !gCtxReport.id1) return 0xffffffffu;
+    const uint32_t id1 = gCtxReport.id1;
+    const size_t page = (id1 >> 31) ? 0x10000u : 0x1000u;
+    const size_t bank0 = page << (((id1 >> 28) & 7u) + 1u);
+    if (bank0 + 0x5cu > kSmmuSize) return 0xffffffffu;
+    uint32_t v = 0xffffffffu;
+    uint64_t esr = 0;
+    (void)yoga_safe_mmio_rd32(gSmmu + (bank0 + 0x58u) / 4u, &v, &esr);
+    return v;
+}
+
+void gpuSetActlr() {
+    const uint32_t id1 = gCtxReport.id1;
+    if (!gSmmu || !id1) return;
+    const size_t page = (id1 >> 31) ? 0x10000u : 0x1000u;
+    const size_t bank0 = page << (((id1 >> 28) & 7u) + 1u);
+    if (bank0 + 0x800u > kSmmuSize) return;
+    uint64_t esr = 0;
+    uint32_t v = 0;
+    (void)yoga_safe_mmio_wr32(gSmmu + (bank0 + 0x004u) / 4u, 0x301u, &esr);
+    (void)yoga_safe_mmio_wr32(gSmmu + (bank0 + 0x618u) / 4u, 0u, &esr);
+    (void)yoga_safe_mmio_wr32(gSmmu + (bank0 + 0x7f0u) / 4u, 0u, &esr);
+    for (unsigned i = 0; i < 1000u; ++i) {
+        if (!yoga_safe_mmio_rd32(gSmmu + (bank0 + 0x7f4u) / 4u, &v, &esr) || !(v & 1u)) break;
+        IODelay(1);
+    }
+}
+
+void yogaGpuHwInit() {
+    gpuWr(A740_GBIF_HALT, 0u);
+    (void)gpuRd(A740_GBIF_HALT);
+    gpuWr(A740_RBBM_GBIF_HALT, 0u);
+    (void)gpuRd(A740_RBBM_GBIF_HALT);
+    gpuWr(A740_RBBM_SECVID_TSB_CNTL, 0u);
+    gpuWr64(A740_RBBM_SECVID_TSB_TRUSTED_BASE, 0ull);
+    gpuWr(A740_RBBM_SECVID_TSB_TRUSTED_SIZE, 0u);
+
+    // a6xx_set_hwcg(true): Linux a7xx_catalog.c uses a740_hwcg + 0x00020202 for 0x43050c01.
+    gpuWr(A740_GPU_GMU_AO_GMU_CGC_MODE_CNTL, 0x00020202u);
+    gpuWr(A740_GPU_GMU_AO_GMU_CGC_DELAY_CNTL, 0x10111u);
+    gpuWr(A740_GPU_GMU_AO_GMU_CGC_HYST_CNTL, 0x5555u);
+    if (gpuRd(A740_RBBM_CLOCK_CNTL) != 0x8aa8aa82u) {
+        for (unsigned i = 0; i < NATIVE_ADRENO_A740_HWCG_COUNT; ++i) {
+            gpuWr(NativeAdrenoA740Hwcg[i][0], NativeAdrenoA740Hwcg[i][1]);
+        }
+        gpuWr(A740_RBBM_CLOCK_CNTL, 0x8aa8aa82u);
+    }
+
+    gpuWr(A740_RBBM_GBIF_CLIENT_QOS_CNTL, 0x02120212u);
+    gpuWr(A740_UCHE_GBIF_GX_CONFIG, 0x010240e0u);
+    gpuWr(A740_RBBM_PERFCTR_GPU_BUSY_MASKED, 0xffffffffu);
+    gpuWr64(A740_UCHE_TRAP_BASE, 0x1fffffffff000ull);
+    gpuWr64(A740_UCHE_WRITE_THRU_BASE, 0x1fffffffff000ull);
+    gpuWr64(A740_UCHE_GMEM_RANGE_MIN, 0x01000000ull);
+    gpuWr64(A740_UCHE_GMEM_RANGE_MAX, 0x01000000ull + 3ull * 0x100000ull - 1ull);
+    gpuWr(A740_UCHE_CACHE_WAYS, 1u << 23);
+    gpuWr(A740_CP_AHB_CNTL, 1u);
+    gpuWr(A740_RBBM_PERFCTR_CNTL, 1u);
+    gpuWr(A740_RBBM_INTERFACE_HANG_INT_CNTL, (1u << 30) | 0x00cfffffu);
+    gpuWr(A740_UCHE_CLIENT_PF, (1u << 7) | 1u);
+
+    // a6xx_set_cp_protect: Linux a7xx_catalog.c uses a730_protect for 0x43050c01.
+    gpuWr(A740_CP_PROTECT_CNTL, (1u << 0) | (1u << 1) | (1u << 3));
+    for (unsigned i = 0; i < NATIVE_ADRENO_A740_PROTECT_COUNT; ++i) {
+        gpuWr(A740_CP_PROTECT + NativeAdrenoA740Protect[i][0], NativeAdrenoA740Protect[i][1]);
+    }
+    gpuWr(A740_UCHE_CMDQ_CONFIG, (6u << 16) | (6u << 12) | (9u << 8) | (1u << 3) | (1u << 2) | 2u);
+    gpuWr(A740_CP_APRIV_CNTL, 0x6fu);
+    gpuWr(A740_CP_BV_APRIV_CNTL, 0x0fu);
+    gpuWr(A740_CP_LPAC_APRIV_CNTL, 0x0fu);
+    gpuWr(A740_RB_CMP_DBG_ECO_CNTL, gpuRd(A740_RB_CMP_DBG_ECO_CNTL) | (1u << 11));
+
+    // UBWC 4.0, HBB 16, swizzle levels 2+3, macrotile 8-channel (ubwc_config.c x1e80100).
+    gpuWr(A740_RB_NC_MODE_CNTL, (1u << 11) | (1u << 4) | (3u << 1));
+    gpuWr(A740_TPL1_NC_MODE_CNTL, 3u << 1);
+    gpuWr(A740_SP_NC_MODE_CNTL, (2u << 4) | (3u << 1));
+    for (uint32_t pipe = 1u; pipe <= 2u; ++pipe) {
+        gpuWr(A740_CP_APERTURE_CNTL_HOST, pipe << 12);
+        gpuWr(A740_GRAS_NC_MODE_CNTL, 3u << 5);
+    }
+    gpuWr(A740_CP_APERTURE_CNTL_HOST, 0u);
+    gpuWr(A740_UCHE_MODE_CNTL, 3u << 21);
+    gpuWr(A740_RBBM_NC_MODE_CNTL, 1u);
+
+    gpuWr(A740_RBBM_INT_CLEAR_CMD, 0xffffffffu);
+    gpuWr(A740_RBBM_INT_0_MASK, 0x33d283c2u);
+    gpuWr64(A740_CP_SQE_INSTR_BASE, gGpuBuffers[0].iova);
+}
+
+IOReturn yogaGpuRestart(void *, NativeAdrenoRing *ring, uint32_t completed) {
+    ++gRestartCount;
+    if (!ring) return kIOReturnBadArgument;
+    if ((gpuRd(kGmuSptpracPwr) & 3u) == 0u) gpuWr(A740_CP_SQE_CNTL, 3u);
+    IOReturn status = ring->busHalt(true, 1000000u);
+    if (status) return status;
+    gpuWr(A740_RBBM_SW_RESET_CMD, 1u);
+    (void)gpuRd(A740_RBBM_SW_RESET_CMD);
+    IODelay(100);
+    gpuWr(A740_RBBM_SW_RESET_CMD, 0u);
+    (void)gpuRd(A740_RBBM_SW_RESET_CMD);
+    IODelay(1);
+
+    yogaGpuHwInit();
+    status = ring->restart(completed);
+    if (status) return status;
+    gpuWr64(A740_CP_BV_RB_RPTR_ADDR, gGpuBuffers[2].iova + 8u);
+    gpuWr(A740_CP_SQE_CNTL, 1u);
+    const NativeAdrenoRingIo rio{nullptr, ringWrite, ringRead, ringBarrier, nullptr, nullptr};
+    const NativeAdrenoCpInitConfig cfg{gGpuBuffers[0].iova, gGpuBuffers[3].iova, 1u};
+    const NativeAdrenoRingClock clk{nullptr, ringNow, ringIdle};
+    NativeAdrenoCpInit init;
+    uint32_t fence = 0;
+    status = init.run(&rio, ring, &cfg, &fence, false);
+    if (status) return status;
+    status = ring->idle(&clk, 1000000u);
+    if (!status) gpuWr(A740_RBBM_SECVID_TRUST_CNTL, 0u);
+    return status;
+}
+
+IOReturn wcall(IOUserClient *uc, uint32_t method, const void *in, void *out) {
+    IOExternalMethodArguments a{};
+    a.version = kIOExternalMethodArgumentsCurrentVersion;
+    a.selector = method;
+    const size_t is = NativeAdrenoUserClient::inputSize(method);
+    const size_t os = NativeAdrenoUserClient::outputSize(method);
+    a.structureInput = is ? in : nullptr;
+    a.structureInputSize = static_cast<uint32_t>(is);
+    a.structureOutput = os ? out : nullptr;
+    a.structureOutputSize = static_cast<uint32_t>(os);
+    return uc->externalMethod(method, &a, nullptr, nullptr, nullptr);
+}
+
+// End-to-end kernel verification through the published NativeAdrenoGpu user client:
+// exercises per-process SMMU TTBR0 creation/switching, BO alloc/map/CPU-map, IB submit,
+// CP_MEM_WRITE execution, fence wait, readback, and clean client teardown.
+void runPublishedSelfTest(IOService *svc) {
+    if (!svc) return;
+    IOUserClient *uc = nullptr;
+    IOReturn st = svc->newUserClient(kernel_task, nullptr, 0, nullptr, &uc);
+    if (st || !uc) {
+        IOLog("Yoga GPU selftest: newUserClient failed=0x%x\n", unsigned(st));
+        return;
+    }
+    NativeAdrenoAbiParams params{};
+    NativeAdrenoAbiDeviceInfo info{};
+    NativeAdrenoAbiBoAlloc alloc{4096u, 12u, 0u};
+    NativeAdrenoAbiBoAllocReply ib{}, tgt{};
+    NativeAdrenoAbiBoMapReply mr{};
+    NativeAdrenoAbiBoCpuMapReply crIb{}, crTgt{};
+    IOMemoryDescriptor *desc[2] = {};
+    IOMemoryMap *maps[2] = {};
+    uint32_t got[3] = {};
+    uint32_t fence = 0;
+    int stage = 0;
+
+    st = wcall(uc, NativeAdrenoMethodQuery, nullptr, &params);
+    if (!st) { stage = 1; st = wcall(uc, NativeAdrenoMethodGetDeviceInfo, nullptr, &info); }
+    if (!st) { stage = 2; st = wcall(uc, NativeAdrenoMethodBoAlloc, &alloc, &ib); }
+    if (!st) { stage = 3; st = wcall(uc, NativeAdrenoMethodBoAlloc, &alloc, &tgt); }
+
+    const uint64_t ibIova = GpuClientVaStart + 0x4000ull;
+    const uint64_t tgtIova = GpuClientVaStart + 0x5000ull;
+    if (!st) {
+        stage = 4;
+        const NativeAdrenoAbiBoMap m{ib.handle, ibIova, 1u, 0u, 2u, 0u};
+        st = wcall(uc, NativeAdrenoMethodBoMap, &m, &mr);
+    }
+    if (!st) {
+        stage = 5;
+        const NativeAdrenoAbiBoMap m{tgt.handle, tgtIova, 3u, 0u, 2u, 0u};
+        st = wcall(uc, NativeAdrenoMethodBoMap, &m, &mr);
+    }
+    if (!st) {
+        stage = 6;
+        const NativeAdrenoAbiBoCpuMap cm{ib.handle};
+        st = wcall(uc, NativeAdrenoMethodBoCpuMap, &cm, &crIb);
+    }
+    if (!st) {
+        stage = 7;
+        const NativeAdrenoAbiBoCpuMap cm{tgt.handle};
+        st = wcall(uc, NativeAdrenoMethodBoCpuMap, &cm, &crTgt);
+    }
+    if (!st) {
+        stage = 8;
+        const uint32_t tokens[2] = {crIb.token, crTgt.token};
+        for (int i = 0; i < 2 && !st; ++i) {
+            IOOptionBits opt = 0;
+            st = uc->clientMemoryForType(tokens[i], &opt, &desc[i]);
+            if (!st && desc[i]) {
+                maps[i] = desc[i]->createMappingInTask(kernel_task, 0, opt);
+                if (!maps[i]) st = kIOReturnNoMemory;
+            }
+        }
+    }
+    if (!st) {
+        stage = 9;
+        auto *iw = reinterpret_cast<volatile uint32_t *>(maps[0]->getVirtualAddress());
+        auto *tw = reinterpret_cast<volatile uint32_t *>(maps[1]->getVirtualAddress());
+        tw[0] = 0xdeadbeefu;
+        tw[1] = 0xdeadbeefu;
+        tw[2] = 0xdeadbeefu;
+        uint32_t hdr = 0;
+        if (AdrenoPM4Type7(0x3du, 3u, &hdr) != AdrenoPM4Success) {
+            st = kIOReturnInternalError;
+        } else {
+            const uint32_t vals[3] = {0x0badc0deu, 0xfeed0001u, 0x600d0003u};
+            for (unsigned i = 0; i < 3u; ++i) {
+                iw[i * 4u + 0u] = hdr;
+                iw[i * 4u + 1u] = static_cast<uint32_t>((tgtIova + i * 4u) & 0xffffffffu);
+                iw[i * 4u + 2u] = static_cast<uint32_t>((tgtIova + i * 4u) >> 32);
+                iw[i * 4u + 3u] = vals[i];
+            }
+            __asm__ volatile("dsb sy" ::: "memory");
+
+            NativeAdrenoAbiSubmit sub{};
+            sub.buffer_count = 1u;
+            sub.queue = 0u;
+            sub.buffers[0] = {ib.handle, ibIova, 12u * 4u};
+            NativeAdrenoAbiSubmitReply srep{};
+            st = wcall(uc, NativeAdrenoMethodSubmit, &sub, &srep);
+            if (!st) {
+                stage = 10;
+                fence = static_cast<uint32_t>(srep.fence);
+                const NativeAdrenoAbiWaitFence wf{srep.fence, 500000000ull};
+                st = wcall(uc, NativeAdrenoMethodWaitFence, &wf, nullptr);
+            }
+            if (!st) {
+                stage = 11;
+                __asm__ volatile("dsb sy" ::: "memory");
+                got[0] = tw[0];
+                got[1] = tw[1];
+                got[2] = tw[2];
+                if (got[0] != vals[0] || got[1] != vals[1] || got[2] != vals[2]) {
+                    st = kIOReturnError;
+                }
+            }
+        }
+    }
+
+    for (int i = 0; i < 2; ++i) {
+        if (maps[i]) maps[i]->release();
+        if (desc[i]) desc[i]->release();
+    }
+    uc->clientClose();
+    uc->release();
+
+    IOLog("Yoga GPU selftest: st=0x%x stage=%d chip=%x ias=%u oas=%u fence=%u got=%x/%x/%x tbl=%u fsr=%x\n",
+          unsigned(st), stage, info.chip_id, params.input_bits, params.output_bits,
+          fence, got[0], got[1], got[2], gSubmit.tableMode(), cb0Fsr());
+}
+
+void publishMetalAccelerator() {
+    gMetalStage = 1u;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    gMetalKext = OSKextLoadKextWithIdentifier("com.apple.iokit.IOGraphicsFamily");
+    if (gMetalKext) {
+        gMetalStatus = gMetalKext;
+        return;
+    }
+    const OSSymbol *name = OSSymbol::withCString("IOAccelerator");
+#else
+    gMetalKext = OSKextLoadKextWithIdentifier("com.apple.iokit.IOGPUFamily");
+    if (gMetalKext) {
+        gMetalStatus = gMetalKext;
+        return;
+    }
+    const OSSymbol *name = OSSymbol::withCString("IOAcceleratorES");
+#endif
+    const OSMetaClass *parent = name ? OSMetaClass::getMetaClassWithName(name) : nullptr;
+    OSSafeReleaseNULL(name);
+    if (!parent || parent->getClassSize() != 136u) {
+        gMetalStatus = kIOReturnNotFound;
+        return;
+    }
+    gMetalStage = 2u;
+    void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+    if (!handle) {
+        gMetalStatus = kIOReturnNoResources;
+        return;
+    }
+    native_adreno_accelerator_static_init();
+    gMetalStatus = OSMetaClass::postModLoad(handle);
+    if (gMetalStatus) return;
+    if (native_adreno_accelerator_instance_size() != 136u) {
+        gMetalStatus = kIOReturnInvalid;
+        return;
+    }
+    gMetalStage = 3u;
+    IOService *accelerator = native_adreno_accelerator_allocate();
+    if (!accelerator) {
+        gMetalStatus = kIOReturnNoMemory;
+        return;
+    }
+    if (!accelerator->init()) {
+        accelerator->release();
+        gMetalStatus = kIOReturnError;
+        return;
+    }
+    accelerator->setProperty("MetalPluginName", "NativeAdrenoMetal");
+    accelerator->setProperty("NativeSandboxGrantProcess", "*");
+    accelerator->setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice");
+    accelerator->setProperty("IOGLBundleName", "AppleMetalOpenGLRenderer");
+    gMetalStage = 4u;
+    IOService *attachParent = native_adreno_published_service();
+    if (!attachParent) attachParent = IOService::getPlatform();
+    if (!accelerator->attach(attachParent)) {
+        accelerator->release();
+        gMetalStatus = kIOReturnNotAttached;
+        return;
+    }
+    accelerator->registerService();
+    gMetalRegistered = 1u;
+    gMetalStage = 5u;
+    gMetalStatus = kIOReturnSuccess;
+}
+
+}  // namespace
+
+extern "C" bool yoga_gpu_live_is_active(void) {
+    return __atomic_load_n(&gLiveActive, __ATOMIC_ACQUIRE);
+}
+
+extern "C" void yoga_gpu_live_status_report(void) {
+    uint32_t submitted = 0, retired = 0, closed = 0;
+    const bool haveFences = native_adreno_fences(&submitted, &retired);
+    const uint32_t opened = native_adreno_publish_stats(&closed);
+    const auto &d = native_adreno_metal_diag;
+    IOLog("Yoga GPU live: pub=%u metal=%u/%x reg=%u kext=%x fences=%u:%u/%u open=%u/%u/%u name=%u(%.16s) rbbm=%x fsr=%x rst=%u\n",
+          unsigned(gPublished), gMetalStage, unsigned(gMetalStatus), gMetalRegistered, unsigned(gMetalKext),
+          unsigned(haveFences), submitted, retired,
+          d.opens, opened, closed, d.name_reads, d.name_reader[0] ? d.name_reader : "-",
+          gpuRd(A740_RBBM_STATUS), cb0Fsr(), gRestartCount);
+}
+
+extern "C" bool yoga_gpu_live_bringup(void) {
+    if (gAttempted) return gLiveActive;
+    gAttempted = true;
+
+    native_adreno_vm_now_us = vmNowUs;
+
+    gCcMap = mapRange(kGpuccBase, kGpuccSize, kIOMapInhibitCache, 0);
+    gSmmuMap = mapRange(kSmmuBase, kSmmuSize, kIOMapInhibitCache, 0);
+    gGpuMap = mapRange(kGpuBase, kGpuSize, kIOMapInhibitCache, 0);
+    auto *cmdDbMap = mapRange(kCmdDbBase, kCmdDbSize, kIOMapWriteCombineCache, kIOMapReadOnly);
+
+    bool dmaOk = gCcMap && gSmmuMap && gGpuMap && cmdDbMap &&
+                 gCb1Pt.alloc(128u * 1024u, true) &&
+                 gGmuMisc.alloc(64u * 1024u, true) &&
+                 gIcache.alloc(YogaGpuBringup::kGmuIcacheSize, false);
+
+    if (!dmaOk) {
+        IOLog("Yoga GPU live: alloc/map failed cc=%u smmu=%u gpu=%u cmddb=%u\n",
+              unsigned(gCcMap != nullptr), unsigned(gSmmuMap != nullptr),
+              unsigned(gGpuMap != nullptr), unsigned(cmdDbMap != nullptr));
+        if (cmdDbMap) cmdDbMap->release();
+        return false;
+    }
+
+    gCc = reinterpret_cast<volatile uint32_t *>(gCcMap->getVirtualAddress());
+    gSmmu = reinterpret_cast<volatile uint32_t *>(gSmmuMap->getVirtualAddress());
+    gGpu = reinterpret_cast<volatile uint32_t *>(gGpuMap->getVirtualAddress());
+    auto *cmdDb = reinterpret_cast<volatile const uint32_t *>(cmdDbMap->getVirtualAddress());
+
+    IOLog("Yoga GPU live: begin (cc=%llx smmu=%llx gpu=%llx cmddb=%llx)\n",
+          static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(gCc)),
+          static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(gSmmu)),
+          static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(gGpu)),
+          static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(cmdDb)));
+
+    // Step 1: Turn on CX GDSCR and keep it ON while GMU/GX stay live.
+    const uint32_t cxBefore = gCc[0x9108u / 4u];
+    const uint32_t hwBefore = gCc[0x953cu / 4u];
+    if (cxBefore & 1u) {
+        gCc[0x9108u / 4u] = cxBefore & ~1u;
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+    uint32_t hwDuring = gCc[0x953cu / 4u];
+    unsigned polls = 0;
+    for (; polls < 200u && !(hwDuring & (1u << 31)); ++polls) {
+        IODelay(50);
+        hwDuring = gCc[0x953cu / 4u];
+    }
+    if (!(hwDuring & (1u << 31))) {
+        IOLog("Yoga GPU live: CX timeout before=%x/%x hw=%x polls=%u\n", cxBefore, hwBefore, hwDuring, polls);
+        gCc[0x9108u / 4u] = cxBefore;
+        __asm__ volatile("dsb sy" ::: "memory");
+        cmdDbMap->release();
+        return false;
+    }
+
+    // Step 2: Proven X1E GPUCC 8 clocks + SMMU CB1 + GMU CM3 + cmd-db + HFI + OOB GPU_SET -> GX ON (live).
+    YogaGpuDmaArena arena = {};
+    arena.cb1TablesVa = gCb1Pt.va;
+    arena.cb1TablesPa = gCb1Pt.pa;
+    arena.cb1TablesBytes = gCb1Pt.bytes;
+    arena.gmuMiscVa = gGmuMisc.va;
+    arena.gmuMiscPa = gGmuMisc.pa;
+    arena.icacheVa = gIcache.va;
+    arena.icacheBytes = gIcache.bytes;
+
+    YogaGpuBringupReport rep4 = {};
+    YogaGpuBringup::run(
+        arena,
+        kYogaGen70500GmuFw, kYogaGen70500GmuFwLen,
+        kYogaGen70500SqeFw, kYogaGen70500SqeFwLen,
+        [](uint32_t off, uint32_t &v, uint64_t &esr) {
+            if (off >= kGpuccSize) { v = ~0u; esr = 0; return false; }
+            return yoga_safe_mmio_rd32(gCc + off / 4u, &v, &esr);
+        },
+        [](uint32_t off, uint32_t v, uint64_t &esr) {
+            if (off >= kGpuccSize) { esr = 0; return false; }
+            return yoga_safe_mmio_wr32(gCc + off / 4u, v, &esr);
+        },
+        [](uint32_t dw, uint32_t &v, uint64_t &esr) {
+            if ((dw * 4u) >= kGpuSize) { v = ~0u; esr = 0; return false; }
+            return yoga_safe_mmio_rd32(gGpu + dw, &v, &esr);
+        },
+        [](uint32_t dw, uint32_t v, uint64_t &esr) {
+            if ((dw * 4u) >= kGpuSize) { esr = 0; return false; }
+            return yoga_safe_mmio_wr32(gGpu + dw, v, &esr);
+        },
+        [](uint32_t off, uint32_t &v, uint64_t &esr) {
+            if (off >= kSmmuSize) { v = ~0u; esr = 0; return false; }
+            return yoga_safe_mmio_rd32(gSmmu + off / 4u, &v, &esr);
+        },
+        [](uint32_t off, uint32_t v, uint64_t &esr) {
+            if (off >= kSmmuSize) { esr = 0; return false; }
+            return yoga_safe_mmio_wr32(gSmmu + off / 4u, v, &esr);
+        },
+        [cmdDb](uint32_t off, uint32_t &v, uint64_t &esr) {
+            if (off >= kCmdDbSize) { v = ~0u; esr = 0; return false; }
+            return yoga_safe_mmio_rd32(cmdDb + off / 4u, &v, &esr);
+        },
+        [](uint32_t off) { return gIcache.pagePa(off); },
+        [](const void *va, size_t len) { cleanVa(va, len); },
+        [](unsigned us) { IODelay(us); },
+        rep4,
+        /*keepGmuLive=*/true);
+
+    cmdDbMap->release();
+    cmdDbMap = nullptr;
+
+    IOLog("Yoga GPU live GMU: phase=%s faults=%u ver=%x hfi=%x err=%d oob=%x pwr=%x gx_on=%u rbbm=%x\n",
+          rep4.phase, rep4.faultCount, rep4.coreFwVer, rep4.hfiStepMask, rep4.hfiLastErr,
+          rep4.oobG2h, rep4.gxPwrStatus, unsigned(rep4.gxOn), rep4.rbbmStatus);
+
+    if (!rep4.gxOn || rep4.faultCount != 0u) {
+        gCc[0x9108u / 4u] = cxBefore;
+        __asm__ volatile("dsb sy" ::: "memory");
+        return false;
+    }
+
+    // Step 3: Upstream Adreno740 SMMU CB0 context (bank 0, ASID 2, SIDs 0 & 1) + 11 kernel BOs.
+    native_adreno_owned_coherent = 0u;
+    native_adreno_io_coherent = 0u;
+    native_adreno_wc_enabled = 1u;
+    native_adreno_diag = 0u;
+
+    const IOReturn ctxSt = NativeAdrenoGpuContextBringup(
+        reinterpret_cast<volatile uint8_t *>(gSmmuMap->getVirtualAddress()),
+        kSmmuSize, 0u, 2u, 0u, 0u, 1u, 1u, nullptr, &gCtxReport);
+    IOLog("Yoga GPU live CB0: st=0x%x step=%u prog=%u/%u route=%u/%u spans=%u id1=%x id2=%x\n",
+          unsigned(ctxSt), gCtxReport.step, gCtxReport.program_status, gCtxReport.program_enabled,
+          gCtxReport.route_status, gCtxReport.routes_verified, gCtxReport.spans,
+          gCtxReport.id1, gCtxReport.id2);
+    if (ctxSt) return false;
+
+    gpuSetActlr();
+    const IOReturn bufSt = NativeAdrenoGpuContextBuffers(gGpuBuffers);
+    if (bufSt) {
+        IOLog("Yoga GPU live: context buffers failed=0x%x\n", unsigned(bufSt));
+        return false;
+    }
+    for (unsigned i = 0; i < GpuBufferCount; ++i) {
+        IODeviceMemory *m = IODeviceMemory::withRange(gGpuBuffers[i].physical, gGpuBuffers[i].bytes);
+        if (m) {
+            gGpuMaps[i] = m->map(kIOMapAnywhere | kIOMapWriteCombineCache);
+            m->release();
+        }
+        if (!gGpuMaps[i]) {
+            IOLog("Yoga GPU live: map kernel BO %u failed\n", i);
+            return false;
+        }
+        gGpuCpu[i] = reinterpret_cast<volatile uint8_t *>(gGpuMaps[i]->getVirtualAddress());
+    }
+
+    // Step 4: Load gen70500_sqe.fw (skip 4-byte header dword) into GpuSqeIova (0x100000).
+    if (kYogaGen70500SqeFwLen < 8u || kYogaGen70500SqeFwLen - 4u > gGpuBuffers[0].bytes) {
+        IOLog("Yoga GPU live: SQE firmware size mismatch (%u > %llu)\n",
+              kYogaGen70500SqeFwLen, static_cast<unsigned long long>(gGpuBuffers[0].bytes));
+        return false;
+    }
+    for (uint32_t i = 4u; i < kYogaGen70500SqeFwLen; ++i) {
+        gGpuCpu[0][i - 4u] = kYogaGen70500SqeFw[i];
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+
+    // Step 5: A7xx / X1-85 hw_init + NativeAdrenoRing + pwrup_reglist + CP_ME_INIT + scratch proof.
+    yogaGpuHwInit();
+
+    const NativeAdrenoRingIo rio{nullptr, ringWrite, ringRead, ringBarrier, nullptr, nullptr};
+    const NativeAdrenoRingCache rcache{nullptr, ringPublish, ringAcquire};
+    native_adreno_fence_phys = gGpuBuffers[2].physical;
+
+    const IOReturn ringSt = gRing.attach(
+        &rio, &rcache,
+        const_cast<uint8_t *>(gGpuCpu[1]), gGpuBuffers[1].bytes, gGpuBuffers[1].iova,
+        const_cast<uint8_t *>(gGpuCpu[2]), gGpuBuffers[2].bytes, gGpuBuffers[2].iova);
+    if (ringSt) {
+        IOLog("Yoga GPU live: ring attach failed=0x%x\n", unsigned(ringSt));
+        return false;
+    }
+    gRing.setTimeline(false);
+    gpuWr64(A740_CP_BV_RB_RPTR_ADDR, gGpuBuffers[2].iova + 8u);
+    gpuWr(A740_CP_SQE_CNTL, 1u);
+
+    size_t pwrupWritten = 0;
+    const IOReturn pwSt = NativeAdrenoPwrupList::buildA740(
+        ringRead, nullptr, const_cast<uint8_t *>(gGpuCpu[3]), gGpuBuffers[3].bytes, &pwrupWritten);
+    if (pwSt) {
+        IOLog("Yoga GPU live: pwrup list failed=0x%x\n", unsigned(pwSt));
+        return false;
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+
+    const NativeAdrenoCpInitConfig cpCfg{gGpuBuffers[0].iova, gGpuBuffers[3].iova, 1u};
+    const NativeAdrenoRingClock clock{nullptr, ringNow, ringIdle};
+    uint32_t fence = 0, obs = 0;
+    const IOReturn cpSt = gCpInit.run(&rio, &gRing, &cpCfg, &fence);
+    const NativeAdrenoRingFence cpWait = cpSt ? NativeAdrenoRingFenceArgument
+                                              : gRing.wait(fence, &clock, 200000u, &obs);
+    if (cpSt || cpWait != NativeAdrenoRingFenceComplete) {
+        IOLog("Yoga GPU live: CP init failed st=0x%x wait=%u obs=%u rbbm=%x hwf=%x fsr=%x\n",
+              unsigned(cpSt), unsigned(cpWait), obs, gpuRd(A740_RBBM_STATUS),
+              gpuRd(A740_CP_HW_FAULT), cb0Fsr());
+        return false;
+    }
+
+    // Clear secure-mode flag (guarded, harmless if TZ blocks on X1E).
+    gpuWr(A740_RBBM_SECVID_TRUST_CNTL, 0u);
+
+    // Proof 1: CP_MEM_WRITE 0x5e9a740 into GpuScratchIova.
+    auto *scratch = reinterpret_cast<volatile uint32_t *>(gGpuCpu[4]);
+    scratch[0] = 0u;
+    __asm__ volatile("dsb sy" ::: "memory");
+    uint32_t words[4] = {};
+    if (AdrenoPM4Type7(0x3du, 3u, &words[0]) != AdrenoPM4Success) return false;
+    words[1] = static_cast<uint32_t>(gGpuBuffers[4].iova & 0xffffffffu);
+    words[2] = static_cast<uint32_t>(gGpuBuffers[4].iova >> 32);
+    words[3] = 0x5e9a740u;
+    const IOReturn wrSt = gRing.submit(words, 4u, &fence);
+    const NativeAdrenoRingFence wrWait = wrSt ? NativeAdrenoRingFenceArgument
+                                              : gRing.wait(fence, &clock, 200000u, &obs);
+    __asm__ volatile("dsb sy" ::: "memory");
+    const uint32_t gotScratch = scratch[0];
+    IOLog("Yoga GPU live CP: pwrup=%luB cp_ok=1 scratch=%x wr=%x/%u rbbm=%x fsr=%x\n",
+          static_cast<unsigned long>(pwrupWritten), gotScratch, unsigned(wrSt),
+          unsigned(wrWait), gpuRd(A740_RBBM_STATUS), cb0Fsr());
+    if (wrSt || wrWait != NativeAdrenoRingFenceComplete || gotScratch != 0x5e9a740u) {
+        return false;
+    }
+
+    // Step 6: Attach IRQ decoder, CP timestamp timer, Submit engine, and publish NativeAdrenoGpu!
+    (void)gIrq.attach(&rio);
+    (void)gIrq.programMask(nullptr);
+    static const NativeAdrenoTimeIo gTimerIo{nullptr, timerRead};
+    const IOReturn timerSt = gTimer.attach(&gTimerIo, NativeAdrenoTimeCp);
+
+    NativeAdrenoVm *vm = NativeAdrenoGpuContextVm();
+    const IOReturn subSt = vm ? gSubmit.attach(vm, &gRing) : kIOReturnNotReady;
+    if (subSt) {
+        IOLog("Yoga GPU live: submit attach failed=0x%x\n", unsigned(subSt));
+        return false;
+    }
+
+    native_adreno_set_restart(yogaGpuRestart, nullptr);
+
+    const unsigned ias = NativeAdrenoGpuContextInputBits();
+    gYogaDeviceInfo.va_size = ias > 32u ? (1ull << ias) - GpuClientVaStart : 0ull;
+    const IOReturn pubSt = native_adreno_publish(
+        vm, &gSubmit, &gRing, &clock, timerSt ? nullptr : &gTimer,
+        &gYogaDeviceInfo, ias, 40u);
+    gPublished = (pubSt == kIOReturnSuccess);
+    IOLog("Yoga GPU live publish: st=0x%x ias=%u tbl=%u timer=%x\n",
+          unsigned(pubSt), ias, gSubmit.tableMode(), unsigned(timerSt));
+    if (!gPublished) return false;
+
+    __atomic_store_n(&gLiveActive, true, __ATOMIC_RELEASE);
+
+    // Step 7: Exercise published NativeAdrenoGpu user client (per-process SMMU TTBR0 + IB submit).
+    runPublishedSelfTest(native_adreno_published_service());
+
+    // Step 8: Publish AGXAccelerator (IOAccelerator) for macOS 27.3 Metal discovery.
+    unsigned wantMetal = 0;
+    PE_parse_boot_argn("gpu-metal", &wantMetal, sizeof(wantMetal));
+    if (wantMetal == 1u) {
+        publishMetalAccelerator();
+        IOLog("Yoga Metal: stage=%u kext=0x%x status=0x%x reg=%u\n",
+              gMetalStage, unsigned(gMetalKext), unsigned(gMetalStatus), gMetalRegistered);
+    }
+    return true;
+}

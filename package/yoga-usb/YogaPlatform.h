@@ -31,12 +31,19 @@ static bool yogaReadGpuStatus(uint32_t pa, uint32_t &value)
     return valid;
 }
 
-// Observe only the CX power status during userspace startup. Do not touch
-// a live GMU or CP when another owner may have changed the rail state.
+extern "C" bool yoga_gpu_live_bringup(void);
+extern "C" bool yoga_gpu_live_is_active(void);
+extern "C" void yoga_gpu_live_status_report(void);
+
+// Observe live GPU/Metal state when active, or passive CX rail status otherwise.
 extern "C" void yoga_gpu_power_report(void);
 extern "C" void yoga_gpu_power_report(void)
 {
     if (!__atomic_load_n(&yogaGpuReadyForProbe, __ATOMIC_ACQUIRE)) return;
+    if (yoga_gpu_live_is_active()) {
+        yoga_gpu_live_status_report();
+        return;
+    }
     YogaAdreno::Power p = {};
     const char *phase = p.power(yogaReadGpuStatus);
     IOLog("Yoga GPU: userspace %s cx=%x hw=%x busclk=%x gmuclk=%x owned=0\n",
@@ -132,9 +139,14 @@ struct YogaDmaBuf {
 extern "C" void yoga_gpu_cx_probe(void);
 extern "C" void yoga_gpu_cx_probe(void)
 {
+    if (!__atomic_load_n(&yogaGpuReadyForProbe, __ATOMIC_ACQUIRE)) return;
+    unsigned live = 0;
+    if (PE_parse_boot_argn("yoga-gpu-live", &live, sizeof(live)) && live == 1u) {
+        (void)yoga_gpu_live_bringup();
+        return;
+    }
     unsigned enabled = 0;
-    if (!__atomic_load_n(&yogaGpuReadyForProbe, __ATOMIC_ACQUIRE) ||
-        !PE_parse_boot_argn("yoga-cx-probe", &enabled, sizeof(enabled)) || enabled != 1) return;
+    if (!PE_parse_boot_argn("yoga-cx-probe", &enabled, sizeof(enabled)) || enabled != 1) return;
     unsigned bringup = 0;
     PE_parse_boot_argn("yoga-gpu-bringup", &bringup, sizeof(bringup));
 

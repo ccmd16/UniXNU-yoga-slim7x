@@ -442,9 +442,9 @@ void yogaSampleReport()
         channel = mapStatus(0x17430000);
         __atomic_store_n(&collecting, true, __ATOMIC_RELEASE);
     }
-    // GUI processes first opened the display between two 40 s service
-    // sweeps. Read the cheap counters each tick from that window onwards.
-    if (current == 20 && !yogaCriticalPending()) {
+    // Start live Adreno X1-85 bring-up at report=2 (~10s, after IOSurfaceRoot
+    // and NativeLegacyDisplay attach, before WindowServer launches at ~24s).
+    if (current == 2 && !yogaCriticalPending()) {
         yogaSampleProgress(current, 21);
         yoga_gpu_cx_probe();
     }
@@ -452,7 +452,8 @@ void yogaSampleReport()
     if ((reports >= 30 || reports % 10 == 0) && yoga_display_report)
         yoga_display_report();
     yogaSampleProgress(current, 3);
-    if (reports >= 30 && (reports == 31 || reports % 5 == 0))
+    if (reports == 5 || reports == 10 || reports == 20 ||
+        (reports >= 30 && (reports == 31 || reports % 5 == 0)))
         yoga_gpu_power_report();
     yogaSampleProgress(current, 4);
     if (reports % 10 == 0 || reports == 45) {
