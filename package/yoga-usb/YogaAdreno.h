@@ -15,6 +15,8 @@ struct YogaAdreno {
             {"gmu-size", 0x35000},
             {"smmu-base", 0x03da0000},
             {"smmu-size", 0x40000},
+            {"gpucc-base", 0x03d90000},
+            {"gpucc-size", 0xa000},
             {"gpu-spi", 300},
             {"hfi-spi", 304},
             {"gmu-spi", 305},

@@ -15,6 +15,7 @@ inputs = ["Lenovo Yoga Slim 7x (Qualcomm Snapdragon X Elite X1E-78-100, 12x Oryo
 configuration = ["Format 2 board.toml targets macos-27.3-26C5035r with yoga_slim7x_macos_defconfig and the verified source storage runtime."]
 procedure = ["Validate configuration with ./unixnu defconfig yoga_slim7x_macos_defconfig -D ../UniXNU-yoga-slim7x and porting-record.py check."]
 findings = [
+  "Request the stock IOGPU family load and a single late CX voting test. Leave panic and crash behavior unchanged. Build YogaWatchdog independently from the optional keystore.",
   "Append board IOUserClient GUI observations after the platform series. No change to service matching, entitlement or MACF results.",
   "The stage1 USB workflow now exercises the detached snapshot writer under simulated telemetry stalls before fetching IPSW components. This test does not establish live scheduler or USB progress.",
   "Test the first-install launchd policy with the pinned builder before assembling the kernel. Log both policy lookups in the existing owner Data startup hook.",
@@ -60,6 +61,7 @@ inputs = ["Stock Lenovo ARM64 UEFI firmware with GOP 2944x1840 eDP scanout and e
 configuration = ["Boot UniXNU.efi / Payloads/DarwinBoot.efi directly from external USB ESP without modifying internal NVMe."]
 procedure = ["Build DarwinBoot.efi and verify UEFI handoff to EL1 kernel entry."]
 findings = [
+  "Require the X1E GPUCC base and size as well as chip ID in the packed ADT. No new firmware.",
   "Use the pinned matching framebuffer bindings without altering firmware or the original collection.",
 
   "Use the firmware GOP extent only if stable at IOBSD. There is no q1n1 GMU, SQE or GPU SMMU handoff on stock UEFI.",
@@ -94,6 +96,7 @@ inputs = ["Yoga firmware MADT: 12 Oryon v1 cores in three four-core clusters, GI
 configuration = ["ArmCpu and ArmDTPlatform with the SM8750 Oryon fragment, Hamoa affinity support, timebase-hz=19200000, smp=1 and armcpu-self-ipi=1."]
 procedure = ["Verify single-core and SMP bring-up at EL1 with native 4 KiB translation tables."]
 findings = [
+  "Keep the IRQ sampler intact. Classify the last full CPU report against a critical-exit phase rather than assuming a timer stall.",
   "Keep AMU collection active while the sampler runs at the slower cadence. No scheduler or clock policy changes.",
   "Display ABI only. Keep symmetric CPU scheduling and timers unchanged.",
 
@@ -138,6 +141,7 @@ inputs = ["UEFI GOP framebuffer for 14.5-inch 2944x1840 OLED eDP panel."]
 configuration = ["Stage 1 uses macos-verbose-text-console (vc-text=1) on DarwinBoot GOP PE_state.video; GopFramebuffer is enabled for the IOBSD transition."]
 procedure = ["Confirm vc-text=1 kernel console renders on panel during Stage 1 boot."]
 findings = [
+  "Request the original com.apple.driver.AppleDisplayManager after IOSurface and publish the attached panel nub. Record manager matching, class subscriptions and quiet waits separately from query and open. No synthetic display manager or frame success.",
   "The worker tried to instantiate abstract IODisplay. Stage a private copy of the pinned driver and try concrete AppleDisplay only on nil allocation. Require an IODisplay and 256-byte EDID. Attach metadata only, without starting a second framebuffer. Trace bounded GUI class queries and opens separately from IOMFB helpers.",
   "Report the requesting PID and client type on open, actual open success, power callback results, timer activity, swap validation and rejected surface geometry. Read counters every sample from report 31 onward.",
   "Check the first slow sample for display clients and completed transfers as well as service presence.",
@@ -165,8 +169,9 @@ findings = [
 ]
 completion = ["Kernel console and macOS WindowServer scanout present cleanly."]
 limits = ["GOP text and panic output are available. Desktop scanout, IOSurface and graphics acceleration remain unverified."]
-next_action = ["Check Yoga panel allocation, EDID and attach, then Yoga GUI lookups and opens. Require actual validated frames and transfer or GPU completion before claiming output."]
+next_action = ["Compare native manager load and census with WindowServer subscriptions, IOMFB opens and actual validated transfers."]
 evidence = [
+  { kind = "device", revision = "38cf9cd607afaa71e4e204be0e2a38e06d2fea71", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/49001918397", result = "The concrete panel attached with 256-byte EDID. WindowServer opened IOHIDSystem but AppleDisplayManager lookup returned 0xe00002f0. Only two helper opens, zero swaps." },
   { kind = "device", revision = "4894ab44d169387db4245992fac36d0335c0633f", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48995969789", result = "Display object not attached despite kext 0. WindowServer and loginwindow executed at 129.20 and 129.39 s. Two helper opens, zero validated swaps or copies." },
   { kind = "device", revision = "4c105a9b8f7a63d80262137566d5c41d5ce2d635", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48986192306", result = "WindowServer (105) and loginwindow (110) executed at 128.48 and 128.53 s. Only IOMFB_FDR_Loader (42) and IOMFB_bics_daemo (48) opened the display. Vsyncs, offers, validations and copies stayed zero." },
   { kind = "device", revision = "d13b847b5bff2aae38977030d8ab44ced0c871fd", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48981244750", result = "WindowServer and loginwindow executed at 128.85 s and 130.00 s. Two framebuffer opens succeeded, with no recorded first transfer before panic. Caller identity was not logged." },
@@ -183,6 +188,7 @@ inputs = ["Yoga right-side USB 1 SS2, the 26C5035r IPSW System and cryptex volum
 configuration = ["Use the right xHCI controller with 512-byte logical USB sectors, the verified System and cryptex windows, and a packed APFS Data seed held in RAM."]
 procedure = ["Build and verify the root windows, confirm the physical external USB sector ranges, and publish the System and Data devices from the native USB transport."]
 findings = [
+  "Checkpoint any fatal userspace exit before core collection and after sync. The ordinary writer also records the last fatal PID and phase (1 core, 2 sync, 3 panic). Preserve sync and the panic decision.",
   "Add one-reservation writer records with missed saves since tick 60 and previous duration including queue time. No change to Data, log extents or sync requirements.",
   "Check that the owner Data path sees both launchd files before PID 1 exec. Keep old versioned journals and use a fresh journal for the new seed.",
   "Queue the periodic writer on the normal USB lock. The critical exit path retains its bounded try-lock. Panic polls only for DMA ownership for up to 100 delays of 50 us and never takes over another transfer.",
@@ -234,11 +240,12 @@ next_action = ["Check live sync times, raw record digest and replay on a second 
 id = "gpu"
 status = "planned"
 components = []
-paths = ["package/yoga-usb/YogaPlatform.h", "package/yoga-usb/YogaAdreno.h", "package/yoga-usb/YogaUsbTransport.cpp", "board.toml", "package/*Adreno*"]
+paths = ["package/yoga-usb/YogaCxVote.h", "package/yoga-usb/YogaPlatform.h", "package/yoga-usb/YogaAdreno.h", "package/yoga-usb/YogaUsbTransport.cpp", "board.toml", "package/*Adreno*"]
 inputs = ["Qualcomm Adreno X1-85 (chip_id 0x43050c01, A7xx architecture)."]
 configuration = ["Target UniXNU/Adreno740 + UniXNU/NativeMetal (A740/A750 lineage) in Stage 3."]
 procedure = ["Adapt Adreno740 GMU/HFI/SMMU and NativeMetal to X1-85 register/firmware layout."]
 findings = [
+  "X1E GPUCC at 0x03d90000, Linux hamoa.dtsi, gpucc-x1e80100.c and gdsc.c. With yoga-cx-probe=1 test bit 0 of the CX vote once at report 47 after two checks of the observed off state. Read hardware bit 31 twice and withdraw the vote even on timeout. No GX access during this test, no GMU boot, clock writes, DMA or ring ownership.",
   "Sample both GPUCC CX vote at 0x9108 and physical status at 0x953c as in Linux gpucc-x1e80100.c and gdsc.c. Require stable on status, local vote and both enabled AHB/CX_GMU branches before probing GX at startup. No writes or queue ownership.",
   "After the initial validated resource probe, sample only the CX status page on the worker during userspace startup. Do not infer GMU ownership from live power or display clients.",
   "Sample display and provider counters at report 46 without starting the GPU or altering rail state.",
@@ -253,9 +260,10 @@ findings = [
   "Check Hamoa X1-85 GPU, GMU and SMMU apertures, interrupts and stream IDs in the ADT against the board profile before considering hardware access. Record graphics service availability.",
 "Prior hardware testing confirmed X1-85 requires A7xx sysmem buffers_location and disabled FS tex prefetch."]
 completion = ["Hardware-accelerated Metal WindowServer desktop on Adreno X1-85."]
-limits = ["Resource validation only. No GMU boot, SMMU mapping or acceleration yet."]
-next_action = ["Compare CX software and hardware observations, then validate GMU power, HFI firmware and isolated SMMU ownership before submitting work."]
+limits = ["CX pulse untested on hardware. No GMU boot, SMMU mapping or acceleration yet."]
+next_action = ["Check Yoga CX result and restored vote before attempting clocks, GMU firmware or an isolated address space."]
 evidence = [
+  { kind = "device", revision = "38cf9cd607afaa71e4e204be0e2a38e06d2fea71", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/49001918397", result = "GPUCC CX vote 0x22f801 and independent hardware status 0xdff4 at boot and in userspace. No GMU or SMMU handoff." },
   { kind = "device", revision = "4894ab44d169387db4245992fac36d0335c0633f", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48995969789", result = "CX vote 0x22f801 with collapse requested. Previous CX-off label did not measure shared rail state. Adreno registered without an IOGPU iterator." },
   { kind = "device", revision = "4c105a9b8f7a63d80262137566d5c41d5ce2d635", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48986192306", result = "Adreno was registered but the user-space CX read still reported cx-off and owned=0. The service sweep did not obtain an IOGPU iterator." },
   { kind = "device", revision = "d13b847b5bff2aae38977030d8ab44ced0c871fd", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48981244750", result = "The early probe reported cx-off. The framebuffer opened twice after the last provider sweep. GPU acceleration remains unconfirmed." },
@@ -274,6 +282,7 @@ inputs = ["Yoga with 34359738368 bytes of installed LPDDR5X. Windows reports 336
 configuration = ["Base memory node in dts/yoga_slim7x.dts updated at boot by DarwinBoot."]
 procedure = ["Verify full physical RAM visibility under EL1 4 KiB XNU."]
 findings = [
+  "Preserve the existing RAM window. Restrict the optional CX vote mapping to one verified 4 KiB device page and release after readback.",
   "No change to memory ownership. The queue helper reads the next link offset from the exact 26C5035r request layout.",
 
   "Check GOP dimensions, stride and mapping extent twice. The GPU sample accesses only read-only register pages and cannot initiate DMA.",
@@ -352,9 +361,10 @@ status = "planned"
 components = []
 paths = ["package/yoga-usb/YogaTelemetry.h", "package/yoga-usb/YogaUsbTransport.cpp", "package/*Power*"]
 inputs = ["Qualcomm PMIC / ADSP GLINK battery and thermal telemetry."]
-configuration = ["Read-only diagnostics only."]
+configuration = ["CPU observability only. Temporary CX voting does not establish GPU ownership."]
 procedure = ["Integrate battery telemetry and CPU DVFS/thermal limits."]
 findings = [
+  "The late CX test requires no pending critical exit and an unchanged 0x22f801 / 0xdff4 power pair. Abort on mismatch. Inspect release readback separately from shared-domain power status.",
   "Print sampler and independent writer state together on-screen to distinguish stalled saves from the transition to slower telemetry. Do not change CPU levels.",
   "Retain the read-only sampling lifecycle through GUI startup. Power events from the display client are logged separately from the GPU CX status.",
   "Keep the three read-only TSENS maps and the channel map for the lifetime of the worker. The previous 45-report teardown no longer matched the continuing schedule.",
@@ -371,7 +381,7 @@ findings = [
   "Read X1E TM0..2 channels 1..10 and raw SCMI LEVEL_GET per cluster. No frequency or thermal control writes. First EL1 readings pending.",
 "Snapintosh a33e9de7 and Linux v6.16 x1e80100.dtsi supply reference addresses."]
 completion = ["Accurate battery status and thermal management."]
-limits = ["Read-only diagnostics only."]
+limits = ["CPU observability only. Temporary CX voting does not establish GPU ownership."]
 next_action = ["Confirm reports 46 and 50 complete with fresh frequency and temperature values before considering policy changes."]
 evidence = [
   { kind = "device", revision = "4894ab44d169387db4245992fac36d0335c0633f", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48995969789", result = "Tick 89 saw report 44 idle at 182.406 s before the longer interval. CPU masks up, timer and IPI were 0xfff." },
@@ -389,11 +399,12 @@ evidence = [
 id = "diagnostics"
 status = "planned"
 components = []
-paths = ["tests/yoga-worker*", "package/yoga-usb/YogaKeySession.h", "patches/xnu/yoga-console-scroll.patch", "patches/xnu/yoga-macos-startup.patch", "package/yoga-usb/YogaKeyEvents.cpp", "patches/xnu/yoga-launch-progress.patch", "package/yoga-usb/YogaBootLog.cpp", "scripts/*diag*", "tools/patch-darwinboot-el2.py", "tools/pack-stage1-esp.py", "tools/read-yoga-boot-log.py", "tools/capture-yoga-cdc.ps1", "package/yoga-cdc/*", "patches/unixnu/**", "patches/xnu/series", "patches/xnu/yoga-arm-init-markers.patch", "patches/xnu/yoga-early-boot-log.patch", "patches/xnu/yoga-boot-diagnostics.patch"]
+paths = ["package/yoga-usb/YogaWatchdog*", "tests/yoga-worker*", "package/yoga-usb/YogaKeySession.h", "patches/xnu/yoga-console-scroll.patch", "patches/xnu/yoga-macos-startup.patch", "package/yoga-usb/YogaKeyEvents.cpp", "patches/xnu/yoga-launch-progress.patch", "package/yoga-usb/YogaBootLog.cpp", "scripts/*diag*", "tools/patch-darwinboot-el2.py", "tools/pack-stage1-esp.py", "tools/read-yoga-boot-log.py", "tools/capture-yoga-cdc.ps1", "package/yoga-cdc/*", "patches/unixnu/**", "patches/xnu/series", "patches/xnu/yoga-arm-init-markers.patch", "patches/xnu/yoga-early-boot-log.patch", "patches/xnu/yoga-boot-diagnostics.patch"]
 inputs = ["GOP vc-text=1 framebuffer console and USB CDC serial logging."]
 configuration = ["Select the GOP text console with -v serial=0 vc-text=1."]
 procedure = ["Capture early DarwinBoot and XNU console output on screen and serial."]
 findings = [
+  "Snapshot 329 contains the proc_handle_critical_exit message for watchdogd at 151.61 s, before the 182 s gap. Add a separate IOWatchdog status service based on the read queries in mataht/sheng-macos-link-lab 5ca6b8b. Expose that there is no active userspace monitor. Reject unsupported operations, including check-ins. No APSS changes.",
   "Pace same-PID keystore bursts after eight opens per second with a 100 ms yield before allocation. Keep access checks and errors. Rotate full-screen verbose console rows on overflow instead of redrawing a screen under the console lock. Writer records retain the sampler phase even when console output is concurrent.",
   "Keep panic capture and the report 46 checkpoint. The launchd policy file lookup records visibility only, not policy acceptance.",
   "Separate writer and sampler threads. After tick 60 the writer adds an in-memory heartbeat before saving, independently of console progress. Phase 0 is idle, 1 init, 2 display, 3 GPU, 4 services, 10/12/14 CPU reads, 11/13/15 CPU output, 20 I/O summary. Repeated active phases across ticks distinguish stalls from the normal 20 s slow cadence. Test with python3 tests/yoga-worker.py.",
@@ -438,8 +449,9 @@ findings = [
 ]
 completion = ["Early boot logs captured cleanly for every stage."]
 limits = ["XNU USB persistence depends on the controller and the external log extent becoming available. The writer preserves the first and last MiB if the log exceeds 2 MiB. CDC preserves console output from before enumeration once the native poller starts; failures before that startup point cannot be transmitted by the poller."]
-next_action = ["Compare Yoga live and writer progress at 45, 46 and 50 with aks_paced, missed and prev_save_us. Preserve a photo if USB stops."]
+next_action = ["Verify Yoga WD open, selector and exit, absence of fatal exit, then reports 46 and 50. A fatal exit must retain the PID and last stage."]
 evidence = [
+  { kind = "device", revision = "38cf9cd607afaa71e4e204be0e2a38e06d2fea71", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/49001918397", result = "Both CRCs passed (328,329). The third watchdogd SIGTRAP took the fatal exit branch before core collection. Last writer tick 88 at 182.078 s saw report 42 idle, missed 0, panic 0. Sync completion unknown." },
   { kind = "device", revision = "4894ab44d169387db4245992fac36d0335c0633f", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48995969789", result = "Snapshot 266 panic=0 ended with tick 89, report 44 phase 0 amid repeated analyticsd MACF errors. No deadlock or panic site identified." },
   { kind = "device", revision = "4c105a9b8f7a63d80262137566d5c41d5ce2d635", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48986192306", result = "Snapshots 202 and 203 passed CRC with panic=0. The newest ends at 186.23 s. Repeated YogaKeyClient MACF denials preceded additional successful activity. No sample 46 completion was saved." },
   { kind = "device", revision = "d13b847b5bff2aae38977030d8ab44ced0c871fd", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48981244750", result = "Snapshot 142 passed CRC with panic=1. Watchdogd exited three times with reason 2:5. Its last exit at 146.64 s led to the first panic at 161.23 s. AKS connections succeeded but reported no bag provider." },
@@ -464,6 +476,7 @@ inputs = ["UniXNU Format 2 packaging and macos-26 GitHub Actions CI."]
 configuration = ["stage1-kernel.yml validates the porting record, signs and validates the pinned IPSW windows, prelinks the native EL1 4 KiB kernel, and packages it with the EFI loaders, verified policy bundle and Data seed."]
 procedure = ["Run stage1-kernel.yml and porting-record.yml on every push to main."]
 findings = [
+  "Drop the ineffective watchdogd override on fresh Data, preserve unrelated job keys, and test the migration marker and copied policy. Initialize the optional watchdog metaclasses only if no IOWatchdog class already exists.",
   "On fresh development Data only, follow UniXNU-sheng 00ba909 BootWatchdogPolicy.c and add the empty disabled.migrated marker next to the watchdogd override. Check both files on scratch and final volumes. This temporarily leaves the board without the userspace watchdog. Preserve other launch jobs.",
   "Use the upstream 26C5035r release-buffer notification binding. Remove the temporary opt-out from boot arguments.",
 
@@ -500,7 +513,7 @@ findings = [
 ]
 completion = ["CI produces verified DTB, DarwinBoot.efi, and macOS 27.3 kernelcache."]
 limits = ["Cache loading does not establish all later service or entitlement requirements."]
-next_action = ["Keep 4c105a9 as rollback. Trace actual watchdog service matching and trap reasons. Do not infer override acceptance from path lookup."]
+next_action = ["Verify the fresh seed contains no watchdogd override and the watchdog service is registered separately."]
 evidence = [
   { kind = "device", revision = "4c105a9b8f7a63d80262137566d5c41d5ce2d635", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48986192306", result = "Both disabled.plist and disabled.migrated were visible before PID 1. Watchdogd still executed and exited three times with signal 5. No critical-service panic was recorded by 186.23 s." },
   { kind = "device", revision = "d13b847b5bff2aae38977030d8ab44ced0c871fd", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48981244750", result = "The d13b847 seed contained the watchdogd override without disabled.migrated. The kernel recorded three watchdogd launches despite that override." },

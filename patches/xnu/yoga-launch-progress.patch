@@ -1,20 +1,31 @@
 diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
-@@ -2006,6 +2006,13 @@
+@@ -2005,9 +2005,21 @@
  		prefix_str = prefix_str_buf;
  	}
 
-+	if (p == initproc) {
-+		extern void yoga_bootlog_critical(void);
-+		printf("Yoga PID1 critical: main=%d signal=%d exit=%d before core and sync\n",
-+		    initproc_spawned, WTERMSIG(rv), WEXITSTATUS(rv));
-+		yoga_bootlog_critical();
-+	}
+-	proc_crash_coredump(p);
+-
+-	sync(p, (void *)NULL, (int *)NULL);
++	/* The critical-exit decision has already been made. Never change it. */
++	extern void yoga_bootlog_critical(void);
++	extern void yoga_critical_stage(unsigned, unsigned);
++	yoga_critical_stage((unsigned)proc_getpid(p), 1);
++	printf("Yoga fatal: %s pid=%d signal=%d exit=%d before core\n",
++	    prefix_str, proc_getpid(p), WTERMSIG(rv), WEXITSTATUS(rv));
++	yoga_bootlog_critical();
++	proc_crash_coredump(p);
 +
- 	proc_crash_coredump(p);
++	yoga_critical_stage((unsigned)proc_getpid(p), 2);
++	printf("Yoga fatal: pid=%d sync begin\n", proc_getpid(p));
++	sync(p, (void *)NULL, (int *)NULL);
++	yoga_critical_stage((unsigned)proc_getpid(p), 3);
++	printf("Yoga fatal: pid=%d sync returned, entering panic\n", proc_getpid(p));
++	yoga_bootlog_critical();
+ 	const uint64_t panic_options_mask = DEBUGGER_OPTION_INITPROC_PANIC | DEBUGGER_OPTION_USERSPACE_INITIATED_PANIC;
 
- 	sync(p, (void *)NULL, (int *)NULL);
+ 	if (p->p_exit_reason == OS_REASON_NULL) {
 diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
 --- a/osfmk/arm64/sleh.c
 +++ b/osfmk/arm64/sleh.c

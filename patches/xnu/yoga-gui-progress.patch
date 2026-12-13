@@ -1,7 +1,7 @@
 diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
 --- a/iokit/Kernel/IOUserClient.cpp
 +++ b/iokit/Kernel/IOUserClient.cpp
-@@ -2728,6 +2728,49 @@
+@@ -2728,6 +2728,51 @@
  	return internal_io_service_match_property_table(service, matching, matchingCnt, matches);
  }
 
@@ -13,11 +13,12 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
 +	char name[32] = {};
 +	proc_selfname(name, sizeof(name));
 +	bool ws = !strncmp(name, "WindowServer", sizeof(name));
-+	if (!ws && strncmp(name, "loginwindow", sizeof(name))) {
++	bool wd = !strncmp(name, "watchdogd", sizeof(name));
++	if (!ws && !wd && strncmp(name, "loginwindow", sizeof(name))) {
 +		return;
 +	}
-+	static unsigned counts[2][2];
-+	unsigned *counter = &counts[ws ? 1 : 0][matching ? 0 : 1];
++	static unsigned counts[3][2];
++	unsigned *counter = &counts[wd ? 2 : (ws ? 1 : 0)][matching ? 0 : 1];
 +	if (__atomic_load_n(counter, __ATOMIC_RELAXED) >= 48) {
 +		return;
 +	}
@@ -41,8 +42,9 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
 +	if (__atomic_fetch_add(counter, 1u, __ATOMIC_RELAXED) >= 48) {
 +		return;
 +	}
-+	if (matching && !service && !strncmp(op, "query-many", 11)) {
-+		IOLog("Yoga GUI: %s query-many %s\n", name, provider);
++	if (!strncmp(op, "query-many", 11) || !strncmp(op, "subscribe", 10) ||
++	    !strncmp(op, "wait", 5) || !strncmp(op, "wait-options", 13)) {
++		IOLog("Yoga GUI: %s %s %s\n", name, op, provider);
 +	} else {
 +		IOLog("Yoga GUI: %s %s %s result=%x\n", name, op, provider, (unsigned)result);
 +	}
@@ -51,7 +53,7 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
  static kern_return_t
  internal_io_service_get_matching_services(
  	mach_port_t main_port,
-@@ -2747,6 +2790,7 @@
+@@ -2747,6 +2792,7 @@
  	obj = OSUnserializeXML(matching, matching_size);
 
  	if ((dict = OSDynamicCast( OSDictionary, obj))) {
@@ -59,7 +61,7 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
  		IOTaskRegistryCompatibilityMatching(current_task(), dict);
  		*existing = IOUserIterator::withIterator(IOService::getMatchingServices( dict ));
  		kr = kIOReturnSuccess;
-@@ -2833,6 +2877,7 @@
+@@ -2833,6 +2879,7 @@
  		IOTaskRegistryCompatibilityMatching(current_task(), dict);
  		*service = IOService::copyMatchingService( dict );
  		kr = *service ? kIOReturnSuccess : kIOReturnNotFound;
@@ -67,7 +69,39 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
  	} else {
  		kr = kIOReturnBadArgument;
  	}
-@@ -4602,5 +4647,6 @@
+@@ -2935,6 +2982,7 @@
+ 			err = kIOReturnBadArgument;
+ 			continue;
+ 		}
++		yoga_gui_service(dict, nullptr, "subscribe", kIOReturnSuccess);
+ 		IOTaskRegistryCompatibilityMatching(current_task(), dict);
+
+ 		if ((sym == gIOPublishNotification)
+@@ -4289,7 +4337,10 @@
+ 	timeoutNS *= kSecondScale;
+ 	timeoutNS += wait_time.tv_nsec;
+
+-	return service->waitQuiet(timeoutNS);
++	yoga_gui_service(nullptr, service, "wait", kIOReturnSuccess);
++	kern_return_t yoga_result = service->waitQuiet(timeoutNS);
++	yoga_gui_service(nullptr, service, "wait-return", yoga_result);
++	return yoga_result;
+ }
+
+ /* Routine io_service_wait_quiet_with_options */
+@@ -4316,7 +4367,10 @@
+ 		options &= ~kIOWaitQuietPanicOnFailure;
+ 	}
+
+-	return service->waitQuietWithOptions(timeoutNS, options);
++	yoga_gui_service(nullptr, service, "wait-options", kIOReturnSuccess);
++	kern_return_t yoga_result = service->waitQuietWithOptions(timeoutNS, options);
++	yoga_gui_service(nullptr, service, "wait-return", yoga_result);
++	return yoga_result;
+ }
+
+
+@@ -4602,5 +4656,6 @@
  		}
  	}while (false);
 

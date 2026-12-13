@@ -35,7 +35,7 @@ def check_trust_mapping(blob):
             pos += (length + 3) & ~3
         path += (attrs[b'name'].rstrip(b'\0'),)
         if path == (b'device-tree', b'chosen', b'yoga-gpu'):
-            gpu.append(attrs.get(b'chip-id'))
+            gpu.append(tuple(attrs.get(k) for k in (b'chip-id', b'gpucc-base', b'gpucc-size')))
         if b'TrustCache' in attrs:
             slots.append((path, attrs[b'TrustCache']))
         for _ in range(children):
@@ -44,8 +44,9 @@ def check_trust_mapping(blob):
 
     if visit(0, ()) != len(blob) or slots != [((b'device-tree', b'chosen', b'memory-map'), bytes(16))]:
         raise ValueError('Expected one empty /chosen/memory-map/TrustCache slot')
-    if gpu != [struct.pack('<I', 0x43050c01)]:
-        raise ValueError('Missing or unexpected Yoga GPU chip ID')
+    expected = tuple(struct.pack('<I', v) for v in (0x43050c01, 0x03d90000, 0xa000))
+    if gpu != [expected]:
+        raise ValueError('Missing or unexpected Yoga GPU chip ID or GPUCC range')
 
 
 DEPLOY_PS1 = r'''param(

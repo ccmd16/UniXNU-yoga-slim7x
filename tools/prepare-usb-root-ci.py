@@ -103,14 +103,14 @@ def audit_boot_signatures(system, index):
 
 
 def yoga_seed_builder():
-    """Set the launchd override on the new development Data volume only."""
+    """Use stock watchdogd launch policy on new Data volumes."""
     source = Path('scripts/make-macos-data-seed.py')
     script = source.read_text()
     helper = """
 def yoga_watchdog_policy(volume, verify):
     path = volume / 'private/var/db/com.apple.xpc.launchd/disabled.plist'
     # Same first-install layout as sheng 00ba909 BootWatchdogPolicy.c.
-    # Without the migration marker the override alone did not stop watchdogd.
+    # Leave watchdogd to the OS now that a status provider exists.
     marker = path.with_name('disabled.migrated')
     for parent in path.relative_to(volume).parents:
         if (volume / parent).is_symlink():
@@ -124,7 +124,7 @@ def yoga_watchdog_policy(volume, verify):
     if not isinstance(policy, dict):
         raise SystemExit('Expected a launchd disabled dictionary')
     if not verify:
-        policy['com.apple.watchdogd'] = True
+        policy.pop('com.apple.watchdogd', None)
         write_root(path, plistlib.dumps(policy, fmt=plistlib.FMT_XML), 0o644)
         if not marker.exists():
             write_root(marker, b'', 0o644)
@@ -134,9 +134,9 @@ def yoga_watchdog_policy(volume, verify):
         info = item.stat()
         if info.st_uid or info.st_gid or info.st_mode & 0o7777 != 0o644 or info.st_nlink != 1:
             raise SystemExit('Wrong launchd policy metadata: ' + item.name)
-    if marker.stat().st_size or plistlib.loads(path.read_bytes()).get('com.apple.watchdogd') is not True:
+    if marker.stat().st_size or 'com.apple.watchdogd' in plistlib.loads(path.read_bytes()):
         raise SystemExit('Development launch policy readback failed')
-    print('Yoga development Data: watchdogd override and migration marker checked', verify)
+    print('Yoga development Data: stock watchdogd policy and migration marker checked', verify)
 """
     for volume, indent, verify in [('scratch', 12, False), ('mount', 16, True)]:
         anchor = ' ' * indent + f'remove_volume_logs({volume})'

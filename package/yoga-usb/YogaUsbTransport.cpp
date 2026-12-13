@@ -12,6 +12,7 @@
 extern "C" void yoga_bootlog_start(void);
 extern "C" void yoga_display_report(void) __attribute__((weak));
 extern "C" void yoga_gpu_power_report(void);
+extern "C" void yoga_gpu_cx_probe(void);
 
 namespace {
 constexpr IOPhysicalAddress kRightXhciBase = 0x0a000000;
@@ -443,6 +444,10 @@ void yogaSampleReport()
     }
     // GUI processes first opened the display between two 40 s service
     // sweeps. Read the cheap counters each tick from that window onwards.
+    if (current == 47 && !yogaCriticalPending()) {
+        yogaSampleProgress(current, 21);
+        yoga_gpu_cx_probe();
+    }
     yogaSampleProgress(current, 2);
     if ((reports >= 30 || reports % 10 == 0) && yoga_display_report)
         yoga_display_report();
@@ -456,6 +461,9 @@ void yogaSampleReport()
         printf("Yoga services: AppleKeyStore=%d IOSurfaceRoot=%d IOFramebuffer=%d IOAccelerator=%d\n",
                yogaServiceCount("AppleKeyStore"), yogaServiceCount("IOSurfaceRoot"),
                yogaServiceCount("IOFramebuffer"), yogaServiceCount("IOAccelerator"));
+        printf("Yoga panel: manager=%d display=%d watchdog=%d\n",
+               yogaServiceCount("AppleDisplayManager"), yogaServiceCount("IODisplay"),
+               yogaServiceCount("IOWatchdog"));
         printf("Yoga providers: Adreno=%d IOGPU=%d AppleVirtIOEntropy=%d (-1=no iterator)\n",
                yogaServiceCount("YogaAdrenoPlatform"), yogaServiceCount("IOGPU"),
                yogaServiceCount("AppleVirtIOEntropy"));

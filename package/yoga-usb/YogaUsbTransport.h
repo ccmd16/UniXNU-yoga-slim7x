@@ -15,4 +15,5 @@ bool yogaUsbLogWrite(uint32_t block, const uint8_t *bytes, uint32_t count);
 bool yogaUsbLogSync();
 void yogaSampleReport();
 uint64_t yogaWriterProgress();
+bool yogaCriticalPending();
 void yogaSampleProgress(uint64_t report, uint8_t phase);

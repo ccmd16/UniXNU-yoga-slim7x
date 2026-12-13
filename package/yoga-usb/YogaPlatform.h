@@ -2,6 +2,8 @@
 #pragma once
 // Included in the deferred NativeUfs translation unit for IOKit registration.
 #include "YogaAdreno.h"
+#include "YogaCxVote.h"
+#include <pexpert/pexpert.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <libkern/c++/OSArray.h>
@@ -35,6 +37,38 @@ extern "C" void yoga_gpu_power_report(void)
     const char *phase = p.power(yogaReadGpuStatus);
     IOLog("Yoga GPU: userspace %s cx=%x hw=%x busclk=%x gmuclk=%x owned=0\n",
           phase ? phase : "cx-on", p.cx, p.hw, p.busClock, p.gmuClock);
+}
+
+extern "C" void yoga_gpu_cx_probe(void);
+extern "C" void yoga_gpu_cx_probe(void)
+{
+    unsigned enabled = 0;
+    if (!__atomic_load_n(&yogaGpuReadyForProbe, __ATOMIC_ACQUIRE) ||
+        !PE_parse_boot_argn("yoga-cx-probe", &enabled, sizeof(enabled)) || enabled != 1) return;
+    constexpr uint32_t base = 0x03d99000;
+    auto *page = IODeviceMemory::withRange(base, 4096);
+    auto *map = page ? page->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+    if (page) page->release();
+    if (!map || !map->getVirtualAddress() || map->getLength() != 4096 ||
+        map->getPhysicalAddress() != base) {
+        if (map) map->release();
+        IOLog("Yoga CX: no validated mapping\n");
+        return;
+    }
+    auto *reg = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
+    IOLog("Yoga CX: bounded X1E vote begin\n");
+    YogaCxVote state = {};
+    const char *phase = state.run(
+        [reg]() { return reg[0x108 / 4]; },
+        [reg]() { return reg[0x53c / 4]; },
+        [reg](uint32_t v) {
+            reg[0x108 / 4] = v;
+            __asm__ volatile("dsb sy" ::: "memory");
+        }, [](unsigned us) { IODelay(us); });
+    map->release();
+    IOLog("Yoga CX: %s before=%x/%x vote=%x hw=%x polls=%u restored=%x/%x owned=0\n",
+          phase, state.before, state.initial, state.during, state.observed, state.polls,
+          state.after, state.finalStatus);
 }
 
 class YogaAdrenoPlatform final : public IOService {
@@ -104,9 +138,11 @@ static void yogaPublishPlatform(IOService *provider, IOService *service, const c
     IOLog("Yoga %s: registered=%u\n", kind, (unsigned)started);
 }
 extern "C" IOService *yoga_keyevents_allocate(void);
-extern "C" void yoga_start_services(IOService *, bool);
-extern "C" void yoga_start_services(IOService *provider, bool events)
+extern "C" IOService *yoga_watchdog_allocate(void);
+extern "C" void yoga_start_services(IOService *, bool, bool);
+extern "C" void yoga_start_services(IOService *provider, bool events, bool watchdog)
 {
+    if (watchdog) yogaPublishPlatform(provider, yoga_watchdog_allocate(), "WD status");
     if (events) yogaPublishPlatform(provider, yoga_keyevents_allocate(), "AKS availability client");
     yogaPublishPlatform(provider, OSTypeAlloc(YogaAdrenoPlatform), "GPU resources only");
 }

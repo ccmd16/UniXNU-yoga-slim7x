@@ -134,6 +134,7 @@ bool validSnapshot(uint32_t slot, const Snapshot &old)
 // coherent even when a reader preempts a stalled printf or registry query.
 uint64_t progress;
 uint64_t writerState;
+uint64_t criticalState;
 void writerStage(uint64_t tick, unsigned stage) {
     __atomic_store_n(&writerState, (tick << 8) | stage, __ATOMIC_RELEASE);
 }
@@ -149,7 +150,7 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
 {
     // Single reservation. A console producer can interrupt this writer
     // without splitting a heartbeat or disturbing the console timestamp.
-    char line[224];
+    char line[320];
     unsigned used = 0;
     auto literal = [&](const char *s) { while (*s && used < sizeof(line)) line[used++] = *s++; };
     auto decimal = [&](uint64_t v) {
@@ -168,6 +169,9 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
     literal(" aks_paced="); decimal(yoga_paced_opens());
     literal(" missed="); decimal(failures);
     literal(" prev_save_us="); decimal(elapsed);
+    const uint64_t fatal = __atomic_load_n(&criticalState, __ATOMIC_ACQUIRE);
+    literal(" critical_pid="); decimal(fatal >> 8);
+    literal(" critical_stage="); decimal(fatal & 255);
     literal("\n");
     const uint64_t pos = __atomic_fetch_add(&total, used, __ATOMIC_RELAXED);
     for (unsigned i = 0; i < used; ++i) storeByte(pos + i, line[i]);
@@ -191,6 +195,11 @@ void worker(void *, wait_result_t)
         IOSleep(2000);
     }
 }
+}
+
+bool yogaCriticalPending()
+{
+    return __atomic_load_n(&criticalState, __ATOMIC_ACQUIRE) != 0;
 }
 
 uint64_t yogaWriterProgress()
@@ -249,6 +258,12 @@ extern "C" void yoga_bootlog_putc(char value)
         appendByte(' ');
     }
     appendByte(value);
+}
+
+extern "C" void yoga_critical_stage(unsigned pid, unsigned stage);
+extern "C" void yoga_critical_stage(unsigned pid, unsigned stage)
+{
+    __atomic_store_n(&criticalState, (uint64_t(pid) << 8) | stage, __ATOMIC_RELEASE);
 }
 
 extern "C" void yoga_bootlog_critical(void)

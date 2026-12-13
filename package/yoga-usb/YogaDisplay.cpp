@@ -79,6 +79,10 @@ void native_legacy_display_late_probe(void) {
         return;
     }
     root->release();
+    // Load the unmodified manager through its own catalogue personality.
+    // Let IOKit select its provider, never manufacture a successful lookup.
+    auto manager = OSKextLoadKextWithIdentifier("com.apple.driver.AppleDisplayManager");
+    IOLog("Yoga panel: AppleDisplayManager load=%x\n", (unsigned)manager);
     auto *parent = IOService::getResourceService();
     auto *tree = IORegistryEntry::fromPath("/arm-io", gIODTPlane);
     auto *nub = new IOService;
@@ -106,6 +110,10 @@ void native_legacy_display_late_probe(void) {
         }
     }
     bool started = linked && display->start(nub);
+    if (started) {
+        // Publish the fully attached DT provider for catalogue matching.
+        nub->registerService();
+    }
     IOLog("Yoga FB: IOSurface ready nub=%u dt=%u match=%u start=%u\n",
           unsigned(running), unsigned(dt), unsigned(matched), unsigned(started));
     if (!started) {

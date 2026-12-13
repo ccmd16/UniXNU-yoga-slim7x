@@ -42,12 +42,12 @@ def exercise(directory):
     relative = Path('private/var/db/com.apple.xpc.launchd')
     base = scratch / relative
     base.mkdir(parents=True)
-    (base / 'disabled.plist').write_bytes(plistlib.dumps({'test.preserved': False}))
+    (base / 'disabled.plist').write_bytes(plistlib.dumps({'test.preserved': False, 'com.apple.watchdogd': True}))
     check(scratch, False)
     shutil.copytree(scratch, mount)
     check(mount, True)
     path = mount / relative / 'disabled.plist'
-    assert plistlib.loads(path.read_bytes()) == {'com.apple.watchdogd': True, 'test.preserved': False}
+    assert plistlib.loads(path.read_bytes()) == {'test.preserved': False}
     marker = path.with_name('disabled.migrated')
     assert marker.read_bytes() == b''
     marker.chmod(0o600)

@@ -14,7 +14,9 @@ static void IOFree(void *p, size_t) { --allocated; free(p); }
 #include "YogaDataOverlay.h"
 #include "YogaTelemetry.h"
 #include "YogaAdreno.h"
+#include "YogaCxVote.h"
 #include "YogaKeySession.h"
+#include "YogaWatchdogStatus.h"
 #include "YogaBurst.h"
 struct Seed {
     uint64_t bytes = 64ULL << 30;
@@ -138,6 +140,16 @@ int main() {
     assert(session.request(11,2,0,true,false,true) == K::NotReady);
     for (unsigned i=1; i<256; ++i)
         assert(session.request(i,0,0,false,false,false) != K::Connected);
+    using WD = YogaWatchdogStatus;
+    for (unsigned i = 0; i < 256; ++i) {
+        const auto q = WD::query(i, 0, 1, true, false, false, 0, false);
+        assert(q == (i == 0 || i == 5 ? WD::Scalar : i == 9 ? WD::BadShape : WD::Unsupported));
+    }
+    assert(WD::query(9,0,0,false,false,false,2,true) == WD::Pair);
+    assert(WD::query(9,0,0,false,false,false,1,true) == WD::BadShape);
+    assert(WD::query(9,0,0,false,false,true,2,true) == WD::BadShape);
+    assert(WD::query(0,0,1,false,false,false,0,false) == WD::BadShape);
+    assert(WD::query(0,1,1,true,false,false,0,false) == WD::BadShape);
     YogaOpenPacer pacer{};
     for (unsigned i=0; i<8; ++i) assert(!pacer.burst(112, 900000));
     for (unsigned i=0; i<100; ++i) assert(pacer.burst(112, 999999));
@@ -145,6 +157,32 @@ int main() {
     assert(!pacer.burst(144, 999999) && !pacer.burst(112, 999999));
     for (unsigned i=0; i<8; ++i) pacer.burst(112, 999999);
     assert(!pacer.burst(112, 1000000));
+    for (unsigned scenario=0; scenario<9; ++scenario) {
+        using C = YogaCxVote;
+        uint32_t vote = C::baseline;
+        if (scenario == 1) vote &= ~1u;
+        unsigned writes = 0, delay = 0, reads = 0;
+        C test{};
+        const char *result = test.run([&]() { return vote; }, [&]() -> uint32_t {
+            ++reads;
+            if (scenario == 2 && reads == 2) return C::power;
+            if (scenario == 3 && writes == 1) return ~0u;
+            if (scenario == 4 && reads == 4) return C::physicalOff;
+            if (scenario == 5 || writes != 1) return C::physicalOff;
+            return C::power | C::physicalOff;
+        }, [&](uint32_t v) {
+            assert((v ^ vote) == 1 && ++writes <= 2);
+            if ((scenario == 6 && writes == 1) || (scenario == 7 && writes == 2)) return;
+            vote = v;
+            if (scenario == 8 && writes == 1) vote |= C::power;
+        }, [&](unsigned us) { delay += us; });
+        const char *expected[] = {"cx-confirmed","skip-state","skip-changing","bad-status",
+                                  "unstable","timeout","vote-rejected","restore-mismatch","cx-confirmed"};
+        assert(!strcmp(result, expected[scenario]) && delay <= 2502);
+        if (scenario == 1 || scenario == 2) assert(!writes);
+        else if (scenario != 7) assert((vote & ~C::power) == C::baseline);
+        if (scenario == 5) assert(test.polls == C::maxPoll);
+    }
     YogaAdreno::State state{};
     constexpr uint32_t on = 1u << 31;
     uint32_t regs[] = {0x22f801, 0, 1, 1, on, 0, 0, 0, 1, 0x20c, 3, 3};

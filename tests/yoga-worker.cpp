@@ -5,10 +5,11 @@
 extern "C" unsigned yoga_paced_opens(void) { return 23; }
 #include "YogaBootLog.cpp"
 
-static unsigned displayReports, powerReports;
+static unsigned displayReports, powerReports, pulses;
 extern "C" {
 void yoga_display_report() { ++displayReports; }
 void yoga_gpu_power_report() { ++powerReports; }
+void yoga_gpu_cx_probe() { assert(progress == ((47ULL << 8) | 21)); ++pulses; }
 volatile uint64_t native_data_io_reads, native_data_io_writes, native_ram_block_failures;
 volatile uint64_t ml_cpu_up_processors = 4095;
 volatile uint32_t armcpu_core_timer[12], armcpu_core_sgi[12], armcpu_cpu_init_completed;
@@ -45,9 +46,14 @@ void IOSleep(unsigned ms) {
     if (ticks == 90) {
         // Simulate a sampler stuck inside the first slow CPU0 print.
         yogaSampleProgress(46, 11);
+        yoga_critical_stage(173, 1);
         assert(queued == 91 && syncs == 182);
     }
-    if (ticks == 94) assert(queued == 95 && syncs == 190);
+    if (ticks == 94) {
+        assert(queued == 95 && syncs == 190);
+        yoga_critical_stage(173, 2);
+    }
+    if (ticks == 112) yoga_critical_stage(173, 3);
     if (++ticks == 241) throw Finished{};
     yoga_bootlog_putc('x');
 }
@@ -67,9 +73,12 @@ int main(int argc, char **argv) {
     try { worker(nullptr, 0); } catch (Finished &) {}
     assert(yogaWriterProgress() == (240ull << 8));
     assert(ticks == 241 && sampled == 0 && reads == 0);
+    assert(yogaCriticalPending());
+    yoga_critical_stage(0,0);
+    assert(!yogaCriticalPending());
     try { sampler(nullptr, 0); } catch (Finished &) {}
     assert(ticks == 241 && collecting && maps == 4 && reads == 61 * 33);
-    assert(displayReports == 34 && powerReports == 8);
+    assert(displayReports == 34 && powerReports == 8 && pulses == 1);
     assert(queued == 145 && tries == 0 && syncs == 290);
     assert(!yogaUsbLogLock(false) && tries == 1);
     assert(claimBus() && !yoga_bootlog_panic());
