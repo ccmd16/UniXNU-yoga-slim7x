@@ -100,6 +100,14 @@ jobs:
           "$RUNNER_TEMP/test-isc" "$RUNNER_TEMP/yoga-isc/isc.raw"
           echo "YOGA_ISC_HEADER=$RUNNER_TEMP/YogaIscSeed.h" >> "$GITHUB_ENV"
 
+      - name: Fetch SHA-pinned Adreno X1-85 (gen70500) firmware for EL1 bring-up
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          python3 UniXNU-yoga-slim7x/tools/fetch-yoga-gpu-fw.py "$RUNNER_TEMP/YogaGen70500Fw.h"
+          echo "YOGA_GPU_FW_HEADER=$RUNNER_TEMP/YogaGen70500Fw.h" >> "$GITHUB_ENV"
+
       - name: Bundle original IPSW trust caches, verify APFS windows and generate Data
         working-directory: UniXNU
         run: |

@@ -107,6 +107,7 @@ kernel_args = [
   "offline-mobile-graphics-load=1",
   "offline-iogpu-load=1",
   "yoga-cx-probe=1",
+  "yoga-gpu-bringup=1",
   "offline-legacy-register=1",
   "offline-legacy-gop=1",
   "offline-legacy-unit-scale=2",

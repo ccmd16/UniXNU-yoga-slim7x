@@ -9,7 +9,7 @@ static unsigned displayReports, powerReports, pulses;
 extern "C" {
 void yoga_display_report() { ++displayReports; }
 void yoga_gpu_power_report() { ++powerReports; }
-void yoga_gpu_cx_probe() { assert(progress == ((47ULL << 8) | 21)); ++pulses; }
+void yoga_gpu_cx_probe() { assert(progress == ((20ULL << 8) | 21)); ++pulses; }
 volatile uint64_t native_data_io_reads, native_data_io_writes, native_ram_block_failures;
 volatile uint64_t ml_cpu_up_processors = 4095;
 volatile uint32_t armcpu_core_timer[12], armcpu_core_sgi[12], armcpu_cpu_init_completed;

@@ -169,6 +169,7 @@ def adapt_transport():
   // startRoot owns the single IOService::start call and its failure unwind.
   return startRoot (provider);''')
     shutil.copyfile(os.environ['YOGA_ISC_HEADER'], OUTPUT / 'YogaIscSeed.h')
+    shutil.copyfile(os.environ['YOGA_GPU_FW_HEADER'], OUTPUT / 'YogaGen70500Fw.h')
     native = adapt_isc(adapt_diagnostics(native))
     (OUTPUT / 'NativeUfs.cpp').write_text(native + '\n#include "YogaPlatform.h"\n')
 

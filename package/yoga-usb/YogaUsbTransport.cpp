@@ -444,7 +444,7 @@ void yogaSampleReport()
     }
     // GUI processes first opened the display between two 40 s service
     // sweeps. Read the cheap counters each tick from that window onwards.
-    if (current == 47 && !yogaCriticalPending()) {
+    if (current == 20 && !yogaCriticalPending()) {
         yogaSampleProgress(current, 21);
         yoga_gpu_cx_probe();
     }
