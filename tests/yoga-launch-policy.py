@@ -9,6 +9,7 @@ import runpy
 import shutil
 import sys
 import tempfile
+import tomllib
 from unittest.mock import patch
 
 root = Path(__file__).resolve().parents[1]
@@ -70,7 +71,16 @@ def exercise(directory):
     must_fail(check, mount)
 
 
+def check_seal_boot_args():
+    board = tomllib.loads((root / 'board.toml').read_text(encoding='utf-8'))
+    forbidden = {'validation_disables', 'serverperfmode', 'lcks'}
+    for arg in board.get('payload', {}).get('kernel_args', []):
+        key = str(arg).lstrip('-').split('=', 1)[0]
+        assert key not in forbidden, f'board.toml boot-arg {arg!r} is rejected by corecrypto POST seal'
+
+
 if __name__ == '__main__':
+    check_seal_boot_args()
     with tempfile.TemporaryDirectory() as tmp:
         previous = Path.cwd()
         try:

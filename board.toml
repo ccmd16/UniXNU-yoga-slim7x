@@ -93,7 +93,6 @@ kernel_args = [
   "debug=0x14e",
   "sched_preemption_disable_debug_mode=0",
   "interrupt-masked-debug-mode=0",
-  "validation_disables=0x11040",
   "acm_fastsim=1",
   "smp=1",
   "armcpu-self-ipi=1",
