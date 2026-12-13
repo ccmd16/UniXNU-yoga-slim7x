@@ -339,7 +339,7 @@ struct YogaGpuBringup {
         const uint32_t cnt = e.len / 2u;
         uint32_t lastNz = 0;
         for (uint32_t i = 0; i < cnt; ++i) {
-            const uint16_t v = uint16_t(e.aux[2u * i]) | (uint16_t(e.aux[2u * i + 1u]) << 8);
+            const uint16_t v = uint16_t(uint32_t(e.aux[2u * i]) | (uint32_t(e.aux[2u * i + 1u]) << 8));
             if (v) lastNz = i;
             if (v >= level) return i;
         }
@@ -348,7 +348,7 @@ struct YogaGpuBringup {
 
     static uint32_t arcVote(const CmdDbEntry &pri, const CmdDbEntry &sec, uint16_t level) {
         const uint32_t pidx = arcIndex(pri, level, false);
-        const uint16_t plvl = uint16_t(pri.aux[2u * pidx]) | (uint16_t(pri.aux[2u * pidx + 1u]) << 8);
+        const uint16_t plvl = uint16_t(uint32_t(pri.aux[2u * pidx]) | (uint32_t(pri.aux[2u * pidx + 1u]) << 8));
         const uint32_t sidx = arcIndex(sec, plvl, true);
         return (uint32_t(plvl) << 16) | (sidx << 8) | pidx;
     }

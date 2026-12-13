@@ -15,6 +15,7 @@ inputs = ["Lenovo Yoga Slim 7x (Qualcomm Snapdragon X Elite X1E-78-100, 12x Oryo
 configuration = ["Format 2 board.toml targets macos-27.3-26C5035r with yoga_slim7x_macos_defconfig and the verified source storage runtime."]
 procedure = ["Validate configuration with ./unixnu defconfig yoga_slim7x_macos_defconfig -D ../UniXNU-yoga-slim7x and porting-record.py check."]
 findings = [
+  "Pinned Sm8550Platform sparse path kits/Sm8550Platform in feeds.toml so UniXNU kernel preflight resolves Adreno740 header/source dependencies cleanly without compiling SM8550 GMU code.",
   "Set /defaults kern.maxvnodes=99328, sleep-disabled=1 and vmm-present=1 in board.toml (matching UniXNU-sheng macOS 27.3) and verify all three in tools/pack-stage1-esp.py. Without kern.maxvnodes, BCM2837 CONFIG_VNODES=1024 triggered vnode-limit kills at 172.8 s in #58.",
   "Request the stock IOGPU family load and a single late CX voting test. Leave panic and crash behavior unchanged. Build YogaWatchdog independently from the optional keystore.",
   "Append board IOUserClient GUI observations after the platform series. No change to service matching, entitlement or MACF results.",
