@@ -41,13 +41,27 @@ struct YogaGpuDmaArena {
 };
 
 struct YogaGpuBringupReport {
+    struct Fault {
+        uint8_t step = 0;    // 1=clk, 2=smmu, 3=gmu, 4=cmddb/hfi/gx, 5=cb0/sqe/a2d, 6=quiesce
+        uint8_t region = 0;  // 1=cc, 2=smmu, 3=gpu, 4=cmddb
+        uint8_t isWrite = 0;
+        uint32_t off = 0;
+        uint64_t esr = 0;
+    };
+
     const char *phase = "not-run";
+    uint32_t lastStep = 0;
+    uint32_t faultCount = 0;
+    Fault faults[6] = {};
+
     uint32_t clkBefore[8] = {};
     uint32_t clkAfter[8] = {};
     uint32_t clkReadyMask = 0;
 
     uint32_t smmuScr0 = 0, smmuIdr0 = 0, smmuIdr1 = 0, smmuIdr2 = 0, smmuGfsr = 0;
     uint32_t smmuValidSmr = 0, cb1TablesUsed = 0, cb0TablesUsed = 0;
+    uint32_t smmuScr0After = 0, smr5Rb = 0, s2cr5Rb = 0, cb1SctlrRb = 0;
+    uint32_t smr0Rb = 0, s2cr0Rb = 0, cb0SctlrRb = 0;
 
     uint32_t itcmWords = 0, dtcmWords = 0, icacheBytesLoaded = 0, coreFwVer = 0;
     uint32_t fwInitResult = 0, hfiStatus = 0;
@@ -64,6 +78,13 @@ struct YogaGpuBringupReport {
     uint32_t cb0Fsr = 0;
     uint32_t a2dFenceGot = 0, a2dPx0 = 0, a2dPxMid = 0;
     bool gmuReady = false, hfiReady = false, gxOn = false, sqeFenceOk = false, a2dOk = false;
+
+    void recordFault(uint8_t step, uint8_t region, uint8_t isWrite, uint32_t off, uint64_t esr) {
+        if (faultCount < 6u) {
+            faults[faultCount] = {step, region, isWrite, off, esr};
+        }
+        ++faultCount;
+    }
 };
 
 struct YogaGpuBringup {
@@ -359,10 +380,10 @@ struct YogaGpuBringup {
     static void run(const YogaGpuDmaArena &arena,
                     const uint8_t *gmuFw, uint32_t gmuFwLen,
                     const uint8_t *sqeFw, uint32_t sqeFwLen,
-                    ReadCc readCc, WriteCc writeCc,
-                    ReadGpu readGpu, WriteGpu writeGpu,
-                    ReadSmmu readSmmu, WriteSmmu writeSmmu,
-                    ReadCmdDb readCmdDb,
+                    ReadCc safeReadCc, WriteCc safeWriteCc,
+                    ReadGpu safeReadGpu, WriteGpu safeWriteGpu,
+                    ReadSmmu safeReadSmmu, WriteSmmu safeWriteSmmu,
+                    ReadCmdDb safeReadCmdDb,
                     IcachePagePa icachePagePa,
                     CleanVa cleanVa, DelayUs delayUs,
                     YogaGpuBringupReport &rep) {
@@ -375,33 +396,88 @@ struct YogaGpuBringup {
             return;
         }
 
+        uint8_t curStep = 1u;
+        auto setStep = [&](uint8_t s) {
+            curStep = s;
+            rep.lastStep = s;
+        };
+        auto readCc = [&](uint32_t off) -> uint32_t {
+            uint32_t v = ~0u;
+            uint64_t esr = 0;
+            if (!safeReadCc(off, v, esr)) rep.recordFault(curStep, 1u, 0u, off, esr);
+            return v;
+        };
+        auto writeCc = [&](uint32_t off, uint32_t v) {
+            uint64_t esr = 0;
+            if (!safeWriteCc(off, v, esr)) rep.recordFault(curStep, 1u, 1u, off, esr);
+        };
+        auto readSmmu = [&](uint32_t off) -> uint32_t {
+            uint32_t v = ~0u;
+            uint64_t esr = 0;
+            if (!safeReadSmmu(off, v, esr)) rep.recordFault(curStep, 2u, 0u, off, esr);
+            return v;
+        };
+        auto writeSmmu = [&](uint32_t off, uint32_t v) {
+            uint64_t esr = 0;
+            if (!safeWriteSmmu(off, v, esr)) rep.recordFault(curStep, 2u, 1u, off, esr);
+        };
+        auto readGpu = [&](uint32_t dw) -> uint32_t {
+            uint32_t v = ~0u;
+            uint64_t esr = 0;
+            if (!safeReadGpu(dw, v, esr)) rep.recordFault(curStep, 3u, 0u, dw * 4u, esr);
+            return v;
+        };
+        auto writeGpu = [&](uint32_t dw, uint32_t v) {
+            uint64_t esr = 0;
+            if (!safeWriteGpu(dw, v, esr)) rep.recordFault(curStep, 3u, 1u, dw * 4u, esr);
+        };
+        auto readCmdDb = [&](uint32_t off) -> uint32_t {
+            uint32_t v = ~0u;
+            uint64_t esr = 0;
+            if (!safeReadCmdDb(off, v, esr)) rep.recordFault(curStep, 4u, 0u, off, esr);
+            return v;
+        };
+
         // Step 1: Enable all 8 verified X1E80100 GPUCC CX/GMU/SMMU clocks (save original bit 0).
+        setStep(1u);
         bool clkHadEnable[8] = {};
         for (unsigned i = 0; i < 8u; ++i) {
+            const uint32_t faultsBefore = rep.faultCount;
             const uint32_t before = readCc(kClkOffsets[i]);
             rep.clkBefore[i] = before;
+            if (rep.faultCount != faultsBefore) {
+                rep.clkAfter[i] = ~0u;
+                continue;
+            }
             clkHadEnable[i] = (before & 1u) != 0;
             writeCc(kClkOffsets[i], before | 1u);
+            if (rep.faultCount != faultsBefore) {
+                rep.clkAfter[i] = ~0u;
+                continue;
+            }
             uint32_t v = before | 1u;
             for (unsigned t = 0; t < 200u; ++t) {
                 v = readCc(kClkOffsets[i]);
-                if (!(v & (1u << 31))) break;
+                if (rep.faultCount != faultsBefore || !(v & (1u << 31))) break;
                 delayUs(50u);
             }
             rep.clkAfter[i] = v;
-            if (!(v & (1u << 31))) rep.clkReadyMask |= (1u << i);
+            if (rep.faultCount == faultsBefore && !(v & (1u << 31))) rep.clkReadyMask |= (1u << i);
         }
 
         auto restoreClocks = [&]() {
+            setStep(6u);
             for (int i = 7; i >= 0; --i) {
                 if (!clkHadEnable[i]) {
                     const uint32_t cur = readCc(kClkOffsets[i]);
-                    writeCc(kClkOffsets[i], cur & ~1u);
+                    if (cur != ~0u) writeCc(kClkOffsets[i], cur & ~1u);
                 }
             }
         };
 
         // Step 2: Audit SMMU GR0 and program CB1 (SID 5) for GMU.
+        setStep(2u);
+        const uint32_t faultsBeforeAudit = rep.faultCount;
         rep.smmuScr0 = readSmmu(0x0000u);
         rep.smmuIdr0 = readSmmu(0x0020u);
         rep.smmuIdr1 = readSmmu(0x0024u);
@@ -412,8 +488,19 @@ struct YogaGpuBringup {
         const uint32_t pageSz = (rep.smmuIdr1 & (1u << 31)) ? 0x10000u : 0x1000u;
         const uint32_t cbBase = (1u << (((rep.smmuIdr1 >> 28) & 7u) + 1u)) * pageSz;
         const uint32_t scanSmr = numSmr > 128u ? 128u : numSmr;
-        for (uint32_t i = 0; i < scanSmr; ++i) {
-            if (readSmmu(0x0800u + 4u * i) & (1u << 31)) ++rep.smmuValidSmr;
+        if (rep.faultCount == faultsBeforeAudit) {
+            for (uint32_t i = 0; i < scanSmr; ++i) {
+                const uint32_t f0 = rep.faultCount;
+                const uint32_t v = readSmmu(0x0800u + 4u * i);
+                if (rep.faultCount != f0) break;
+                if (v & (1u << 31)) ++rep.smmuValidSmr;
+            }
+        }
+        if (rep.faultCount != faultsBeforeAudit) {
+            rep.cmdDbMagic = readCmdDb(4u);
+            rep.phase = "smmu-audit-fault";
+            restoreClocks();
+            return;
         }
         if ((rep.clkReadyMask & (1u << 7)) == 0 || numCb < 2u || numSmr < 6u ||
             pageSz != 0x1000u || cbBase != 0x20000u || rep.smmuValidSmr != 0u) {
@@ -424,10 +511,12 @@ struct YogaGpuBringup {
 
         auto smmuTlbi = [&](uint32_t cb) {
             const uint32_t cbb = cbBase + cb * 0x1000u;
+            const uint32_t f0 = rep.faultCount;
             writeSmmu(cbb + 0x610u, cb);
             writeSmmu(cbb + 0x7f0u, 0u);
+            if (rep.faultCount != f0) return;
             for (unsigned t = 0; t < 200u; ++t) {
-                if (!(readSmmu(cbb + 0x7f4u) & 1u)) break;
+                if (!(readSmmu(cbb + 0x7f4u) & 1u) || rep.faultCount != f0) break;
                 delayUs(50u);
             }
         };
@@ -451,6 +540,7 @@ struct YogaGpuBringup {
 
         const uint32_t cb1 = cbBase + 0x1000u;
         const uint32_t origScr0 = rep.smmuScr0;
+        const uint32_t faultsBeforeCb1 = rep.faultCount;
         writeSmmu(0x0000u, (origScr0 | (1u << 10)) & ~1u);
         writeSmmu(0x0c00u + 4u * 5u, 2u << 16);
         writeSmmu(0x0800u + 4u * 5u, 0u);
@@ -468,11 +558,29 @@ struct YogaGpuBringup {
         writeSmmu(cb1 + 0x03cu, 0u);
         writeSmmu(cb1 + 0x058u, 0xffffffffu);
         writeSmmu(cb1 + 0x000u, (1u << 0) | (1u << 1) | (1u << 2) | (1u << 5) | (1u << 6) | (1u << 8) | (1u << 12));
-        smmuTlbi(1u);
-        writeSmmu(0x0c00u + 4u * 5u, 1u);
-        writeSmmu(0x0800u + 4u * 5u, (1u << 31) | 5u);
+        if (rep.faultCount == faultsBeforeCb1) {
+            smmuTlbi(1u);
+            writeSmmu(0x0c00u + 4u * 5u, 1u);
+            writeSmmu(0x0800u + 4u * 5u, (1u << 31) | 5u);
+        }
+        rep.smmuScr0After = readSmmu(0x0000u);
+        rep.smr5Rb = readSmmu(0x0800u + 4u * 5u);
+        rep.s2cr5Rb = readSmmu(0x0c00u + 4u * 5u);
+        rep.cb1SctlrRb = readSmmu(cb1 + 0x000u);
+        if (rep.faultCount != faultsBeforeCb1) {
+            rep.cmdDbMagic = readCmdDb(4u);
+            rep.phase = "smmu-cb1-fault";
+            setStep(6u);
+            writeSmmu(0x0c00u + 4u * 5u, 2u << 16);
+            writeSmmu(0x0800u + 4u * 5u, 0u);
+            writeSmmu(cb1 + 0x000u, 0u);
+            writeSmmu(0x0000u, origScr0);
+            restoreClocks();
+            return;
+        }
 
         auto quiesceCb1AndGmu = [&]() {
+            setStep(6u);
             rep.g2hInfo = readGpu(kGmuG2hIrqInfo);
             rep.cb1Fsr = readSmmu(cb1 + 0x058u);
             rep.cb1FarLo = readSmmu(cb1 + 0x060u);
@@ -491,6 +599,8 @@ struct YogaGpuBringup {
         };
 
         // Step 3: Load gen70500_gmu.bin into ITCM / DTCM / icache + init HFI table + boot CM3.
+        setStep(3u);
+        const uint32_t faultsBeforeGmu = rep.faultCount;
         writeGpu(kGmuCm3SysReset, 1u);
         memset(arena.gmuMiscVa, 0, 0x10000u);
         cleanVa(arena.gmuMiscVa, 0x10000u);
@@ -556,6 +666,11 @@ struct YogaGpuBringup {
         writeGpu(kGmuSysBusCfg, 1u);
         writeGpu(kGmuIcacheCfg, 1u);
         writeGpu(kGmuDcacheCfg, 1u);
+        if (rep.faultCount != faultsBeforeGmu) {
+            rep.phase = "gmu-mmio-fault";
+            quiesceCb1AndGmu();
+            return;
+        }
 
         writeGpu(kGmuCm3SysReset, 1u);
         writeGpu(kGmuGeneral9, 0u);
@@ -591,6 +706,8 @@ struct YogaGpuBringup {
         }
 
         // Step 4: Parse AOP cmd-db, perform HFI startup handshake, and OOB GPU_SET -> GX ON.
+        setStep(4u);
+        const uint32_t faultsBeforeCmdDb = rep.faultCount;
         CmdDbEntry gfx, gmxc, mx, cx, sh0, mc0, acv, cn0;
         if (lookupCmdDb(readCmdDb, "gfx.lvl", gfx, rep.cmdDbMagic)) rep.cmdDbFoundMask |= 1u << 0;
         if (lookupCmdDb(readCmdDb, "gmxc.lvl", gmxc, rep.cmdDbMagic)) rep.cmdDbFoundMask |= 1u << 1;
@@ -600,6 +717,11 @@ struct YogaGpuBringup {
         if (lookupCmdDb(readCmdDb, "MC0", mc0, rep.cmdDbMagic)) rep.cmdDbFoundMask |= 1u << 5;
         if (lookupCmdDb(readCmdDb, "ACV", acv, rep.cmdDbMagic)) rep.cmdDbFoundMask |= 1u << 6;
         if (lookupCmdDb(readCmdDb, "CN0", cn0, rep.cmdDbMagic)) rep.cmdDbFoundMask |= 1u << 7;
+        if (rep.faultCount != faultsBeforeCmdDb) {
+            rep.phase = "cmddb-fault";
+            quiesceCb1AndGmu();
+            return;
+        }
         if (!gfx.found || !mx.found || !cx.found || !sh0.found || !mc0.found || !acv.found || !cn0.found) {
             rep.phase = "cmddb-incomplete";
             quiesceCb1AndGmu();
@@ -793,6 +915,7 @@ struct YogaGpuBringup {
         };
 
         // Step 5: SMMU CB0 (SID 0,1) + A7xx hw_init + SQE + CP_MEM_WRITE fence + 2D clear.
+        setStep(5u);
         memset(arena.sqeVa, 0, 0x20000u);
         memcpy(arena.sqeVa, sqeFw + 4u, sqeFwLen - 4u);
         cleanVa(arena.sqeVa, 0x20000u);
@@ -821,6 +944,7 @@ struct YogaGpuBringup {
         cleanVa(arena.cb0TablesVa, pt0.used);
 
         const uint32_t cb0 = cbBase;
+        const uint32_t faultsBeforeCb0 = rep.faultCount;
         writeSmmu(0x0c00u + 0u, 2u << 16);
         writeSmmu(0x0800u + 0u, 0u);
         writeSmmu(0x0c00u + 4u, 2u << 16);
@@ -839,11 +963,27 @@ struct YogaGpuBringup {
         writeSmmu(cb0 + 0x03cu, 0u);
         writeSmmu(cb0 + 0x058u, 0xffffffffu);
         writeSmmu(cb0 + 0x000u, (1u << 0) | (1u << 1) | (1u << 2) | (1u << 5) | (1u << 6) | (1u << 8) | (1u << 12));
-        smmuTlbi(0u);
-        writeSmmu(0x0c00u + 0u, 0u);
-        writeSmmu(0x0800u + 0u, (1u << 31) | 0u);
-        writeSmmu(0x0c00u + 4u, 0u);
-        writeSmmu(0x0800u + 4u, (1u << 31) | 1u);
+        if (rep.faultCount == faultsBeforeCb0) {
+            smmuTlbi(0u);
+            writeSmmu(0x0c00u + 0u, 0u);
+            writeSmmu(0x0800u + 0u, (1u << 31) | 0u);
+            writeSmmu(0x0c00u + 4u, 0u);
+            writeSmmu(0x0800u + 4u, (1u << 31) | 1u);
+        }
+        rep.smr0Rb = readSmmu(0x0800u + 0u);
+        rep.s2cr0Rb = readSmmu(0x0c00u + 0u);
+        rep.cb0SctlrRb = readSmmu(cb0 + 0x000u);
+        if (rep.faultCount != faultsBeforeCb0) {
+            rep.phase = "smmu-cb0-fault";
+            setStep(6u);
+            writeSmmu(0x0c00u + 0u, 2u << 16);
+            writeSmmu(0x0800u + 0u, 0u);
+            writeSmmu(0x0c00u + 4u, 2u << 16);
+            writeSmmu(0x0800u + 4u, 0u);
+            writeSmmu(cb0 + 0x000u, 0u);
+            releaseOobAndQuiesce();
+            return;
+        }
 
         auto wrGpu64 = [&](uint32_t dw, uint64_t val) {
             writeGpu(dw, uint32_t(val & 0xffffffffu));

@@ -160,7 +160,7 @@ static void gpuBringupTests() {
         }
     }
 
-    for (unsigned mode = 0; mode < 3u; ++mode) {
+    for (unsigned mode = 0; mode < 7u; ++mode) {
         uint32_t ccClk[8] = {0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u,
                              0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u};
         uint32_t tcmRet = 0;
@@ -170,35 +170,45 @@ static void gpuBringupTests() {
         uint32_t sqeCntl = 0u, rbWptr = 0u, rbRptr = 0u, itcm0 = 0u, dtcmVer = 0u;
         unsigned fenceStage = 0;
 
-        auto readCc = [&](uint32_t off) -> uint32_t {
+        auto readCc = [&](uint32_t off, uint32_t &out, uint64_t &esr) -> bool {
+            esr = 0;
             for (unsigned i = 0; i < 8u; ++i)
-                if (off == YogaGpuBringup::kClkOffsets[i]) return ccClk[i];
-            if (off == YogaGpuBringup::kCxMiscTcmRetOff) return tcmRet;
-            return 0u;
+                if (off == YogaGpuBringup::kClkOffsets[i]) { out = ccClk[i]; return true; }
+            if (off == YogaGpuBringup::kCxMiscTcmRetOff) { out = tcmRet; return true; }
+            out = 0u;
+            return true;
         };
-        auto writeCc = [&](uint32_t off, uint32_t v) {
+        auto writeCc = [&](uint32_t off, uint32_t v, uint64_t &esr) -> bool {
+            esr = 0;
             for (unsigned i = 0; i < 8u; ++i) {
                 if (off == YogaGpuBringup::kClkOffsets[i]) {
                     ccClk[i] = (v & 1u) ? (v & ~(1u << 31)) : ((v & ~1u) | (1u << 31));
-                    return;
+                    return true;
                 }
             }
             if (off == YogaGpuBringup::kCxMiscTcmRetOff) tcmRet = v;
+            return true;
         };
-        auto readSmmu = [&](uint32_t off) -> uint32_t {
-            if (off == 0x0000u) return smmuScr0;
-            if (off == 0x0020u) return 0x4c017e18u;
-            if (off == 0x0024u) return 0x40000016u;
-            if (off == 0x0028u) return 0x00005522u;
-            if (off == 0x0800u) return smr0;
-            if (off == 0x0800u + 20u) return smr5;
-            if (off == 0x0c00u) return s2cr0;
-            if (off == 0x0c00u + 20u) return s2cr5;
-            if (off == 0x20000u) return cb0Sctlr;
-            if (off == 0x21000u) return cb1Sctlr;
-            return 0u;
+        auto readSmmu = [&](uint32_t off, uint32_t &out, uint64_t &esr) -> bool {
+            esr = 0;
+            if (mode == 3u && off == 0x0800u) { out = ~0u; esr = 0x96000010ULL; return false; }
+            if (off == 0x0000u) out = smmuScr0;
+            else if (off == 0x0020u) out = 0x4c017e18u;
+            else if (off == 0x0024u) out = 0x40000016u;
+            else if (off == 0x0028u) out = 0x00005522u;
+            else if (off == 0x0800u) out = smr0;
+            else if (off == 0x0800u + 20u) out = smr5;
+            else if (off == 0x0c00u) out = s2cr0;
+            else if (off == 0x0c00u + 20u) out = s2cr5;
+            else if (off == 0x20000u) out = cb0Sctlr;
+            else if (off == 0x21000u) out = cb1Sctlr;
+            else out = 0u;
+            return true;
         };
-        auto writeSmmu = [&](uint32_t off, uint32_t v) {
+        auto writeSmmu = [&](uint32_t off, uint32_t v, uint64_t &esr) -> bool {
+            esr = 0;
+            if (mode == 4u && off == 0x0800u + 20u) { esr = 0x96000050ULL; return false; }
+            if (mode == 6u && off == 0x0800u) { esr = 0x96000010ULL; return false; }
             if (off == 0x0000u) smmuScr0 = v;
             else if (off == 0x0800u) smr0 = v;
             else if (off == 0x0800u + 20u) smr5 = v;
@@ -206,24 +216,28 @@ static void gpuBringupTests() {
             else if (off == 0x0c00u + 20u) s2cr5 = v;
             else if (off == 0x20000u) cb0Sctlr = v;
             else if (off == 0x21000u) cb1Sctlr = v;
+            return true;
         };
-        auto readGpu = [&](uint32_t dw) -> uint32_t {
-            if (dw == YogaGpuBringup::kGmuFwInitRes) return fwInit;
-            if (dw == YogaGpuBringup::kGmuHfiStatus) return hfiStatus;
-            if (dw == YogaGpuBringup::kGmuG2hIrqInfo) return g2hInfo;
-            if (dw == YogaGpuBringup::kGmuSptpracPwr) return gxPwr;
-            if (dw == YogaGpuBringup::kRbbmStatus) return 0x80000000u;
-            if (dw == YogaGpuBringup::kCpRbRptr) return rbRptr;
-            if (dw == YogaGpuBringup::kCpRbWptr) return rbWptr;
-            if (dw == YogaGpuBringup::kGmuDtcmStart + 0xff8u) return dtcmVer;
-            return 0u;
+        auto readGpu = [&](uint32_t dw, uint32_t &out, uint64_t &esr) -> bool {
+            esr = 0;
+            if (dw == YogaGpuBringup::kGmuFwInitRes) out = fwInit;
+            else if (dw == YogaGpuBringup::kGmuHfiStatus) out = hfiStatus;
+            else if (dw == YogaGpuBringup::kGmuG2hIrqInfo) out = g2hInfo;
+            else if (dw == YogaGpuBringup::kGmuSptpracPwr) out = gxPwr;
+            else if (dw == YogaGpuBringup::kRbbmStatus) out = 0x80000000u;
+            else if (dw == YogaGpuBringup::kCpRbRptr) out = rbRptr;
+            else if (dw == YogaGpuBringup::kCpRbWptr) out = rbWptr;
+            else if (dw == YogaGpuBringup::kGmuDtcmStart + 0xff8u) out = dtcmVer;
+            else out = 0u;
+            return true;
         };
-        auto writeGpu = [&](uint32_t dw, uint32_t v) {
+        auto writeGpu = [&](uint32_t dw, uint32_t v, uint64_t &esr) -> bool {
+            esr = 0;
             if (dw == YogaGpuBringup::kGmuItcmStart) itcm0 = v;
             else if (dw == YogaGpuBringup::kGmuDtcmStart + 0xff7u) dtcmVer = v;
             else if (dw == YogaGpuBringup::kGmuCm3SysReset) {
                 cm3Reset = v;
-                if (v == 0u && mode == 0u) fwInit = 0x100u;
+                if (v == 0u && mode != 2u) fwInit = 0x100u;
             } else if (dw == YogaGpuBringup::kGmuHfiCtrlInit && v == 1u) {
                 hfiStatus = 1u;
             } else if (dw == YogaGpuBringup::kGmuG2hIrqClr) {
@@ -266,9 +280,13 @@ static void gpuBringupTests() {
                     }
                 }
             }
+            return true;
         };
-        auto readCmdDb = [&](uint32_t off) -> uint32_t {
-            return off + 4u <= sizeof(cmdDb) ? YogaGpuBringup::le32(cmdDb + off) : 0u;
+        auto readCmdDb = [&](uint32_t off, uint32_t &out, uint64_t &esr) -> bool {
+            esr = 0;
+            if (mode == 5u && off == 4u) { out = ~0u; esr = 0x96000010ULL; return false; }
+            out = off + 4u <= sizeof(cmdDb) ? YogaGpuBringup::le32(cmdDb + off) : 0u;
+            return true;
         };
 
         YogaGpuBringupReport rep{};
@@ -281,18 +299,27 @@ static void gpuBringupTests() {
         for (unsigned i = 0; i < 8u; ++i) assert((ccClk[i] & 1u) == 0u);
         assert(smmuScr0 == 0x002d0406u);
         if (mode == 0u) {
-            assert(!strcmp(rep.phase, "a2d-ok"));
+            assert(!strcmp(rep.phase, "a2d-ok") && rep.faultCount == 0u);
             assert(rep.clkReadyMask == 0xffu && rep.itcmWords == 2u && rep.dtcmWords == 1u && rep.icacheBytesLoaded == 8u);
             assert(rep.gmuReady && rep.hfiReady && rep.gxOn && rep.sqeFenceOk && rep.a2dOk);
             assert(rep.hfiStepMask == 0x1fu && rep.cmdDbFoundMask == 0xffu);
             assert(rep.sqeFenceGot == 0xdeadbeefu && rep.a2dFenceGot == 0x11223344u && rep.a2dPx0 == 0xff2288eeu);
+            assert(rep.smr5Rb == ((1u << 31) | 5u) && rep.smr0Rb == (1u << 31));
             assert(itcm0 == 0x11111111u && tcmRet == 1u && cm3Reset == 1u && sqeCntl == 0u);
             assert(cb1Sctlr == 0u && cb0Sctlr == 0u && smr5 == 0u && smr0 == 0u);
             assert(YogaGpuBringup::le32(arena.sqeVa) == 0x12345678u);
         } else if (mode == 1u) {
             assert(!strcmp(rep.phase, "smmu-guard") && rep.smmuValidSmr == 1u && !rep.gmuReady);
-        } else {
+        } else if (mode == 2u) {
             assert(!strcmp(rep.phase, "gmu-fw-timeout") && !rep.gmuReady && cm3Reset == 1u && cb1Sctlr == 0u && smr5 == 0u);
+        } else if (mode == 3u) {
+            assert(!strcmp(rep.phase, "smmu-audit-fault") && rep.faultCount == 1u && rep.faults[0].region == 2u && rep.faults[0].off == 0x0800u && rep.cmdDbMagic == 0x0c0330dbu);
+        } else if (mode == 4u) {
+            assert(!strcmp(rep.phase, "smmu-cb1-fault") && rep.faultCount >= 1u && rep.faults[0].region == 2u && rep.faults[0].off == 0x0814u && rep.faults[0].isWrite == 1u && !rep.gmuReady && rep.cmdDbMagic == 0x0c0330dbu);
+        } else if (mode == 5u) {
+            assert(!strcmp(rep.phase, "cmddb-fault") && rep.faultCount >= 1u && rep.faults[0].region == 4u && rep.gmuReady && rep.hfiReady && !rep.gxOn && cm3Reset == 1u);
+        } else {
+            assert(!strcmp(rep.phase, "smmu-cb0-fault") && rep.faultCount >= 1u && rep.faults[0].region == 2u && rep.faults[0].off == 0x0800u && rep.gxOn && sqeCntl == 0u && cm3Reset == 1u);
         }
     }
 

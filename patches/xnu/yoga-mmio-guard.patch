@@ -1,0 +1,132 @@
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 0401bba..0c8047f 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -599,6 +599,101 @@ kernel_integrity_error_handler(uint64_t esr, vm_offset_t far)
+ #pragma clang diagnostic pop
+ #endif
+ 
++/*
++ * PC-pinned guarded 32-bit MMIO read/write for Yoga hardware probes.
++ * Only faults whose EL1 PC falls inside the single labeled ldr/str + barrier
++ * window are caught and reported to the caller; all other platform errors
++ * continue through the normal panic path unchanged.
++ */
++#define YOGA_MMIO_GUARD_CPUS 64
++static volatile uint64_t yoga_mmio_fault_esr[YOGA_MMIO_GUARD_CPUS];
++static volatile uint64_t yoga_mmio_fault_far[YOGA_MMIO_GUARD_CPUS];
++static volatile uint32_t yoga_mmio_fault_flag[YOGA_MMIO_GUARD_CPUS];
++
++extern const char yoga_mmio_rd32_insn[];
++extern const char yoga_mmio_rd32_end[];
++extern const char yoga_mmio_wr32_insn[];
++extern const char yoga_mmio_wr32_end[];
++
++bool yoga_safe_mmio_rd32(const volatile uint32_t *addr, uint32_t *out, uint64_t *fault_esr);
++bool yoga_safe_mmio_wr32(volatile uint32_t *addr, uint32_t val, uint64_t *fault_esr);
++
++__attribute__((noinline, used))
++bool
++yoga_safe_mmio_rd32(const volatile uint32_t *addr, uint32_t *out, uint64_t *fault_esr)
++{
++	uint32_t val = 0;
++	boolean_t prev = ml_set_interrupts_enabled(FALSE);
++	const int cid = getCpuDatap()->cpu_id;
++	if (cid >= 0 && cid < YOGA_MMIO_GUARD_CPUS) {
++		yoga_mmio_fault_flag[cid] = 0;
++		yoga_mmio_fault_esr[cid] = 0;
++		yoga_mmio_fault_far[cid] = 0;
++	}
++	__asm__ volatile (
++		".globl _yoga_mmio_rd32_insn\n"
++		"_yoga_mmio_rd32_insn:\n"
++		"ldr %w[val], [%[addr]]\n"
++		"dsb sy\n"
++		"isb\n"
++		".globl _yoga_mmio_rd32_end\n"
++		"_yoga_mmio_rd32_end:\n"
++		: [val] "+r"(val)
++		: [addr] "r"(addr)
++		: "memory"
++	);
++	uint32_t fault = 0;
++	uint64_t esr = 0;
++	if (cid >= 0 && cid < YOGA_MMIO_GUARD_CPUS) {
++		fault = yoga_mmio_fault_flag[cid];
++		esr = yoga_mmio_fault_esr[cid];
++	}
++	ml_set_interrupts_enabled(prev);
++	if (out != NULL) {
++		*out = fault ? 0xffffffffu : val;
++	}
++	if (fault_esr != NULL) {
++		*fault_esr = esr;
++	}
++	return fault == 0;
++}
++
++__attribute__((noinline, used))
++bool
++yoga_safe_mmio_wr32(volatile uint32_t *addr, uint32_t val, uint64_t *fault_esr)
++{
++	boolean_t prev = ml_set_interrupts_enabled(FALSE);
++	const int cid = getCpuDatap()->cpu_id;
++	if (cid >= 0 && cid < YOGA_MMIO_GUARD_CPUS) {
++		yoga_mmio_fault_flag[cid] = 0;
++		yoga_mmio_fault_esr[cid] = 0;
++		yoga_mmio_fault_far[cid] = 0;
++	}
++	__asm__ volatile (
++		".globl _yoga_mmio_wr32_insn\n"
++		"_yoga_mmio_wr32_insn:\n"
++		"str %w[val], [%[addr]]\n"
++		"dsb sy\n"
++		"isb\n"
++		".globl _yoga_mmio_wr32_end\n"
++		"_yoga_mmio_wr32_end:\n"
++		:
++		: [val] "r"(val), [addr] "r"(addr)
++		: "memory"
++	);
++	uint32_t fault = 0;
++	uint64_t esr = 0;
++	if (cid >= 0 && cid < YOGA_MMIO_GUARD_CPUS) {
++		fault = yoga_mmio_fault_flag[cid];
++		esr = yoga_mmio_fault_esr[cid];
++	}
++	ml_set_interrupts_enabled(prev);
++	if (fault_esr != NULL) {
++		*fault_esr = esr;
++	}
++	return fault == 0;
++}
++
+ static void
+ arm64_platform_error(arm_saved_state_t *state, uint64_t esr, vm_offset_t far, platform_error_source_t source)
+ {
+@@ -619,6 +714,25 @@ arm64_platform_error(arm_saved_state_t *state, uint64_t esr, vm_offset_t far, pl
+ 		return;
+ 	}
+ 
++	if (!PSR64_IS_USER(get_saved_state_cpsr(state))) {
++		const uintptr_t pc = (uintptr_t)get_saved_state_pc(state);
++		const bool in_rd = pc >= (uintptr_t)yoga_mmio_rd32_insn && pc < (uintptr_t)yoga_mmio_rd32_end;
++		const bool in_wr = pc >= (uintptr_t)yoga_mmio_wr32_insn && pc < (uintptr_t)yoga_mmio_wr32_end;
++		if (in_rd || in_wr) {
++			const int cid = getCpuDatap()->cpu_id;
++			if (cid >= 0 && cid < YOGA_MMIO_GUARD_CPUS) {
++				yoga_mmio_fault_esr[cid] = esr;
++				yoga_mmio_fault_far[cid] = far;
++				yoga_mmio_fault_flag[cid] = (source == PLAT_ERR_SRC_SYNC) ? 1u : 2u;
++			}
++			if (source == PLAT_ERR_SRC_SYNC &&
++			    (pc == (uintptr_t)yoga_mmio_rd32_insn || pc == (uintptr_t)yoga_mmio_wr32_insn)) {
++				add_saved_state_pc(state, 4);
++			}
++			return;
++		}
++	}
++
+ 	(void)source;
+ 	cpu_data_t *cdp = getCpuDatap();
+ 

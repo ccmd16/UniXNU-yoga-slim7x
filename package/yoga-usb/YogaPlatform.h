@@ -43,10 +43,13 @@ extern "C" void yoga_gpu_power_report(void)
           phase ? phase : "cx-on", p.cx, p.hw, p.busClock, p.gmuClock);
 }
 
-static IOMemoryMap *yogaMapMmio(uint32_t base, uint32_t size, IOOptionBits opts)
+extern "C" bool yoga_safe_mmio_rd32(const volatile uint32_t *addr, uint32_t *out, uint64_t *fault_esr);
+extern "C" bool yoga_safe_mmio_wr32(volatile uint32_t *addr, uint32_t val, uint64_t *fault_esr);
+
+static IOMemoryMap *yogaMapMem(uint32_t base, uint32_t size, IOOptionBits cacheMode, IOOptionBits opts)
 {
     auto *page = IODeviceMemory::withRange(base, size);
-    auto *map = page ? page->map(kIOMapAnywhere | kIOMapInhibitCache | opts) : nullptr;
+    auto *map = page ? page->map(kIOMapAnywhere | cacheMode | opts) : nullptr;
     if (page) page->release();
     if (!map || !map->getVirtualAddress() || map->getLength() != size ||
         map->getPhysicalAddress() != base) {
@@ -54,6 +57,11 @@ static IOMemoryMap *yogaMapMmio(uint32_t base, uint32_t size, IOOptionBits opts)
         return nullptr;
     }
     return map;
+}
+
+static IOMemoryMap *yogaMapMmio(uint32_t base, uint32_t size, IOOptionBits opts)
+{
+    return yogaMapMem(base, size, kIOMapInhibitCache, opts);
 }
 
 static void yogaCleanVa(const void *va, size_t len)
@@ -140,7 +148,9 @@ extern "C" void yoga_gpu_cx_probe(void)
     auto *smmuMap = yogaMapMmio(0x03da0000u, bringup == 1 ? 0x40000u : 4096u,
                                 bringup == 1 ? 0 : kIOMapReadOnly);
     auto *gpuMap = bringup == 1 ? yogaMapMmio(0x03d00000u, 0x90000u, 0) : nullptr;
-    auto *cmdDbMap = bringup == 1 ? yogaMapMmio(0x81c60000u, 0x20000u, kIOMapReadOnly) : nullptr;
+    auto *cmdDbMap = bringup == 1
+        ? yogaMapMem(0x81c60000u, 0x20000u, kIOMapWriteCombineCache, kIOMapReadOnly)
+        : nullptr;
 
     auto *cc = reinterpret_cast<volatile uint32_t *>(ccMap->getVirtualAddress());
     auto *gcc = gccMap ? reinterpret_cast<volatile const uint32_t *>(gccMap->getVirtualAddress()) : nullptr;
@@ -163,10 +173,13 @@ extern "C" void yoga_gpu_cx_probe(void)
                 bRt.alloc(64u * 1024u, true);
     }
 
-    IOLog("Yoga CX: bounded X1E %s vote begin (gcc=%u vote=%u smmu=%u gpu=%u cmddb=%u dma=%u)\n",
+    IOLog("Yoga CX: bounded X1E %s vote begin (cc=%llx smmu=%llx gpu=%llx cmddb=%llx dma=%u)\n",
           bringup == 1 ? "Stage-4/5" : "Stage-3",
-          unsigned(gcc != nullptr), unsigned(gccVote != nullptr), unsigned(smmu != nullptr),
-          unsigned(gpu != nullptr), unsigned(cmdDb != nullptr), unsigned(dmaOk));
+          static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(cc)),
+          static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(smmu)),
+          static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(gpu)),
+          static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(cmdDb)),
+          unsigned(dmaOk));
     YogaCxVote state = {};
     YogaGpuStage3 stage3 = {};
     YogaGpuBringupReport rep4 = {};
@@ -210,28 +223,34 @@ extern "C" void yoga_gpu_cx_probe(void)
                     arena,
                     kYogaGen70500GmuFw, kYogaGen70500GmuFwLen,
                     kYogaGen70500SqeFw, kYogaGen70500SqeFwLen,
-                    [cc](uint32_t off) { return off < 0x10000u ? cc[off / 4] : ~0u; },
-                    [cc](uint32_t off, uint32_t v) {
-                        if (off < 0x10000u) {
-                            cc[off / 4] = v;
-                            __asm__ volatile("dsb sy" ::: "memory");
-                        }
+                    [cc](uint32_t off, uint32_t &v, uint64_t &esr) {
+                        if (off >= 0x10000u) { v = ~0u; esr = 0; return false; }
+                        return yoga_safe_mmio_rd32(cc + off / 4u, &v, &esr);
                     },
-                    [gpu](uint32_t dw) { return (dw * 4u) < 0x90000u ? gpu[dw] : ~0u; },
-                    [gpu](uint32_t dw, uint32_t v) {
-                        if ((dw * 4u) < 0x90000u) {
-                            gpu[dw] = v;
-                            __asm__ volatile("dsb sy" ::: "memory");
-                        }
+                    [cc](uint32_t off, uint32_t v, uint64_t &esr) {
+                        if (off >= 0x10000u) { esr = 0; return false; }
+                        return yoga_safe_mmio_wr32(cc + off / 4u, v, &esr);
                     },
-                    [smmu](uint32_t off) { return off < 0x40000u ? smmu[off / 4] : ~0u; },
-                    [smmu](uint32_t off, uint32_t v) {
-                        if (off < 0x40000u) {
-                            smmu[off / 4] = v;
-                            __asm__ volatile("dsb sy" ::: "memory");
-                        }
+                    [gpu](uint32_t dw, uint32_t &v, uint64_t &esr) {
+                        if ((dw * 4u) >= 0x90000u) { v = ~0u; esr = 0; return false; }
+                        return yoga_safe_mmio_rd32(gpu + dw, &v, &esr);
                     },
-                    [cmdDb](uint32_t off) { return off < 0x20000u ? cmdDb[off / 4] : ~0u; },
+                    [gpu](uint32_t dw, uint32_t v, uint64_t &esr) {
+                        if ((dw * 4u) >= 0x90000u) { esr = 0; return false; }
+                        return yoga_safe_mmio_wr32(gpu + dw, v, &esr);
+                    },
+                    [smmu](uint32_t off, uint32_t &v, uint64_t &esr) {
+                        if (off >= 0x40000u) { v = ~0u; esr = 0; return false; }
+                        return yoga_safe_mmio_rd32(smmu + off / 4u, &v, &esr);
+                    },
+                    [smmu](uint32_t off, uint32_t v, uint64_t &esr) {
+                        if (off >= 0x40000u) { esr = 0; return false; }
+                        return yoga_safe_mmio_wr32(smmu + off / 4u, v, &esr);
+                    },
+                    [cmdDb](uint32_t off, uint32_t &v, uint64_t &esr) {
+                        if (off >= 0x20000u) { v = ~0u; esr = 0; return false; }
+                        return yoga_safe_mmio_rd32(cmdDb + off / 4u, &v, &esr);
+                    },
                     [&bIcache](uint32_t off) { return bIcache.pagePa(off); },
                     [](const void *va, size_t len) { yogaCleanVa(va, len); },
                     [](unsigned us) { IODelay(us); },
@@ -278,14 +297,25 @@ extern "C" void yoga_gpu_cx_probe(void)
           state.busClock, state.gmuClock, state.polls,
           state.after, state.finalStatus);
     if (ranBringup) {
-        IOLog("Yoga GPU4: phase=%s clk_mask=%x clk=%x/%x/%x/%x/%x/%x/%x/%x\n",
-              rep4.phase, rep4.clkReadyMask,
+        IOLog("Yoga GPU4: phase=%s step=%u faults=%u clk_mask=%x clk=%x/%x/%x/%x/%x/%x/%x/%x\n",
+              rep4.phase, rep4.lastStep, rep4.faultCount, rep4.clkReadyMask,
               rep4.clkAfter[0], rep4.clkAfter[1], rep4.clkAfter[2], rep4.clkAfter[3],
               rep4.clkAfter[4], rep4.clkAfter[5], rep4.clkAfter[6], rep4.clkAfter[7]);
-        IOLog("Yoga GPU4 SMMU: scr0=%x idr=%x/%x/%x gfsr=%x valid=%u cb1_pt=%u cb0_pt=%u cb1_fsr=%x far=%x:%x syn=%x cb0_fsr=%x\n",
-              rep4.smmuScr0, rep4.smmuIdr0, rep4.smmuIdr1, rep4.smmuIdr2, rep4.smmuGfsr,
+        IOLog("Yoga GPU4 SMMU: scr0=%x->%x idr=%x/%x/%x gfsr=%x valid=%u cb1_pt=%u cb0_pt=%u rb5=%x/%x/%x rb0=%x/%x/%x cb1_fsr=%x far=%x:%x syn=%x cb0_fsr=%x\n",
+              rep4.smmuScr0, rep4.smmuScr0After, rep4.smmuIdr0, rep4.smmuIdr1, rep4.smmuIdr2, rep4.smmuGfsr,
               rep4.smmuValidSmr, rep4.cb1TablesUsed, rep4.cb0TablesUsed,
+              rep4.smr5Rb, rep4.s2cr5Rb, rep4.cb1SctlrRb,
+              rep4.smr0Rb, rep4.s2cr0Rb, rep4.cb0SctlrRb,
               rep4.cb1Fsr, rep4.cb1FarHi, rep4.cb1FarLo, rep4.cb1Fsynr0, rep4.cb0Fsr);
+        if (rep4.faultCount > 0u) {
+            const unsigned n = rep4.faultCount > 6u ? 6u : rep4.faultCount;
+            for (unsigned i = 0; i < n; ++i) {
+                const auto &f = rep4.faults[i];
+                IOLog("Yoga GPU4 FAULT[%u/%u]: step=%u reg=%u off=0x%x %s esr=0x%llx\n",
+                      i, rep4.faultCount, unsigned(f.step), unsigned(f.region), f.off,
+                      f.isWrite ? "WR" : "RD", static_cast<unsigned long long>(f.esr));
+            }
+        }
         IOLog("Yoga GPU4 GMU: fw=%u/%u/%uB ver=%x init=%x ready=%u hfi=%x ready=%u g2h=%x log=%x/%x/%x/%x\n",
               rep4.itcmWords, rep4.dtcmWords, rep4.icacheBytesLoaded, rep4.coreFwVer,
               rep4.fwInitResult, unsigned(rep4.gmuReady), rep4.hfiStatus, unsigned(rep4.hfiReady),
