@@ -45,11 +45,13 @@ extern const uint8_t *yoga_gen70500_sqe_fw(uint32_t *len);
 // Defined here so NativeAdrenoService.cpp (SM8550-specific) is not needed.
 volatile uint64_t native_adreno_fence_phys = 0;
 
-// Weak stubs for optional sheng/XNU-level hooks referenced by upstream Adreno740.
-__attribute__((weak)) volatile uint32_t native_gpu_dcvs[15] = {};
-__attribute__((weak)) unsigned int native_pmap_user_mappings(ppnum_t, void **, uint64_t *, char *) { return 0; }
-__attribute__((weak)) void sheng_sched_note_gpu_client_thread(void) {}
-__attribute__((weak)) int boot_log_export_put(uint32_t, uint32_t, uint32_t, const void *, uint32_t) { return -1; }
+// Hidden weak stubs for optional sheng/XNU-level hooks referenced by upstream Adreno740.
+// Hidden visibility keeps ld64 -fixup_chains from emitting DYLD_CHAINED_IMPORT entries
+// (which XnuPrelink/kc_image.py rejects as "Chained fixup imports are not supported").
+__attribute__((weak, visibility("hidden"))) volatile uint32_t native_gpu_dcvs[15] = {};
+__attribute__((weak, visibility("hidden"))) unsigned int native_pmap_user_mappings(ppnum_t, void **, uint64_t *, char *) { return 0; }
+__attribute__((weak, visibility("hidden"))) void sheng_sched_note_gpu_client_thread(void) {}
+__attribute__((weak, visibility("hidden"))) int boot_log_export_put(uint32_t, uint32_t, uint32_t, const void *, uint32_t) { return -1; }
 
 // Symbols from NativeAdrenoPublish.cpp, NativeAdrenoUserClient.cpp, NativeAdrenoVm.cpp, NativeAdrenoSubmit.cpp
 extern volatile uint32_t native_adreno_wc_enabled;
