@@ -3,3 +3,10 @@ name = "sm8750"
 kind = "soc"
 git = "https://github.com/IssacL04/UniXNU-sm8750-common.git"
 commit = "feaa135df4763e3c19a155402e6b17b124a12e13"
+
+[[source]]
+name = "Sm8550Platform"
+kind = "kit"
+git = "https://github.com/UniXNU/UniXNU-sm8550-common.git"
+commit = "a9f45dc60c035084b95463781538380f4c3606c9"
+path = "kits/Sm8550Platform"

@@ -785,8 +785,8 @@ extern "C" bool yoga_gpu_live_bringup(void) {
     // Step 5: A7xx / X1-85 hw_init + NativeAdrenoRing + pwrup_reglist + CP_ME_INIT + scratch proof.
     yogaGpuHwInit();
 
-    const NativeAdrenoRingIo rio{nullptr, ringWrite, ringRead, ringBarrier, nullptr, nullptr};
-    const NativeAdrenoRingCache rcache{nullptr, ringPublish, ringAcquire};
+    static const NativeAdrenoRingIo rio{nullptr, ringWrite, ringRead, ringBarrier, nullptr, nullptr};
+    static const NativeAdrenoRingCache rcache{nullptr, ringPublish, ringAcquire};
     native_adreno_fence_phys = gGpuBuffers[2].physical;
 
     const IOReturn ringSt = gRing.attach(
@@ -811,7 +811,7 @@ extern "C" bool yoga_gpu_live_bringup(void) {
     __asm__ volatile("dsb sy" ::: "memory");
 
     const NativeAdrenoCpInitConfig cpCfg{gGpuBuffers[0].iova, gGpuBuffers[3].iova, 1u};
-    const NativeAdrenoRingClock clock{nullptr, ringNow, ringIdle};
+    static const NativeAdrenoRingClock clock{nullptr, ringNow, ringIdle};
     uint32_t fence = 0, obs = 0;
     const IOReturn cpSt = gCpInit.run(&rio, &gRing, &cpCfg, &fence);
     const NativeAdrenoRingFence cpWait = cpSt ? NativeAdrenoRingFenceArgument
