@@ -53,17 +53,24 @@ class IOWatchdog final : public IOService {
         if (!out) return kIOReturnBadArgument;
         *out = nullptr;
         if (!task || isInactive()) return kIOReturnNotReady;
-        if (type != 0) return kIOReturnUnsupported;
+        auto noteOpen = [&](IOReturn rc) {
+            static unsigned opens;
+            if (__atomic_fetch_add(&opens, 1u, __ATOMIC_RELAXED) < 16)
+                IOLog("Yoga WD: open pid=%d type=%u rc=%x\n",
+                      (int)proc_selfpid(), (unsigned)type, (unsigned)rc);
+            return rc;
+        };
+        if (!YogaWatchdogStatus::allowType(type)) return noteOpen(kIOReturnUnsupported);
         auto *client = OSTypeAlloc(YogaWatchdogClient);
-        if (!client) return kIOReturnNoMemory;
+        if (!client) return noteOpen(kIOReturnNoMemory);
         const bool attached = client->initWithTask(task, security, type, props) && client->attach(this);
         if (!attached || !client->start(this)) {
             if (attached) client->detach(this);
             client->release();
-            return kIOReturnError;
+            return noteOpen(kIOReturnError);
         }
         *out = client;
-        return kIOReturnSuccess;
+        return noteOpen(kIOReturnSuccess);
     }
 public:
     bool start(IOService *provider) override {

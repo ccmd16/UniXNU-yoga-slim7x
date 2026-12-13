@@ -64,10 +64,16 @@ extern "C" void yoga_gpu_cx_probe(void)
         [reg](uint32_t v) {
             reg[0x108 / 4] = v;
             __asm__ volatile("dsb sy" ::: "memory");
-        }, [](unsigned us) { IODelay(us); });
+        },
+        [](unsigned us) { IODelay(us); },
+        [reg](uint32_t &busClk, uint32_t &gmuClk) {
+            busClk = reg[0x11c / 4];
+            gmuClk = reg[0x13c / 4];
+        });
     map->release();
-    IOLog("Yoga CX: %s before=%x/%x vote=%x hw=%x polls=%u restored=%x/%x owned=0\n",
-          phase, state.before, state.initial, state.during, state.observed, state.polls,
+    IOLog("Yoga CX: %s before=%x/%x vote=%x hw=%x busclk=%x gmuclk=%x polls=%u restored=%x/%x owned=0\n",
+          phase, state.before, state.initial, state.during, state.observed,
+          state.busClock, state.gmuClock, state.polls,
           state.after, state.finalStatus);
 }
 
@@ -143,6 +149,6 @@ extern "C" void yoga_start_services(IOService *, bool, bool);
 extern "C" void yoga_start_services(IOService *provider, bool events, bool watchdog)
 {
     if (watchdog) yogaPublishPlatform(provider, yoga_watchdog_allocate(), "WD status");
-    if (events) yogaPublishPlatform(provider, yoga_keyevents_allocate(), "AKS availability client");
+    if (events) yogaPublishPlatform(provider, yoga_keyevents_allocate(), "AKS software dev client (no SEP)");
     yogaPublishPlatform(provider, OSTypeAlloc(YogaAdrenoPlatform), "GPU resources only");
 }

@@ -11,10 +11,11 @@ struct YogaCxVote {
     static constexpr uint32_t power = 1u << 31;
     static constexpr unsigned maxPoll = 2000;
     uint32_t before, initial, during, observed, after, finalStatus;
+    uint32_t busClock, gmuClock;
     unsigned polls;
 
-    template<class ReadVote, class ReadStatus, class WriteVote, class Delay>
-    const char *run(ReadVote vote, ReadStatus status, WriteVote write, Delay delay) {
+    template<class ReadVote, class ReadStatus, class WriteVote, class Delay, class SampleClocks>
+    const char *run(ReadVote vote, ReadStatus status, WriteVote write, Delay delay, SampleClocks sampleClocks) {
         *this = {};
         before = vote();
         initial = status();
@@ -35,7 +36,14 @@ struct YogaCxVote {
                 if (observed & power) {
                     delay(1);
                     observed = status();
-                    result = observed != ~0u && (observed & power) ? "cx-confirmed" : "unstable";
+                    if (observed != ~0u && (observed & power)) {
+                        result = "cx-confirmed";
+                        // Read-only GPUCC clock observation on the same mapped page
+                        // while CX is confirmed ON, before withdrawing our vote.
+                        sampleClocks(busClock, gmuClock);
+                    } else {
+                        result = "unstable";
+                    }
                     break;
                 }
             }
@@ -52,5 +60,10 @@ struct YogaCxVote {
         if (after == ~0u || (after & ~power) != baseline) return "restore-mismatch";
         if (finalStatus == ~0u) return "status-unreadable";
         return result;
+    }
+
+    template<class ReadVote, class ReadStatus, class WriteVote, class Delay>
+    const char *run(ReadVote vote, ReadStatus status, WriteVote write, Delay delay) {
+        return run(vote, status, write, delay, [](uint32_t &, uint32_t &) {});
     }
 };

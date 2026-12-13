@@ -48,6 +48,17 @@ include_dirs = ["device:dts"]
 # X1E has no Apple CTRR. XNU requires the explicit 32-bit capability at TUNABLES.
 kernel-ctrr-to-be-enabled = 0
 
+[adt.defaults.u32]
+# No core sleep registration on Yoga.
+sleep-disabled = 1
+# No Apple PMGR, SEP or DCP: report a virtual platform so AMFI does not wait for
+# ApplePMGRNub and WindowServer takes the IOMFBDisplay path.
+vmm-present = 1
+# BCM2837 compiles with CONFIG_VNODES=1024 (<xsmall>), clipping desiredvnodes to
+# 1024 and triggering vnode-limit kills (~172 s in #58). XNU reads /defaults/kern.maxvnodes
+# before clipping: 6 GiB owned window / 64 KiB + 1024 = 99328.
+"kern.maxvnodes" = 99328
+
 # Passive X1-85 resource discovery under /chosen keeps the active GIC
 # arm-io translation window unchanged. No SM8550 register programming.
 [adt.chosen.yoga-gpu.u32]
@@ -94,11 +105,13 @@ kernel_args = [
   "yoga-cx-probe=1",
   "offline-legacy-register=1",
   "offline-legacy-gop=1",
+  "offline-legacy-unit-scale=2",
   "offline-legacy-phase=4",
   "offline-legacy-pm=1",
   "offline-legacy-transfer=1",
   "offline-legacy-validate=1",
   "offline-legacy-cpu-present=1",
+  "fb-half=2",
   "vsync=60",
 ]
 

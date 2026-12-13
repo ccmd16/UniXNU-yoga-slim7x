@@ -1,14 +1,14 @@
 diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
 --- a/iokit/Kernel/IOUserClient.cpp
 +++ b/iokit/Kernel/IOUserClient.cpp
-@@ -2728,6 +2728,51 @@
+@@ -2728,6 +2728,56 @@
  	return internal_io_service_match_property_table(service, matching, matchingCnt, matches);
  }
-
+ 
 +/* Observe actual GUI lookups separately from helper opens. No request
 + * bodies, property values, port names, task addresses or entitlement data. */
 +static void
-+yoga_gui_service(OSDictionary *matching, IOService *service, const char *op, IOReturn result)
++yoga_gui_service(OSDictionary *matching, IOService *service, const char *op, IOReturn result, uint32_t type = 0)
 +{
 +	char name[32] = {};
 +	proc_selfname(name, sizeof(name));
@@ -25,6 +25,9 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
 +	const char *provider = nullptr;
 +	if (matching) {
 +		OSString *key = OSDynamicCast(OSString, matching->getObject("IOProviderClass"));
++		if (!key) {
++			key = OSDynamicCast(OSString, matching->getObject("IONameMatch"));
++		}
 +		if (!key || !key->getLength() || key->getLength() > 63) {
 +			return;
 +		}
@@ -32,7 +35,7 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
 +		for (unsigned i = 0; i < key->getLength(); ++i) {
 +			char c = provider[i];
 +			if (!(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') &&
-+			    !(c >= '0' && c <= '9') && c != '_') {
++			    !(c >= '0' && c <= '9') && c != '_' && c != '-') {
 +				return;
 +			}
 +		}
@@ -45,6 +48,8 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
 +	if (!strncmp(op, "query-many", 11) || !strncmp(op, "subscribe", 10) ||
 +	    !strncmp(op, "wait", 5) || !strncmp(op, "wait-options", 13)) {
 +		IOLog("Yoga GUI: %s %s %s\n", name, op, provider);
++	} else if (!strncmp(op, "open", 5)) {
++		IOLog("Yoga GUI: %s open %s type=%u result=%x\n", name, provider, type, (unsigned)result);
 +	} else {
 +		IOLog("Yoga GUI: %s %s %s result=%x\n", name, op, provider, (unsigned)result);
 +	}
@@ -53,15 +58,15 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
  static kern_return_t
  internal_io_service_get_matching_services(
  	mach_port_t main_port,
-@@ -2747,6 +2792,7 @@
+@@ -2747,6 +2797,7 @@
  	obj = OSUnserializeXML(matching, matching_size);
-
+ 
  	if ((dict = OSDynamicCast( OSDictionary, obj))) {
 +		yoga_gui_service(dict, nullptr, "query-many", 0);
  		IOTaskRegistryCompatibilityMatching(current_task(), dict);
  		*existing = IOUserIterator::withIterator(IOService::getMatchingServices( dict ));
  		kr = kIOReturnSuccess;
-@@ -2833,6 +2879,7 @@
+@@ -2833,6 +2884,7 @@
  		IOTaskRegistryCompatibilityMatching(current_task(), dict);
  		*service = IOService::copyMatchingService( dict );
  		kr = *service ? kIOReturnSuccess : kIOReturnNotFound;
@@ -69,42 +74,42 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
  	} else {
  		kr = kIOReturnBadArgument;
  	}
-@@ -2935,6 +2982,7 @@
+@@ -2935,6 +2987,7 @@
  			err = kIOReturnBadArgument;
  			continue;
  		}
 +		yoga_gui_service(dict, nullptr, "subscribe", kIOReturnSuccess);
  		IOTaskRegistryCompatibilityMatching(current_task(), dict);
-
+ 
  		if ((sym == gIOPublishNotification)
-@@ -4289,7 +4337,10 @@
+@@ -4289,7 +4342,10 @@
  	timeoutNS *= kSecondScale;
  	timeoutNS += wait_time.tv_nsec;
-
+ 
 -	return service->waitQuiet(timeoutNS);
 +	yoga_gui_service(nullptr, service, "wait", kIOReturnSuccess);
 +	kern_return_t yoga_result = service->waitQuiet(timeoutNS);
 +	yoga_gui_service(nullptr, service, "wait-return", yoga_result);
 +	return yoga_result;
  }
-
+ 
  /* Routine io_service_wait_quiet_with_options */
-@@ -4316,7 +4367,10 @@
+@@ -4316,7 +4372,10 @@
  		options &= ~kIOWaitQuietPanicOnFailure;
  	}
-
+ 
 -	return service->waitQuietWithOptions(timeoutNS, options);
 +	yoga_gui_service(nullptr, service, "wait-options", kIOReturnSuccess);
 +	kern_return_t yoga_result = service->waitQuietWithOptions(timeoutNS, options);
 +	yoga_gui_service(nullptr, service, "wait-return", yoga_result);
 +	return yoga_result;
  }
-
-
-@@ -4602,5 +4656,6 @@
+ 
+ 
+@@ -4602,5 +4661,6 @@
  		}
  	}while (false);
-
-+	yoga_gui_service(nullptr, service, "open", res);
+ 
++	yoga_gui_service(nullptr, service, "open", res, connect_type);
  	*connection = client;
  	*result = res;

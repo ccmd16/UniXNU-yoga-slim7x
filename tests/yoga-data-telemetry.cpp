@@ -131,16 +131,42 @@ int main() {
     K session{};
     assert(session.request(17,0,0,false,false,false) == K::NotReady);
     assert(session.request(0,0,0,false,false,true) == K::Invalid);
-    assert(session.request(0,0,0,false,false,false) == K::Connected);
-    assert(session.request(14,0,1,false,true,false) == K::Missing);
+    assert(session.request(0,0,0,false,false,false) == K::Success);
+    assert(session.request(14,0,1,false,true,false) == K::System);
     assert(session.request(7,1,1,false,true,false) == K::Invalid);
-    assert(session.request(7,1,1,true,true,false) == K::Missing);
-    assert(session.request(35,1,0,true,false,true) == K::Missing);
-    assert(session.request(10,2,1,true,true,true) == K::NotReady);
-    assert(session.request(11,2,0,true,false,true) == K::NotReady);
-    for (unsigned i=1; i<256; ++i)
-        assert(session.request(i,0,0,false,false,false) != K::Connected);
+    assert(session.request(7,1,1,true,true,false) == K::LockState);
+    assert(session.request(17,1,0,true,false,true) == K::DeviceState);
+    assert(session.request(35,1,0,true,false,true) == K::DeviceState);
+    assert(session.request(40,2,1,true,true,false) == K::Generation);
+    assert(session.request(10,2,1,true,true,true) == K::Wrap);
+    assert(session.request(11,2,0,true,false,true) == K::Unwrap);
+    assert(session.request(23,1,0,true,false,true) == K::BagUuid);
+    assert(session.request(160,0,0,false,false,false) == K::Success);
+    assert(session.request(142,1,0,true,false,false) == K::Unsupported);
+    uint8_t der[192] = {};
+    const size_t derLen = K::encodeDeviceState(der, sizeof(der));
+    assert(derLen > 20 && derLen < sizeof(der) && der[0] == 0x31);
+    assert(K::encodeDeviceState(der, 8) == 0);
+    const uint8_t id[] = "YOGA-TEST-UUID-0001";
+    uint8_t devKey[32] = {}, uuid1[16] = {}, uuid2[16] = {};
+    K::deriveDeviceKey(id, sizeof(id) - 1, devKey);
+    K::bagUuid(devKey, uuid1);
+    K::bagUuid(devKey, uuid2);
+    assert(!memcmp(uuid1, uuid2, sizeof(uuid1)));
+    const uint8_t secret[32] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,
+                                17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32};
+    uint8_t blob[K::kTagBytes + sizeof(secret)] = {}, plain[sizeof(secret)] = {};
+    K::wrapKey(devKey, secret, sizeof(secret), blob);
+    assert(memcmp(blob + K::kTagBytes, secret, sizeof(secret)) != 0);
+    assert(K::unwrapKey(devKey, blob, sizeof(blob), plain) && !memcmp(plain, secret, sizeof(secret)));
+    blob[0] ^= 1;
+    assert(!K::unwrapKey(devKey, blob, sizeof(blob), plain));
+    blob[0] ^= 1;
+    blob[K::kTagBytes + 3] ^= 0x80;
+    assert(!K::unwrapKey(devKey, blob, sizeof(blob), plain));
+    assert(!K::unwrapKey(devKey, blob, K::kTagBytes, plain));
     using WD = YogaWatchdogStatus;
+    assert(WD::allowType(0) && WD::allowType(1) && !WD::allowType(2) && !WD::allowType(~0u));
     for (unsigned i = 0; i < 256; ++i) {
         const auto q = WD::query(i, 0, 1, true, false, false, 0, false);
         assert(q == (i == 0 || i == 5 ? WD::Scalar : i == 9 ? WD::BadShape : WD::Unsupported));
@@ -161,7 +187,7 @@ int main() {
         using C = YogaCxVote;
         uint32_t vote = C::baseline;
         if (scenario == 1) vote &= ~1u;
-        unsigned writes = 0, delay = 0, reads = 0;
+        unsigned writes = 0, delay = 0, reads = 0, clockSamples = 0;
         C test{};
         const char *result = test.run([&]() { return vote; }, [&]() -> uint32_t {
             ++reads;
@@ -175,10 +201,18 @@ int main() {
             if ((scenario == 6 && writes == 1) || (scenario == 7 && writes == 2)) return;
             vote = v;
             if (scenario == 8 && writes == 1) vote |= C::power;
-        }, [&](unsigned us) { delay += us; });
+        }, [&](unsigned us) { delay += us; },
+        [&](uint32_t &busClk, uint32_t &gmuClk) {
+            ++clockSamples;
+            busClk = 0x80000000u;
+            gmuClk = 0x00000001u;
+        });
         const char *expected[] = {"cx-confirmed","skip-state","skip-changing","bad-status",
                                   "unstable","timeout","vote-rejected","restore-mismatch","cx-confirmed"};
         assert(!strcmp(result, expected[scenario]) && delay <= 2502);
+        if (scenario == 0 || scenario == 8) assert(clockSamples == 1 && test.busClock == 0x80000000u && test.gmuClock == 1u);
+        else if (scenario == 7) assert(clockSamples == 1);
+        else assert(clockSamples == 0 && test.busClock == 0 && test.gmuClock == 0);
         if (scenario == 1 || scenario == 2) assert(!writes);
         else if (scenario != 7) assert((vote & ~C::power) == C::baseline);
         if (scenario == 5) assert(test.polls == C::maxPoll);

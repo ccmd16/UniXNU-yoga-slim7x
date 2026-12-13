@@ -19,6 +19,7 @@ def check_trust_mapping(blob):
     """Require a single empty address/length pair in /chosen/memory-map."""
     slots = []
     gpu = []
+    defaults = []
 
     def visit(pos, path):
         props, children = struct.unpack_from('<II', blob, pos)
@@ -36,6 +37,8 @@ def check_trust_mapping(blob):
         path += (attrs[b'name'].rstrip(b'\0'),)
         if path == (b'device-tree', b'chosen', b'yoga-gpu'):
             gpu.append(tuple(attrs.get(k) for k in (b'chip-id', b'gpucc-base', b'gpucc-size')))
+        if path == (b'device-tree', b'defaults'):
+            defaults.append(tuple(attrs.get(k) for k in (b'kern.maxvnodes', b'sleep-disabled', b'vmm-present')))
         if b'TrustCache' in attrs:
             slots.append((path, attrs[b'TrustCache']))
         for _ in range(children):
@@ -47,6 +50,9 @@ def check_trust_mapping(blob):
     expected = tuple(struct.pack('<I', v) for v in (0x43050c01, 0x03d90000, 0xa000))
     if gpu != [expected]:
         raise ValueError('Missing or unexpected Yoga GPU chip ID or GPUCC range')
+    expected_defaults = tuple(struct.pack('<I', v) for v in (99328, 1, 1))
+    if defaults != [expected_defaults]:
+        raise ValueError('Missing or unexpected /defaults vnode, sleep or vmm properties')
 
 
 DEPLOY_PS1 = r'''param(

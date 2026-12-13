@@ -35,6 +35,7 @@ unsigned sample(const unsigned &counter) { return __atomic_load_n(&counter, __AT
 extern "C" {
 extern kmod_info_t g_kernel_kmod_info;
 extern kern_return_t OSKextLoadKextWithIdentifier(const char *);
+extern volatile int native_iogpu_load_status;
 void native_legacy_display_static_init(void) __asm__("__GLOBAL__sub_I_NativeLegacyDisplay.cpp");
 IOService *native_legacy_display_allocate(void);
 
@@ -79,10 +80,9 @@ void native_legacy_display_late_probe(void) {
         return;
     }
     root->release();
-    // Load the unmodified manager through its own catalogue personality.
-    // Let IOKit select its provider, never manufacture a successful lookup.
-    auto manager = OSKextLoadKextWithIdentifier("com.apple.driver.AppleDisplayManager");
-    IOLog("Yoga panel: AppleDisplayManager load=%x\n", (unsigned)manager);
+    // Report stock IOGPUFamily load status (AppleDisplayManager is not in the
+    // 26C5035r prelinked closure; never manufacture a synthetic manager).
+    IOLog("Yoga panel: IOGPUFamily load=%x\n", (unsigned)native_iogpu_load_status);
     auto *parent = IOService::getResourceService();
     auto *tree = IORegistryEntry::fromPath("/arm-io", gIODTPlane);
     auto *nub = new IOService;
