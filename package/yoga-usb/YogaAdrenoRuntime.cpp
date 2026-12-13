@@ -32,7 +32,6 @@
 #include "NativeAdrenoTimer.h"
 #include "NativeAdrenoUserClient.h"
 
-#include "YogaGen70500Fw.h"
 #include "YogaGpuBringup.h"
 
 extern "C" {
@@ -40,6 +39,8 @@ extern kmod_info_t g_kernel_kmod_info;
 extern kern_return_t OSKextLoadKextWithIdentifier(const char *);
 extern bool yoga_safe_mmio_rd32(const volatile uint32_t *addr, uint32_t *out, uint64_t *fault_esr);
 extern bool yoga_safe_mmio_wr32(volatile uint32_t *addr, uint32_t val, uint64_t *fault_esr);
+extern const uint8_t *yoga_gen70500_gmu_fw(uint32_t *len);
+extern const uint8_t *yoga_gen70500_sqe_fw(uint32_t *len);
 
 // Defined here so NativeAdrenoService.cpp (SM8550-specific) is not needed.
 volatile uint64_t native_adreno_fence_phys = 0;
@@ -692,11 +693,15 @@ extern "C" bool yoga_gpu_live_bringup(void) {
     arena.icacheVa = gIcache.va;
     arena.icacheBytes = gIcache.bytes;
 
+    uint32_t gmuFwLen = 0u, sqeFwLen = 0u;
+    const uint8_t *gmuFw = yoga_gen70500_gmu_fw(&gmuFwLen);
+    const uint8_t *sqeFw = yoga_gen70500_sqe_fw(&sqeFwLen);
+
     YogaGpuBringupReport rep4 = {};
     YogaGpuBringup::run(
         arena,
-        kYogaGen70500GmuFw, kYogaGen70500GmuFwLen,
-        kYogaGen70500SqeFw, kYogaGen70500SqeFwLen,
+        gmuFw, gmuFwLen,
+        sqeFw, sqeFwLen,
         [](uint32_t off, uint32_t &v, uint64_t &esr) {
             if (off >= kGpuccSize) { v = ~0u; esr = 0; return false; }
             return yoga_safe_mmio_rd32(gCc + off / 4u, &v, &esr);
@@ -779,13 +784,13 @@ extern "C" bool yoga_gpu_live_bringup(void) {
     }
 
     // Step 4: Load gen70500_sqe.fw (skip 4-byte header dword) into GpuSqeIova (0x100000).
-    if (kYogaGen70500SqeFwLen < 8u || kYogaGen70500SqeFwLen - 4u > gGpuBuffers[0].bytes) {
+    if (sqeFwLen < 8u || sqeFwLen - 4u > gGpuBuffers[0].bytes) {
         IOLog("Yoga GPU live: SQE firmware size mismatch (%u > %llu)\n",
-              kYogaGen70500SqeFwLen, static_cast<unsigned long long>(gGpuBuffers[0].bytes));
+              sqeFwLen, static_cast<unsigned long long>(gGpuBuffers[0].bytes));
         return false;
     }
-    for (uint32_t i = 4u; i < kYogaGen70500SqeFwLen; ++i) {
-        gGpuCpu[0][i - 4u] = kYogaGen70500SqeFw[i];
+    for (uint32_t i = 4u; i < sqeFwLen; ++i) {
+        gGpuCpu[0][i - 4u] = sqeFw[i];
     }
     __asm__ volatile("dsb sy" ::: "memory");
 

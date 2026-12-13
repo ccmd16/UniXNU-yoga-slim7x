@@ -34,6 +34,18 @@ static bool yogaReadGpuStatus(uint32_t pa, uint32_t &value)
 extern "C" bool yoga_gpu_live_bringup(void);
 extern "C" bool yoga_gpu_live_is_active(void);
 extern "C" void yoga_gpu_live_status_report(void);
+extern "C" const uint8_t *yoga_gen70500_gmu_fw(uint32_t *len);
+extern "C" const uint8_t *yoga_gen70500_sqe_fw(uint32_t *len);
+extern "C" const uint8_t *yoga_gen70500_gmu_fw(uint32_t *len)
+{
+    if (len) *len = kYogaGen70500GmuFwLen;
+    return kYogaGen70500GmuFw;
+}
+extern "C" const uint8_t *yoga_gen70500_sqe_fw(uint32_t *len)
+{
+    if (len) *len = kYogaGen70500SqeFwLen;
+    return kYogaGen70500SqeFw;
+}
 
 // Observe live GPU/Metal state when active, or passive CX rail status otherwise.
 extern "C" void yoga_gpu_power_report(void);
