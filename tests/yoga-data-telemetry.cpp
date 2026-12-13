@@ -143,6 +143,10 @@ int main() {
     assert(session.request(23,1,0,true,false,true) == K::BagUuid);
     assert(session.request(160,0,0,false,false,false) == K::Success);
     assert(session.request(142,1,0,true,false,false) == K::Unsupported);
+    assert(K::kDefaultLockState == 0);
+    assert(!K::isPerUserHandle(0, 0) && !K::isPerUserHandle(1, 0) &&
+           !K::isPerUserHandle(1, static_cast<uint64_t>(-3)) &&
+           K::isPerUserHandle(1, static_cast<uint64_t>(-501)));
     uint8_t der[192] = {};
     const size_t derLen = K::encodeDeviceState(der, sizeof(der));
     assert(derLen > 20 && derLen < sizeof(der) && der[0] == 0x31);
@@ -183,7 +187,7 @@ int main() {
     assert(!pacer.burst(144, 999999) && !pacer.burst(112, 999999));
     for (unsigned i=0; i<8; ++i) pacer.burst(112, 999999);
     assert(!pacer.burst(112, 1000000));
-    for (unsigned scenario=0; scenario<9; ++scenario) {
+    for (unsigned scenario=0; scenario<10; ++scenario) {
         using C = YogaCxVote;
         uint32_t vote = C::baseline;
         if (scenario == 1) vote &= ~1u;
@@ -197,10 +201,13 @@ int main() {
             if (scenario == 5 || writes != 1) return C::physicalOff;
             return C::power | C::physicalOff;
         }, [&](uint32_t v) {
-            assert((v ^ vote) == 1 && ++writes <= 2);
+            assert(((v ^ (vote & C::controlMask)) == 1u) && ++writes <= 2);
             if ((scenario == 6 && writes == 1) || (scenario == 7 && writes == 2)) return;
             vote = v;
             if (scenario == 8 && writes == 1) vote |= C::power;
+            // Scenario 9 mirrors real #59 X1E hardware RO FSM status bits (0x08 / 0x68).
+            if (scenario == 9 && writes == 1) vote |= 0x08000000u;
+            if (scenario == 9 && writes == 2) vote |= 0x68000000u;
         }, [&](unsigned us) { delay += us; },
         [&](uint32_t &busClk, uint32_t &gmuClk) {
             ++clockSamples;
@@ -208,14 +215,60 @@ int main() {
             gmuClk = 0x00000001u;
         });
         const char *expected[] = {"cx-confirmed","skip-state","skip-changing","bad-status",
-                                  "unstable","timeout","vote-rejected","restore-mismatch","cx-confirmed"};
-        assert(!strcmp(result, expected[scenario]) && delay <= 2502);
-        if (scenario == 0 || scenario == 8) assert(clockSamples == 1 && test.busClock == 0x80000000u && test.gmuClock == 1u);
+                                  "unstable","timeout","vote-rejected","restore-mismatch",
+                                  "cx-confirmed","cx-confirmed"};
+        assert(!strcmp(result, expected[scenario]) && delay <= 2504);
+        if (scenario == 0 || scenario == 8 || scenario == 9)
+            assert(clockSamples == 1 && test.busClock == 0x80000000u && test.gmuClock == 1u);
         else if (scenario == 7) assert(clockSamples == 1);
         else assert(clockSamples == 0 && test.busClock == 0 && test.gmuClock == 0);
         if (scenario == 1 || scenario == 2) assert(!writes);
-        else if (scenario != 7) assert((vote & ~C::power) == C::baseline);
+        else if (scenario != 7) assert((vote & C::controlMask) == C::baseline);
         if (scenario == 5) assert(test.polls == C::maxPoll);
+    }
+    // Stage-3 X1-85 GCC/GPUCC clock enable, SMMU GR0 read gating, and clean restore.
+    for (unsigned s3case = 0; s3case < 2; ++s3case) {
+        YogaGpuStage3 s3{};
+        uint32_t ccAhb = 0x80000000u, ccSmmu = 0x80000000u;
+        unsigned smmuReads = 0, smmuPolls = 0;
+        s3.run(
+            [](uint32_t off) -> uint32_t {
+                if (off == 0x004) return 0x80000003u;
+                if (off == 0x15c) return 0x80000000u;
+                return 0x11000000u | off;
+            },
+            []() -> uint32_t { return 0x00018000u; },
+            [&](uint32_t off) -> uint32_t {
+                if (off == 0x911c) return ccAhb;
+                if (off == 0x7000) {
+                    if (s3case == 0 && (ccSmmu & 1u) && ++smmuPolls >= 2) ccSmmu &= ~(1u << 31);
+                    return ccSmmu;
+                }
+                return 0x22000000u | off;
+            },
+            [&](uint32_t off, uint32_t val) {
+                if (off == 0x911c) ccAhb = val;
+                if (off == 0x7000) ccSmmu = val;
+            },
+            [&](uint32_t off) -> uint32_t {
+                ++smmuReads;
+                if (off == 0x000) return 0x00000400u;
+                if (off == 0x020) return 0x00000004u; // 4 SMRs
+                if (off == 0x024) return 0x00000008u; // 8 CBs
+                if (off == 0x808) return 0x80000005u; // SMR 2 valid
+                if (off == 0xc08) return 0x00010001u; // S2CR 2
+                return 0;
+            },
+            [](unsigned) {});
+        assert(s3.gccCfgAhb == 0x80000003u && s3.gccDdrssAxi == 0x80000000u && s3.gccPllVote == 0x00018000u);
+        assert(s3.enabledAhb && s3.enabledSmmuClk);
+        assert((ccAhb & 1u) == 0 && (ccSmmu & 1u) == 0);
+        if (s3case == 0) {
+            assert(s3.clocksReady && s3.smmuRead && smmuReads > 0);
+            assert(s3.smrValidCount == 1 && s3.smrFirstIdx == 2 && s3.smrFirstVal == 0x80000005u && s3.s2crFirstVal == 0x00010001u);
+        } else {
+            assert(!s3.clocksReady && !s3.smmuRead && smmuReads == 0);
+        }
     }
     YogaAdreno::State state{};
     constexpr uint32_t on = 1u << 31;

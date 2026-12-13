@@ -39,42 +39,95 @@ extern "C" void yoga_gpu_power_report(void)
           phase ? phase : "cx-on", p.cx, p.hw, p.busClock, p.gmuClock);
 }
 
+static IOMemoryMap *yogaMapMmio(uint32_t base, uint32_t size, IOOptionBits opts)
+{
+    auto *page = IODeviceMemory::withRange(base, size);
+    auto *map = page ? page->map(kIOMapAnywhere | kIOMapInhibitCache | opts) : nullptr;
+    if (page) page->release();
+    if (!map || !map->getVirtualAddress() || map->getLength() != size ||
+        map->getPhysicalAddress() != base) {
+        if (map) map->release();
+        return nullptr;
+    }
+    return map;
+}
+
 extern "C" void yoga_gpu_cx_probe(void);
 extern "C" void yoga_gpu_cx_probe(void)
 {
     unsigned enabled = 0;
     if (!__atomic_load_n(&yogaGpuReadyForProbe, __ATOMIC_ACQUIRE) ||
         !PE_parse_boot_argn("yoga-cx-probe", &enabled, sizeof(enabled)) || enabled != 1) return;
-    constexpr uint32_t base = 0x03d99000;
-    auto *page = IODeviceMemory::withRange(base, 4096);
-    auto *map = page ? page->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
-    if (page) page->release();
-    if (!map || !map->getVirtualAddress() || map->getLength() != 4096 ||
-        map->getPhysicalAddress() != base) {
-        if (map) map->release();
-        IOLog("Yoga CX: no validated mapping\n");
+    auto *ccMap = yogaMapMmio(0x03d90000u, 0xa000u, 0);
+    if (!ccMap) {
+        IOLog("Yoga CX: no validated GPUCC mapping\n");
         return;
     }
-    auto *reg = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
-    IOLog("Yoga CX: bounded X1E vote begin\n");
+    auto *gccMap = yogaMapMmio(0x00171000u, 4096u, kIOMapReadOnly);
+    auto *voteMap = yogaMapMmio(0x00152000u, 4096u, kIOMapReadOnly);
+    auto *smmuMap = yogaMapMmio(0x03da0000u, 4096u, kIOMapReadOnly);
+    auto *cc = reinterpret_cast<volatile uint32_t *>(ccMap->getVirtualAddress());
+    auto *gcc = gccMap ? reinterpret_cast<volatile const uint32_t *>(gccMap->getVirtualAddress()) : nullptr;
+    auto *gccVote = voteMap ? reinterpret_cast<volatile const uint32_t *>(voteMap->getVirtualAddress()) : nullptr;
+    auto *smmu = smmuMap ? reinterpret_cast<volatile const uint32_t *>(smmuMap->getVirtualAddress()) : nullptr;
+
+    IOLog("Yoga CX: bounded X1E Stage-3 vote begin (gcc=%u vote=%u smmu=%u)\n",
+          unsigned(gcc != nullptr), unsigned(gccVote != nullptr), unsigned(smmu != nullptr));
     YogaCxVote state = {};
+    YogaGpuStage3 stage3 = {};
+    bool ranStage3 = false;
     const char *phase = state.run(
-        [reg]() { return reg[0x108 / 4]; },
-        [reg]() { return reg[0x53c / 4]; },
-        [reg](uint32_t v) {
-            reg[0x108 / 4] = v;
+        [cc]() { return cc[0x9108 / 4]; },
+        [cc]() { return cc[0x953c / 4]; },
+        [cc](uint32_t v) {
+            cc[0x9108 / 4] = v;
             __asm__ volatile("dsb sy" ::: "memory");
         },
         [](unsigned us) { IODelay(us); },
-        [reg](uint32_t &busClk, uint32_t &gmuClk) {
-            busClk = reg[0x11c / 4];
-            gmuClk = reg[0x13c / 4];
+        [&](uint32_t &busClk, uint32_t &gmuClk) {
+            ranStage3 = true;
+            stage3.run(
+                [gcc](uint32_t off) { return (gcc && off < 4096u) ? gcc[off / 4] : ~0u; },
+                [gccVote]() { return gccVote ? gccVote[0] : ~0u; },
+                [cc](uint32_t off) { return off < 0xa000u ? cc[off / 4] : ~0u; },
+                [cc](uint32_t off, uint32_t v) {
+                    if (off == 0x911c || off == 0x7000) {
+                        cc[off / 4] = v;
+                        __asm__ volatile("dsb sy" ::: "memory");
+                    }
+                },
+                [smmu](uint32_t off) { return (smmu && off < 4096u) ? smmu[off / 4] : ~0u; },
+                [](unsigned us) { IODelay(us); });
+            busClk = stage3.ahbAfter;
+            gmuClk = stage3.cxGmu;
         });
-    map->release();
+
+    if (smmuMap) smmuMap->release();
+    if (voteMap) voteMap->release();
+    if (gccMap) gccMap->release();
+    ccMap->release();
+
     IOLog("Yoga CX: %s before=%x/%x vote=%x hw=%x busclk=%x gmuclk=%x polls=%u restored=%x/%x owned=0\n",
           phase, state.before, state.initial, state.during, state.observed,
           state.busClock, state.gmuClock, state.polls,
           state.after, state.finalStatus);
+    if (ranStage3) {
+        IOLog("Yoga GPU3 GCC: cfg=%x qmip=%x memnoc=%x dvm=%x axi=%x pllvote=%x\n",
+              stage3.gccCfgAhb, stage3.gccQmipAhb, stage3.gccMemnoc,
+              stage3.gccDvm, stage3.gccDdrssAxi, stage3.gccPllVote);
+        IOLog("Yoga GPU3 CC: gx=%x pll1=%x/%x/%x/%x gmu_rcg=%x/%x hub_rcg=%x/%x cxo_aon=%x demet=%x cxo=%x hub_int=%x\n",
+              stage3.gxGdscr, stage3.pll1Mode, stage3.pll1Opmode, stage3.pll1L, stage3.pll1User,
+              stage3.gmuCmd, stage3.gmuCfg, stage3.hubCmd, stage3.hubCfg,
+              stage3.cxoAon, stage3.demet, stage3.cxo, stage3.hubCxInt);
+        IOLog("Yoga GPU3 CLK: ahb=%x->%x->%x smmu=%x->%x->%x polls=%u ready=%u\n",
+              stage3.ahbBefore, stage3.ahbAfter, stage3.ahbRestored,
+              stage3.smmuClkBefore, stage3.smmuClkAfter, stage3.smmuClkRestored,
+              stage3.smmuClkPolls, unsigned(stage3.clocksReady));
+        IOLog("Yoga GPU3 SMMU: read=%u scr0=%x idr0=%x idr1=%x idr2=%x gfsr=%x num_smr=%u num_cb=%u valid=%u first=%x/%x/%x\n",
+              unsigned(stage3.smmuRead), stage3.scr0, stage3.idr0, stage3.idr1, stage3.idr2, stage3.gfsr,
+              stage3.idr0 & 0xffu, stage3.idr1 & 0xffu, stage3.smrValidCount,
+              stage3.smrFirstIdx, stage3.smrFirstVal, stage3.s2crFirstVal);
+    }
 }
 
 class YogaAdrenoPlatform final : public IOService {

@@ -87,8 +87,8 @@ extern "C" unsigned yoga_paced_opens(void) {
     return __atomic_load_n(&paced, __ATOMIC_RELAXED);
 }
 
-class YogaKeyClient final : public IOUserClient {
-    OSDeclareDefaultStructors(YogaKeyClient)
+class AppleKeyStoreUserClient final : public IOUserClient {
+    OSDeclareDefaultStructors(AppleKeyStoreUserClient)
     YogaKeySession session;
 public:
     IOReturn clientClose() override {
@@ -124,9 +124,15 @@ public:
             rc = kIOReturnSuccess;
             break;
         case YogaKeySession::DeviceState: {
+            a->scalarOutputCount = 0;
+            if (inCount == 1 && a->scalarInput &&
+                YogaKeySession::isPerUserHandle(inCount, a->scalarInput[0])) {
+                a->structureOutputSize = 0;
+                rc = kIOReturnNotFound;
+                break;
+            }
             uint8_t der[192];
             const size_t n = YogaKeySession::encodeDeviceState(der, sizeof(der));
-            a->scalarOutputCount = 0;
             rc = n ? writeStructOutput(a, der, n) : kIOReturnNoSpace;
             break;
         }
@@ -210,7 +216,7 @@ public:
         return rc;
     }
 };
-OSDefineMetaClassAndStructors(YogaKeyClient, IOUserClient)
+OSDefineMetaClassAndStructors(AppleKeyStoreUserClient, IOUserClient)
 
 class AppleKeyStore final : public IOService {
     OSDeclareDefaultStructors(AppleKeyStore)
@@ -226,7 +232,7 @@ class AppleKeyStore final : public IOService {
             IOSleep(100);
             if (isInactive()) return kIOReturnNotReady;
         }
-        auto *client = OSTypeAlloc(YogaKeyClient);
+        auto *client = OSTypeAlloc(AppleKeyStoreUserClient);
         if (!client) return kIOReturnNoMemory;
         bool linked = client->initWithTask(task, security, type, props) && client->attach(this);
         if (!linked || !client->start(this)) {

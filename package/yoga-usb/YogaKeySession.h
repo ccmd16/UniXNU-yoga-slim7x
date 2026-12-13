@@ -7,9 +7,9 @@
 // UniXNU/AppleKeyStoreState (commit 58e5461 / 309cf58).
 //
 // Answers state queries truthfully for a development board without a Secure
-// Enclave: no hardware keybag, no passcode (sls=3), unlocked since boot, and
-// deterministic software key wrap/unwrap keyed from IOPlatformUUID so keychain
-// items persist across boots. Offers NO hardware key protection.
+// Enclave: no hardware keybag, unlocked (sls=0 on macOS), unlocked since boot,
+// and deterministic software key wrap/unwrap keyed from IOPlatformUUID so
+// keychain items persist across boots. Offers NO hardware key protection.
 struct YogaKeySession {
     enum Result {
         Success,
@@ -38,10 +38,19 @@ struct YogaKeySession {
 
     static constexpr uint64_t kUnlockedSinceBoot = 4;
     static constexpr uint32_t kStateFlags = 4;
-    static constexpr uint32_t kNoPasscodeLockState = 3;
+    // macOS expects sls=0 (unlocked); sls=3 is iPadOS-only "no passcode" and
+    // makes macOS coreauthd reject authentication with an empty-passcode error.
+    static constexpr uint32_t kDefaultLockState = 0;
     static constexpr uint64_t kSystemHandle = 0;
     static constexpr size_t kTagBytes = 8;
     static constexpr size_t kMaxKeyBytes = 256;
+
+    // Per-user macOS session keybags use negative uid handles (< -3; -3 is
+    // device_keybag_handle, 0 is system). Return NotFound so LocalAuthentication
+    // verifies macOS user passwords through OpenDirectory.
+    static bool isPerUserHandle(uint32_t in, uint64_t handle) {
+        return in == 1 && static_cast<int32_t>(handle) < -3;
+    }
 
     bool connected = false;
 
@@ -230,7 +239,7 @@ struct YogaKeySession {
         for (unsigned i = 0; i < 16; ++i) out[i] = digest[i];
     }
 
-    static size_t encodeDeviceState(uint8_t *out, size_t capacity, uint32_t lockState = kNoPasscodeLockState) {
+    static size_t encodeDeviceState(uint8_t *out, size_t capacity, uint32_t lockState = kDefaultLockState) {
         struct Entry { const char *key; uint64_t value; };
         const Entry entries[] = {
             {"ss", kStateFlags}, {"sls", lockState}, {"sb", 0}, {"sfa", 0}, {"sgs", 0},

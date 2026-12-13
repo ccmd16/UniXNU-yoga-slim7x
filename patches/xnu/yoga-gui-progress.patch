@@ -1,7 +1,7 @@
 diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
 --- a/iokit/Kernel/IOUserClient.cpp
 +++ b/iokit/Kernel/IOUserClient.cpp
-@@ -2728,6 +2728,56 @@
+@@ -2728,6 +2728,77 @@
  	return internal_io_service_match_property_table(service, matching, matchingCnt, matches);
  }
  
@@ -19,30 +19,51 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
 +	}
 +	static unsigned counts[3][2];
 +	unsigned *counter = &counts[wd ? 2 : (ws ? 1 : 0)][matching ? 0 : 1];
-+	if (__atomic_load_n(counter, __ATOMIC_RELAXED) >= 48) {
++	if (__atomic_load_n(counter, __ATOMIC_RELAXED) >= 64) {
 +		return;
 +	}
 +	const char *provider = nullptr;
++	char label[72] = {};
 +	if (matching) {
 +		OSString *key = OSDynamicCast(OSString, matching->getObject("IOProviderClass"));
 +		if (!key) {
-+			key = OSDynamicCast(OSString, matching->getObject("IONameMatch"));
++			OSObject *nm = matching->getObject("IONameMatch");
++			key = OSDynamicCast(OSString, nm);
++			if (!key) {
++				if (OSArray *arr = OSDynamicCast(OSArray, nm)) {
++					key = OSDynamicCast(OSString, arr->getObject(0));
++				}
++			}
 +		}
-+		if (!key || !key->getLength() || key->getLength() > 63) {
-+			return;
++		if (!key) {
++			key = OSDynamicCast(OSString, matching->getObject("IOMatchCategory"));
 +		}
-+		provider = key->getCStringNoCopy();
-+		for (unsigned i = 0; i < key->getLength(); ++i) {
-+			char c = provider[i];
++		if (key && key->getLength() && key->getLength() <= 63) {
++			provider = key->getCStringNoCopy();
++		} else if (OSDictionary *pm = OSDynamicCast(OSDictionary, matching->getObject("IOPropertyMatch"))) {
++			if (OSCollectionIterator *it = OSCollectionIterator::withCollection(pm)) {
++				if (OSSymbol *pk = OSDynamicCast(OSSymbol, it->getNextObject())) {
++					snprintf(label, sizeof(label), "prop:%.56s", pk->getCStringNoCopy());
++					provider = label;
++				}
++				it->release();
++			}
++		}
++		if (!provider) {
++			provider = "dict";
++		}
++		for (const char *p = provider; *p; ++p) {
++			char c = *p;
 +			if (!(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') &&
-+			    !(c >= '0' && c <= '9') && c != '_' && c != '-') {
-+				return;
++			    !(c >= '0' && c <= '9') && c != '_' && c != '-' && c != ':' && c != '.') {
++				provider = "dict";
++				break;
 +			}
 +		}
 +	} else {
 +		provider = service->getMetaClass()->getClassName();
 +	}
-+	if (__atomic_fetch_add(counter, 1u, __ATOMIC_RELAXED) >= 48) {
++	if (__atomic_fetch_add(counter, 1u, __ATOMIC_RELAXED) >= 64) {
 +		return;
 +	}
 +	if (!strncmp(op, "query-many", 11) || !strncmp(op, "subscribe", 10) ||
@@ -58,7 +79,7 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
  static kern_return_t
  internal_io_service_get_matching_services(
  	mach_port_t main_port,
-@@ -2747,6 +2797,7 @@
+@@ -2747,6 +2818,7 @@
  	obj = OSUnserializeXML(matching, matching_size);
  
  	if ((dict = OSDynamicCast( OSDictionary, obj))) {
@@ -66,7 +87,7 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
  		IOTaskRegistryCompatibilityMatching(current_task(), dict);
  		*existing = IOUserIterator::withIterator(IOService::getMatchingServices( dict ));
  		kr = kIOReturnSuccess;
-@@ -2833,6 +2884,7 @@
+@@ -2833,6 +2905,7 @@
  		IOTaskRegistryCompatibilityMatching(current_task(), dict);
  		*service = IOService::copyMatchingService( dict );
  		kr = *service ? kIOReturnSuccess : kIOReturnNotFound;
@@ -74,7 +95,7 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
  	} else {
  		kr = kIOReturnBadArgument;
  	}
-@@ -2935,6 +2987,7 @@
+@@ -2935,6 +3008,7 @@
  			err = kIOReturnBadArgument;
  			continue;
  		}
@@ -82,7 +103,7 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
  		IOTaskRegistryCompatibilityMatching(current_task(), dict);
  
  		if ((sym == gIOPublishNotification)
-@@ -4289,7 +4342,10 @@
+@@ -4289,7 +4363,10 @@
  	timeoutNS *= kSecondScale;
  	timeoutNS += wait_time.tv_nsec;
  
@@ -94,7 +115,7 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
  }
  
  /* Routine io_service_wait_quiet_with_options */
-@@ -4316,7 +4372,10 @@
+@@ -4316,7 +4393,10 @@
  		options &= ~kIOWaitQuietPanicOnFailure;
  	}
  
@@ -106,7 +127,7 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
  }
  
  
-@@ -4602,5 +4661,6 @@
+@@ -4602,5 +4682,6 @@
  		}
  	}while (false);
  
