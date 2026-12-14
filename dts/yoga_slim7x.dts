@@ -96,10 +96,12 @@
         method = "smc";
     };
 
-    /* Base 16 GiB RAM placeholder; DarwinBoot replaces/expands from UEFI GetMemoryMap() */
+    /* Cover full 32 GiB X1E physical DRAM span (0x80000000..0x10_8000_0000) including the
+     * high DRAM window at 0x8_8000_4000..0xa_0000_4000 so XNU gDramBase/gDramSize recognizes
+     * owned DRAM for VM_WIMG_WCOMB (Normal NC 0x44 instead of Device-GRE 0x0c). */
     memory@80000000 {
         device_type = "memory";
-        reg = <0x0 0x80000000 0x4 0x00000000>;
+        reg = <0x0 0x80000000 0x10 0x00000000>;
     };
 
     soc {

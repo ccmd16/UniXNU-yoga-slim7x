@@ -16,7 +16,7 @@ env:
 jobs:
   build-stage1-esp:
     runs-on: macos-26
-    timeout-minutes: 120
+    timeout-minutes: 240
     steps:
       - name: Check out device repository
         uses: actions/checkout@v4
@@ -53,16 +53,22 @@ jobs:
       - name: Install host tools
         run: |
           set -euo pipefail
-          brew install llvm lld mtools dtc openssl@3 blacktop/tap/ipsw
+          brew install llvm lld mtools dtc openssl@3 glslang shaderc spirv-tools bison pkgconf ninja rustup blacktop/tap/ipsw
           if ! command -v unifdef >/dev/null; then
             brew install unifdef
             echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
           fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
           echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
-          export PATH="$(brew --prefix llvm)/bin:$(brew --prefix lld)/bin:$PATH"
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$(brew --prefix llvm)/bin:$(brew --prefix lld)/bin:$(brew --prefix bison)/bin:$PATH"
+          rustup toolchain install 1.98.0 --profile minimal --component rust-src
           clang --version
           lld-link --version
+          glslangValidator --version || true
+          bison --version | head -n 1
+          cargo +1.98.0 --version
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version || true
           xcrun --sdk macosx --show-sdk-version
@@ -167,6 +173,26 @@ jobs:
           ls -lh "$UNIXNU_OUT_DIR/package/Build/Out/AARCH64-RELEASE/UniXNU.efi" \
                  "$UNIXNU_OUT_DIR/tree/build/DarwinBoot/RELEASE_CLANGPDB/AARCH64/DarwinBoot.efi"
 
+      - name: Restore Rust Cargo & Metal bridge cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            UniXNU/out/yoga-slim7x/macos-27.3-26C5035r/yoga_slim7x_macos_defconfig/tree/build/adreno-metal-bridge/macos27
+          key: yoga-m2v-macos27-${{ hashFiles('UniXNU/scripts/data/gpu-metal-vulkan-inputs.json', 'UniXNU/scripts/build-adreno-metal-bridge.py') }}
+          restore-keys: |
+            yoga-m2v-macos27-
+
+      - name: Build macOS 27.3 Turnip + NativeAdrenoMetal.bundle GPU addon and extended TrustCache
+        run: |
+          set -euo pipefail
+          python3 UniXNU-yoga-slim7x/tools/build-yoga-gpu-addon-ci.py \
+            --tree "$UNIXNU_OUT_DIR/tree" \
+            --base-trust "$RUNNER_TEMP/yoga.trustcache" \
+            --gpu-addon "$RUNNER_TEMP/yoga-gpuaddon.bin" \
+            --out-trust "$RUNNER_TEMP/yoga-owner.trustcache"
+
       - name: Seal and verify the USB root ESP archive
         run: |
           set -euo pipefail
@@ -178,7 +204,8 @@ jobs:
             --kernel "$UNIXNU_OUT_DIR/kernel/kernel.macho" \
             --root-policies "$UNIXNU_OUT_DIR/tree/build/sheng-source-storage/root-policies.bin" \
             --data-seed "$RUNNER_TEMP/yoga-data.dbr" \
-            --trust-cache "$RUNNER_TEMP/yoga.trustcache" \
+            --trust-cache "$RUNNER_TEMP/yoga-owner.trustcache" \
+            --gpu-addon "$RUNNER_TEMP/yoga-gpuaddon.bin" \
             --output-dir stage1-out
           mkdir -p stage1-out/logs
           find "$UNIXNU_OUT_DIR/logs" -maxdepth 2 -name '*.log' -exec cp {} stage1-out/logs/ \; || true

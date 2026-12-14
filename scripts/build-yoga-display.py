@@ -77,11 +77,181 @@ sys.path.insert(0, str(tree / 'scripts'))
 ctx = dict(__file__=str(tree / 'scripts/build-yoga-display.py'), yoga_abi=abi_path, yoga_probe=probe, yoga_driver=compiler)
 exec(compile(recipe, str(builder), 'exec'), ctx)
 out = ctx['OUT']
+run = ctx['run']
+require = ctx['require']
+compile_cpp = ctx['compile_cpp']
+macho = ctx['macho']
+BASE = ctx['BASE']
+slide = ctx['slide']
+TRIPLE = ctx['TRIPLE']
+sdk = ctx['sdk']
+llvm = ctx['llvm']
+
+import struct
+import subprocess
+
+
+def object_symbols(data):
+    commands = macho(data)['commands']
+    st = next(p for c, p, _ in commands if c == 2)
+    sy, count, strings, _ = struct.unpack_from('<4I', data, st + 8)
+    found = []
+    for i in range(count):
+        ix, kind, _, _, va = struct.unpack_from('<IBBHQ', data, sy + i * 16)
+        found.append((data[strings + ix:data.index(b'\0', strings + ix)].decode(), va, kind))
+    return found
+
+
+def object_vtable(data, found, name, count):
+    va = next(v for n, v, _ in found if n == name)
+    entries = {}
+    for segment in macho(data)['segments']:
+        for sec in segment['sections']:
+            if sec['va'] <= va < sec['va'] + sec['size']:
+                ro, rc = struct.unpack_from('<2I', data, sec['command_offset'] + 56)
+                for i in range(rc):
+                    offset, bits = struct.unpack_from('<2I', data, ro + i * 8)
+                    if bits >> 27 & 1 and bits >> 25 & 3 == 3 and bits >> 28 == 11:
+                        entries[sec['va'] + offset] = (found[bits & 0xffffff][0],
+                                                       struct.unpack_from('<Q', data, sec['fileoff'] + offset)[0])
+    return [entries.get(va + 16 + i * 8) for i in range(count)]
+
+
+def emit_collection_bindings(out_dir, prefix, used, bindings_map):
+    text, addresses = '.text\n.p2align 2\n', ''
+    for name in sorted(used):
+        va = bindings_map[name]
+        if name.endswith('10gMetaClassE') or name.startswith('__ZTV'):
+            addresses += f'.globl {name}\n.set {name}, {va:#x}\n'
+        else:
+            addresses += f'.globl {name}.original\n.set {name}.original, {va:#x}\n'
+            text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
+    (out_dir / f'{prefix}-bindings.S').write_text(text)
+    (out_dir / f'{prefix}-addresses.S').write_text(addresses)
+    objs = []
+    for stem in (f'{prefix}-bindings', f'{prefix}-addresses'):
+        o = out_dir / f'{stem}.o'
+        run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', out_dir / f'{stem}.S', '-o', o])
+        objs.append(o)
+    return objs
+
+
+extra_objects = []
+extra_sources = []
+
+# SoftwareAES (IOAESAccelerator) for macOS 26C5035r: unblocks AppleImage4 on /defaults.
+aes_out = out / 'software-aes'
+aes_out.mkdir(parents=True, exist_ok=True)
+aes_abi_path = ref / 'software-aes-26C5035r.json'
+aes_abi = json.loads(aes_abi_path.read_text())
+require(aes_abi['kernelcache_sha256'] == ctx['abi']['kernelcache_sha256'], 'AES fixture of the same collection')
+require(int(aes_abi['instance_size'], 16) == 0x120, 'IOAESAccelerator instance size of OriginalAESABI.h')
+aes_src = tree / 'drivers/SoftwareAES/NativeAES.cpp'
+aes_probe = device / 'package/yoga-usb/YogaSoftwareAes.cpp'
+compile_cpp(aes_src, aes_out / 'NativeAES.o', ('-DNATIVE_AES_DARWIN26=1',))
+aes_raw = (aes_out / 'NativeAES.o').read_bytes()
+aes_found = object_symbols(aes_raw)
+aes_slots = [(int(t, 16), int(d, 16)) for t, d in aes_abi['slots']]
+aes_pure = int(aes_abi['pure_target'], 16)
+aes_bindings = {n: int(v, 16) + slide for n, v in aes_abi['bindings'].items()}
+aes_vt = '__ZTV9NativeAES'
+aes_family = ('19IOCryptoAccelerator', '16IOAESAccelerator')
+aes_entries = object_vtable(aes_raw, aes_found, aes_vt, len(aes_slots) + 1)
+require(all(aes_entries[:len(aes_slots)]) and not aes_entries[len(aes_slots)],
+        f'{aes_vt}: exactly the {len(aes_slots)} IOAESAccelerator entries')
+aes_own = ('__ZN9NativeAES', '__ZNK9NativeAES')
+for i, (name, word) in enumerate(aes_entries[:len(aes_slots)]):
+    require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == aes_slots[i][1],
+            f'{aes_vt} slot {i} ({name}) signed with the original diversity {aes_slots[i][1]:#x}')
+    if name.startswith(aes_own):
+        continue
+    if any(c in name for c in aes_family):
+        require(aes_slots[i][0] != aes_pure, f'{aes_vt} slot {i}: the abstract original slot is implemented')
+        require(aes_bindings.setdefault(name, aes_slots[i][0] + slide) == aes_slots[i][0] + slide,
+                f'{aes_vt} slot {i} ({name}) is the original entry')
+    else:
+        require(i < BASE, f'{aes_vt} slot {i} ({name}) is a kernel method within the IOService slots')
+aes_used = {n for n, _, k in aes_found if k == 1 and any(c in n for c in aes_family)}
+require(not (aes_used - set(aes_bindings)), f'AES imports bound to the collection: {sorted(aes_used - set(aes_bindings))}')
+aes_used |= {e[0] for e in aes_entries[:len(aes_slots)] if not e[0].startswith(aes_own) and any(c in e[0] for c in aes_family)}
+aes_bind_objs = emit_collection_bindings(aes_out, 'aes', aes_used, aes_bindings)
+aes_late = aes_out / 'NativeAES.late.o'
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+     '--globalize-symbol=__GLOBAL__sub_I_NativeAES.cpp', aes_out / 'NativeAES.o', aes_late])
+compile_cpp(aes_probe, aes_out / 'YogaSoftwareAes.o', ())
+extra_objects += [aes_late, *aes_bind_objs, aes_out / 'YogaSoftwareAes.o']
+extra_sources += [aes_abi_path, aes_src, tree / 'drivers/SoftwareAES/OriginalAESABI.h', aes_probe]
+print(f'Yoga SoftwareAES: {len(aes_used)} original bindings, {aes_vt} matches {len(aes_slots)} diversities')
+
+# Minimal en0 IOEthernetController for macOS 26C5035r: supplies MAC for IOTimeSyncFamily / clocksyncd / WindowServer.
+eth_out = out / 'ethernet'
+eth_out.mkdir(parents=True, exist_ok=True)
+eth_abi_path = ref / 'net-ether-26C5035r.json'
+eth_abi = json.loads(eth_abi_path.read_text())
+require(eth_abi['kernelcache_sha256'] == ctx['abi']['kernelcache_sha256'], 'Ethernet fixture of the same collection')
+macsdk = run(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], text=True).strip()
+ionet = tree / '.cache/IONetworkingFamily-188'
+if not (ionet / 'IONetworkController.h').is_file():
+    subprocess.run(['git', 'clone', '-q', '--depth', '1', '--branch', 'IONetworkingFamily-188',
+                    'https://github.com/apple-oss-distributions/IONetworkingFamily.git', str(ionet)], check=True)
+ionet_include = eth_out / 'include/IOKit'
+ionet_include.mkdir(parents=True, exist_ok=True)
+if not (ionet_include / 'network').exists():
+    (ionet_include / 'network').symlink_to(ionet)
+eth_src = device / 'package/yoga-usb/YogaEthernet.cpp'
+compile_cpp(eth_src, eth_out / 'YogaEthernet.o',
+            ('-I', str(eth_out / 'include'),
+             '-idirafter', f'{macsdk}/System/Library/Frameworks/Kernel.framework/Headers',
+             f'-DYOGA_ETHERNET_CONTROLLER_SIZE={eth_abi["instance_size"]}'))
+eth_raw = (eth_out / 'YogaEthernet.o').read_bytes()
+eth_found = object_symbols(eth_raw)
+eth_pure = int(eth_abi['pure_target'], 16)
+eth_bindings = {n: int(v, 16) + slide for n, v in eth_abi['bindings'].items()}
+eth_family = tuple(f'{len(c)}{c}' for c in (
+    'IONetworkController', 'IOEthernetController', 'IONetworkMedium',
+    'IONetworkInterface', 'IOEthernetInterface', 'IOOutputQueue'))
+eth_used = {n for n, _, k in eth_found if k == 1 and any(c in n for c in eth_family)}
+eth_slots = [(int(t, 16), int(d, 16)) for t, d in eth_abi['slots']]
+eth_vt = '__ZTV12YogaEthernet'
+eth_own = ('__ZN12YogaEthernet', '__ZNK12YogaEthernet')
+eth_entries = object_vtable(eth_raw, eth_found, eth_vt, len(eth_slots) + 1)
+require(all(eth_entries[:len(eth_slots)]) and not eth_entries[len(eth_slots)],
+        f'{eth_vt}: exactly the {len(eth_slots)} IOEthernetController entries')
+override_slot = {}
+for i, (name, word) in enumerate(eth_entries[:len(eth_slots)]):
+    require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == eth_slots[i][1],
+            f'{eth_vt} slot {i} ({name}) signed with the original diversity {eth_slots[i][1]:#x}')
+    if name.startswith(eth_own):
+        override_slot[name[len(eth_own[0]) if name.startswith(eth_own[0]) else len(eth_own[1]):]] = i
+    elif any(c in name for c in eth_family):
+        require(eth_slots[i][0] != eth_pure, f'{eth_vt} slot {i}: the abstract original slot is implemented')
+        require(eth_bindings.setdefault(name, eth_slots[i][0] + slide) == eth_slots[i][0] + slide,
+                f'{eth_vt} slot {i} ({name}) is the original entry')
+    else:
+        require(i < BASE, f'{eth_vt} slot {i} ({name}) is a kernel method within the IOService slots')
+for name in sorted(eth_used - set(eth_bindings)):
+    tail = next((name[len(q):] for q in ('__ZN20IOEthernetController', '__ZNK20IOEthernetController')
+                 if name.startswith(q)), None)
+    if tail in override_slot:
+        eth_bindings[name] = eth_slots[override_slot[tail]][0] + slide
+eth_used.update(e[0] for e in eth_entries[:len(eth_slots)] if not e[0].startswith(eth_own) and any(c in e[0] for c in eth_family))
+for name in sorted(eth_used - set(eth_bindings)):
+    require(False, f'{name}: bound to the collection')
+eth_bind_objs = emit_collection_bindings(eth_out, 'eth', eth_used, eth_bindings)
+eth_late = eth_out / 'YogaEthernet.late.o'
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+     '--globalize-symbol=__GLOBAL__sub_I_YogaEthernet.cpp', eth_out / 'YogaEthernet.o', eth_late])
+extra_objects += [eth_late, *eth_bind_objs]
+extra_sources += [eth_abi_path, eth_src]
+print(f'Yoga Ethernet: {len(eth_used)} original bindings, {eth_vt} matches {len(eth_slots)} diversities')
+
 archive = out / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
 ctx['run'](['xcrun', 'ar', 'rcs', archive, ctx['late'], out / 'original-bindings.o',
-            out / 'original-addresses.o', out / 'LegacyDisplayProbe.o', out / 'LegacyDisplaySupport27.o'])
-sources = [builder, abi_path, probe, driver, compiler, staged, Path(__file__).resolve(), *sorted((tree / 'drivers/GopFramebuffer').glob('*.h')),
+            out / 'original-addresses.o', out / 'LegacyDisplayProbe.o', out / 'LegacyDisplaySupport27.o',
+            *extra_objects])
+sources = [builder, abi_path, probe, driver, compiler, staged, Path(__file__).resolve(), *extra_sources,
+           *sorted((tree / 'drivers/GopFramebuffer').glob('*.h')),
            tree / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp']
 sha = ctx['sha']
 report = dict(source_sha256={str(p): sha(p) for p in sources},

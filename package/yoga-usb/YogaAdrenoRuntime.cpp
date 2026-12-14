@@ -450,7 +450,8 @@ IOReturn wcall(IOUserClient *uc, uint32_t method, const void *in, void *out) {
 void runPublishedSelfTest(IOService *svc) {
     if (!svc) return;
     IOUserClient *uc = nullptr;
-    IOReturn st = svc->newUserClient(kernel_task, nullptr, 0, nullptr, &uc);
+    // Open with NativeAdrenoPluginOpenType ('AG' = 0x4147), matching NativeAdrenoPublish.cpp.
+    IOReturn st = svc->newUserClient(kernel_task, nullptr, 0x4147u, nullptr, &uc);
     if (st || !uc) {
         IOLog("Yoga GPU selftest: newUserClient failed=0x%x\n", unsigned(st));
         return;
@@ -642,11 +643,15 @@ extern "C" void yoga_gpu_live_status_report(void) {
     const bool haveFences = native_adreno_fences(&submitted, &retired);
     const uint32_t opened = native_adreno_publish_stats(&closed);
     const auto &d = native_adreno_metal_diag;
-    IOLog("Yoga GPU live: pub=%u metal=%u/%x reg=%u kext=%x fences=%u:%u/%u open=%u/%u/%u name=%u(%.16s) rbbm=%x fsr=%x rst=%u\n",
+    IOLog("Yoga GPU live: pub=%u metal=%u/%x reg=%u kext=%x fences=%u:%u/%u open=%u/%u/%u name=%u(%.16s) marks=%u start=%.16s rbbm=%x fsr=%x rst=%u\n",
           unsigned(gPublished), gMetalStage, unsigned(gMetalStatus), gMetalRegistered, unsigned(gMetalKext),
           unsigned(haveFences), submitted, retired,
           d.opens, opened, closed, d.name_reads, d.name_reader[0] ? d.name_reader : "-",
+          d.marks_total, d.starter[0][0] ? d.starter[0] : "-",
           gpuRd(A740_RBBM_STATUS), cb0Fsr(), gRestartCount);
+    if (d.report[0] || d.report2[0]) {
+        IOLog("Yoga Metal diag: r1='%.63s' r2='%.63s'\n", d.report, d.report2);
+    }
 }
 
 extern "C" bool yoga_gpu_live_bringup(void) {

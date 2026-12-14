@@ -459,9 +459,10 @@ void yogaSampleReport()
     if (reports % 10 == 0 || reports == 45) {
         printf("Yoga services: IOWatchdog=%d IOMobileFramebuffer=%d\n",
                yogaServiceCount("IOWatchdog"), yogaServiceCount("IOMobileFramebuffer"));
-        printf("Yoga services: AppleKeyStore=%d IOSurfaceRoot=%d IOFramebuffer=%d IOAccelerator=%d\n",
+        printf("Yoga services: AppleKeyStore=%d IOSurfaceRoot=%d IOFramebuffer=%d IOAccelerator=%d IOAES=%d IOEth=%d\n",
                yogaServiceCount("AppleKeyStore"), yogaServiceCount("IOSurfaceRoot"),
-               yogaServiceCount("IOFramebuffer"), yogaServiceCount("IOAccelerator"));
+               yogaServiceCount("IOFramebuffer"), yogaServiceCount("IOAccelerator"),
+               yogaServiceCount("IOAESAccelerator"), yogaServiceCount("IOEthernetInterface"));
         printf("Yoga panel: manager=%d display=%d watchdog=%d\n",
                yogaServiceCount("AppleDisplayManager"), yogaServiceCount("IODisplay"),
                yogaServiceCount("IOWatchdog"));

@@ -18,6 +18,7 @@ include = [
   "RamBlock",
   "Adreno740",
   "AdrenoMetal",
+  "SoftwareAES",
   "XnuPrelink",
   "DarwinBoot",
 ]
@@ -41,6 +42,7 @@ archives = [
 
 [kernel.embedded_components]
 GopFramebuffer = "build-yoga-display.py"
+SoftwareAES = "build-yoga-display.py"
 ShengUfs = "build-yoga-usb-storage.py"
 RamBlock = "build-yoga-usb-storage.py"
 Adreno740 = "build-yoga-adreno.py"
@@ -110,11 +112,14 @@ kernel_args = [
   # CDC can be enabled by adding yoga-early-usb-debug=1 to this boot entry.
   "yoga-usb-cdc=1",
   "offline-mobile-graphics-load=1",
+  "offline-mobile-graphics-client=1",
   "offline-iogpu-load=1",
+  "ethernet=1",
   "yoga-cx-probe=1",
   "yoga-gpu-bringup=1",
   "yoga-gpu-live=1",
   "gpu-metal=1",
+  "gpu-addon=1",
   "no-lc=1",
   "fb-bgra=1",
   "ca-triple-buffer=1",
@@ -156,4 +161,4 @@ data_seed_tool = "scripts/make-macos-data-seed.py"
 data_gib = 64
 skip_setup = false
 boot_shims = false
-gpu_addon = false
+gpu_addon = true

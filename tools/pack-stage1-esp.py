@@ -15,9 +15,44 @@ from pathlib import Path
 TRUST_SHA256 = '002db2e6ee9000c891bad43247bfa9c55ad6d3b2ee62e6c0b9e1965e78926da6'
 
 
-def check_trust_mapping(blob):
-    """Require a single empty address/length pair in /chosen/memory-map."""
+def verify_trust_bundle(blob, allow_owner_module=False):
+    """Verify either the exact 3-module 26C5035r bundle or 3 unchanged original modules + 1 owner module."""
+    if hashlib.sha256(blob).hexdigest() == TRUST_SHA256:
+        return 'original3'
+    if not allow_owner_module:
+        raise ValueError('Wrong, reordered or incomplete 26C5035r trust cache bundle')
+    count = struct.unpack_from('<I', blob, 0)[0]
+    if count != 4:
+        raise ValueError(f'Expected 4 TrustCache modules (3 original + 1 owner), got {count}')
+    starts = list(struct.unpack_from('<4I', blob, 4))
+    modules = [blob[starts[i]:(starts[i + 1] if i + 1 < count else len(blob))] for i in range(count)]
+    # Reconstruct the 3-module header + first 3 modules and confirm byte-for-byte identity with TRUST_SHA256.
+    cursor = 16
+    orig_starts = []
+    for mod in modules[:3]:
+        orig_starts.append(cursor)
+        cursor += len(mod)
+    rebuilt_orig = struct.pack('<4I', 3, *orig_starts) + b''.join(modules[:3])
+    if hashlib.sha256(rebuilt_orig).hexdigest() != TRUST_SHA256:
+        raise ValueError('First 3 TrustCache modules differ from the unchanged 26C5035r bundle')
+    # Validate module 3 (owner module) against DarwinBoot ValidTrustCaches rules.
+    owner = modules[3]
+    if len(owner) < 24 or struct.unpack_from('<I', owner, 0)[0] != 2:
+        raise ValueError('Invalid owner TrustCache module header')
+    entries = struct.unpack_from('<I', owner, 20)[0]
+    if not entries or len(owner) != 24 + entries * 24:
+        raise ValueError('Invalid owner TrustCache module size')
+    for i in range(entries):
+        at = 24 + i * 24
+        if not 1 <= owner[at + 20] <= 4 or (i and owner[at - 24:at - 4] >= owner[at:at + 20]):
+            raise ValueError('Invalid or unsorted CDHashes in owner TrustCache module')
+    return 'original3+owner1'
+
+
+def check_trust_mapping(blob, expect_addon=False):
+    """Require empty /chosen/memory-map TrustCache (and optional GpuAddon) slots."""
     slots = []
+    addon_slots = []
     gpu = []
     defaults = []
 
@@ -41,12 +76,16 @@ def check_trust_mapping(blob):
             defaults.append(tuple(attrs.get(k) for k in (b'kern.maxvnodes', b'sleep-disabled', b'vmm-present')))
         if b'TrustCache' in attrs:
             slots.append((path, attrs[b'TrustCache']))
+        if b'GpuAddon' in attrs:
+            addon_slots.append((path, attrs[b'GpuAddon']))
         for _ in range(children):
             pos = visit(pos, path)
         return pos
 
     if visit(0, ()) != len(blob) or slots != [((b'device-tree', b'chosen', b'memory-map'), bytes(16))]:
         raise ValueError('Expected one empty /chosen/memory-map/TrustCache slot')
+    if expect_addon and addon_slots != [((b'device-tree', b'chosen', b'memory-map'), bytes(16))]:
+        raise ValueError('Expected one empty /chosen/memory-map/GpuAddon slot')
     expected = tuple(struct.pack('<I', v) for v in (0x43050c01, 0x03d90000, 0xa000))
     if gpu != [expected]:
         raise ValueError('Missing or unexpected Yoga GPU chip ID or GPUCC range')
@@ -112,16 +151,26 @@ def main():
     parser.add_argument('--root-policies', type=Path)
     parser.add_argument('--data-seed', type=Path)
     parser.add_argument('--trust-cache', type=Path)
+    parser.add_argument('--gpu-addon', type=Path)
     parser.add_argument('--output-dir', required=True, type=Path)
     parser.add_argument('--unique-chip-id', default='0x1122334455667788')
     args = parser.parse_args()
     usb_root = args.root_policies is not None
     if usb_root != (args.data_seed is not None) or usb_root != (args.trust_cache is not None):
         parser.error('--root-policies, --data-seed and --trust-cache must be supplied together')
+    if args.gpu_addon is not None and not usb_root:
+        parser.error('--gpu-addon requires USB root inputs')
+    trust_mode = None
     if usb_root:
         trust = args.trust_cache.read_bytes()
-        if hashlib.sha256(trust).hexdigest() != TRUST_SHA256:
-            parser.error('Wrong, reordered or incomplete 26C5035r trust cache bundle')
+        try:
+            trust_mode = verify_trust_bundle(trust, allow_owner_module=args.gpu_addon is not None)
+        except ValueError as exc:
+            parser.error(str(exc))
+        if args.gpu_addon is not None:
+            addon_head = args.gpu_addon.read_bytes()[:24]
+            if len(addon_head) < 24 or addon_head[:8] != b'NGPUADD2' or struct.unpack_from('<Q', addon_head, 16)[0] != args.gpu_addon.stat().st_size:
+                parser.error('USB root --gpu-addon requires a valid NGPUADD2 archive')
         with args.kernel.open('rb') as kernel, args.root_policies.open('rb') as policies, args.data_seed.open('rb') as seed:
             mach_magic, cpu, _, kind = struct.unpack('<4I', kernel.read(16))
             if (mach_magic, cpu, kind) != (0xfeedfacf, 0x100000c, 12):
@@ -160,7 +209,8 @@ def main():
     from unixnu import devicetree  # noqa: E402
 
     adt_bytes = devicetree.generate(dtb_path, board_config, unique_chip_id=args.unique_chip_id,
-                                   root_policies=usb_root, data=usb_root, trust=usb_root)
+                                   root_policies=usb_root, data=usb_root, trust=usb_root,
+                                   addon=args.gpu_addon is not None)
 
     shutil.copy2(args.unixnu_efi, boot_dir / 'BOOTAA64.EFI')
     shutil.copy2(args.darwinboot_efi, payloads_dir / 'DarwinBoot.efi')
@@ -168,12 +218,15 @@ def main():
     payload_cfg = board_config.get('payload', {})
     kernel_args = ' '.join(str(x) for x in payload_cfg.get('kernel_args', ['-v', 'serial=3', 'vc-text=1', 'timebase-hz=19200000', 'debug=0x14e']))
     if usb_root:
-        check_trust_mapping(adt_bytes)
+        check_trust_mapping(adt_bytes, expect_addon=args.gpu_addon is not None)
         (payloads_dir / 'kernel.macho.trustcache').write_bytes(trust)
-        print(f'Apple TrustCache: {len(trust)} bytes, SHA256={TRUST_SHA256}, ADT slot checked')
+        print(f'TrustCache ({trust_mode}): {len(trust)} bytes, SHA256={hashlib.sha256(trust).hexdigest()}, ADT slot checked')
         kernel_args += ' native-source-storage=1 yoga-usb-root=1'
         shutil.copy2(args.root_policies, payloads_dir / 'kernel.macho.vroot')
         shutil.copy2(args.data_seed, payloads_dir / 'scratch-data.img')
+        if args.gpu_addon is not None:
+            shutil.copy2(args.gpu_addon, payloads_dir / 'kernel.macho.gpuaddon')
+            print(f'GPU addon: {args.gpu_addon.stat().st_size} bytes, GpuAddon ADT slot checked')
     early_reset_args = f'yoga-early-reset=1 {kernel_args}'
     early_reset_kernel = 'kernel.early-reset.macho'
     reset_after = '_PE_init_platform'

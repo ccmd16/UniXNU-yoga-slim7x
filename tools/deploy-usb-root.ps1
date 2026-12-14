@@ -183,9 +183,13 @@ $source = Join-Path $bundleRoot 'esp\EFI\UniXNU\Payloads'
 $configSource = Join-Path $bundleRoot 'esp\EFI\UniXNU\unixnu.toml'
 $files = @('DarwinBoot.efi', 'kernel.macho', 'kernel.macho.adt', 'kernel.macho.trustcache', 'kernel.macho.crypto-hmac.json',
            'kernel.macho.vroot', 'scratch-data.img')
+$hasGpuAddon = $null -ne $manifest.sha256.PSObject.Properties['esp/EFI/UniXNU/Payloads/kernel.macho.gpuaddon']
+if ($hasGpuAddon) {
+    $files += 'kernel.macho.gpuaddon'
+}
 foreach ($name in $files) {
     $property = $manifest.sha256.PSObject.Properties["esp/EFI/UniXNU/Payloads/$name"]
-    if ($name -eq 'kernel.macho.trustcache' -and
+    if (-not $hasGpuAddon -and $name -eq 'kernel.macho.trustcache' -and
         $property.Value -ne '002db2e6ee9000c891bad43247bfa9c55ad6d3b2ee62e6c0b9e1965e78926da6') {
         throw 'Expected the unchanged 26C5035r Static, System and App trust caches.'
     }
