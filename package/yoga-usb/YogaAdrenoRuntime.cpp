@@ -628,12 +628,12 @@ void yogaCoherenceProbe(NativeAdrenoVm *vm) {
     uint64_t hCoh = 0, hNc = 0;
     IOReturn st = buf ? mem.importTask(kernel_task, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(buf)), kBytes, 40u, kBytes)
                       : kIOReturnNoMemory;
-    unsigned step = 1u, attempts = 0u, dirtyLines = 0u, dirtyGpu = 0u, rdNew = 0u, rdOld = 0u, rdCpu = 0u, wrCpu = 0u, wrDram = 0u;
+    unsigned step = 1u, dirtyLines = 0u, dirtyGpu = 0u, rdNew = 0u, rdOld = 0u, rdCpu = 0u, wrCpu = 0u, wrDram = 0u;
     uint64_t bufPar = 0, dramPar = 0;
-    uint32_t w0 = 0;
+    uint32_t w0 = 0, dnc0 = 0, d0 = 0, t0 = 0;
     // Map only one cache/shareability class at a time; NativeAdrenoVm::preflight refuses
     // simultaneous cross-class aliases of the same physical pages (kIOReturnBadArgument).
-    if (!st) { step = 2u; st = vm->map(&mem, 0u, kIovaCoh, 3u, 1u, 3u, &hCoh); }
+    if (!st) { step = 2u; st = vm->map(&mem, 0u, kIovaNc, 3u, 0u, 2u, &hNc); }
     uint64_t phys[5] = {};
     for (size_t j = 0; !st && j < mem.spanCount(); ++j) {
         for (size_t at = 0; at < mem.spans()[j].bytes; at += 4096u) {
@@ -650,58 +650,48 @@ void yogaCoherenceProbe(NativeAdrenoVm *vm) {
         auto *R   = S + 2048u;
         auto *T   = S + 3072u;
         auto *Dnc = S + 4096u;
-        bool dirty = false;
-        for (unsigned attempt = 0; attempt < 8u && !st && !dirty; ++attempt) {
-            attempts = attempt + 1u;
+        // Phase 1 (diagnostic): check whether Oryon Device-GRE (readDramPage) and GPU Normal-NC
+        // Outer-Shareable (hNc, wb=0, sh=2) snoop CPU L1/L2 on X1E80100. Run gpuCopyPage(hNc)
+        // before readDramPage so Device-GRE cannot disturb S lines first.
+        for (unsigned i = 0; i < 1024u; ++i) { S[i] = 0x11110000u | i; Dnc[i] = 0u; }
+        st = NativeAdrenoMaintainOwnedPages(buf, kBytes, NativeAdrenoCleanInvalidate);
+        for (unsigned i = 0; i < 1024u; ++i) S[i] = 0x22220000u | i;
+        __asm__ volatile("dsb sy" ::: "memory");
+        bufPar = readParEl1(S);
+        if (!st && gpuCopyPage(kIovaNc, kIovaNc + 4u * 4096u)) {
+            (void)NativeAdrenoMaintainOwnedPages(buf + 4u * 4096u, 4096u, NativeAdrenoInvalidate);
+            dnc0 = Dnc[0];
+            for (unsigned i = 0; i < 1024u; i += 16u) dirtyGpu += (Dnc[i] == (0x11110000u | i));
+        }
+        if (!st && readDramPage(phys[0], words, &dramPar)) {
+            w0 = words[0];
+            for (unsigned i = 0; i < 1024u; i += 16u) dirtyLines += (words[i] == (0x11110000u | i));
+        }
+        if (hNc) { IOReturn ust = vm->unmap(hNc); hNc = 0; if (!st) st = ust; }
+
+        // Phase 2: switch exclusively to coherent WB-IS mapping (hCoh, wb=1, sh=3) and always
+        // run both directions of the hardware IO-coherence proof:
+        //   - Step 4 (CPU -> GPU): CPU writes S=0x2222xxxx without cleaning; GPU copies S -> D.
+        //   - Step 5/6 (GPU -> CPU): CPU loads all 64 cache lines of T=0x4444xxxx into hot L1D,
+        //     GPU overwrites T with R=0x3333xxxx, and CPU reads T without dc ivac. Only genuine
+        //     hardware cache snooping can invalidate CPU L1D so wrCpu == 1024.
+        if (!st) st = vm->map(&mem, 0u, kIovaCoh, 3u, 1u, 3u, &hCoh);
+        if (!st) {
             for (unsigned i = 0; i < 1024u; ++i) {
                 S[i] = 0x11110000u | i;
                 D[i] = 0u;
                 R[i] = 0x33330000u | i;
                 T[i] = 0x44440000u | i;
-                Dnc[i] = 0u;
             }
             st = NativeAdrenoMaintainOwnedPages(buf, kBytes, NativeAdrenoCleanInvalidate);
             for (unsigned i = 0; i < 1024u; ++i) S[i] = 0x22220000u | i;
             __asm__ volatile("dsb sy" ::: "memory");
-            bufPar = readParEl1(S);
-            dirtyLines = 0u;
-            dirtyGpu = 0u;
-            if (!st && readDramPage(phys[0], words, &dramPar)) {
-                w0 = words[0];
-                for (unsigned i = 0; i < 1024u; i += 16u) dirtyLines += (words[i] == (0x11110000u | i));
-            }
-            // If CPU VM_WIMG_IO snoops Oryon L1/L2/SLC (dirtyLines < 48), temporarily switch the
-            // mapping to non-coherent (wb=0, sh=2) with zero simultaneous aliasing, re-dirty S AFTER
-            // vm->map() (since vm->map calls publishForDevice), and verify S is genuinely dirty in
-            // CPU cache via a non-coherent GPU read into Dnc (page 4); then restore hCoh and re-dirty S.
-            if (!st && dirtyLines < 48u) {
-                if (hCoh) { st = vm->unmap(hCoh); hCoh = 0; }
-                if (!st) st = vm->map(&mem, 0u, kIovaNc, 3u, 0u, 2u, &hNc);
-                if (!st) {
-                    for (unsigned i = 0; i < 1024u; ++i) { S[i] = 0x11110000u | i; Dnc[i] = 0u; }
-                    st = NativeAdrenoMaintainOwnedPages(buf, kBytes, NativeAdrenoCleanInvalidate);
-                    for (unsigned i = 0; i < 1024u; ++i) S[i] = 0x22220000u | i;
-                    __asm__ volatile("dsb sy" ::: "memory");
-                }
-                if (!st && gpuCopyPage(kIovaNc, kIovaNc + 4u * 4096u)) {
-                    (void)NativeAdrenoMaintainOwnedPages(buf + 4u * 4096u, 4096u, NativeAdrenoInvalidate);
-                    for (unsigned i = 0; i < 1024u; i += 16u) dirtyGpu += (Dnc[i] == (0x11110000u | i));
-                }
-                if (hNc) { IOReturn ust = vm->unmap(hNc); hNc = 0; if (!st) st = ust; }
-                if (!st) st = vm->map(&mem, 0u, kIovaCoh, 3u, 1u, 3u, &hCoh);
-                if (!st && dirtyGpu >= 48u) {
-                    for (unsigned i = 0; i < 1024u; ++i) { S[i] = 0x11110000u | i; D[i] = 0u; }
-                    st = NativeAdrenoMaintainOwnedPages(buf, kBytes, NativeAdrenoCleanInvalidate);
-                    for (unsigned i = 0; i < 1024u; ++i) S[i] = 0x22220000u | i;
-                    __asm__ volatile("dsb sy" ::: "memory");
-                }
-            }
-            dirty = (dirtyLines >= 48u) || (dirtyGpu >= 48u);
         }
-        if (!st && dirty) {
+        if (!st) {
             step = 4u;
             if (gpuCopyPage(kIovaCoh, kIovaCoh + 4096u)) {
                 step = 5u;
+                d0 = D[0];
                 for (unsigned i = 0; i < 1024u; ++i) rdCpu += (D[i] == (0x22220000u | i));
                 if (readDramPage(phys[1], words)) {
                     for (unsigned i = 0; i < 1024u; ++i) {
@@ -717,15 +707,14 @@ void yogaCoherenceProbe(NativeAdrenoVm *vm) {
         __asm__ volatile("dsb sy" ::: "memory");
         if (!st && step == 5u && gpuCopyPage(kIovaCoh + 8192u, kIovaCoh + 12288u)) {
             step = 6u;
+            t0 = T[0];
             for (unsigned i = 0; i < 1024u; ++i) wrCpu += (T[i] == (0x33330000u | i));
             if (readDramPage(phys[3], words)) {
                 for (unsigned i = 0; i < 1024u; ++i) wrDram += (words[i] == (0x33330000u | i));
             }
         }
         (void)touch;
-        const bool dramPathPass = (dirtyLines >= 48u && rdNew == 1024u && wrCpu == 1024u && wrDram == 1024u);
-        const bool snoopPathPass = (dirtyGpu >= 48u && (rdNew == 1024u || rdCpu == 1024u) && wrCpu == 1024u);
-        pass = (step == 6u) && (dramPathPass || snoopPathPass);
+        pass = (step == 6u) && (rdNew == 1024u) && (rdCpu == 1024u) && (wrCpu == 1024u) && (wrDram == 1024u);
     }
     if (hNc) (void)vm->unmap(hNc);
     if (hCoh) (void)vm->unmap(hCoh);
@@ -736,9 +725,10 @@ void yogaCoherenceProbe(NativeAdrenoVm *vm) {
     unsigned walk = 1u;
     PE_parse_boot_argn("gpu-walk", &walk, sizeof(walk));
     native_adreno_walk_coherent[0] = (pass && walk && yogaWalkProbe(vm)) ? 1u : 0u;
-    IOLog("Yoga GPU coherence: d=%u/64 dg=%u/64 a=%u r=%u/%u rc=%u w=%u/%u st=0x%x k=%u bpar=%llx dpar=%llx w0=%x -> io=%u owned=%u walk=%u\n",
-          dirtyLines, dirtyGpu, attempts, rdNew, rdOld, rdCpu, wrCpu, wrDram, unsigned(st), step,
-          static_cast<unsigned long long>(bufPar), static_cast<unsigned long long>(dramPar), w0,
+    IOLog("Yoga GPU coherence: d=%u/64 dg=%u/64 r=%u/%u rc=%u w=%u/%u st=0x%x k=%u dnc0=%x d0=%x t0=%x w0=%x bpar=%llx dpar=%llx -> io=%u owned=%u walk=%u\n",
+          dirtyLines, dirtyGpu, rdNew, rdOld, rdCpu, wrCpu, wrDram, unsigned(st), step,
+          dnc0, d0, t0, w0,
+          static_cast<unsigned long long>(bufPar), static_cast<unsigned long long>(dramPar),
           native_adreno_io_coherent, native_adreno_owned_coherent, native_adreno_walk_coherent[0]);
 }
 

@@ -125,6 +125,19 @@ jobs:
           echo "YOGA_ROOT_POLICIES=$RUNNER_TEMP/yoga-root-policies" >> "$GITHUB_ENV"
           python3 ../UniXNU-yoga-slim7x/tools/prepare-usb-root-ci.py "$OUT_DIR/tree" "$RUNNER_TEMP"
 
+      - name: Restore XNU object and fakeroot cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            UniXNU/out/yoga-slim7x/macos-27.3-26C5035r/yoga_slim7x_macos/tree/build/xnu/ios-obj
+            UniXNU/out/yoga-slim7x/macos-27.3-26C5035r/yoga_slim7x_macos/tree/build/xnu/obj
+            UniXNU/out/yoga-slim7x/macos-27.3-26C5035r/yoga_slim7x_macos/tree/.cache/fakeroot
+            UniXNU/out/yoga-slim7x/macos-27.3-26C5035r/yoga_slim7x_macos/tree/.cache/xnu-work
+            UniXNU/out/yoga-slim7x/macos-27.3-26C5035r/yoga_slim7x_macos/xnu-inputs.json
+          key: yoga-xnu-v1-6f346bb4-${{ hashFiles('UniXNU-yoga-slim7x/feeds.toml', 'UniXNU-yoga-slim7x/configs/yoga_slim7x_macos_defconfig', 'UniXNU-yoga-slim7x/patches/**') }}
+          restore-keys: |
+            yoga-xnu-v1-6f346bb4-
+
       - name: Build the Yoga USB System and Data kernel
         working-directory: UniXNU
         run: |
