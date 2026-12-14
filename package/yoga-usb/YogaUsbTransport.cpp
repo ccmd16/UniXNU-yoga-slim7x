@@ -266,7 +266,7 @@ bool yogaUsbLogSync()
 
 namespace {
 uint64_t journalSector;
-constexpr uint32_t journalBlocks = 262144;
+constexpr uint32_t journalBlocks = 1048576;
 }
 
 bool yogaJournalOpen(bool &enabled)

@@ -80,7 +80,7 @@ static void journalTests() {
             assert(j.cursor == 3);
             assert(j.transfer(s, cow, id, &b, false, 0, 8192, oom) == 8192);
             assert(!b.data[3583] && b.data[3584] == 7 && b.data[4607] == 7 && !b.data[4608]);
-            static_assert(YogaDataJournal::end == 262143, "1 GiB with trailing anchor");
+            static_assert(YogaDataJournal::end == 1048575, "4 GiB with trailing anchor");
             j.cursor = YogaDataJournal::end - 1;
             assert(!j.transfer(s, cow, id, &b, true, 0, 512, oom));
         }

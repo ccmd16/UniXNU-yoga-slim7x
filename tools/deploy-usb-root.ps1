@@ -130,7 +130,7 @@ try {
     $logId = [BitConverter]::ToString($logHeader, 8, 16).Replace('-', '').ToLowerInvariant()
     if ($EnableDataJournal) {
         $dataPath = Join-Path $media "data-journal-$Revision.bin"
-        $dataBlocks = 262144
+        $dataBlocks = 1048576
         $dataLength = $dataBlocks * 4096
         $anchor = New-Object byte[] 4096
         if (-not [IO.File]::Exists($dataPath)) {
@@ -170,7 +170,7 @@ try {
         }
         $dataLba = [uint64]($dataOffset / 512)
         $dataId = [BitConverter]::ToString($anchor, 8, 16).Replace('-', '').ToLowerInvariant()
-        Write-Output "Verified external 1 GiB Data journal for $Revision."
+        Write-Output "Verified external 4 GiB Data journal for $Revision."
     }
 } finally { $raw.Dispose() }
 

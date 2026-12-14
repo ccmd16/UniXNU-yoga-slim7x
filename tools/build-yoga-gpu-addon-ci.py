@@ -148,6 +148,16 @@ def main():
         pac_rewrite.write_text(pac_text.replace(old_rule, new_rule, 1))
         print('Applied upstream UniXNU#361 outlined tail-call x0-x28 fix to rust-pac-rewrite.py', flush=True)
     run(sys.executable, tree / 'scripts/test-rust-pac-rewrite.py')
+    # Surface the exact metal2vulkan floor refusal detail (after "contract: ") in 64-byte kernel diag buffer.
+    plugin_mm = tree / 'drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm'
+    plugin_text = plugin_mm.read_text()
+    old_diag = 'snprintf(text, sizeof text, "PUB no device: %.40s", nmb_last_error());'
+    new_diag = ('const char *err = nmb_last_error(); '
+                'const char *detail = err ? strstr(err, "contract: ") : nullptr; '
+                'snprintf(text, sizeof text, "PUB:%.58s", detail ? detail + 10 : (err ? err : ""));')
+    if old_diag in plugin_text:
+        plugin_mm.write_text(plugin_text.replace(old_diag, new_diag, 1))
+        print('Patched NativeAdrenoMetalPlugin.mm PUB no device diag to show floor detail', flush=True)
     run(sys.executable, tree / 'scripts/build-adreno-metal-plugin.py',
         '--target', 'macos27', '--no-replay', '--reuse-bridge')
 

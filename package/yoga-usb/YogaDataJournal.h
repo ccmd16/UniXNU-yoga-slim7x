@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
-// Dedicated, contiguous exFAT file. Blocks 0 and 262143 are immutable anchors.
+// Dedicated, contiguous exFAT file. Blocks 0 and 1048575 are immutable anchors.
 // A record is committed by its header, after the payload has reached media.
 // Never reuse space or quietly reset a damaged or foreign journal.
 bool yogaJournalOpen(bool &enabled);
@@ -15,7 +15,7 @@ struct YogaDataJournal {
         uint8_t seed[32], digest[32];
     };
     static_assert(sizeof(Header) == 88, "journal format");
-    static constexpr unsigned end = 262143, chunk = 65536, allocation = chunk + 8192;
+    static constexpr unsigned end = 1048575, chunk = 65536, allocation = chunk + 8192;
     uint8_t *stage = nullptr;
     uint32_t cursor = 1;
     bool enabled = false, failed = false;

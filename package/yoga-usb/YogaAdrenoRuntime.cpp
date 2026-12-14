@@ -26,6 +26,7 @@
 #include "NativeAdrenoGpuContext.h"
 #include "NativeAdrenoIrq.h"
 #include "NativeAdrenoKernelTime.h"
+#include "NativeAdrenoMemory.h"
 #include "NativeAdrenoPwrup.h"
 #include "NativeAdrenoRing.h"
 #include "NativeAdrenoSubmit.h"
@@ -57,6 +58,7 @@ __attribute__((weak, visibility("hidden"))) int boot_log_export_put(uint32_t, ui
 extern volatile uint32_t native_adreno_wc_enabled;
 extern volatile uint32_t native_adreno_owned_coherent;
 extern volatile uint32_t native_adreno_io_coherent;
+extern volatile uint32_t native_adreno_walk_coherent[3];
 extern volatile uint32_t native_adreno_diag;
 extern uint64_t (*native_adreno_vm_now_us)(void);
 extern volatile uint32_t native_adreno_table_switches[8];
@@ -311,6 +313,178 @@ int timerRead(void *, uint32_t reg, uint32_t *val) {
     return ringRead(nullptr, reg, val);
 }
 
+int gmuTimerRead(void *, uint32_t reg, uint32_t *val) {
+    // NativeAdrenoTimer GMU offsets (0x14220/0x14224) are byte offsets from GMU base (gpu + 0x6a000).
+    if (!gGpu || !val || (reg & 3u) || (0x6a000u + reg + 4u) > kGpuSize) return 1;
+    uint64_t esr = 0;
+    return yoga_safe_mmio_rd32(gGpu + (0x6a000u + reg) / 4u, val, &esr) ? 0 : 1;
+}
+
+bool readDramPage(uint64_t pa, uint32_t *out) {
+    IOMemoryDescriptor *d = IOMemoryDescriptor::withPhysicalAddress(
+        static_cast<IOPhysicalAddress>(pa), 4096u, kIODirectionInOut);
+    if (!d) return false;
+    IOMemoryMap *m = d->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache);
+    d->release();
+    if (!m) return false;
+    auto *p = reinterpret_cast<const volatile uint32_t *>(m->getVirtualAddress());
+    for (unsigned i = 0; i < 1024u; ++i) out[i] = p[i];
+    m->release();
+    return true;
+}
+
+bool cpFence(const uint32_t *words, size_t count) {
+    static const NativeAdrenoRingClock clk{nullptr, ringNow, ringIdle};
+    uint32_t fence = 0, obs = 0;
+    if (gRing.submit(words, count, &fence)) return false;
+    return gRing.wait(fence, &clk, 200000u, &obs) == NativeAdrenoRingFenceComplete;
+}
+
+bool gpuCopyPage(uint64_t src, uint64_t dst) {
+    uint32_t words[8] = {};
+    if (AdrenoPM4Type7(0x75u, 5u, &words[0]) != AdrenoPM4Success ||
+        AdrenoPM4Type7(0x12u, 0u, &words[6]) != AdrenoPM4Success) return false;
+    words[1] = 1024u;
+    words[2] = static_cast<uint32_t>(src);
+    words[3] = static_cast<uint32_t>(src >> 32);
+    words[4] = static_cast<uint32_t>(dst);
+    words[5] = static_cast<uint32_t>(dst >> 32);
+    return cpFence(words, 7u);
+}
+
+// Prove bidirectional CPU<->GPU hardware IO-coherence on X1-85 (0x43050c01, ADRENO_QUIRK_HAS_CACHED_COHERENT)
+// before advertising NativeAdrenoParamsOwnedCoherent (required by Turnip/metal2vulkan SHARED_MEMORY floor).
+bool yogaWalkProbe(NativeAdrenoVm *vm) {
+    constexpr uint64_t kBase = 0x18100000ull;
+    constexpr uint32_t kBytes = 2u * 4096u;
+    LiveDmaBuf buf;
+    if (!buf.alloc(kBytes, false)) return false;
+    auto *A = reinterpret_cast<volatile uint32_t *>(buf.va);
+    auto *B = A + 1024u;
+    for (unsigned i = 0; i < 1024u; ++i) { A[i] = 0x66660000u | i; B[i] = 0u; }
+    (void)NativeAdrenoMaintainOwnedPages(buf.va, kBytes, NativeAdrenoCleanInvalidate);
+    NativeAdrenoMemory mem;
+    IOReturn st = mem.importTask(kernel_task, reinterpret_cast<uint64_t>(buf.va), kBytes, 40u, kBytes);
+    uint64_t phys[2] = {buf.pagePa(0u), buf.pagePa(4096u)};
+    static uint32_t words[1024];
+    unsigned dirtyAt = 0, copied = 0;
+    uint32_t fault[4] = {};
+    for (unsigned attempt = 0; attempt < 8u && !st && phys[0] && phys[1] && !dirtyAt; ++attempt) {
+        uint64_t handle = 0, pte = 0;
+        native_adreno_walk_coherent[0] = 1u;
+        st = vm->map(&mem, 0u, kBase + attempt * 0x200000ull, 3u, 1u, 3u, &handle);
+        native_adreno_walk_coherent[0] = 0u;
+        if (st) break;
+        if (vm->leafPhysical(phys[0], &pte) && readDramPage(pte & ~0xfffull, words)) {
+            const uint64_t inDram = uint64_t(words[(pte & 0xfffu) / 4u]) |
+                                    (uint64_t(words[(pte & 0xfffu) / 4u + 1u]) << 32);
+            if ((inDram & 0x0000fffffffff000ull) != phys[0]) {
+                dirtyAt = attempt + 1u;
+                const uint64_t iova = kBase + attempt * 0x200000ull;
+                if (gpuCopyPage(iova, iova + 4096u) && readDramPage(phys[1], words)) {
+                    for (unsigned i = 0; i < 1024u; ++i) copied += (words[i] == (0x66660000u | i));
+                }
+                (void)vm->faultState(fault);
+            }
+        }
+        (void)vm->unmap(handle);
+    }
+    if (fault[0]) {
+        uint32_t far[3] = {};
+        if (NativeAdrenoGpuContext *context = NativeAdrenoGpuContextObject()) {
+            (void)context->clearFault(fault[0], far);
+        }
+    }
+    const bool pass = !st && dirtyAt && copied == 1024u && !fault[0];
+    (void)NativeAdrenoMaintainOwnedPages(buf.va, kBytes, NativeAdrenoCleanInvalidate);
+    (void)mem.release();
+    buf.free();
+    IOLog("Yoga GPU walk-probe: d=%u copied=%u/1024 fault=%x st=0x%x -> %s\n",
+          dirtyAt, copied, fault[0], unsigned(st), pass ? "on" : "off");
+    return pass;
+}
+
+void yogaCoherenceProbe(NativeAdrenoVm *vm) {
+    unsigned wanted = 1u;
+    PE_parse_boot_argn("gpu-coherent", &wanted, sizeof(wanted));
+    if (!wanted || !vm) {
+        IOLog("Yoga GPU coherence: skip wanted=%u vm=%u\n", wanted, unsigned(vm != nullptr));
+        return;
+    }
+    constexpr uint64_t kIova = 0x18000000ull;
+    constexpr uint32_t kBytes = 4u * 4096u;
+    LiveDmaBuf buf;
+    NativeAdrenoMemory mem;
+    uint64_t handle = 0;
+    IOReturn st = buf.alloc(kBytes, false)
+                      ? mem.importTask(kernel_task, reinterpret_cast<uint64_t>(buf.va), kBytes, 40u, kBytes)
+                      : kIOReturnNoMemory;
+    unsigned step = 1u, attempts = 0u, dirtyLines = 0u, rdNew = 0u, rdOld = 0u, wrCpu = 0u, wrDram = 0u;
+    if (!st) { step = 2u; st = vm->map(&mem, 0u, kIova, 3u, 1u, 3u, &handle); }
+    uint64_t phys[4] = {buf.pagePa(0u), buf.pagePa(4096u), buf.pagePa(8192u), buf.pagePa(12288u)};
+    static uint32_t words[1024];
+    bool pass = false;
+    if (!st && phys[0] && phys[1] && phys[2] && phys[3]) {
+        step = 3u;
+        auto *S = reinterpret_cast<volatile uint32_t *>(buf.va);
+        auto *D = S + 1024u;
+        auto *R = S + 2048u;
+        auto *T = S + 3072u;
+        bool dirty = false;
+        for (unsigned attempt = 0; attempt < 8u && !st && !dirty; ++attempt) {
+            attempts = attempt + 1u;
+            for (unsigned i = 0; i < 1024u; ++i) {
+                S[i] = 0x11110000u | i;
+                D[i] = 0u;
+                R[i] = 0x33330000u | i;
+                T[i] = 0x44440000u | i;
+            }
+            st = NativeAdrenoMaintainOwnedPages(buf.va, kBytes, NativeAdrenoCleanInvalidate);
+            for (unsigned i = 0; i < 1024u; ++i) S[i] = 0x22220000u | i;
+            __asm__ volatile("dsb sy" ::: "memory");
+            dirtyLines = 0u;
+            if (!st && readDramPage(phys[0], words)) {
+                for (unsigned i = 0; i < 1024u; i += 16u) dirtyLines += (words[i] == (0x11110000u | i));
+            }
+            dirty = (dirtyLines >= 48u);
+        }
+        if (!st && dirty) {
+            step = 4u;
+            if (gpuCopyPage(kIova, kIova + 4096u) && readDramPage(phys[1], words)) {
+                step = 5u;
+                for (unsigned i = 0; i < 1024u; ++i) {
+                    rdNew += (words[i] == (0x22220000u | i));
+                    rdOld += (words[i] == (0x11110000u | i));
+                }
+            }
+        }
+        if (!st && step == 5u) st = NativeAdrenoMaintainOwnedPages(const_cast<uint32_t *>(T), 4096u, NativeAdrenoClean);
+        uint32_t touch = 0u;
+        for (unsigned i = 0; i < 1024u; ++i) touch += T[i];
+        __asm__ volatile("dsb sy" ::: "memory");
+        if (!st && step == 5u && gpuCopyPage(kIova + 8192u, kIova + 12288u)) {
+            step = 6u;
+            for (unsigned i = 0; i < 1024u; ++i) wrCpu += (T[i] == (0x33330000u | i));
+            if (readDramPage(phys[3], words)) {
+                for (unsigned i = 0; i < 1024u; ++i) wrDram += (words[i] == (0x33330000u | i));
+            }
+        }
+        (void)touch;
+        pass = (step == 6u && dirtyLines >= 48u && rdNew == 1024u && wrCpu == 1024u && wrDram == 1024u);
+    }
+    if (handle) (void)vm->unmap(handle);
+    if (buf.va) (void)NativeAdrenoMaintainOwnedPages(buf.va, kBytes, NativeAdrenoCleanInvalidate);
+    (void)mem.release();
+    buf.free();
+    native_adreno_io_coherent = pass ? 1u : 0u;
+    unsigned walk = 1u;
+    PE_parse_boot_argn("gpu-walk", &walk, sizeof(walk));
+    native_adreno_walk_coherent[0] = (pass && walk && yogaWalkProbe(vm)) ? 1u : 0u;
+    IOLog("Yoga GPU coherence: d=%u/64 a=%u r=%u/%u w=%u/%u st=0x%x k=%u -> io=%u owned=%u walk=%u\n",
+          dirtyLines, attempts, rdNew, rdOld, wrCpu, wrDram, unsigned(st), step,
+          native_adreno_io_coherent, native_adreno_owned_coherent, native_adreno_walk_coherent[0]);
+}
+
 uint32_t cb0Fsr() {
     if (!gSmmu || !gCtxReport.id1) return 0xffffffffu;
     const uint32_t id1 = gCtxReport.id1;
@@ -512,7 +686,6 @@ void runPublishedSelfTest(IOService *svc) {
         stage = 9;
         auto *iw = reinterpret_cast<volatile uint32_t *>(maps[0]->getVirtualAddress());
         auto *tw = reinterpret_cast<volatile uint32_t *>(maps[1]->getVirtualAddress());
-        boPar = readParEl1(iw);
         tw[0] = 0xdeadbeefu;
         tw[1] = 0xdeadbeefu;
         tw[2] = 0xdeadbeefu;
@@ -528,6 +701,7 @@ void runPublishedSelfTest(IOService *svc) {
                 iw[i * 4u + 3u] = vals[i];
             }
             __asm__ volatile("dsb sy" ::: "memory");
+            boPar = readParEl1(iw);
 
             NativeAdrenoAbiSubmit sub{};
             sub.buffer_count = 1u;
@@ -541,12 +715,26 @@ void runPublishedSelfTest(IOService *svc) {
                 const NativeAdrenoAbiWaitFence wf{srep.fence, 500000000ull};
                 st = wcall(uc, NativeAdrenoMethodWaitFence, &wf, nullptr);
             }
-            if (!st) {
+            __asm__ volatile("dsb sy" ::: "memory");
+            got[0] = tw[0];
+            got[1] = tw[1];
+            got[2] = tw[2];
+            if (st) {
+                gpuWr(A740_CP_SQE_STAT_ADDR, 0u);
+                const uint32_t sqePc = gpuRd(A740_CP_SQE_STAT_DATA);
+                gpuWr(A740_CP_SQE_STAT_ADDR, 1u);
+                const uint32_t sqeOp = gpuRd(A740_CP_SQE_STAT_DATA);
+                auto *mp = reinterpret_cast<const volatile uint32_t *>(gGpuCpu[2]);
+                uint64_t ttbr0 = 0;
+                if (NativeAdrenoGpuContext *ctx = NativeAdrenoGpuContextObject()) (void)ctx->readTtbr0(&ttbr0);
+                IOLog("Yoga GPU selftest stall: rbbm=%x hwf=%x int0=%x r=%x w=%x bvr=%x mp=%x/%x/%x/%x sqe=%x/%x ttbr=%llx sw=%u/%u/%u\n",
+                      gpuRd(A740_RBBM_STATUS), gpuRd(A740_CP_HW_FAULT), gpuRd(A740_RBBM_INT_0_STATUS),
+                      gpuRd(A740_CP_RB_RPTR), gpuRd(A740_CP_RB_WPTR), gpuRd(0x0a66u),
+                      mp[0], mp[1], mp[2], mp[3], sqePc, sqeOp,
+                      static_cast<unsigned long long>(ttbr0),
+                      native_adreno_table_switches[0], native_adreno_table_switches[1], native_adreno_table_switches[2]);
+            } else {
                 stage = 11;
-                __asm__ volatile("dsb sy" ::: "memory");
-                got[0] = tw[0];
-                got[1] = tw[1];
-                got[2] = tw[2];
                 if (got[0] != vals[0] || got[1] != vals[1] || got[2] != vals[2]) {
                     st = kIOReturnError;
                 }
@@ -777,9 +965,14 @@ extern "C" bool yoga_gpu_live_bringup(void) {
     }
 
     // Step 3: Upstream Adreno740 SMMU CB0 context (bank 0, ASID 2, SIDs 0 & 1) + 11 kernel BOs.
-    native_adreno_owned_coherent = 0u;
+    // Default gpu-owned-coherent=1 on X1-85 (only effective after yogaCoherenceProbe proves IO coherence).
+    unsigned wantOwnedCoherent = 1u;
+    PE_parse_boot_argn("gpu-owned-coherent", &wantOwnedCoherent, sizeof(wantOwnedCoherent));
+    native_adreno_owned_coherent = wantOwnedCoherent ? 1u : 0u;
     native_adreno_io_coherent = 0u;
-    native_adreno_wc_enabled = 1u;
+    unsigned wantWc = 1u;
+    PE_parse_boot_argn("gpu-wc", &wantWc, sizeof(wantWc));
+    native_adreno_wc_enabled = wantWc ? 1u : 0u;
     native_adreno_diag = 0u;
 
     const IOReturn ctxSt = NativeAdrenoGpuContextBringup(
@@ -900,13 +1093,35 @@ extern "C" bool yoga_gpu_live_bringup(void) {
         return false;
     }
 
-    // Step 6: Attach IRQ decoder, CP timestamp timer, Submit engine, and publish NativeAdrenoGpu!
+    // Step 6: Attach IRQ decoder, prove IO-coherence, verify 19.2 MHz counter, attach Submit & publish!
     (void)gIrq.attach(&rio);
     (void)gIrq.programMask(nullptr);
-    static const NativeAdrenoTimeIo gTimerIo{nullptr, timerRead};
-    const IOReturn timerSt = gTimer.attach(&gTimerIo, NativeAdrenoTimeCp);
 
     NativeAdrenoVm *vm = NativeAdrenoGpuContextVm();
+    yogaCoherenceProbe(vm);
+
+    static const NativeAdrenoTimeIo gCpTimerIo{nullptr, timerRead};
+    static const NativeAdrenoTimeIo gGmuTimerIo{nullptr, gmuTimerRead};
+    IOReturn timerSt = gTimer.attach(&gCpTimerIo, NativeAdrenoTimeCp);
+    uint64_t t1 = 0, t2 = 0;
+    const char *timerSrc = "cp";
+    if (!timerSt) {
+        (void)gTimer.read(&t1);
+        IODelay(100);
+        (void)gTimer.read(&t2);
+        if (t1 == 0 || t2 < t1) {
+            (void)gTimer.detach();
+            timerSt = gTimer.attach(&gGmuTimerIo, NativeAdrenoTimeGmu);
+            timerSrc = "gmu";
+            t1 = t2 = 0;
+            if (!timerSt) {
+                (void)gTimer.read(&t1);
+                IODelay(100);
+                (void)gTimer.read(&t2);
+            }
+        }
+    }
+
     const IOReturn subSt = vm ? gSubmit.attach(vm, &gRing) : kIOReturnNotReady;
     if (subSt) {
         IOLog("Yoga GPU live: submit attach failed=0x%x\n", unsigned(subSt));
@@ -921,8 +1136,10 @@ extern "C" bool yoga_gpu_live_bringup(void) {
         vm, &gSubmit, &gRing, &clock, timerSt ? nullptr : &gTimer,
         &gYogaDeviceInfo, ias, 40u);
     gPublished = (pubSt == kIOReturnSuccess);
-    IOLog("Yoga GPU live publish: st=0x%x ias=%u tbl=%u timer=%x\n",
-          unsigned(pubSt), ias, gSubmit.tableMode(), unsigned(timerSt));
+    IOLog("Yoga GPU live publish: st=0x%x ias=%u tbl=%u timer=%s:%x ticks=%llu->%llu flags_coh=%u\n",
+          unsigned(pubSt), ias, gSubmit.tableMode(), timerSrc, unsigned(timerSt),
+          static_cast<unsigned long long>(t1), static_cast<unsigned long long>(t2),
+          unsigned(NativeAdrenoUserClient::ownedCoherent()));
     if (!gPublished) return false;
 
     __atomic_store_n(&gLiveActive, true, __ATOMIC_RELEASE);
