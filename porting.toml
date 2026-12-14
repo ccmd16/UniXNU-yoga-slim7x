@@ -15,6 +15,7 @@ inputs = ["Lenovo Yoga Slim 7x (Qualcomm Snapdragon X Elite X1E-78-100, 12x Oryo
 configuration = ["Format 2 board.toml targets macos-27.3-26C5035r with yoga_slim7x_macos_defconfig and the verified source storage runtime."]
 procedure = ["Validate configuration with ./unixnu defconfig yoga_slim7x_macos_defconfig -D ../UniXNU-yoga-slim7x and porting-record.py check."]
 findings = [
+  "Applied upstream UniXNU#361 rust-pac-rewrite.py outlined tail-call x0-x28 classification in tools/build-yoga-gpu-addon-ci.py (fixing CI #74 FAIL-CLOSED br x23 in _OUTLINED_FUNCTION_37 on Rust 1.98.0 macOS 26 runner) and fixed stage1-kernel.yml bridge cache path to yoga_slim7x_macos.",
   "Added SoftwareAES component, offline-mobile-graphics-client=1, ethernet=1, gpu-addon=1, and gpu_addon=true in board.toml to unblock AppleImage4 (/defaults expert lock), IOTimeSyncFamily/clocksyncd (WindowServer TimeSync clock), and /Library/GPUBundles Metal plugin installation on macOS 27.3.",
   "Pinned Sm8550Platform sparse path kits/Sm8550Platform in feeds.toml so UniXNU kernel preflight resolves Adreno740 header/source dependencies cleanly without compiling SM8550 GMU code.",
   "Set /defaults kern.maxvnodes=99328, sleep-disabled=1 and vmm-present=1 in board.toml (matching UniXNU-sheng macOS 27.3) and verify all three in tools/pack-stage1-esp.py. Without kern.maxvnodes, BCM2837 CONFIG_VNODES=1024 triggered vnode-limit kills at 172.8 s in #58.",
@@ -516,6 +517,7 @@ inputs = ["UniXNU Format 2 packaging and macos-26 GitHub Actions CI."]
 configuration = ["stage1-kernel.yml validates the porting record, signs and validates the pinned IPSW windows, prelinks the native EL1 4 KiB kernel, and packages it with the EFI loaders, verified policy bundle and Data seed."]
 procedure = ["Run stage1-kernel.yml and porting-record.yml on every push to main."]
 findings = [
+  "Patched tree/scripts/rust-pac-rewrite.py in tools/build-yoga-gpu-addon-ci.py per upstream UniXNU#361 (accepting x0-x28 in outlined tail calls and running test-rust-pac-rewrite.py) after CI #74 failed closed on br x23 in _OUTLINED_FUNCTION_37, and corrected stage1-kernel.yml bridge cache path to yoga_slim7x_macos.",
   "Added tools/build-yoga-gpu-addon-ci.py and stage1-kernel.yml Cargo/bridge caching to build macOS 27.3 Turnip, Rust metal2vulkan bridge, NativeAdrenoMetal.bundle, NGPUADD2 kernel.macho.gpuaddon, and a 4-module TrustCache (3 unchanged 26C5035r modules + owner module), with pack-stage1-esp.py and deploy-usb-root.ps1 supporting the optional 8th payload.",
   "Drop the ineffective watchdogd override on fresh Data, preserve unrelated job keys, and test the migration marker and copied policy. Initialize the optional watchdog metaclasses only if no IOWatchdog class already exists.",
   "On fresh development Data only, follow UniXNU-sheng 00ba909 BootWatchdogPolicy.c and add the empty disabled.migrated marker next to the watchdogd override. Check both files on scratch and final volumes. This temporarily leaves the board without the userspace watchdog. Preserve other launch jobs.",
