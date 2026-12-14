@@ -179,7 +179,7 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            UniXNU/out/yoga-slim7x/macos-27.3-26C5035r/yoga_slim7x_macos_defconfig/tree/build/adreno-metal-bridge/macos27
+            UniXNU/out/yoga-slim7x/macos-27.3-26C5035r/yoga_slim7x_macos/tree/build/adreno-metal-bridge/macos27
           key: yoga-m2v-macos27-${{ hashFiles('UniXNU/scripts/data/gpu-metal-vulkan-inputs.json', 'UniXNU/scripts/build-adreno-metal-bridge.py') }}
           restore-keys: |
             yoga-m2v-macos27-

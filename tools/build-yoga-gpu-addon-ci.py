@@ -139,6 +139,15 @@ def main():
     run(venv / 'bin/python', '-m', 'pip', 'install', '-q', '-r', tree / 'scripts/requirements-adreno-compiler.txt')
 
     run(sys.executable, tree / 'scripts/build-turnip-darwin.py', '--target', 'macos27')
+    # Upstream UniXNU#361: current Rust/LLVM emits outlined tail calls via x19-x28 (e.g. br x23).
+    pac_rewrite = tree / 'scripts/rust-pac-rewrite.py'
+    pac_text = pac_rewrite.read_text()
+    old_rule = "if 'OUTLINED_FUNCTION_' in sym_name and 0 <= tracked <= 17:"
+    new_rule = "if 'OUTLINED_FUNCTION_' in sym_name and 0 <= tracked <= 28:"
+    if old_rule in pac_text:
+        pac_rewrite.write_text(pac_text.replace(old_rule, new_rule, 1))
+        print('Applied upstream UniXNU#361 outlined tail-call x0-x28 fix to rust-pac-rewrite.py', flush=True)
+    run(sys.executable, tree / 'scripts/test-rust-pac-rewrite.py')
     run(sys.executable, tree / 'scripts/build-adreno-metal-plugin.py',
         '--target', 'macos27', '--no-replay', '--reuse-bridge')
 
