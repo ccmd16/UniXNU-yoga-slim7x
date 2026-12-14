@@ -333,6 +333,36 @@ bool yogaJournalIO(bool write, uint32_t block, uint8_t *data, uint32_t count)
     return ok;
 }
 
+extern "C" bool yoga_usb_read_zap(uint8_t *buf, uint32_t maxBytes, uint32_t *outBytes)
+{
+    if (outBytes) *outBytes = 0;
+    if (!buf || maxBytes < 52u) return false;
+    uint64_t lba = 0;
+    uint32_t bytes = 0;
+    const bool hasLba = PE_parse_boot_argn("yoga-zap-lba", &lba, sizeof(lba));
+    const bool hasLen = PE_parse_boot_argn("yoga-zap-bytes", &bytes, sizeof(bytes));
+    if (!hasLba || !hasLen || !storageReady || !lba || (lba % kSectorsPerBlock) != 0 ||
+        bytes < 52u || bytes > maxBytes || bytes > 16384u) return false;
+    const uint32_t sectors = ((bytes + 4095u) & ~4095u) / 512u;
+    if (!sectors || sectors > YOGA_USB_READ_BYTES / 512u || lba > UINT32_MAX - (sectors - 1u) ||
+        lba >= storage.sectors || sectors > storage.sectors - lba ||
+        (lba < endSector && firstSector < lba + sectors) ||
+        (logBlocks && lba < logSector + logBlocks * kSectorsPerBlock && logSector < lba + sectors) ||
+        (journalSector && lba < journalSector + journalBlocks * kSectorsPerBlock && journalSector < lba + sectors)) {
+        return false;
+    }
+    IOLockLock(ioLock);
+    if (!claimNormalBus()) { IOLockUnlock(ioLock); return false; }
+    const bool ok = (yoga_usb_msc_read(&storage, static_cast<uint32_t>(lba), static_cast<uint16_t>(sectors)) == 0);
+    if (ok) {
+        memcpy(buf, storage.buffer, bytes);
+        if (outBytes) *outBytes = bytes;
+    }
+    releaseBus();
+    IOLockUnlock(ioLock);
+    return ok;
+}
+
 #include "YogaTelemetry.h"
 #include "YogaAdreno.h"
 #include <IOKit/IODeviceTreeSupport.h>

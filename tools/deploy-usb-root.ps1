@@ -131,18 +131,53 @@ try {
     if ($EnableDataJournal) {
         $dataPath = Join-Path $media "data-journal-$Revision.bin"
         $dataBlocks = 1048576
-        $dataLength = $dataBlocks * 4096
+        $dataLength = [int64]$dataBlocks * 4096L
         $anchor = New-Object byte[] 4096
         if (-not [IO.File]::Exists($dataPath)) {
             [Text.Encoding]::ASCII.GetBytes('YOGADAT1').CopyTo($anchor, 0)
             [Guid]::NewGuid().ToByteArray().CopyTo($anchor, 8)
             [BitConverter]::GetBytes([uint32]$dataBlocks).CopyTo($anchor, 24)
-            $file = [IO.FileStream]::new($dataPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+            $pads = @()
+            try {
+                for ($attempt = 0; $attempt -lt 16; $attempt++) {
+                    $file = [IO.FileStream]::new($dataPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+                    try {
+                        $file.SetLength($dataLength)
+                        $file.Flush($true)
+                    } finally { $file.Dispose() }
+                    $extents = fsutil.exe file queryextents $dataPath | Out-String
+                    $records = [regex]::Matches($extents, '(?im)^\s*VCN:\s*0x([0-9a-f]+)[^\r\n]*?0x([0-9a-f]+)\s+LCN:\s*0x([0-9a-f]+)')
+                    if ($records.Count -eq 1 -and $records[0].Groups[1].Value -eq '0' -and
+                        [uint64]$dataLength -le ([Convert]::ToUInt64($records[0].Groups[2].Value, 16) * $clusterBytes)) {
+                        break
+                    }
+                    $pad = "$dataPath.pad$attempt.tmp"
+                    [IO.File]::Move($dataPath, $pad)
+                    $pads += $pad
+                    if ($records.Count -ge 1) {
+                        $firstClusters = [Convert]::ToUInt64($records[0].Groups[2].Value, 16)
+                        $firstBytes = [int64]($firstClusters * $clusterBytes)
+                        if ($firstBytes -gt 0 -and $firstBytes -lt $dataLength) {
+                            $pf = [IO.FileStream]::new($pad, [IO.FileMode]::Open, [IO.FileAccess]::Write)
+                            try { $pf.SetLength($firstBytes); $pf.Flush($true) } finally { $pf.Dispose() }
+                        }
+                    }
+                }
+            } finally {
+                foreach ($p in $pads) {
+                    if ([IO.File]::Exists($p)) { [IO.File]::Delete($p) }
+                }
+            }
+            if (-not [IO.File]::Exists($dataPath)) {
+                throw "Could not allocate a single contiguous 4 GiB USB extent for $dataPath."
+            }
+            $file = [IO.FileStream]::new($dataPath, [IO.FileMode]::Open, [IO.FileAccess]::Write)
             try {
                 $zero = New-Object byte[] 1048576
+                $null = $file.Seek(0, [IO.SeekOrigin]::Begin)
                 $file.Write($anchor, 0, 4096)
-                for ($remaining = $dataLength - 8192; $remaining -gt 0; $remaining -= $zero.Length) {
-                    $file.Write($zero, 0, [Math]::Min([int]$remaining, $zero.Length))
+                for ($remaining = $dataLength - 8192L; $remaining -gt 0; $remaining -= $zero.Length) {
+                    $file.Write($zero, 0, [int][Math]::Min([int64]$remaining, [int64]$zero.Length))
                 }
                 $file.Write($anchor, 0, 4096)
                 $file.Flush($true)
@@ -171,6 +206,45 @@ try {
         $dataLba = [uint64]($dataOffset / 512)
         $dataId = [BitConverter]::ToString($anchor, 8, 16).Replace('-', '').ToLowerInvariant()
         Write-Output "Verified external 4 GiB Data journal for $Revision."
+    }
+    $zapLba = [uint64]0
+    $zapBytes = [uint32]0
+    $zapPath = Join-Path $media 'yoga-zap-83ed.bin'
+    $zapSlotBytes = 16384
+    if (-not [IO.File]::Exists($zapPath)) {
+        $drvZap = Get-ChildItem -Path 'C:\Windows\System32\DriverStore\FileRepository' -Filter 'qcdxkmsuc8380.mbn' -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($drvZap -and $drvZap.Length -ge 52 -and $drvZap.Length -le $zapSlotBytes) {
+            $rawZap = [IO.File]::ReadAllBytes($drvZap.FullName)
+            if ($rawZap[0] -eq 0x7f -and $rawZap[1] -eq 0x45 -and $rawZap[2] -eq 0x4c -and $rawZap[3] -eq 0x46 -and $rawZap[4] -eq 1) {
+                $padded = New-Object byte[] $zapSlotBytes
+                [Array]::Copy($rawZap, 0, $padded, 0, $rawZap.Length)
+                [BitConverter]::GetBytes([uint32]$rawZap.Length).CopyTo($padded, $zapSlotBytes - 4)
+                [IO.File]::WriteAllBytes($zapPath, $padded)
+                Write-Output "Staged local Yoga 83ED ZAP shader ($($rawZap.Length) bytes) to $zapPath."
+            }
+        }
+    }
+    if ([IO.File]::Exists($zapPath) -and (Get-Item -LiteralPath $zapPath).Length -eq $zapSlotBytes) {
+        $zapImg = [IO.File]::ReadAllBytes($zapPath)
+        $zLen = [BitConverter]::ToUInt32($zapImg, $zapSlotBytes - 4)
+        if ($zapImg[0] -eq 0x7f -and $zapImg[1] -eq 0x45 -and $zapImg[2] -eq 0x4c -and $zapImg[3] -eq 0x46 -and
+            $zapImg[4] -eq 1 -and $zLen -ge 52 -and $zLen -le ($zapSlotBytes - 4)) {
+            $zapCluster = Get-ContiguousCluster $zapPath $zapSlotBytes
+            $zapOffset = [uint64]($partition.Offset + $heap + $zapCluster * $clusterBytes)
+            if ($zapOffset % 4096 -eq 0 -and $zapOffset + $zapSlotBytes -le $partition.Offset + $partition.Size -and
+                -not ($zapOffset -lt $offset + $length -and $offset -lt $zapOffset + $zapSlotBytes) -and
+                -not ($zapOffset -lt $logOffset + $logLength -and $logOffset -lt $zapOffset + $zapSlotBytes) -and
+                (-not $EnableDataJournal -or -not ($zapOffset -lt $dataOffset + $dataLength -and $dataOffset -lt $zapOffset + $zapSlotBytes))) {
+                $null = $raw.Seek([int64]$zapOffset, [IO.SeekOrigin]::Begin)
+                $zapFirst = New-Object byte[] 4096
+                if ($raw.Read($zapFirst, 0, 4096) -eq 4096 -and
+                    [Convert]::ToBase64String($zapFirst) -ceq [Convert]::ToBase64String($zapImg, 0, 4096)) {
+                    $zapLba = [uint64]($zapOffset / 512)
+                    $zapBytes = $zLen
+                    Write-Output "Verified external Yoga 83ED ZAP shader at LBA $zapLba ($zapBytes bytes)."
+                }
+            }
+        }
     }
 } finally { $raw.Dispose() }
 
@@ -206,6 +280,7 @@ $arg = 'args = "' + $manifest.boot_args + '"'
 if ([regex]::Matches($config, [regex]::Escape($arg)).Count -ne 1) { throw 'Unexpected CI boot arguments.' }
 $storageArgs = "yoga-usb-root-lba=$lba yoga-usb-root-sectors=$sectors yoga-usb-log-lba=$logLba yoga-usb-log-id=$logId"
 if ($EnableDataJournal) { $storageArgs += " yoga-data-lba=$dataLba yoga-data-id=$dataId" }
+if ($zapLba -gt 0 -and $zapBytes -gt 0) { $storageArgs += " yoga-zap-lba=$zapLba yoga-zap-bytes=$zapBytes" }
 $config = $config.Replace($arg, ('args = "' + $manifest.boot_args + ' ' + $storageArgs + '"'))
 
 $null = [IO.Directory]::CreateDirectory($installed)
