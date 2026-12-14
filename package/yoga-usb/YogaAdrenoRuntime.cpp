@@ -180,6 +180,23 @@ void cleanVa(const void *va, size_t len) {
     __asm__ volatile("dsb sy; isb" ::: "memory");
 }
 
+uint64_t readParEl1(const volatile void *va) {
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(va);
+    uint64_t daif = 0;
+    uint64_t par = 1ull;
+    __asm__ volatile(
+        "mrs %0, daif\n"
+        "msr daifset, #2\n"
+        "at s1e1r, %2\n"
+        "isb\n"
+        "mrs %1, par_el1\n"
+        "msr daif, %0\n"
+        : "=&r"(daif), "=&r"(par)
+        : "r"(addr)
+        : "memory");
+    return par;
+}
+
 // Persistent live GPU state (must outlive bringup for the lifetime of the kernel).
 bool gAttempted = false;
 bool gLiveActive = false;
@@ -448,6 +465,7 @@ void runPublishedSelfTest(IOService *svc) {
     IOMemoryMap *maps[2] = {};
     uint32_t got[3] = {};
     uint32_t fence = 0;
+    uint64_t boPar = 1ull;
     int stage = 0;
 
     st = wcall(uc, NativeAdrenoMethodQuery, nullptr, &params);
@@ -493,6 +511,7 @@ void runPublishedSelfTest(IOService *svc) {
         stage = 9;
         auto *iw = reinterpret_cast<volatile uint32_t *>(maps[0]->getVirtualAddress());
         auto *tw = reinterpret_cast<volatile uint32_t *>(maps[1]->getVirtualAddress());
+        boPar = readParEl1(iw);
         tw[0] = 0xdeadbeefu;
         tw[1] = 0xdeadbeefu;
         tw[2] = 0xdeadbeefu;
@@ -541,9 +560,10 @@ void runPublishedSelfTest(IOService *svc) {
     uc->clientClose();
     uc->release();
 
-    IOLog("Yoga GPU selftest: st=0x%x stage=%d chip=%x ias=%u oas=%u fence=%u got=%x/%x/%x tbl=%u fsr=%x\n",
+    IOLog("Yoga GPU selftest: st=0x%x stage=%d chip=%x ias=%u oas=%u fence=%u got=%x/%x/%x tbl=%u fsr=%x bo_par=%llx\n",
           unsigned(st), stage, info.chip_id, params.input_bits, params.output_bits,
-          fence, got[0], got[1], got[2], gSubmit.tableMode(), cb0Fsr());
+          fence, got[0], got[1], got[2], gSubmit.tableMode(), cb0Fsr(),
+          static_cast<unsigned long long>(boPar));
 }
 
 void publishMetalAccelerator() {
@@ -773,9 +793,11 @@ extern "C" bool yoga_gpu_live_bringup(void) {
         return false;
     }
     for (unsigned i = 0; i < GpuBufferCount; ++i) {
-        IODeviceMemory *m = IODeviceMemory::withRange(gGpuBuffers[i].physical, gGpuBuffers[i].bytes);
+        IOMemoryDescriptor *m = IOMemoryDescriptor::withPhysicalAddress(
+            static_cast<IOPhysicalAddress>(gGpuBuffers[i].physical),
+            gGpuBuffers[i].bytes, kIODirectionInOut);
         if (m) {
-            gGpuMaps[i] = m->map(kIOMapAnywhere | kIOMapWriteCombineCache);
+            gGpuMaps[i] = m->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
             m->release();
         }
         if (!gGpuMaps[i]) {
@@ -784,6 +806,9 @@ extern "C" bool yoga_gpu_live_bringup(void) {
         }
         gGpuCpu[i] = reinterpret_cast<volatile uint8_t *>(gGpuMaps[i]->getVirtualAddress());
     }
+    IOLog("Yoga GPU live BOs: pwrup_pa=%llx par=%llx\n",
+          static_cast<unsigned long long>(gGpuBuffers[3].physical),
+          static_cast<unsigned long long>(readParEl1(gGpuCpu[3])));
 
     // Step 4: Load gen70500_sqe.fw (skip 4-byte header dword) into GpuSqeIova (0x100000).
     if (sqeFwLen < 8u || sqeFwLen - 4u > gGpuBuffers[0].bytes) {
@@ -815,12 +840,21 @@ extern "C" bool yoga_gpu_live_bringup(void) {
     gpuWr64(A740_CP_BV_RB_RPTR_ADDR, gGpuBuffers[2].iova + 8u);
     gpuWr(A740_CP_SQE_CNTL, 1u);
 
+    // Build into normal RAM and copy via volatile 32-bit stores so NativeAdrenoPwrupList::pack's
+    // memset/bzero (DC ZVA) never executes on a WC/device mapping.
+    uint32_t pwrupStage[GpuPageBytes / sizeof(uint32_t)] = {};
     size_t pwrupWritten = 0;
     const IOReturn pwSt = NativeAdrenoPwrupList::buildA740(
-        ringRead, nullptr, const_cast<uint8_t *>(gGpuCpu[3]), gGpuBuffers[3].bytes, &pwrupWritten);
-    if (pwSt) {
-        IOLog("Yoga GPU live: pwrup list failed=0x%x\n", unsigned(pwSt));
+        ringRead, nullptr, reinterpret_cast<uint8_t *>(pwrupStage), sizeof(pwrupStage), &pwrupWritten);
+    if (pwSt || pwrupWritten > gGpuBuffers[3].bytes) {
+        IOLog("Yoga GPU live: pwrup list failed=0x%x written=%lu\n",
+              unsigned(pwSt), static_cast<unsigned long>(pwrupWritten));
         return false;
+    }
+    auto *pwrupDst = reinterpret_cast<volatile uint32_t *>(gGpuCpu[3]);
+    const size_t pwrupWords = (pwrupWritten + 3u) / 4u;
+    for (size_t i = 0; i < pwrupWords; ++i) {
+        pwrupDst[i] = pwrupStage[i];
     }
     __asm__ volatile("dsb sy" ::: "memory");
 
