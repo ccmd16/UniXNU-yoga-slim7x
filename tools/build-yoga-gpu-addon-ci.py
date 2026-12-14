@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""Build macOS 27.3 Turnip + Rust metal2vulkan + NativeAdrenoMetal.bundle + NGPUADD2 gpuaddon + 4-module TrustCache."""
+"""Build standalone macOS 27.3 UniXNU/NativeMetal (NativeAdrenoMetalV2: AIR->NIR->IR3 + PM4, zero Vulkan/Turnip)
+for Adreno X1-85 (0x43050c01) + NGPUADD2 gpuaddon + 4-module TrustCache."""
 import argparse
+import concurrent.futures
 import hashlib
 import json
 import os
 from pathlib import Path
+import plistlib
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -14,6 +18,56 @@ import zlib
 
 # Exact, unchanged Static + System + App 3-module TrustCache bundle from 26C5035r Erase identity.
 BASE_TRUST_SHA256 = '002db2e6ee9000c891bad43247bfa9c55ad6d3b2ee62e6c0b9e1965e78926da6'
+
+# Pinned standalone UniXNU/NativeMetal (zero metal2vulkan, zero Vulkan/Turnip runtime, zero libLLVM).
+NATIVEMETAL_PIN = {
+    'repository': 'https://github.com/UniXNU/NativeMetal.git',
+    'commit': 'aaaa1f9b3eea57bfb38d30433fcd37c8b524a5e9',
+}
+
+PM4_SOURCES = (
+    'src/ib_writer.cpp',
+    'src/emitter.cpp',
+    'src/sysmem_3d.cpp',
+    'src/gmem_a740.cpp',
+    'src/ubwc_a740.cpp',
+    'src/descriptors_a740.cpp',
+)
+
+AIR_SOURCES = (
+    'mtlb_parser.cpp',
+    'bitcode_reader.cpp',
+    'air_metadata.cpp',
+    'air_to_nir.cpp',
+    'ir3_pipeline.cpp',
+    'air_to_nir_cabi.cpp',
+    'air_cache.cpp',
+)
+
+# Static Mesa NIR + freedreno IR3 compiler archives ONLY (no Vulkan/Turnip runtime).
+MESA_COMPILER_LIBS = (
+    'src/freedreno/ir3/libfreedreno_ir3.a',
+    'src/freedreno/isa/libir3encode.a',
+    'src/freedreno/isa/libir3decode.a',
+    'src/freedreno/common/libfreedreno_common.a',
+    'src/compiler/nir/libnir.a',
+    'src/compiler/isaspec/libisaspec.a',
+    'src/compiler/libcompiler.a',
+    'src/util/libmesa_util.a',
+    'src/c11/impl/libmesa_util_c11.a',
+    'src/util/libmesa_util_simd.a',
+    'src/util/blake3/libblake3.a',
+)
+
+PAC_RENAMES = {
+    '_pthread_create': '_nmb_pac_pthread_create',
+    '__tlv_atexit': '_nmb_pac_tlv_atexit',
+    '_atexit': '_nmb_pac_atexit',
+    '___cxa_atexit': '_nmb_pac_cxa_atexit',
+    '__dyld_register_func_for_add_image': '_nmb_pac_dyld_register_func_for_add_image',
+    '__Unwind_Backtrace': '_nmb_pac_Unwind_Backtrace',
+    '_dlsym': '_nmb_pac_dlsym',
+}
 
 
 def run(*cmd, **kwargs):
@@ -32,6 +86,90 @@ def checkout(path: Path, pin: dict) -> bool:
     if rev != pin['commit']:
         raise SystemExit(f'{path}: revision {rev} differs from pin {pin["commit"]}')
     return False
+
+
+def replace_once(path: Path, old: str, new: str) -> None:
+    text = path.read_text()
+    if new in text:
+        return
+    if text.count(old) != 1:
+        raise SystemExit(f'Expected 1 match in {path} for:\n{old}')
+    path.write_text(text.replace(old, new, 1))
+
+
+def patch_nativemetal_for_x185(nm: Path) -> None:
+    """Admit Adreno X1-85 (0x43050c01), which shares the exact A740 (a7xx_gen2) A6xxGPUInfo in Mesa 85fda3b36405."""
+    # 1. Rust schema chip allowlist
+    replace_once(
+        nm / 'schema/rust/src/resource.rs',
+        'pub const ADRENO740_CHIP_ID: u32 = 0x4305_0A01;\n'
+        'pub const ADRENO750_CHIP_ID: u32 = 0x4305_1401;\n\n'
+        '#[inline]\n'
+        'pub const fn is_supported_adreno_chip(chip_id: u32) -> bool {\n'
+        '    chip_id == ADRENO740_CHIP_ID || chip_id == ADRENO750_CHIP_ID\n'
+        '}',
+        'pub const ADRENO740_CHIP_ID: u32 = 0x4305_0A01;\n'
+        'pub const ADRENO750_CHIP_ID: u32 = 0x4305_1401;\n'
+        'pub const ADRENO_X185_CHIP_ID: u32 = 0x4305_0C01;\n\n'
+        '#[inline]\n'
+        'pub const fn is_supported_adreno_chip(chip_id: u32) -> bool {\n'
+        '    chip_id == ADRENO740_CHIP_ID || chip_id == ADRENO750_CHIP_ID || chip_id == ADRENO_X185_CHIP_ID\n'
+        '}',
+    )
+    # 2. C schema header
+    replace_once(
+        nm / 'schema/include/native_metal/resource_contract.h',
+        '#define NM_ADRENO740_CHIP_ID              UINT32_C(0x43050a01)\n'
+        '#define NM_ADRENO750_CHIP_ID              UINT32_C(0x43051401)',
+        '#define NM_ADRENO740_CHIP_ID              UINT32_C(0x43050a01)\n'
+        '#define NM_ADRENO750_CHIP_ID              UINT32_C(0x43051401)\n'
+        '#define NM_ADRENO_X185_CHIP_ID            UINT32_C(0x43050c01)',
+    )
+    # 3. air-to-nir C ABI header
+    replace_once(
+        nm / 'cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h',
+        '#define NM_AIR_CHIP_ADRENO_740      UINT32_C(0x43050a01)\n'
+        '#define NM_AIR_CHIP_ADRENO_750      UINT32_C(0x43051401)',
+        '#define NM_AIR_CHIP_ADRENO_740      UINT32_C(0x43050a01)\n'
+        '#define NM_AIR_CHIP_ADRENO_750      UINT32_C(0x43051401)\n'
+        '#define NM_AIR_CHIP_ADRENO_X185     UINT32_C(0x43050c01)',
+    )
+    # 4. air-to-nir compiler creation: Mesa freedreno_devices.py lists X1-85 as 0xffff43050c01 (a7xx_gen2).
+    replace_once(
+        nm / 'cpp/air-to-nir/src/air_to_nir_cabi.cpp',
+        '    if (chip_id != NM_AIR_CHIP_ADRENO_740 && chip_id != NM_AIR_CHIP_ADRENO_750) {\n'
+        '        return NM_AIR_ERR_UNSUPPORTED_CHIP;\n'
+        '    }',
+        '    const bool is_x185 = (chip_id == NM_AIR_CHIP_ADRENO_X185);\n'
+        '    const bool is_a740_gen2 = (chip_id == NM_AIR_CHIP_ADRENO_740) || is_x185;\n'
+        '    if (!is_a740_gen2 && chip_id != NM_AIR_CHIP_ADRENO_750) {\n'
+        '        return NM_AIR_ERR_UNSUPPORTED_CHIP;\n'
+        '    }',
+    )
+    replace_once(
+        nm / 'cpp/air-to-nir/src/air_to_nir_cabi.cpp',
+        '    ctx->dev_id.chip_id = chip_id;\n'
+        '    const struct fd_dev_info *info = fd_dev_info_raw(&ctx->dev_id);',
+        '    ctx->dev_id.chip_id = is_x185 ? (0xffff00000000ull | uint64_t(chip_id)) : uint64_t(chip_id);\n'
+        '    const struct fd_dev_info *info = fd_dev_info_raw(&ctx->dev_id);',
+    )
+    replace_once(
+        nm / 'cpp/air-to-nir/src/air_to_nir_cabi.cpp',
+        '    if (chip_id == NM_AIR_CHIP_ADRENO_750 ||\n'
+        '        (chip_id == NM_AIR_CHIP_ADRENO_740 && !a740_early_preamble_enabled())) {',
+        '    if (chip_id == NM_AIR_CHIP_ADRENO_750 ||\n'
+        '        (is_a740_gen2 && !a740_early_preamble_enabled())) {',
+    )
+    replace_once(
+        nm / 'cpp/air-to-nir/src/air_to_nir_cabi.cpp',
+        '    if (!preamble_consts_disabled() &&\n'
+        '        (chip_id == NM_AIR_CHIP_ADRENO_750 ||\n'
+        '         (chip_id == NM_AIR_CHIP_ADRENO_740 && a740_preamble_consts_enabled()))) {',
+        '    if (!preamble_consts_disabled() &&\n'
+        '        (chip_id == NM_AIR_CHIP_ADRENO_750 ||\n'
+        '         (is_a740_gen2 && a740_preamble_consts_enabled()))) {',
+    )
+    print('Patched UniXNU/NativeMetal for Adreno X1-85 (0x43050c01 / Mesa 0xffff43050c01)', flush=True)
 
 
 def verified_cdhash(path: Path) -> str:
@@ -121,25 +259,144 @@ def main():
     sys.path.insert(0, str(tree / 'scripts'))
     from mesa_patch_identity import validate_recorded_patches
 
-    translator = json.loads((tree / 'scripts/data/gpu-metal-vulkan-inputs.json').read_text())['translator']
-    checkout(tree / '.cache/gpu-reference/metal2vulkan', translator)
-    run(sys.executable, tree / 'scripts/build-adreno-metal-bridge.py', '--target', 'macos27', '--manifest-only')
-
+    # 1. Checkout & configure pinned Mesa (85fda3b36405) and build ONLY NIR + freedreno IR3 static compiler libs.
     pins = json.loads((tree / 'scripts/data/adreno-compiler-inputs.json').read_text())
-    mesa = tree / '.cache/mesa-work'
-    fresh = checkout(mesa, pins['mesa'])
+    mesa_src = tree / '.cache/mesa-work'
+    fresh = checkout(mesa_src, pins['mesa'])
     if fresh:
         for patch in pins['patches']:
-            run('git', '-C', mesa, 'apply', tree / patch)
-    validate_recorded_patches(tree, mesa, pins)
+            run('git', '-C', mesa_src, 'apply', tree / patch)
+    validate_recorded_patches(tree, mesa_src, pins)
 
     venv = tree / '.cache/mesa-venv'
     if not (venv / 'bin/python').is_file():
         run(sys.executable, '-m', 'venv', venv)
     run(venv / 'bin/python', '-m', 'pip', 'install', '-q', '-r', tree / 'scripts/requirements-adreno-compiler.txt')
 
-    run(sys.executable, tree / 'scripts/build-turnip-darwin.py', '--target', 'macos27')
-    # Upstream UniXNU#361: current Rust/LLVM emits outlined tail calls via x19-x28 (e.g. br x23).
+    run(sys.executable, tree / 'scripts/build-turnip-darwin.py', '--target', 'macos27', '--configure-only')
+    mesa_build = tree / 'build/mesa-tu-macos27'
+    ninja_env = dict(os.environ)
+    ninja_env['PATH'] = f'{tree / ".cache/mesa-tools/bin"}:{venv / "bin"}:{ninja_env["PATH"]}'
+    run('ninja', '-C', mesa_build, '-j6', *MESA_COMPILER_LIBS, env=ninja_env)
+    mesa_lib_paths = [mesa_build / lib for lib in MESA_COMPILER_LIBS]
+    for lib in mesa_lib_paths:
+        if not lib.is_file():
+            raise SystemExit(f'Missing Mesa compiler archive: {lib}')
+
+    # 2. Checkout pinned UniXNU/NativeMetal & apply Adreno X1-85 (0x43050c01) support.
+    nm_src = tree / '.cache/gpu-reference/NativeMetal'
+    checkout(nm_src, NATIVEMETAL_PIN)
+    patch_nativemetal_for_x185(nm_src)
+
+    # 3. Build Rust native-metal-v2-ffi for arm64e-apple-darwin (zero Vulkan/Turnip).
+    cargo_path = shutil.which('cargo') or str(Path(os.environ.get('CARGO_HOME', Path.home() / '.cargo')) / 'bin/cargo')
+    if not Path(cargo_path).is_file():
+        raise SystemExit('Cargo +1.98.0 with rust-src is required')
+    nm_target_dir = tree / 'build/native-metal-v2/target'
+    nm_target_dir.mkdir(parents=True, exist_ok=True)
+    cargo_env = dict(os.environ, RUSTC_BOOTSTRAP='1', MACOSX_DEPLOYMENT_TARGET='27.0')
+    run(
+        cargo_path, '+1.98.0', '-Z', 'build-std=std,panic_unwind', 'build', '--release',
+        '--manifest-path', nm_src / 'Cargo.toml',
+        '-p', 'native-metal-v2-ffi',
+        '--target', 'arm64e-apple-darwin',
+        '--target-dir', nm_target_dir,
+        env=cargo_env,
+    )
+    ffi_raw = nm_target_dir / 'arm64e-apple-darwin/release/libnative_metal_v2_ffi.a'
+    if not ffi_raw.is_file():
+        raise SystemExit(f'Missing Rust staticlib: {ffi_raw}')
+
+    # 4. Prepare PAC-wrapped Rust archive + compile C/C++/ObjC++ sources for arm64e-apple-macos27.0.
+    out_dir = tree / 'build/native-metal-v2-plugin-macos27'
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+    bundle = out_dir / 'NativeAdrenoMetal.bundle'
+    contents = bundle / 'Contents'
+    code_dir = contents / 'MacOS'
+    resources = contents / 'Resources'
+    obj_dir = out_dir / 'obj'
+    for d in (code_dir, resources, obj_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    objcopy = next((p for p in ['/opt/homebrew/opt/llvm/bin/llvm-objcopy', shutil.which('llvm-objcopy') or '']
+                    if p and Path(p).exists()), None)
+    if not objcopy:
+        raise SystemExit('llvm-objcopy is required for arm64e PAC symbol renames')
+    ffi_pac = out_dir / 'libnative_metal_v2_ffi_pac.a'
+    run(objcopy, *[f'--redefine-sym={a}={b}' for a, b in PAC_RENAMES.items()], ffi_raw, ffi_pac)
+
+    sdk = subprocess.check_output(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], text=True).strip()
+    common_flags = ['-target', 'arm64e-apple-macos27.0', '-isysroot', sdk, '-O2', '-g', '-fstack-protector-strong']
+
+    pm4_dir = nm_src / 'cpp/pm4-a740'
+    air_dir = nm_src / 'cpp/air-to-nir'
+    objc_dir = nm_src / 'objc/NativeAdrenoMetalV2'
+
+    # RustPacBoundary.c
+    pac_obj = obj_dir / 'RustPacBoundary.o'
+    run('xcrun', 'clang', *common_flags, '-std=c11', '-Wall', '-Wextra', '-Werror',
+        '-c', objc_dir / 'RustPacBoundary.c', '-o', pac_obj)
+
+    pm4_inc = [
+        f'-I{nm_src / "schema/include"}',
+        f'-I{pm4_dir / "include"}',
+        f'-I{pm4_dir / "third_party/mesa-registers/generated"}',
+        f'-I{objc_dir}',
+        f'-I{air_dir / "include"}',
+    ]
+    air_flags = [
+        'xcrun', 'clang++', *common_flags, '-std=c++20', '-DNDEBUG', '-Wall', '-Wextra',
+        '-DHAVE_FUNC_ATTRIBUTE_PACKED=1', '-DNM_AIR_HAS_MESA=1',
+        '-DUTIL_ARCH_LITTLE_ENDIAN=1', '-DUTIL_ARCH_BIG_ENDIAN=0',
+        '-DHAVE_PTHREAD=1', '-DHAVE_TIMESPEC_GET=1', '-DHAVE_STRUCT_TIMESPEC=1',
+        f'-I{air_dir / "include"}', f'-I{air_dir / "src"}',
+    ]
+    for sub in ('include', 'src', 'src/compiler', 'src/compiler/nir', 'src/freedreno',
+                'src/freedreno/common', 'src/freedreno/ir3'):
+        air_flags += ['-isystem', str(mesa_src / sub)]
+    for sub in ('src', 'src/compiler', 'src/compiler/nir', 'src/freedreno/ir3', 'src/freedreno/isa'):
+        air_flags += ['-isystem', str(mesa_build / sub)]
+
+    compile_jobs = []
+    for rel in PM4_SOURCES:
+        obj = obj_dir / ('pm4_' + Path(rel).stem + '.o')
+        compile_jobs.append((['xcrun', 'clang++', *common_flags, '-std=c++20', '-DNDEBUG',
+                              '-Wall', '-Wextra', '-Wno-missing-field-initializers', '-Werror',
+                              *pm4_inc, '-c', str(pm4_dir / rel), '-o', str(obj)], obj))
+    for name in AIR_SOURCES:
+        obj = obj_dir / ('air_' + Path(name).stem + '.o')
+        compile_jobs.append(([*air_flags, '-c', str(air_dir / 'src' / name), '-o', str(obj)], obj))
+    mm_obj = obj_dir / 'NativeAdrenoMetalV2.o'
+    compile_jobs.append((['xcrun', 'clang++', *common_flags, '-std=c++20', '-DNDEBUG',
+                          '-fobjc-arc', '-Wno-deprecated-declarations',
+                          '-Wall', '-Wextra', '-Wno-missing-field-initializers',
+                          *pm4_inc, '-c', str(objc_dir / 'NativeAdrenoMetalV2.mm'), '-o', str(mm_obj)], mm_obj))
+
+    def _compile(job):
+        cmd, obj = job
+        run(*cmd)
+        return obj
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+        objs = [pac_obj, *pool.map(_compile, compile_jobs)]
+
+    # 5. Link NativeAdrenoMetal.bundle (self-contained, zero Vulkan/Turnip/m2v).
+    exe = code_dir / 'NativeAdrenoMetal'
+    link_map = out_dir / 'NativeAdrenoMetal.map'
+    run(
+        'xcrun', 'clang++', *common_flags, '-bundle',
+        *objs, ffi_pac, *mesa_lib_paths,
+        f'-Wl,-map,{link_map}', '-Wl,-dead_strip',
+        '-lz', '-lobjc',
+        '-framework', 'Foundation', '-framework', 'CoreFoundation',
+        '-framework', 'Metal', '-framework', 'IOSurface',
+        '-framework', 'IOKit', '-framework', 'OSLog',
+        '-F', f'{sdk}/System/Library/PrivateFrameworks', '-framework', 'IOGPU',
+        '-o', exe,
+    )
+
+    # 6. Apply arm64e PAC indirect-branch rewrite for Rust objects (including UniXNU#361 x0-x28 outlined tail-calls).
     pac_rewrite = tree / 'scripts/rust-pac-rewrite.py'
     pac_text = pac_rewrite.read_text()
     old_rule = "if 'OUTLINED_FUNCTION_' in sym_name and 0 <= tracked <= 17:"
@@ -148,25 +405,37 @@ def main():
         pac_rewrite.write_text(pac_text.replace(old_rule, new_rule, 1))
         print('Applied upstream UniXNU#361 outlined tail-call x0-x28 fix to rust-pac-rewrite.py', flush=True)
     run(sys.executable, tree / 'scripts/test-rust-pac-rewrite.py')
-    # Surface the exact metal2vulkan floor refusal detail (after "contract: ") in 64-byte kernel diag buffer.
-    plugin_mm = tree / 'drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm'
-    plugin_text = plugin_mm.read_text()
-    old_diag = 'snprintf(text, sizeof text, "PUB no device: %.40s", nmb_last_error());'
-    new_diag = ('const char *err = nmb_last_error(); '
-                'const char *detail = err ? strstr(err, "contract: ") : nullptr; '
-                'snprintf(text, sizeof text, "PUB:%.58s", detail ? detail + 10 : (err ? err : ""));')
-    if old_diag in plugin_text:
-        plugin_mm.write_text(plugin_text.replace(old_diag, new_diag, 1))
-        print('Patched NativeAdrenoMetalPlugin.mm PUB no device diag to show floor detail', flush=True)
-    run(sys.executable, tree / 'scripts/build-adreno-metal-plugin.py',
-        '--target', 'macos27', '--no-replay', '--reuse-bridge')
+    run(sys.executable, pac_rewrite, exe, link_map, ffi_pac.name)
+    run('strip', '-x', exe)
+    if (code_dir / 'NativeAdrenoMetal.dSYM').exists():
+        shutil.move(code_dir / 'NativeAdrenoMetal.dSYM', out_dir / 'NativeAdrenoMetal.dSYM')
 
-    plugin_dir = tree / 'build/adreno-metal-plugin-macos27'
+    # 7. Bundle metadata + 4 KiB ad-hoc codesign.
+    (resources / 'gpu-build.json').write_text(json.dumps({
+        'driver': 'UniXNU/NativeMetal (NativeAdrenoMetalV2)',
+        'nativemetal_commit': NATIVEMETAL_PIN['commit'],
+        'mesa_compiler_commit': pins['mesa']['commit'],
+        'chip_id': '0x43050c01',
+        'target': 'macos27',
+    }, indent=2) + '\n')
+    (contents / 'Info.plist').write_bytes(plistlib.dumps(dict(
+        CFBundleIdentifier='org.blu-sharky.NativeAdrenoMetal',
+        CFBundleExecutable='NativeAdrenoMetal',
+        CFBundlePackageType='BNDL',
+        CFBundleVersion='1',
+        CFBundleShortVersionString='1',
+        NSPrincipalClass='NativeAdrenoMetalDevice',
+    ), fmt=plistlib.FMT_XML))
+    run('codesign', '--force', '--sign', '-', '--pagesize', '4096',
+        '--identifier', 'org.blu-sharky.NativeAdrenoMetal', bundle)
+    verified_cdhash(bundle)
+
+    # 8. Pack NGPUADD2 gpuaddon + 4-module TrustCache (bundle + publish marker only).
     args.gpu_addon.parent.mkdir(parents=True, exist_ok=True)
     args.gpu_addon.unlink(missing_ok=True)
     run(sys.executable, tree / 'scripts/make-gpu-addon.py',
-        '--publish', '--no-daemon', '--prefix', 'GPUBundles', str(args.gpu_addon),
-        env=dict(os.environ, ADRENO_PLUGIN_DIR=str(plugin_dir)))
+        '--publish', '--no-daemon', '--allow-no-shader-cache', '--prefix', 'GPUBundles', str(args.gpu_addon),
+        env=dict(os.environ, ADRENO_PLUGIN_DIR=str(out_dir)))
 
     hashes = extract_addon_cdhashes(args.gpu_addon)
     args.out_trust.parent.mkdir(parents=True, exist_ok=True)
@@ -174,7 +443,7 @@ def main():
         str(args.base_trust), str(args.out_trust), *hashes)
     extended = args.out_trust.read_bytes()
     verify_trust_bundle(extended, expected_modules=4)
-    print(f'Yoga GPU addon ready: {args.gpu_addon.stat().st_size} bytes, '
+    print(f'Yoga NativeMetal V2 GPU addon ready: {args.gpu_addon.stat().st_size} bytes, '
           f'extended trustcache: {len(extended)} bytes ({len(hashes)} owner CDHashes), '
           f'SHA256={hashlib.sha256(extended).hexdigest()}', flush=True)
 

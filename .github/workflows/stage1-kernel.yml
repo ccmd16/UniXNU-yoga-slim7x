@@ -186,18 +186,19 @@ jobs:
           ls -lh "$UNIXNU_OUT_DIR/package/Build/Out/AARCH64-RELEASE/UniXNU.efi" \
                  "$UNIXNU_OUT_DIR/tree/build/DarwinBoot/RELEASE_CLANGPDB/AARCH64/DarwinBoot.efi"
 
-      - name: Restore Rust Cargo & Metal bridge cache
+      - name: Restore Rust Cargo, NativeMetal V2 & Mesa IR3 cache
         uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            UniXNU/out/yoga-slim7x/macos-27.3-26C5035r/yoga_slim7x_macos/tree/build/adreno-metal-bridge/macos27
-          key: yoga-m2v-macos27-${{ hashFiles('UniXNU/scripts/data/gpu-metal-vulkan-inputs.json', 'UniXNU/scripts/build-adreno-metal-bridge.py') }}
+            UniXNU/out/yoga-slim7x/macos-27.3-26C5035r/yoga_slim7x_macos/tree/build/native-metal-v2/target
+            UniXNU/out/yoga-slim7x/macos-27.3-26C5035r/yoga_slim7x_macos/tree/build/mesa-tu-macos27
+          key: yoga-nativemetal-v2-macos27-${{ hashFiles('UniXNU-yoga-slim7x/tools/build-yoga-gpu-addon-ci.py') }}
           restore-keys: |
-            yoga-m2v-macos27-
+            yoga-nativemetal-v2-macos27-
 
-      - name: Build macOS 27.3 Turnip + NativeAdrenoMetal.bundle GPU addon and extended TrustCache
+      - name: Build macOS 27.3 UniXNU/NativeMetal (NativeAdrenoMetalV2) GPU addon and extended TrustCache
         run: |
           set -euo pipefail
           python3 UniXNU-yoga-slim7x/tools/build-yoga-gpu-addon-ci.py \
