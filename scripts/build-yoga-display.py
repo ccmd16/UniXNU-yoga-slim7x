@@ -139,6 +139,15 @@ body = once(body, 'if(directOn && !half && !gpuBypass && !latchRequest) {',
             'if(directOn && !half && !xr10 && !gpuBypass && !latchRequest) {')
 body = once(body, 'if(!gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height,',
             'if(!gpuBypass && !xr10 && native_legacy_gpu_offer(this,memory,sourceStride,width,height,')
+body = once(body,
+            'primary=false;OSSafeReleaseNULL(bootMapping);IOMobileFramebufferLegacy::free();',
+            'primary=false;OSSafeReleaseNULL(bootMapping);\n'
+            '        if(shadow) {IOFreeAligned(shadow,shadowBytes);shadow=nullptr;shadowBytes=0;}\n'
+            '        IOMobileFramebufferLegacy::free();')
+body = once(body,
+            'OSSafeReleaseNULL(bootMapping);bootMapping=mapping;mapping=nullptr;primary=video.v_display==1;',
+            'OSSafeReleaseNULL(bootMapping);bootMapping=mapping;mapping=nullptr;primary=video.v_display==1;\n'
+            '                shadowValid=false;')
 body = ('#include "YogaXr10Scanout.h"\n'
         'extern "C" void yoga_xr10_copy_observed(uint64_t ticks, uint64_t bytes);\n' + body)
 staged.write_text(body)
