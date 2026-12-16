@@ -198,6 +198,14 @@ def patch_nativemetal_for_x185(nm: Path) -> None:
         '    }\n'
         '}',
     )
+    # 7. Do not advertise extended XR10 formats (550..555) that nm_v2_map_mtl_pixel_format() returns NM_FMT_NONE for.
+    # Otherwise macOS 27.3 WindowServer (WSCompositeDestinationCreateWithMetalTexture) requests mtlFmt=550
+    # (MTLPixelFormatRGB10A8_2P_XR10) on the 2944x1840 composite destination IOSurface, gets nil, and SIGABRTs.
+    replace_once(
+        nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm',
+        '- (BOOL)supportsExtendedXR10Formats { return YES; }',
+        '- (BOOL)supportsExtendedXR10Formats { return NO; }',
+    )
     print('Patched UniXNU/NativeMetal for Adreno X1-85 (0x43050c01 / Mesa 0xffff43050c01)', flush=True)
 
 
