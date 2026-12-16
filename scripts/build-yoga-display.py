@@ -101,6 +101,14 @@ body = once(body,
             '        const bool half=nativeHalf(format,planes);',
             '        const bool half=nativeHalf(format,planes);\n'
             '        const bool xr10=nativeXr10(format,planes);')
+# #89 measured the row conversion but omitted the source mapping and cache
+# maintenance that precede each copy. Keep the ordering and full flush intact.
+mapping = '        IOMemoryMap *source=memory->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache);'
+flush = '        flush_dcache64((addr64_t)source->getVirtualAddress(),(unsigned)source->getLength(),false);'
+body = once(body, mapping, '        const uint64_t mapStart=xr10?yogaXrTicks():0;\n' + mapping +
+            '\n        const uint64_t mapEnd=xr10?yogaXrTicks():0;')
+body = once(body, flush, '        const uint64_t flushStart=xr10?yogaXrTicks():0;\n' + flush +
+            '\n        const uint64_t flushEnd=xr10?yogaXrTicks():0;')
 body = once(body,
             '        if(half) {\n'
             '            if(!native_legacy_prepare_scanout()) {OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}',
@@ -113,7 +121,7 @@ body = once(body,
                 if(shadow){shadowBytes=length;shadowValid=false;}
             }
             const bool canShadow=(diff==1 && shadow && shadowBytes>=length);
-            uint64_t copyStart;__asm__ volatile("isb\\n\\tmrs %0, cntpct_el0":"=r"(copyStart));
+            const uint64_t copyStart=yogaXrTicks();
             const uint64_t stored=yoga::copyXr10Rows(
                 reinterpret_cast<volatile uint32_t *>(bootMapping->getVirtualAddress()),
                 bootMapping->getLength(),video.v_rowBytes,
@@ -125,7 +133,7 @@ body = once(body,
                 OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
             }
             __asm__ volatile("dsb sy" ::: "memory");
-            {uint64_t copyEnd;__asm__ volatile("isb\\n\\tmrs %0, cntpct_el0":"=r"(copyEnd));yoga_xr10_copy_observed(copyEnd-copyStart,stored);}
+            yoga_xr10_copy_observed(yogaXrTicks()-copyStart,stored,mapEnd-mapStart,flushEnd-flushStart);
             shadowValid=canShadow;OSSafeReleaseNULL(source);transferred=true;countFormat(9);
             obsPath(5);
             native_legacy_transfer_observed(kIOReturnSuccess,request,length);
@@ -148,8 +156,14 @@ body = once(body,
             'OSSafeReleaseNULL(bootMapping);bootMapping=mapping;mapping=nullptr;primary=video.v_display==1;',
             'OSSafeReleaseNULL(bootMapping);bootMapping=mapping;mapping=nullptr;primary=video.v_display==1;\n'
             '                shadowValid=false;')
-body = ('#include "YogaXr10Scanout.h"\n'
-        'extern "C" void yoga_xr10_copy_observed(uint64_t ticks, uint64_t bytes);\n' + body)
+body = r'''#include "YogaXr10Scanout.h"
+extern "C" void yoga_xr10_copy_observed(uint64_t, uint64_t, uint64_t, uint64_t);
+static inline uint64_t yogaXrTicks() {
+    uint64_t ticks;
+    __asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(ticks)::"memory");
+    return ticks;
+}
+''' + body
 staged.write_text(body)
 script = once(driver.read_text(), 'from kernel_target import',
               f'sys.path.insert(0, {str(driver.parent)!r})\nfrom kernel_target import')
@@ -336,7 +350,8 @@ archive.unlink(missing_ok=True)
 ctx['run'](['xcrun', 'ar', 'rcs', archive, ctx['late'], out / 'original-bindings.o',
             out / 'original-addresses.o', out / 'LegacyDisplayProbe.o', out / 'LegacyDisplaySupport27.o',
             *extra_objects])
-sources = [builder, abi_path, probe, driver, compiler, staged, Path(__file__).resolve(), *extra_sources,
+sources = [builder, abi_path, probe, probe.with_name('YogaXr10Scanout.h'),
+           driver, compiler, staged, Path(__file__).resolve(), *extra_sources,
            *sorted((tree / 'drivers/GopFramebuffer').glob('*.h')),
            tree / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp']
 sha = ctx['sha']

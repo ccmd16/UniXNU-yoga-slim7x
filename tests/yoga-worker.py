@@ -21,16 +21,41 @@ with tempfile.TemporaryDirectory() as temp:
         (work / name).touch()
     source = (usb / "YogaUsbTransport.cpp").read_text()
     start = source.index("    uint64_t ticks;", source.index("uint64_t xhci_now_us(void)"))
-    source = source[:start] + "    return 1;\n" + source[source.index("\n}", start):]
+    source = source[:start] + "    return mockNowUs;\n" + source[source.index("\n}", start):]
     start = source.index('extern "C" void yoga_clock_sample(void)')
     (work / "transport.cpp").write_text(source[:start] + source[source.index("void yogaSampleReport()", start):])
+    # Exercise the production display counters without kernel IOKit dependencies.
+    display = (usb / "YogaDisplay.cpp").read_text()
+    counters = display[display.index("uint64_t xr10FirstUs,"):display.index("bool valid(")]
+    functions = display[display.index("void yoga_xr10_copy_observed("):
+                        display.index("void native_legacy_retirement_observed(")]
+    (work / "display-sample.cpp").write_text("""
+namespace display_test {
+unsigned validated, retired, rejected, faults, vsyncs, missed;
+unsigned sample(const unsigned &v) { return __atomic_load_n(&v, __ATOMIC_RELAXED); }
+""" + counters + """
+extern "C" {
+""" + functions + """
+}
+}
+using display_test::yoga_xr10_copy_observed;
+""")
     test = work / "test"
     log = work / "snapshot.bin"
     subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-Wall", "-Werror",
                     "-I", str(work), "-I", str(usb), str(root / "tests/yoga-worker.cpp"),
                     "-o", str(test)], check=True)
-    output = subprocess.check_output([str(test), str(log)], timeout=15)
-    assert b"Yoga sampler: report=46 complete" in output
+    for mode, expected in enumerate((None, b"hid=map_failed", b"hid=read_failed hid_esr=101",
+                                     b"hid=read_ok hid_fw=770 hid_protocol=3 hid_clock=77 hid_fifo_disable=5")):
+        output = subprocess.check_output([str(test), str(log), str(mode)], timeout=15)
+        assert b"Yoga sampler: report=46 complete" in output
+        _, _, text = read_log(log.read_bytes())
+        early = next(row for row in text.splitlines() if b"Yoga writer: tick=5 " in row)
+        assert (expected in early) if expected else (b" hid=" not in text)
+        assert b"xr10_copies=3 xr10_first_us=100 xr10_last_copy_ticks=192 xr10_last_stored=4" in early
+        assert b"xr10_total_ticks=640193 xr10_changed=2 xr10_over_budget=1" in early
+        assert b"xr10_map_ticks=15 xr10_flush_ticks=39" in early
+        assert b"fb_valid=4 fb_retired=3 fb_rejected=1 fb_faults=2 fb_vsync=60 fb_late=5" in early
     data = bytearray(log.read_bytes())
     seq, panic, text = read_log(data)
     assert (seq, panic) == (146, 1) and b"Yoga first panic: host sample" in text
@@ -38,9 +63,10 @@ with tempfile.TemporaryDirectory() as temp:
     seq, panic, text = read_log(data)
     assert (seq, panic) == (145, 0)
     assert b"Yoga writer: tick=94 report=46 phase=11" in text
-    assert b"xr10_copies=42 xr10_first_us=100 xr10_last_copy_ticks=192 xr10_last_stored=4" in text
+    assert b"xr10_total_ticks=640193 xr10_changed=2 xr10_over_budget=1" in text
+    assert b"xr10_first_us=100" in text
     assert b"Yoga writer: tick=240 report=46 phase=11 aks_paced=23 missed=0 prev_save_us=0" in text
     for tick, stage in [(90,0), (94,1), (112,2), (240,3)]:
         row = next(x for x in text.splitlines() if f"Yoga writer: tick={tick} ".encode() in x)
         assert f"critical_pid={173 if stage else 0} critical_stage={stage}".encode() in row
-    print("PASS: independent writer during stalled report 46, 61 samples, panic retry and CRC recovery")
+    print("PASS: early and stalled writer, XR10 budgets, HID off/fail/success, panic retry and CRC recovery")

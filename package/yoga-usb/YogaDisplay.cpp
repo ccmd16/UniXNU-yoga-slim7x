@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Board lifecycle for UniXNU GopFramebuffer on macOS 26C5035r.
 // Based on UniXNU-sheng LegacyDisplayProbe.cpp, without the SM8550 DPU.
+#include "YogaXr10Scanout.h"
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IODeviceTreeSupport.h>
@@ -23,6 +24,7 @@ unsigned offered, retired, copied, rejected, faults, clients, stage, lastHz;
 unsigned opens, validated, invalidSurfaces, powerEvents, vsyncs, missed;
 unsigned lastPower = UINT32_MAX;
 uint64_t xr10FirstUs, xr10Copies, xr10Ticks, xr10StoredBytes;
+uint64_t xr10TotalTicks, xr10Changed, xr10Slow, xr10MapTicks, xr10FlushTicks;
 bool valid(const PE_Video &v) {
     return v.v_baseAddr && v.v_width && v.v_height && v.v_depth == 32 &&
            !v.v_rotate && v.v_width <= 16384 && v.v_height <= 16384 &&
@@ -186,7 +188,7 @@ void native_legacy_surface_rejected(uint64_t w, uint64_t h, uint32_t fmt, uint32
               w, h, fmt, planes, stride, allocation, bytes);
 }
 void native_legacy_copy_timing_observed(uint64_t,uint64_t) {}
-void yoga_xr10_copy_observed(uint64_t ticks, uint64_t bytes)
+void yoga_xr10_copy_observed(uint64_t ticks, uint64_t bytes, uint64_t mapTicks, uint64_t flushTicks)
 {
     if (!__atomic_load_n(&xr10FirstUs, __ATOMIC_RELAXED)) {
         uint64_t unset = 0;
@@ -195,14 +197,31 @@ void yoga_xr10_copy_observed(uint64_t ticks, uint64_t bytes)
     }
     __atomic_store_n(&xr10Ticks, ticks, __ATOMIC_RELAXED);
     __atomic_store_n(&xr10StoredBytes, bytes, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&xr10TotalTicks, ticks, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&xr10MapTicks, mapTicks, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&xr10FlushTicks, flushTicks, __ATOMIC_RELAXED);
+    if (bytes) __atomic_add_fetch(&xr10Changed, 1, __ATOMIC_RELAXED);
+    // More than one 60 Hz budget, not proof that a vblank was missed.
+    if (ticks > 19200000u / 60u) __atomic_add_fetch(&xr10Slow, 1, __ATOMIC_RELAXED);
     __atomic_add_fetch(&xr10Copies, 1, __ATOMIC_RELEASE);
 }
-void yoga_xr10_copy_sample(uint64_t *first, uint64_t *copies, uint64_t *ticks, uint64_t *bytes)
+void yoga_display_sample(yoga::DisplaySample *out)
 {
-    *copies = __atomic_load_n(&xr10Copies, __ATOMIC_ACQUIRE);
-    *first = __atomic_load_n(&xr10FirstUs, __ATOMIC_RELAXED);
-    *ticks = __atomic_load_n(&xr10Ticks, __ATOMIC_RELAXED);
-    *bytes = __atomic_load_n(&xr10StoredBytes, __ATOMIC_RELAXED);
+    out->copies = __atomic_load_n(&xr10Copies, __ATOMIC_ACQUIRE);
+    out->first = __atomic_load_n(&xr10FirstUs, __ATOMIC_RELAXED);
+    out->lastTicks = __atomic_load_n(&xr10Ticks, __ATOMIC_RELAXED);
+    out->lastBytes = __atomic_load_n(&xr10StoredBytes, __ATOMIC_RELAXED);
+    out->totalTicks = __atomic_load_n(&xr10TotalTicks, __ATOMIC_RELAXED);
+    out->changed = __atomic_load_n(&xr10Changed, __ATOMIC_RELAXED);
+    out->slow = __atomic_load_n(&xr10Slow, __ATOMIC_RELAXED);
+    out->mapTicks = __atomic_load_n(&xr10MapTicks, __ATOMIC_RELAXED);
+    out->flushTicks = __atomic_load_n(&xr10FlushTicks, __ATOMIC_RELAXED);
+    out->validated = sample(validated);
+    out->retired = sample(retired);
+    out->rejected = sample(rejected);
+    out->faults = sample(faults);
+    out->vsyncs = sample(vsyncs);
+    out->late = sample(missed);
 }
 void native_legacy_retirement_observed(IOService *) { count(retired); }
 void native_legacy_gpu_fallback_observed(int) { count(faults); }

@@ -429,12 +429,16 @@ uint32_t readStatus(IOMemoryMap *mapping, unsigned offset)
     return *reinterpret_cast<const volatile uint32_t *>(mapping->getVirtualAddress() + offset);
 }
 
+YogaHidProbe hidProbe;
+bool hidPublished;
 void yogaHidPreflight()
 {
     unsigned enabled = 0;
     if (!PE_parse_boot_argn("yoga-hid-probe", &enabled, sizeof(enabled)) || enabled != 1) return;
     auto *mapping = mapStatus(0x00b80000);
     if (!mapping) {
+        hidProbe.status = YogaHidProbe::MapFailed;
+        __atomic_store_n(&hidPublished, true, __ATOMIC_RELEASE);
         printf("Yoga HID: i2c0 map failed\n");
         return;
     }
@@ -445,12 +449,20 @@ void yogaHidPreflight()
                           yoga_safe_mmio_rd32(base + 0x48 / 4, &clock, &esr) &&
                           yoga_safe_mmio_rd32(base + 0x64 / 4, &fifoDisabled, &esr);
     mapping->release();
+    hidProbe = {readable ? YogaHidProbe::Ready : YogaHidProbe::ReadFailed,
+                fw, clock, fifoDisabled, esr};
+    __atomic_store_n(&hidPublished, true, __ATOMIC_RELEASE);
     if (readable)
         printf("Yoga HID: i2c0 fw=0x%x protocol=%u clock=0x%x fifo_disable=0x%x\n",
                fw, (fw >> 8) & 0xffu, clock, fifoDisabled);
     else
         printf("Yoga HID: i2c0 register read failed esr=0x%llx\n", (unsigned long long)esr);
 }
+}
+
+const YogaHidProbe *yogaHidResult()
+{
+    return __atomic_load_n(&hidPublished, __ATOMIC_ACQUIRE) ? &hidProbe : nullptr;
 }
 
 // rtclock_intr runs on the sampled CPU with IRQs masked. Never enable counters

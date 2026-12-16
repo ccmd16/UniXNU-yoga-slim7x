@@ -1,21 +1,23 @@
 // SPDX-License-Identifier: MIT
 // Host-only test. The wrapper substitutes a clock and masks the ARM-only IRQ hook.
 #include "yoga-worker-mock.h"
+static uint64_t mockNowUs = 1;
 #include "transport.cpp"
 extern "C" unsigned yoga_paced_opens(void) { return 23; }
 #include "YogaBootLog.cpp"
+#include "display-sample.cpp"
 
 static unsigned displayReports, powerReports, pulses;
 extern "C" {
 void yoga_display_report() { ++displayReports; }
 void yoga_gpu_power_report() { ++powerReports; }
 void yoga_gpu_cx_probe() { assert(progress == ((2ULL << 8) | 21)); ++pulses; }
-bool yoga_safe_mmio_rd32(const volatile uint32_t *, uint32_t *, uint64_t *) { abort(); }
-void yoga_xr10_copy_sample(uint64_t *first, uint64_t *copies, uint64_t *ticks, uint64_t *stored) {
-    *first = firstUs + 100;
-    *copies = 42;
-    *ticks = 192;
-    *stored = 4;
+bool yoga_safe_mmio_rd32(const volatile uint32_t *addr, uint32_t *value, uint64_t *esr) {
+    ++probeReads;
+    if (probeMode == ProbeMode::ReadFailure) { *esr = 101; return false; }
+    assert(probeMode == ProbeMode::Success);
+    *value = *addr;
+    return true;
 }
 volatile uint64_t native_data_io_reads, native_data_io_writes, native_ram_block_failures;
 volatile uint64_t ml_cpu_up_processors = 4095;
@@ -25,7 +27,12 @@ static uint8_t media[kFileBlocks * 4096], dma[kChunkBytes];
 static unsigned ticks, syncs, sampled;
 static bool fail;
 void unlockDMA() { releaseBus(); }
-bool PE_parse_boot_argn(const char *, void *, unsigned) { return false; }
+bool PE_parse_boot_argn(const char *name, void *value, unsigned size) {
+    if (probeMode == ProbeMode::Off || strcmp(name, "yoga-hid-probe")) return false;
+    assert(size == sizeof(unsigned));
+    *static_cast<unsigned *>(value) = 1;
+    return true;
+}
 bool PE_parse_boot_arg_str(const char *, char *, unsigned) { return false; }
 int kernel_thread_start(void (*)(void *, int), void *, void **) { return 1; }
 void thread_deallocate(void *) { abort(); }
@@ -61,12 +68,32 @@ void IOSleep(unsigned ms) {
         yoga_critical_stage(173, 2);
     }
     if (ticks == 112) yoga_critical_stage(173, 3);
+    if (ticks == 5) assert(nextSequence == 7); // first early checkpoint committed
     if (++ticks == 241) throw Finished{};
     yoga_bootlog_putc('x');
 }
 
 int main(int argc, char **argv) {
-    assert(argc == 2);
+    assert(argc == 3);
+    const int mode = atoi(argv[2]);
+    probeMode = static_cast<ProbeMode>(mode);
+    assert(yogaHidResult() == nullptr);
+    yogaHidPreflight();
+    probeMode = ProbeMode::Off; // no second publish during the separate sampler test
+    assert(probeMaps == unsigned(mode != 0));
+    assert(probeReleases == unsigned(mode >= 2));
+    assert(probeReads == (mode == 3 ? 3u : unsigned(mode == 2)));
+    yoga_bootlog_putc('x');
+    mockNowUs += 100;
+    yoga_xr10_copy_observed(320000, 0, 5, 13);
+    yoga_xr10_copy_observed(320001, 8, 5, 13);
+    yoga_xr10_copy_observed(192, 4, 5, 13);
+    display_test::validated = 4;
+    display_test::retired = 3;
+    display_test::rejected = 1;
+    display_test::faults = 2;
+    display_test::vsyncs = 60;
+    display_test::missed = 5;
     storage.buffer = dma;
     logBlocks = kFileBlocks;
     ready = true;
@@ -76,7 +103,6 @@ int main(int argc, char **argv) {
     memcpy(media, "YOGALOG1", 8);
     memcpy(media + 24, &blocks, 4);
     deny = true; // Simulate constant contention on the opportunistic path.
-    yoga_bootlog_putc('x');
     try { worker(nullptr, 0); } catch (Finished &) {}
     assert(yogaWriterProgress() == (240ull << 8));
     assert(ticks == 241 && sampled == 0 && reads == 0);

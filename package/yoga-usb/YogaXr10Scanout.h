@@ -5,6 +5,14 @@
 
 namespace yoga {
 
+// Independent monotonic counters, not an atomic transaction or panel FPS.
+// First is xhci_now_us() at copy completion; ticks count raw 19.2 MHz cycles.
+struct DisplaySample {
+    uint64_t first, copies, lastTicks, lastBytes;
+    uint64_t totalTicks, changed, slow, mapTicks, flushTicks;
+    unsigned validated, retired, rejected, faults, vsyncs, late;
+};
+
 inline bool xr10RowLayout(uint64_t stride, uint64_t bytes, uint32_t width, uint32_t height)
 {
     const uint64_t rowBytes = uint64_t(width) * sizeof(uint32_t);
@@ -30,7 +38,32 @@ inline uint64_t copyXr10Rows(volatile uint32_t *destination, uint64_t destinatio
         const auto *in = source + sourceStride / 4 * y;
         auto *out = destination + destinationStride / 4 * y;
         auto *prior = shadow ? shadow + uint64_t(width) * y : nullptr;
-        for (uint32_t x = 0; x < width; ++x) {
+        uint32_t x = 0;
+        // Convert two pixels in one integer register. The CPU source and
+        // shadow are normal memory. Keep ordered, 32-bit volatile GOP writes.
+        if (shadowValid) {
+            for (; width - x >= 2; x += 2) {
+                const uint64_t p = uint64_t(in[x]) | (uint64_t(in[x + 1]) << 32);
+                const uint64_t colors = 0xff000000ff000000ull |
+                    ((p >> 2) & 0x000000ff000000ffull) |
+                    ((p >> 4) & 0x0000ff000000ff00ull) |
+                    ((p >> 6) & 0x00ff000000ff0000ull);
+                const uint64_t old = uint64_t(prior[x]) | (uint64_t(prior[x + 1]) << 32);
+                const uint64_t delta = old ^ colors;
+                if (!delta) continue;
+                if (uint32_t(delta)) {
+                    out[x] = uint32_t(colors);
+                    prior[x] = uint32_t(colors);
+                    ++stored;
+                }
+                if (delta >> 32) {
+                    out[x + 1] = uint32_t(colors >> 32);
+                    prior[x + 1] = uint32_t(colors >> 32);
+                    ++stored;
+                }
+            }
+        }
+        for (; x < width; ++x) {
             const uint32_t p = in[x];
             const uint32_t color = 0xff000000u | ((p >> 2) & 0xffu) |
                                    ((p >> 4) & 0xff00u) | ((p >> 6) & 0xff0000u);

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "YogaUsbTransport.h"
+#include "YogaXr10Scanout.h"
 #include "usb_msc.h"
 
 #include <IOKit/IOLib.h>
@@ -8,7 +9,7 @@
 
 extern "C" void yoga_bootlog_putc(char);
 extern "C" unsigned yoga_paced_opens(void);
-extern "C" void yoga_xr10_copy_sample(uint64_t *, uint64_t *, uint64_t *, uint64_t *) __attribute__((weak));
+extern "C" void yoga_display_sample(yoga::DisplaySample *) __attribute__((weak));
 static void storeByte(uint64_t index, char value);
 
 namespace {
@@ -151,7 +152,7 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
 {
     // Single reservation. A console producer can interrupt this writer
     // without splitting a heartbeat or disturbing the console timestamp.
-    char line[512];
+    char line[768];
     unsigned used = 0;
     auto literal = [&](const char *s) { while (*s && used < sizeof(line)) line[used++] = *s++; };
     auto decimal = [&](uint64_t v) {
@@ -173,13 +174,36 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
     const uint64_t fatal = __atomic_load_n(&criticalState, __ATOMIC_ACQUIRE);
     literal(" critical_pid="); decimal(fatal >> 8);
     literal(" critical_stage="); decimal(fatal & 255);
-    if (yoga_xr10_copy_sample) {
-        uint64_t first = 0, copies = 0, copyTicks = 0, stored = 0;
-        yoga_xr10_copy_sample(&first, &copies, &copyTicks, &stored);
-        literal(" xr10_copies="); decimal(copies);
-        literal(" xr10_first_us="); decimal(first >= origin ? first - origin : 0);
-        literal(" xr10_last_copy_ticks="); decimal(copyTicks);
-        literal(" xr10_last_stored="); decimal(stored);
+    if (yoga_display_sample) {
+        yoga::DisplaySample display{};
+        yoga_display_sample(&display);
+        literal(" xr10_copies="); decimal(display.copies);
+        literal(" xr10_first_us="); decimal(display.first >= origin ? display.first - origin : 0);
+        literal(" xr10_last_copy_ticks="); decimal(display.lastTicks);
+        literal(" xr10_last_stored="); decimal(display.lastBytes);
+        literal(" xr10_total_ticks="); decimal(display.totalTicks);
+        literal(" xr10_changed="); decimal(display.changed);
+        literal(" xr10_over_budget="); decimal(display.slow);
+        literal(" xr10_map_ticks="); decimal(display.mapTicks);
+        literal(" xr10_flush_ticks="); decimal(display.flushTicks);
+        literal(" fb_valid="); decimal(display.validated);
+        literal(" fb_retired="); decimal(display.retired);
+        literal(" fb_rejected="); decimal(display.rejected);
+        literal(" fb_faults="); decimal(display.faults);
+        literal(" fb_vsync="); decimal(display.vsyncs);
+        literal(" fb_late="); decimal(display.late);
+    }
+    if (const YogaHidProbe *hid = yogaHidResult()) {
+        if (hid->status == YogaHidProbe::Ready) {
+            literal(" hid=read_ok hid_fw="); decimal(hid->firmware);
+            literal(" hid_protocol="); decimal((hid->firmware >> 8) & 255);
+            literal(" hid_clock="); decimal(hid->clock);
+            literal(" hid_fifo_disable="); decimal(hid->fifoDisabled);
+        } else if (hid->status == YogaHidProbe::ReadFailed) {
+            literal(" hid=read_failed hid_esr="); decimal(hid->esr);
+        } else {
+            literal(" hid=map_failed");
+        }
     }
     literal("\n");
     const uint64_t pos = __atomic_fetch_add(&total, used, __ATOMIC_RELAXED);
@@ -194,10 +218,13 @@ void worker(void *, wait_result_t)
         // Keep two-second coverage through the first two slow reports.
         if (tick <= 112 || tick % 4 == 0) {
             writerStage(tick, 1);
-            if (tick >= 60) checkpoint(tick, failures, elapsed);
+            // The quiet console may stop after stage 11. Cover startup even
+            // when the machine returns to Windows before the two-minute mark.
+            const bool record = tick >= 60 || (tick && tick % 5 == 0);
+            if (record) checkpoint(tick, failures, elapsed);
             const uint64_t start = xhci_now_us();
             writerStage(tick, 2);
-            if (!save(false, nullptr, true) && tick >= 60) ++failures;
+            if (!save(false, nullptr, true) && record) ++failures;
             elapsed = xhci_now_us() - start;
             writerStage(tick, 0);
         }

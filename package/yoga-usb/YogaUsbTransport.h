@@ -13,6 +13,13 @@ void yogaUsbLogUnlock(bool panic);
 bool yogaUsbLogRead(uint32_t block, uint8_t *bytes, uint32_t count);
 bool yogaUsbLogWrite(uint32_t block, const uint8_t *bytes, uint32_t count);
 bool yogaUsbLogSync();
+// The sampler publishes this once only when yoga-hid-probe=1.
+struct YogaHidProbe {
+    enum Status { MapFailed, ReadFailed, Ready } status;
+    uint32_t firmware, clock, fifoDisabled;
+    uint64_t esr;
+};
+const YogaHidProbe *yogaHidResult();
 void yogaSampleReport();
 uint64_t yogaWriterProgress();
 bool yogaCriticalPending();
