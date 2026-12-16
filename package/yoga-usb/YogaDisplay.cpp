@@ -25,7 +25,7 @@ unsigned opens, validated, invalidSurfaces, powerEvents, vsyncs, missed;
 unsigned lastPower = UINT32_MAX;
 uint64_t xr10FirstUs, xr10Copies, xr10Ticks, xr10StoredBytes;
 uint64_t xr10TotalTicks, xr10Changed, xr10Slow, xr10MapTicks, xr10FlushTicks;
-uint64_t xr10PathSlow, xr10SparedBytes;
+uint64_t xr10PathSlow, xr10SparedBytes, xr10RawCopies;
 bool valid(const PE_Video &v) {
     return v.v_baseAddr && v.v_width && v.v_height && v.v_depth == 32 &&
            !v.v_rotate && v.v_width <= 16384 && v.v_height <= 16384 &&
@@ -190,7 +190,7 @@ void native_legacy_surface_rejected(uint64_t w, uint64_t h, uint32_t fmt, uint32
 }
 void native_legacy_copy_timing_observed(uint64_t,uint64_t) {}
 void yoga_xr10_copy_observed(uint64_t ticks, uint64_t bytes, uint64_t mapTicks,
-                             uint64_t flushTicks, uint64_t sparedBytes)
+                             uint64_t flushTicks, uint64_t sparedBytes, bool rawShadow)
 {
     if (!__atomic_load_n(&xr10FirstUs, __ATOMIC_RELAXED)) {
         uint64_t unset = 0;
@@ -208,6 +208,7 @@ void yoga_xr10_copy_observed(uint64_t ticks, uint64_t bytes, uint64_t mapTicks,
     if (mapTicks + flushTicks + ticks > 19200000u / 60u)
         __atomic_add_fetch(&xr10PathSlow, 1, __ATOMIC_RELAXED);
     __atomic_add_fetch(&xr10SparedBytes, sparedBytes, __ATOMIC_RELAXED);
+    if (rawShadow) __atomic_add_fetch(&xr10RawCopies, 1, __ATOMIC_RELAXED);
     __atomic_add_fetch(&xr10Copies, 1, __ATOMIC_RELEASE);
 }
 void yoga_display_sample(yoga::DisplaySample *out)
@@ -223,6 +224,7 @@ void yoga_display_sample(yoga::DisplaySample *out)
     out->flushTicks = __atomic_load_n(&xr10FlushTicks, __ATOMIC_RELAXED);
     out->pathSlow = __atomic_load_n(&xr10PathSlow, __ATOMIC_RELAXED);
     out->sparedBytes = __atomic_load_n(&xr10SparedBytes, __ATOMIC_RELAXED);
+    out->rawCopies = __atomic_load_n(&xr10RawCopies, __ATOMIC_RELAXED);
     out->validated = sample(validated);
     out->retired = sample(retired);
     out->rejected = sample(rejected);

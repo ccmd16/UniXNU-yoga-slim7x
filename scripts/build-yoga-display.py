@@ -101,6 +101,16 @@ body = once(body,
             '        const bool half=nativeHalf(format,planes);',
             '        const bool half=nativeHalf(format,planes);\n'
             '        const bool xr10=nativeXr10(format,planes);')
+body = once(body, 'void *shadow=nullptr;uint64_t shadowBytes=0;bool shadowValid=false;',
+            'void *shadow=nullptr;uint64_t shadowBytes=0;bool shadowValid=false;\n'
+            '    yoga::Xr10ShadowLayout xr10ShadowLayout{};bool xr10RawEnabled=false;')
+body = once(body, '        startVsync();startDirect();return true;',
+            '        unsigned raw=0;PE_parse_boot_argn("fb-xr10-raw-shadow",&raw,sizeof(raw));\n'
+            '        xr10RawEnabled=(raw==1);\n'
+            '        startVsync();startDirect();return true;')
+body = once(body, '        const bool xr10=nativeXr10(format,planes);',
+            '        const bool xr10=nativeXr10(format,planes);\n'
+            '        if(!xr10)xr10ShadowLayout.forOrdinary(shadowValid);')
 # #89 measured the row conversion but omitted the source mapping and cache
 # maintenance that precede each copy. Preserve the ordering and cover every read.
 mapping = '        IOMemoryMap *source=memory->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache);'
@@ -130,20 +140,25 @@ body = once(body,
                 if(shadow){shadowBytes=length;shadowValid=false;}
             }
             const bool canShadow=(diff==1 && shadow && shadowBytes>=length);
+            const bool useRaw=(xr10RawEnabled && canShadow && width==2944 && height==1840);
+            const yoga::Xr10ShadowLayout layout{width,height,sourceStride,video.v_rowBytes};
+            const bool priorValid=xr10ShadowLayout.usable(canShadow && shadowValid,useRaw,layout);
             const uint64_t copyStart=yogaXrTicks();
-            const uint64_t stored=yoga::copyXr10Rows(
+            const auto applyCopy=[&](auto copy) { return copy(
                 reinterpret_cast<volatile uint32_t *>(bootMapping->getVirtualAddress()),
                 bootMapping->getLength(),video.v_rowBytes,
                 reinterpret_cast<const uint32_t *>(source->getVirtualAddress()),
                 source->getLength(),sourceStride,width,height,
-                canShadow?static_cast<uint32_t *>(shadow):nullptr,canShadow && shadowValid);
+                canShadow?static_cast<uint32_t *>(shadow):nullptr,priorValid); };
+            const uint64_t stored=useRaw?applyCopy(yoga::copyXr10RawShadow):applyCopy(yoga::copyXr10Rows);
             if(stored==UINT64_MAX) {
                 shadowValid=false;
                 OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
             }
             __asm__ volatile("dsb sy" ::: "memory");
             yoga_xr10_copy_observed(yogaXrTicks()-copyStart,stored,mapEnd-mapStart,flushEnd-flushStart,
-                                    mappedBytes-flushBytes);
+                                    mappedBytes-flushBytes,useRaw);
+            xr10ShadowLayout=useRaw?layout:yoga::Xr10ShadowLayout{};
             shadowValid=canShadow;OSSafeReleaseNULL(source);transferred=true;countFormat(9);
             obsPath(5);
             native_legacy_transfer_observed(kIOReturnSuccess,request,length);
@@ -167,7 +182,7 @@ body = once(body,
             'OSSafeReleaseNULL(bootMapping);bootMapping=mapping;mapping=nullptr;primary=video.v_display==1;\n'
             '                shadowValid=false;')
 body = r'''#include "YogaXr10Scanout.h"
-extern "C" void yoga_xr10_copy_observed(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+extern "C" void yoga_xr10_copy_observed(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, bool);
 static inline uint64_t yogaXrTicks() {
     uint64_t ticks;
     __asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(ticks)::"memory");

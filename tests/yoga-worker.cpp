@@ -107,9 +107,9 @@ int main(int argc, char **argv) {
     if (mode >= 4) assert(c == yoga::usbInputCensus(1, attached));
     yoga_bootlog_putc('x');
     mockNowUs += 100;
-    yoga_xr10_copy_observed(320000, 0, 5, 13, 5419008);
-    yoga_xr10_copy_observed(320001, 8, 5, 13, 0);
-    yoga_xr10_copy_observed(192, 4, 5, 13, 5419008);
+    yoga_xr10_copy_observed(320000, 0, 5, 13, 5419008, true);
+    yoga_xr10_copy_observed(320001, 8, 5, 13, 0, false);
+    yoga_xr10_copy_observed(192, 4, 5, 13, 5419008, false);
     display_test::validated = 4;
     display_test::retired = 3;
     display_test::rejected = 1;

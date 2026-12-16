@@ -188,6 +188,7 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
         literal(" xr10_flush_ticks="); decimal(display.flushTicks);
         literal(" xr10_path_slow="); decimal(display.pathSlow);
         literal(" xr10_spared="); decimal(display.sparedBytes);
+        literal(" xr10_raw="); decimal(display.rawCopies);
         literal(" fb_valid="); decimal(display.validated);
         literal(" fb_retired="); decimal(display.retired);
         literal(" fb_rejected="); decimal(display.rejected);
