@@ -96,34 +96,25 @@ static bool convertXr10Rows(volatile void *dst,uint64_t dstLength,uint64_t dstSt
 }""")
 body = once(body,
             '                    const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);\n'
-            '                    const uint32_t bpp=nativeHalf(format,planes)?8u:4u;\n'
-            '                    if(native_legacy_rect_in_bounds(srcRect,surfW,surfH) &&\n'
+            '                    if(native_legacy_surface_width(surface)>=width && native_legacy_surface_height(surface)>=height &&\n'
             '                       nativeScanoutFormat(format,planes) &&\n'
             '                       memory && memory->metaCast("IOMemoryDescriptor") &&\n'
-            '                       native_legacy_surface_bounds_bpp(srcRect[0]+srcRect[2],srcRect[1]+srcRect[3],bpp,\n'
-            '                           native_legacy_surface_stride(surface),\n'
+            '                       native_legacy_surface_bounds(width,height,native_legacy_surface_stride(surface),\n'
             '                           native_legacy_surface_allocation(surface),memory->getLength())) {',
             '                    const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);\n'
-            '                    const uint32_t bpp=nativeHalf(format,planes)?8u:4u;\n'
-            '                    const uint64_t effStride=nativeEffectiveStride(format,planes,surfW,native_legacy_surface_stride(surface));\n'
-            '                    if(native_legacy_rect_in_bounds(srcRect,surfW,surfH) &&\n'
+            '                    const uint64_t effStride=nativeEffectiveStride(format,planes,native_legacy_surface_width(surface),native_legacy_surface_stride(surface));\n'
+            '                    if(native_legacy_surface_width(surface)>=width && native_legacy_surface_height(surface)>=height &&\n'
             '                       nativeScanoutFormat(format,planes) &&\n'
             '                       memory && memory->metaCast("IOMemoryDescriptor") &&\n'
-            '                       native_legacy_surface_bounds_bpp(srcRect[0]+srcRect[2],srcRect[1]+srcRect[3],bpp,\n'
-            '                           effStride,\n'
+            '                       native_legacy_surface_bounds(width,height,effStride,\n'
             '                           native_legacy_surface_allocation(surface),memory->getLength())) {')
 body = once(body,
-            '        const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);\n'
-            '        const bool half=nativeHalf(format,planes);\n'
-            '        const uint32_t bpp=half?8u:4u;\n'
-            '        uint64_t length=(uint64_t)width*height*4;\n'
             '        uint64_t sourceStride=native_legacy_surface_stride(surface);',
-            '        const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);\n'
+            '        uint64_t sourceStride=nativeEffectiveStride(native_legacy_surface_format(surface),native_legacy_surface_planes(surface),native_legacy_surface_width(surface),native_legacy_surface_stride(surface));')
+body = once(body,
+            '        const bool half=nativeHalf(format,planes);',
             '        const bool half=nativeHalf(format,planes);\n'
-            '        const bool xr10=nativeXr10(format,planes);\n'
-            '        const uint32_t bpp=half?8u:4u;\n'
-            '        uint64_t length=(uint64_t)width*height*4;\n'
-            '        uint64_t sourceStride=nativeEffectiveStride(format,planes,surfW,native_legacy_surface_stride(surface));')
+            '        const bool xr10=nativeXr10(format,planes);')
 body = once(body,
             '        if(half) {\n'
             '            if(!native_legacy_prepare_scanout()) {OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}',
