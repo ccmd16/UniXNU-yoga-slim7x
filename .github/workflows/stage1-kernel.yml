@@ -2,7 +2,7 @@ name: Yoga Slim 7x (macOS 27.3 USB root ESP)
 
 on:
   push:
-    branches: [main, codex/yoga-xr10-resume, codex/yoga-input-next]
+    branches: [main, codex/yoga-xr10-resume, codex/yoga-input-next, lab/yoga-internal-input-2424]
   workflow_dispatch:
     inputs:
       boot_profile:
@@ -230,7 +230,7 @@ jobs:
 
       - name: Seal and verify the USB root ESP archive
         env:
-          YOGA_BOOT_PROFILE: ${{ inputs.boot_profile || 'default' }}
+          YOGA_BOOT_PROFILE: ${{ inputs.boot_profile || (github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-internal-input-2424' && 'input-display-2424') || 'default' }}
         run: |
           set -euo pipefail
           python3 UniXNU-yoga-slim7x/tools/pack-stage1-esp.py \

@@ -71,6 +71,7 @@ inputs = ["Stock Lenovo ARM64 UEFI firmware with GOP 2944x1840 eDP scanout and e
 configuration = ["Boot UniXNU.efi / Payloads/DarwinBoot.efi directly from external USB ESP without modifying internal NVMe."]
 procedure = ["Build DarwinBoot.efi and verify UEFI handoff to EL1 kernel entry."]
 findings = [
+  "The dedicated input-display-2424 seal passes two fixed opt-in flags through the unchanged EFI loader. No EFI or ACPI ownership grant, reset, trust configuration, or boot-device behavior is introduced.",
   "Expanded memory@80000000 in dts/yoga_slim7x.dts from 16 GiB (0x4_0000_0000) to 64 GiB span (0x10_0000_0000) covering Yoga's high DRAM window (0x8_8000_4000..0xa_0000_4000) so XNU _wimg_to_pte(VM_WIMG_WCOMB) maps DRAM BOs as Normal NC (0x44) instead of Device-GRE (0x0c), and extended pack-stage1-esp.py to validate optional GpuAddon ADT slots and 4-module extended TrustCaches.",
   "Require the X1E GPUCC base and size as well as chip ID in the packed ADT. No new firmware.",
   "Use the pinned matching framebuffer bindings without altering firmware or the original collection.",
@@ -595,7 +596,7 @@ inputs = ["UniXNU Format 2 packaging and macos-26 GitHub Actions CI."]
 configuration = ["stage1-kernel.yml validates the porting record, signs and validates the pinned IPSW windows, prelinks the native EL1 4 KiB kernel, and packages it with the EFI loaders, verified policy bundle and Data seed."]
 procedure = ["Run stage1-kernel.yml and porting-record.yml on every push to main."]
 findings = [
-  "Workflow dispatch input-display-2424 packs exactly two new lab arguments through the normal seal path; default leaves both off. Test that contradictory flags and implicit enablement are refused, and run the XR10 raw-shadow test before packaging.",
+  "Workflow dispatch input-display-2424, or a push to the one isolated lab/yoga-internal-input-2424 ref, packs exactly two new lab arguments through the normal seal path; default leaves both off. Test that contradictory flags and implicit enablement are refused, and run the XR10 raw-shadow test before packaging.",
   "Run the XR10 conversion regression on the macOS runner before assembling Yoga ESP artifacts.",
   "Extended tools/build-yoga-gpu-addon-ci.py to withhold supportsBGR10A2 and isRGB10A2GammaSupported alongside supportsExtendedXR10Formats=NO in NativeAdrenoMetalV2.mm, log exact XR10 IOSurface fourcc/plane/bpr/alloc, and map XR10 pixel formats (550/551/554/555 -> Bgr10A2Unorm + plane-1 R8Unorm, 552/553 -> Rgba16Float) in rust/native-metal-v2-ffi/src/lib.rs.",
   "Patched NativeAdrenoMetalV2.mm supportsExtendedXR10Formats to NO in tools/build-yoga-gpu-addon-ci.py so macOS 27.3 WindowServer does not select unmapped MTLPixelFormatRGB10A8_2P_XR10 (550) for its 2944x1840 composite destination IOSurface.",
