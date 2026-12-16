@@ -22,6 +22,7 @@ PE_Video panel;
 unsigned offered, retired, copied, rejected, faults, clients, stage, lastHz;
 unsigned opens, validated, invalidSurfaces, powerEvents, vsyncs, missed;
 unsigned lastPower = UINT32_MAX;
+uint64_t xr10FirstUs, xr10Copies, xr10Ticks, xr10StoredBytes;
 bool valid(const PE_Video &v) {
     return v.v_baseAddr && v.v_width && v.v_height && v.v_depth == 32 &&
            !v.v_rotate && v.v_width <= 16384 && v.v_height <= 16384 &&
@@ -33,6 +34,7 @@ unsigned sample(const unsigned &counter) { return __atomic_load_n(&counter, __AT
 }
 
 extern "C" {
+uint64_t xhci_now_us(void);
 extern kmod_info_t g_kernel_kmod_info;
 extern kern_return_t OSKextLoadKextWithIdentifier(const char *);
 extern volatile int native_iogpu_load_status;
@@ -184,6 +186,24 @@ void native_legacy_surface_rejected(uint64_t w, uint64_t h, uint32_t fmt, uint32
               w, h, fmt, planes, stride, allocation, bytes);
 }
 void native_legacy_copy_timing_observed(uint64_t,uint64_t) {}
+void yoga_xr10_copy_observed(uint64_t ticks, uint64_t bytes)
+{
+    if (!__atomic_load_n(&xr10FirstUs, __ATOMIC_RELAXED)) {
+        uint64_t unset = 0;
+        const uint64_t now = xhci_now_us();
+        __atomic_compare_exchange_n(&xr10FirstUs, &unset, now, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&xr10Ticks, ticks, __ATOMIC_RELAXED);
+    __atomic_store_n(&xr10StoredBytes, bytes, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&xr10Copies, 1, __ATOMIC_RELEASE);
+}
+void yoga_xr10_copy_sample(uint64_t *first, uint64_t *copies, uint64_t *ticks, uint64_t *bytes)
+{
+    *copies = __atomic_load_n(&xr10Copies, __ATOMIC_ACQUIRE);
+    *first = __atomic_load_n(&xr10FirstUs, __ATOMIC_RELAXED);
+    *ticks = __atomic_load_n(&xr10Ticks, __ATOMIC_RELAXED);
+    *bytes = __atomic_load_n(&xr10StoredBytes, __ATOMIC_RELAXED);
+}
 void native_legacy_retirement_observed(IOService *) { count(retired); }
 void native_legacy_gpu_fallback_observed(int) { count(faults); }
 void native_legacy_vsync_observed(unsigned event,unsigned hz) {

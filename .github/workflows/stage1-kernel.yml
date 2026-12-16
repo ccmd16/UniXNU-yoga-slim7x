@@ -2,7 +2,7 @@ name: Yoga Slim 7x (macOS 27.3 USB root ESP)
 
 on:
   push:
-    branches: [main]
+    branches: [main, codex/yoga-xr10-resume]
   workflow_dispatch:
 
 permissions:
@@ -82,6 +82,12 @@ jobs:
 
       - name: Check snapshot progress during a stalled telemetry report
         run: python3 UniXNU-yoga-slim7x/tests/yoga-worker.py
+
+      - name: Check Yoga XR10 scanout conversion
+        working-directory: UniXNU-yoga-slim7x
+        run: |
+          clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Ipackage/yoga-usb tests/yoga-xr10.cpp -o "$RUNNER_TEMP/test-yoga-xr10"
+          "$RUNNER_TEMP/test-yoga-xr10"
 
       - name: Resolve defconfig, fetch components & IPSW members, assemble tree
         working-directory: UniXNU

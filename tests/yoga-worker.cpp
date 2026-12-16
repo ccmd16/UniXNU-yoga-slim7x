@@ -10,6 +10,13 @@ extern "C" {
 void yoga_display_report() { ++displayReports; }
 void yoga_gpu_power_report() { ++powerReports; }
 void yoga_gpu_cx_probe() { assert(progress == ((2ULL << 8) | 21)); ++pulses; }
+bool yoga_safe_mmio_rd32(const volatile uint32_t *, uint32_t *, uint64_t *) { abort(); }
+void yoga_xr10_copy_sample(uint64_t *first, uint64_t *copies, uint64_t *ticks, uint64_t *stored) {
+    *first = firstUs + 100;
+    *copies = 42;
+    *ticks = 192;
+    *stored = 4;
+}
 volatile uint64_t native_data_io_reads, native_data_io_writes, native_ram_block_failures;
 volatile uint64_t ml_cpu_up_processors = 4095;
 volatile uint32_t armcpu_core_timer[12], armcpu_core_sgi[12], armcpu_cpu_init_completed;

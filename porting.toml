@@ -15,6 +15,7 @@ inputs = ["Lenovo Yoga Slim 7x (Qualcomm Snapdragon X Elite X1E-78-100, 12x Oryo
 configuration = ["Format 2 board.toml targets macos-27.3-26C5035r with yoga_slim7x_macos_defconfig and the verified source storage runtime."]
 procedure = ["Validate configuration with ./unixnu defconfig yoga_slim7x_macos_defconfig -D ../UniXNU-yoga-slim7x and porting-record.py check."]
 findings = [
+  "For the next boot comparison, omit vc-text=1 and exec-log=1 to avoid dual-console rendering and process-wide exec/exit tracing. The USB snapshot writer keeps its own measurements after display handoff.",
   "Added XNU object/fakeroot/xnu-work caching and switched the macOS 27.3 GPU addon build in .github/workflows/stage1-kernel.yml to standalone UniXNU/NativeMetal (NativeAdrenoMetalV2: AIR->NIR->IR3 + PM4, zero metal2vulkan/Vulkan/Turnip).",
   "Snapshot 1102 (#76, 53b80f1) hit wrong externalMethod for IOUserClient2022 @IOUserClient.cpp:6721 at 5.345 s from the legacy offline-mobile-graphics-client=1 probe on macOS 27.3 IOMobileFramebufferUserClient. Removed offline-mobile-graphics-client=1 from board.toml and added gpu-owned-coherent=1 explicitly.",
   "Applied upstream UniXNU#361 rust-pac-rewrite.py outlined tail-call x0-x28 classification in tools/build-yoga-gpu-addon-ci.py (fixing CI #74 FAIL-CLOSED br x23 in _OUTLINED_FUNCTION_37 on Rust 1.98.0 macOS 26 runner) and fixed stage1-kernel.yml bridge cache path to yoga_slim7x_macos.",
@@ -145,13 +146,15 @@ evidence = [
 id = "display"
 status = "planned"
 components = ["GopFramebuffer"]
-paths = ["patches/xnu/yoga-gui-progress.patch", "patches/xnu/yoga-console-scroll.patch", "package/yoga-usb/YogaDisplay.cpp", "scripts/build-yoga-display.py", "dts/yoga_slim7x.dts", "tools/pack-stage1-esp.py", "tools/uefi-font/**", "patches/unixnu/**", "patches/xnu/yoga-arm-init-markers.patch"]
+paths = ["patches/xnu/yoga-gui-progress.patch", "patches/xnu/yoga-console-scroll.patch", "package/yoga-usb/YogaDisplay.cpp", "package/yoga-usb/YogaXr10Scanout.h", "tests/yoga-xr10.cpp", "scripts/build-yoga-display.py", "dts/yoga_slim7x.dts", "tools/pack-stage1-esp.py", "tools/uefi-font/**", "patches/unixnu/**", "patches/xnu/yoga-arm-init-markers.patch"]
 inputs = ["UEFI GOP framebuffer for 14.5-inch 2944x1840 OLED eDP panel."]
 configuration = ["Stage 1 uses macos-verbose-text-console (vc-text=1) on DarwinBoot GOP PE_state.video; GopFramebuffer is enabled for the IOBSD transition."]
 procedure = ["Confirm vc-text=1 kernel console renders on panel during Stage 1 boot."]
 findings = [
   "Fixed build-yoga-display.py patch targets to match the exact pinned GopFramebuffer 2bb3503f0d6206a14011abe5104448e82700f19d NativeLegacyDisplay.cpp (which uses native_legacy_surface_bounds in validateSwap and transfer).",
   "Snapshot 2208 (#85, 9a5a6e7, 125.9 s, panic=0) cleared the WindowServer SIGABRT loop completely (zero NMV2ERR errors; only 1 diagnostic iosurface_xr10_compat hit: mtlFmt=550 fourcc=0x62336138 plane=0/2 bpr=11776 alloc=27086848 2944x1840) and WindowServer rendered and submitted 1039 live swaps to NativeLegacyDisplay starting at 99.38 s, all rejected at validateSwap reason=4 because NativeLegacyDisplay only accepted BGRA/'&BGA'/'RGhA' (fmt=62336138 planes=2 stride=2944 allocation=27086848). Round #86 patches NativeLegacyDisplay.cpp in scripts/build-yoga-display.py to accept 2-plane 'b3a8' (0x62336138), derive plane-0 stride ((surfW*4+63)&~63 = 11776) when IOSurface::getBytesPerRow() reports plane-1 stride (2944), and convert plane-0 32-bit BGR10A2 pixels to BGRA8888 on the 2944x1840 GOP scanout.",
+  "The owner saw the GUI on CI #87 (ff7aa8e). Its captured log shows launchd at 13.451 s, WindowServer exec at 27.424 s, and zero offers at 91.494 s. The captured console does not timestamp the first successful copy.",
+  "Compare the XR10 conversion with a shadow of the GOP contents so subsequent copies write only changed BGRA pixels. Keep 32-bit volatile stores and reserve direct and GPU-offer paths for their supported formats. fb-xr10-diff=0 restores full XR10 writes. Host regression covers odd widths, padded rows, repeated and changed frames, missing shadow and invalid extents. Hardware: NOT RUN.",
   "Snapshot 1214 (#76, 53b80f1 without offline-mobile-graphics-client=1, 230.8 s, panic=0) confirmed SoftwareAES (IOAES=1) and YogaEthernet (IOEth=1) unblocked WindowServer: WindowServer opened NativeLegacyDisplay (clients=22, hz=60), discovered AGXAccelerator, and loaded NativeAdrenoMetal.bundle + Turnip.",
   "Snapshot 1100 (#73, e56337e) ran 464 s with panic=0 and IOAccelerator=1, but WindowServer stalled after lookup AppleDisplayManager (clients=2 remained only IOMFB_FDR_Loader and IOMFB_bics_daemo). Added SoftwareAES (NativeAES / IOAESAccelerator verified against software-aes-26C5035r.json) to unblock AppleImage4 on /defaults and minimal en0 YogaEthernet (IOEthernetController verified against net-ether-26C5035r.json) to give IOTimeSyncFamily/clocksyncd a MAC-derived clock so WindowServer proceeds to IOMobileFramebuffer and AGXAccelerator.",
   "Remove dead AppleDisplayManager kext load (0xdc008011, not in 26C5035r prelink closure) and log native_iogpu_load_status instead. Enable offline-legacy-unit-scale=2 and fb-half=2 alongside /defaults/vmm-present=1, and trace IONameMatch plus open client type in yoga-gui-progress.patch.",
@@ -385,14 +388,17 @@ evidence = [
 id = "input"
 status = "planned"
 components = []
-paths = ["package/*Input*"]
+paths = ["package/yoga-usb/YogaHidInput.cpp", "package/yoga-usb/YogaUsbTransport.cpp"]
 inputs = ["Built-in I2C-HID keyboard and precision touchpad on Yoga Slim 7x."]
 configuration = ["Staged for Stage 4 after Stage 2 userland bring-up."]
 procedure = ["Port I2C-HID keyboard and touchpad driver to UniXNU."]
-findings = ["External USB HID works through prelinked AppleUSBXHCI / IOUSBHostHIDDevice once QcomDwc3 is active."]
+findings = [
+  "External USB HID works through prelinked AppleUSBXHCI / IOUSBHostHIDDevice once QcomDwc3 is active.",
+  "Linux x1e80100-lenovo-yoga-slim7x.dts places the internal keyboard at 0x3a and trackpad at 0x2c on I2C0. The optional yoga-hid-probe=1 sampler reads the GENI firmware protocol, clock and FIFO configuration via the guarded MMIO helper and leaves I2C registers untouched. The experimental input driver is outside the default build while the bus state and HID integration are unverified.",
+]
 completion = ["Built-in keyboard and trackpad input work in macOS."]
 limits = ["Not yet implemented."]
-next_action = ["Enable USB HID in Stage 2, then port I2C-HID in Stage 4."]
+next_action = ["Measure GENI readiness on Yoga and select verified clock, pin and I2C-HID startup steps before adding the input driver to the build."]
 evidence = []
 
 [[area]]
@@ -472,9 +478,10 @@ status = "planned"
 components = []
 paths = ["package/yoga-usb/YogaWatchdog*", "tests/yoga-worker*", "package/yoga-usb/YogaKeySession.h", "patches/xnu/yoga-console-scroll.patch", "patches/xnu/yoga-macos-startup.patch", "package/yoga-usb/YogaKeyEvents.cpp", "patches/xnu/yoga-launch-progress.patch", "package/yoga-usb/YogaBootLog.cpp", "scripts/*diag*", "tools/patch-darwinboot-el2.py", "tools/pack-stage1-esp.py", "tools/read-yoga-boot-log.py", "tools/capture-yoga-cdc.ps1", "package/yoga-cdc/*", "patches/unixnu/**", "patches/xnu/series", "patches/xnu/yoga-arm-init-markers.patch", "patches/xnu/yoga-early-boot-log.patch", "patches/xnu/yoga-boot-diagnostics.patch"]
 inputs = ["GOP vc-text=1 framebuffer console and USB CDC serial logging."]
-configuration = ["Select the GOP text console with -v serial=0 vc-text=1."]
+configuration = ["Add vc-text=1 when on-screen kernel text and serial mirroring are needed."]
 procedure = ["Capture early DarwinBoot and XNU console output on screen and serial."]
 findings = [
+  "USB writer checkpoints persist XR10 copy count, first-copy time relative to the boot log, last copy ticks, and bytes written after the console handoff. The saved writer record tests these fields.",
   "Extended pack-stage1-esp.py to validate optional /chosen/memory-map/GpuAddon slots and 4-module TrustCaches (3 unchanged 26C5035r Apple modules plus 1 sorted owner module) while keeping existing console/panic logging intact.",
   "Snapshot 605 confirmed watchdogd (pid 58) opened IOWatchdog with type=1 rc=0, queried selector=0 rc=0, and exited cleanly with status 0; zero critical exits across 1264 s (tick=628, report=98). Extend yoga-gui-progress.patch to log IONameMatch arrays, IOMatchCategory, IOPropertyMatch first key, and fallback dict matches for WindowServer/loginwindow.",
   "Snapshot 389 proved all three watchdogd launches failed IOServiceOpen on IOWatchdog with 0xe00002c7 because YogaWatchdog rejected client type != 0, then entered critical_stage=2 (sync) at 151.02 s and hit 1024-vnode table exhaustion at 172.81 s. Allow client types 0 and 1 in YogaWatchdog while keeping read-only disabled status and logging opens.",

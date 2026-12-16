@@ -79,21 +79,7 @@ static inline uint64_t nativeEffectiveStride(uint32_t format,uint32_t planes,uin
     return rawStride;
 }
 static inline bool nativeScanoutFormat(uint32_t format,uint32_t planes) {return nativeBgra(format,planes) || nativeHalf(format,planes) || nativeXr10(format,planes);}
-static bool convertXr10Rows(volatile void *dst,uint64_t dstLength,uint64_t dstStride,const void *src,uint64_t srcLength,uint64_t srcStride,
-                            uint32_t width,uint32_t height) {
-    if(dstStride<uint64_t(width)*4 || srcStride<uint64_t(width)*4 || !height ||
-       dstStride*(height-1)+uint64_t(width)*4>dstLength || srcStride*(height-1)+uint64_t(width)*4>srcLength)return false;
-    for(uint32_t y=0;y<height;++y) {
-        const uint32_t *in=reinterpret_cast<const uint32_t *>(static_cast<const uint8_t *>(src)+srcStride*y);
-        volatile uint32_t *out=reinterpret_cast<volatile uint32_t *>(static_cast<volatile uint8_t *>(dst)+dstStride*y);
-        for(uint32_t x=0;x<width;++x) {
-            const uint32_t p=in[x];
-            const uint32_t b=(p>>2)&0xffu,g=(p>>12)&0xffu,r=(p>>22)&0xffu;
-            out[x]=0xff000000u|(r<<16)|(g<<8)|b;
-        }
-    }
-    return true;
-}""")
+""")
 body = once(body,
             '                    const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);\n'
             '                    if(native_legacy_surface_width(surface)>=width && native_legacy_surface_height(surface)>=height &&\n'
@@ -120,24 +106,27 @@ body = once(body,
             '            if(!native_legacy_prepare_scanout()) {OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}',
             """        if(xr10) {
             if(!native_legacy_prepare_scanout()) {OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
-            static uint32_t xr10SampleCount=0;
-            if(xr10SampleCount<4) {
-                const uint32_t *midRow=reinterpret_cast<const uint32_t *>(reinterpret_cast<const uint8_t *>(source->getVirtualAddress())+sourceStride*(height/2));
-                const uint32_t c0=midRow[width/2],c1=midRow[width/4],c2=midRow[(width*3)/4];
-                if(c0 || c1 || c2 || xr10SampleCount==0) {
-                    IOLog("Yoga FB: xr10 frame=%u center=0x%08x q1=0x%08x q3=0x%08x stride=%llu\\n",
-                          xr10SampleCount,c0,c1,c2,(unsigned long long)sourceStride);
-                    ++xr10SampleCount;
-                }
+            unsigned diff=0;
+            PE_parse_boot_argn("fb-xr10-diff",&diff,sizeof(diff));
+            if(diff==1 && !shadow && length<=(64ull<<20)) {
+                shadow=IOMallocAligned((vm_size_t)length,16384);
+                if(shadow){shadowBytes=length;shadowValid=false;}
             }
+            const bool canShadow=(diff==1 && shadow && shadowBytes>=length);
             uint64_t copyStart;__asm__ volatile("isb\\n\\tmrs %0, cntpct_el0":"=r"(copyStart));
-            if(!convertXr10Rows(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),bootMapping->getLength(),video.v_rowBytes,
-                reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),sourceStride,width,height)) {
+            const uint64_t stored=yoga::copyXr10Rows(
+                reinterpret_cast<volatile uint32_t *>(bootMapping->getVirtualAddress()),
+                bootMapping->getLength(),video.v_rowBytes,
+                reinterpret_cast<const uint32_t *>(source->getVirtualAddress()),
+                source->getLength(),sourceStride,width,height,
+                canShadow?static_cast<uint32_t *>(shadow):nullptr,canShadow && shadowValid);
+            if(stored==UINT64_MAX) {
+                shadowValid=false;
                 OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
             }
             __asm__ volatile("dsb sy" ::: "memory");
-            {uint64_t copyEnd;__asm__ volatile("isb\\n\\tmrs %0, cntpct_el0":"=r"(copyEnd));native_legacy_copy_timing_observed(copyEnd-copyStart,length);}
-            shadowValid=false;OSSafeReleaseNULL(source);transferred=true;countFormat(9);
+            {uint64_t copyEnd;__asm__ volatile("isb\\n\\tmrs %0, cntpct_el0":"=r"(copyEnd));yoga_xr10_copy_observed(copyEnd-copyStart,stored);}
+            shadowValid=canShadow;OSSafeReleaseNULL(source);transferred=true;countFormat(9);
             obsPath(5);
             native_legacy_transfer_observed(kIOReturnSuccess,request,length);
             finishTransfer(request,false,mach_absolute_time());
@@ -145,13 +134,20 @@ body = once(body,
         }
         if(half) {
             if(!native_legacy_prepare_scanout()) {OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}""")
+# The direct and GPU-copy paths have no XR10 compositor format.
+body = once(body, 'if(directOn && !half && !gpuBypass && !latchRequest) {',
+            'if(directOn && !half && !xr10 && !gpuBypass && !latchRequest) {')
+body = once(body, 'if(!gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height,',
+            'if(!gpuBypass && !xr10 && native_legacy_gpu_offer(this,memory,sourceStride,width,height,')
+body = ('#include "YogaXr10Scanout.h"\n'
+        'extern "C" void yoga_xr10_copy_observed(uint64_t ticks, uint64_t bytes);\n' + body)
 staged.write_text(body)
 script = once(driver.read_text(), 'from kernel_target import',
               f'sys.path.insert(0, {str(driver.parent)!r})\nfrom kernel_target import')
 script = once(script, 'ROOT = Path(__file__).resolve().parents[1]', f'ROOT = Path({str(tree)!r})')
 script = once(script, "source = ROOT / 'drivers' / directory / filename", f'source = Path({str(staged)!r})')
 script = once(script, "command += ['-I', str(out)]",
-              f"command += ['-I', str(out), '-I', {str(gop.parent)!r}]")
+              f"command += ['-I', str(out), '-I', {str(gop.parent)!r}, '-I', {str(probe.parent)!r}]")
 compiler.write_text(script)
 recipe = once(recipe, "ROOT / 'scripts/build-arm-driver.py'", 'yoga_driver')
 sys.path.insert(0, str(tree / 'scripts'))

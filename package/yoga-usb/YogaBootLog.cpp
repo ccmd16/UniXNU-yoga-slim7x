@@ -8,6 +8,7 @@
 
 extern "C" void yoga_bootlog_putc(char);
 extern "C" unsigned yoga_paced_opens(void);
+extern "C" void yoga_xr10_copy_sample(uint64_t *, uint64_t *, uint64_t *, uint64_t *) __attribute__((weak));
 static void storeByte(uint64_t index, char value);
 
 namespace {
@@ -150,7 +151,7 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
 {
     // Single reservation. A console producer can interrupt this writer
     // without splitting a heartbeat or disturbing the console timestamp.
-    char line[320];
+    char line[512];
     unsigned used = 0;
     auto literal = [&](const char *s) { while (*s && used < sizeof(line)) line[used++] = *s++; };
     auto decimal = [&](uint64_t v) {
@@ -172,6 +173,14 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
     const uint64_t fatal = __atomic_load_n(&criticalState, __ATOMIC_ACQUIRE);
     literal(" critical_pid="); decimal(fatal >> 8);
     literal(" critical_stage="); decimal(fatal & 255);
+    if (yoga_xr10_copy_sample) {
+        uint64_t first = 0, copies = 0, copyTicks = 0, stored = 0;
+        yoga_xr10_copy_sample(&first, &copies, &copyTicks, &stored);
+        literal(" xr10_copies="); decimal(copies);
+        literal(" xr10_first_us="); decimal(first >= origin ? first - origin : 0);
+        literal(" xr10_last_copy_ticks="); decimal(copyTicks);
+        literal(" xr10_last_stored="); decimal(stored);
+    }
     literal("\n");
     const uint64_t pos = __atomic_fetch_add(&total, used, __ATOMIC_RELAXED);
     for (unsigned i = 0; i < used; ++i) storeByte(pos + i, line[i]);

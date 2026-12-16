@@ -38,6 +38,7 @@ with tempfile.TemporaryDirectory() as temp:
     seq, panic, text = read_log(data)
     assert (seq, panic) == (145, 0)
     assert b"Yoga writer: tick=94 report=46 phase=11" in text
+    assert b"xr10_copies=42 xr10_first_us=100 xr10_last_copy_ticks=192 xr10_last_stored=4" in text
     assert b"Yoga writer: tick=240 report=46 phase=11 aks_paced=23 missed=0 prev_save_us=0" in text
     for tick, stage in [(90,0), (94,1), (112,2), (240,3)]:
         row = next(x for x in text.splitlines() if f"Yoga writer: tick={tick} ".encode() in x)

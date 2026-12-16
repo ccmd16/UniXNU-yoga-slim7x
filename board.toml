@@ -93,7 +93,6 @@ title = "UniXNU macOS 27.3 (Yoga Slim 7x)"
 kernel_args = [
   "-v",
   "serial=0",
-  "vc-text=1",
   "timebase-hz=24000000",
   "timebase-user=1",
   "cs-lazy=1",
@@ -108,7 +107,6 @@ kernel_args = [
   # Native 4 KiB lockdown must keep the early mappings' contiguous hint consistent.
   "use_contiguous_hint=0",
   "native-ufs-diagnostics=1",
-  "exec-log=1",
   # CDC can be enabled by adding yoga-early-usb-debug=1 to this boot entry.
   "yoga-usb-cdc=1",
   "offline-mobile-graphics-load=1",
@@ -133,6 +131,7 @@ kernel_args = [
   "offline-legacy-transfer=1",
   "offline-legacy-validate=1",
   "offline-legacy-cpu-present=1",
+  "fb-xr10-diff=1",
   "fb-half=2",
   "vsync=60",
 ]

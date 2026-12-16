@@ -13,6 +13,7 @@ extern "C" void yoga_bootlog_start(void);
 extern "C" void yoga_display_report(void) __attribute__((weak));
 extern "C" void yoga_gpu_power_report(void);
 extern "C" void yoga_gpu_cx_probe(void);
+extern "C" bool yoga_safe_mmio_rd32(const volatile uint32_t *, uint32_t *, uint64_t *);
 
 namespace {
 constexpr IOPhysicalAddress kRightXhciBase = 0x0a000000;
@@ -427,6 +428,29 @@ uint32_t readStatus(IOMemoryMap *mapping, unsigned offset)
 {
     return *reinterpret_cast<const volatile uint32_t *>(mapping->getVirtualAddress() + offset);
 }
+
+void yogaHidPreflight()
+{
+    unsigned enabled = 0;
+    if (!PE_parse_boot_argn("yoga-hid-probe", &enabled, sizeof(enabled)) || enabled != 1) return;
+    auto *mapping = mapStatus(0x00b80000);
+    if (!mapping) {
+        printf("Yoga HID: i2c0 map failed\n");
+        return;
+    }
+    const auto *base = reinterpret_cast<const volatile uint32_t *>(mapping->getVirtualAddress());
+    uint32_t fw = 0, clock = 0, fifoDisabled = 0;
+    uint64_t esr = 0;
+    const bool readable = base && yoga_safe_mmio_rd32(base + 0x68 / 4, &fw, &esr) &&
+                          yoga_safe_mmio_rd32(base + 0x48 / 4, &clock, &esr) &&
+                          yoga_safe_mmio_rd32(base + 0x64 / 4, &fifoDisabled, &esr);
+    mapping->release();
+    if (readable)
+        printf("Yoga HID: i2c0 fw=0x%x protocol=%u clock=0x%x fifo_disable=0x%x\n",
+               fw, (fw >> 8) & 0xffu, clock, fifoDisabled);
+    else
+        printf("Yoga HID: i2c0 register read failed esr=0x%llx\n", (unsigned long long)esr);
+}
 }
 
 // rtclock_intr runs on the sampled CPU with IRQs masked. Never enable counters
@@ -479,6 +503,7 @@ void yogaSampleReport()
         yoga_gpu_cx_probe();
     }
     yogaSampleProgress(current, 2);
+    if (current == 3 && !yogaCriticalPending()) yogaHidPreflight();
     if ((reports >= 30 || reports % 10 == 0) && yoga_display_report)
         yoga_display_report();
     yogaSampleProgress(current, 3);
