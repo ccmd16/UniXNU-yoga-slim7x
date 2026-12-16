@@ -27,7 +27,7 @@ jobs:
           xcrun --sdk macosx --show-sdk-version
           output="$RUNNER_TEMP/yoga-xr10-metal-lab"
           bash tools/build-yoga-xr10-metal-lab.sh "$output"
-          xcrun lipo -verify_arch arm64 "$output"
+          xcrun lipo "$output" -verify_arch arm64
           xcrun otool -L "$output"
           shasum -a 256 tools/yoga-xr10-metal-lab.m "$output"
 
