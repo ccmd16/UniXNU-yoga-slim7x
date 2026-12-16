@@ -20,6 +20,8 @@ def git(repo, *args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('snapintosh', type=Path, help='local donor git checkout; no download or checkout change')
+    parser.add_argument('--arm64e-objects', type=Path,
+                        help='new path for an opt-in, freestanding ARM64e compile-only archive')
     args = parser.parse_args()
     assert git(args.snapintosh, 'rev-parse', DONOR + '^{commit}').decode().strip() == DONOR
     inputs = [f'{ORIG}/LICENSE'] + [f'{ORIG}/src/{x}' for x in SOURCES + HEADERS]
@@ -53,6 +55,40 @@ def main():
                *(str(src / f) for f in SOURCES), '-o', str(out)]
         subprocess.run(cmd, check=True, timeout=90)
         subprocess.run([str(out)], check=True, timeout=60)
+        if args.arm64e_objects:
+            # The adapter + these three unchanged donor objects use only
+            # standard C memory primitives. No IOKit or SDK shim: this checks
+            # the real ARM64e object ABI but does not pretend to link an SDK.
+            dest=args.arm64e_objects.resolve()
+            shim=work/'c-freestanding'
+            shim.mkdir()
+            (shim/'string.h').write_text(
+                "#include <stddef.h>\n"
+                "void *memcpy(void *, const void *, size_t);\n"
+                "void *memmove(void *, const void *, size_t);\n"
+                "void *memset(void *, int, size_t);\n"
+                "int memcmp(const void *, const void *, size_t);\n",
+                encoding='ascii')
+            cc=[compiler, '--target=arm64e-apple-macos26', '-ffreestanding',
+                '-fvisibility=hidden', '-std=c11', '-Wall', '-Wextra', '-Werror',
+                '-O2', '-I', str(shim), '-I', str(src)]
+            files=[ROOT / 'package/yoga-input-lab/YogaSnapI2CProof.c',
+                   *(src / f for f in ('geni-i2c.c','i2c-hid.c','hid-rdesc.c'))]
+            objects=[]
+            for file in files:
+                obj=work/(file.stem+'.arm64e.o')
+                subprocess.run([*cc, '-c', str(file), '-o', str(obj)], check=True, timeout=60)
+                objects.append(obj)
+                # Mach-O 64-bit little endian; low 24 bits subtype 2 == arm64e.
+                import struct
+                magic, cpu, subtype, kind = struct.unpack_from('<4I',obj.read_bytes(),0)
+                assert (magic,cpu,subtype&0x00ffffff,kind)==(0xfeedfacf,0x0100000c,2,1)
+            archiver=os.environ.get('LLVM_AR','llvm-ar')
+            a=work/'yoga-native-keyboard-trial.a'
+            subprocess.run([archiver,'rcs',str(a),*(str(x) for x in objects)],check=True,timeout=30)
+            with dest.open('xb') as f: f.write(a.read_bytes())
+            print('PASS: ARM64e Mach-O adapter and 3 authentic donor objects (no IOKit link)', flush=True)
+
 
 if __name__ == '__main__':
     main()
