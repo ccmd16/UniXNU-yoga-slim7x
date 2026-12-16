@@ -4,6 +4,7 @@
 #include <IOKit/IOReturn.h>
 #include <stdint.h>
 #include "YogaHidReadiness.h"
+#include "YogaPeripheralProbe.h"
 
 bool yogaUsbStart(const char **reason);
 bool yogaUsbRootRange(uint64_t *first, uint64_t *last, const char **reason);
@@ -23,6 +24,7 @@ struct YogaHidProbe {
 };
 const YogaHidProbe *yogaHidResult();
 bool yogaUsbCensusResult(uint64_t &sample);
+const yoga::UsbPortProbe *yogaPeripheralUsbResult(unsigned index);
 void yogaSampleReport();
 uint64_t yogaWriterProgress();
 bool yogaCriticalPending();

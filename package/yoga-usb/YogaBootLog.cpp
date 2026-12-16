@@ -152,7 +152,7 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
 {
     // Single reservation. A console producer can interrupt this writer
     // without splitting a heartbeat or disturbing the console timestamp.
-    char line[768];
+    char line[896];
     unsigned used = 0;
     auto literal = [&](const char *s) { while (*s && used < sizeof(line)) line[used++] = *s++; };
     auto decimal = [&](uint64_t v) {
@@ -213,13 +213,23 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
     }
     uint64_t census = 0;
     if (yogaUsbCensusResult(census)) {
-        literal(" usb_census_report="); decimal(census >> 48);
-        const char *fields[] = {" usb_xhci=", " usb_host_device=", " usb_hid=", " hid_total="};
-        for (unsigned i = 0; i < 4; ++i) {
+        literal(" usb_census_report="); decimal(census >> yoga::kUsbReportShift);
+        const char *fields[yoga::kUsbCensusFields] = {
+            " usb_xhci=", " usb_host_device=", " usb_hub=", " usb_hid=", " hid_total="};
+        for (unsigned i = 0; i < yoga::kUsbCensusFields; ++i) {
             literal(fields[i]);
-            const auto code = (census >> (i * 12)) & yoga::kUsbCountMask;
+            const auto code = (census >> (i * yoga::kUsbCountBits)) & yoga::kUsbCountMask;
             if (code) decimal(code - 1);
             else literal("na");
+        }
+    }
+    for (unsigned i = 0; i < 2; ++i) if (const auto *port = yogaPeripheralUsbResult(i)) {
+        literal(i ? " usb_ss1=" : " usb_ss0="); literal(yoga::usbPortStateName(port->state));
+        if (port->failedAt) { literal(i ? " usb_ss1_reg=" : " usb_ss0_reg="); decimal(port->failedAt); }
+        if (port->ports) {
+            literal(i ? " usb_ss1_ports=" : " usb_ss0_ports="); decimal(port->ports);
+            literal(i ? " usb_ss1_portpower=" : " usb_ss0_portpower="); decimal(port->powered);
+            literal(i ? " usb_ss1_connected=" : " usb_ss0_connected="); decimal(port->attached);
         }
     }
     literal("\n");

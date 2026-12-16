@@ -13,6 +13,7 @@ extern "C" void yoga_bootlog_start(void);
 extern "C" void yoga_display_report(void) __attribute__((weak));
 extern "C" void yoga_gpu_power_report(void);
 extern "C" void yoga_gpu_cx_probe(void);
+extern "C" bool yoga_cdc_active(void);
 extern "C" bool yoga_safe_mmio_rd32(const volatile uint32_t *, uint32_t *, uint64_t *);
 
 namespace {
@@ -367,6 +368,7 @@ extern "C" bool yoga_usb_read_zap(uint8_t *buf, uint32_t maxBytes, uint32_t *out
 #include "YogaTelemetry.h"
 #include "YogaAdreno.h"
 #include <IOKit/IODeviceTreeSupport.h>
+#include <IOKit/IORegistryEntry.h>
 #include <IOKit/IOService.h>
 #include <libkern/c++/OSIterator.h>
 #include <libkern/c++/OSDictionary.h>
@@ -433,16 +435,85 @@ YogaHidProbe hidProbe;
 bool hidPublished;
 uint64_t usbCensus;
 bool usbCensusPublished;
+yoga::UsbPortProbe peripheralUsb[2];
+bool peripheralUsbPublished[2];
 
 void yogaInputCensus(uint64_t report) {
     unsigned enabled = 0;
     if (!PE_parse_boot_argn("yoga-usb-census", &enabled, sizeof(enabled)) || enabled != 1) return;
-    const uint64_t counts = yoga::usbInputCensus(report, yogaServiceCount("AppleUSBXHCI"),
-                                                yogaServiceCount("IOUSBHostDevice"),
-                                                yogaServiceCount("IOUSBHostHIDDevice"),
-                                                yogaServiceCount("IOHIDDevice"));
+    // IOService::getMatchingServices returns null both when no instance
+    // matches and on failure. A stable registry traversal detects real zeros.
+    const char *names[yoga::kUsbCensusFields] = {
+        "AppleUSBXHCI", "IOUSBHostDevice", "AppleUSBHub", "IOUSBHostHIDDevice", "IOHIDDevice"};
+    int present[yoga::kUsbCensusFields] = {-1, -1, -1, -1, -1};
+    auto *it = gIOServicePlane ?
+        IORegistryIterator::iterateOver(gIOServicePlane, kIORegistryIterateRecursively) : nullptr;
+    if (it) {
+        for (unsigned attempt = 0; attempt < 2; ++attempt) {
+            int entries[yoga::kUsbCensusFields] = {};
+            unsigned visited = 0;
+            while (auto *node = it->getNextObject()) {
+                if (++visited > 8192 || !it->isValid()) break;
+                for (unsigned i = 0; i < yoga::kUsbCensusFields; ++i)
+                    if (node->metaCast(names[i])) ++entries[i];
+            }
+            if (visited <= 8192 && it->isValid()) {
+                for (unsigned i = 0; i < yoga::kUsbCensusFields; ++i) present[i] = entries[i];
+                break;
+            }
+            it->reset();
+        }
+        it->release();
+    }
+    const uint64_t counts = yoga::usbInputCensus(report, present);
     __atomic_store_n(&usbCensus, counts, __ATOMIC_RELAXED);
     __atomic_store_n(&usbCensusPublished, true, __ATOMIC_RELEASE);
+}
+bool yogaBootFlag(const char *flag) {
+    unsigned enabled = 0;
+    return PE_parse_boot_argn(flag, &enabled, sizeof(enabled)) && enabled == 1;
+}
+void yogaPeripheralUsbPreflight(unsigned index) {
+    if (index >= 2 || !yogaBootFlag(index ? "yoga-usb-ss1-probe" : "yoga-usb-ss0-probe")) return;
+    static_assert(yoga::kUsbProbeResources[0].controller != kRightXhciBase &&
+                  yoga::kUsbProbeResources[1].controller != kRightXhciBase, "do not probe live root");
+    using usbState = yoga::UsbPortState;
+    const bool cdcRequested = index == 1 && yogaBootFlag("yoga-early-usb-debug") && yogaBootFlag("yoga-usb-cdc");
+    if (!yoga::permitUsbProbe(index, true, cdcRequested, index == 1 && yoga_cdc_active())) {
+        peripheralUsb[index] = {usbState::OwnedByCdc};
+        __atomic_store_n(&peripheralUsbPublished[index], true, __ATOMIC_RELEASE);
+        return;
+    }
+    const auto resources = yoga::kUsbProbeResources[index];
+    IOMemoryMap *clock = mapStatus(resources.gccPage);
+    const auto tryRead = [](IOMemoryMap *m, unsigned offset, uint32_t &out) {
+        if (!m || (offset & 3u) || offset >= 4096) return false;
+        const auto *base = reinterpret_cast<const volatile uint32_t *>(m->getVirtualAddress());
+        uint64_t esr = 0;
+        return base && yoga_safe_mmio_rd32(base + offset / 4, &out, &esr);
+    };
+    const auto clockReady = [&]() {
+        return yoga::usbClocksReady([&](unsigned offset, uint32_t &out) {return tryRead(clock, offset, out);});
+    };
+    if (clockReady()) {
+        IOMemoryMap *core = nullptr, *host = nullptr;
+        peripheralUsb[index] = yoga::readPeripheralUsb([&](unsigned offset, uint32_t &out) {
+            if ((index == 1 && yoga_cdc_active()) || !clockReady()) return false;
+            if (offset < 4096) {
+                if (!host) host = mapStatus(resources.controller);
+                return tryRead(host, offset, out);
+            }
+            if (offset < 0xc000 || offset >= 0xd000) return false;
+            if (!core) core = mapStatus(resources.controller + 0xc000);
+            return tryRead(core, offset - 0xc000, out);
+        });
+        if (host) host->release();
+        if (core) core->release();
+    } else {
+        peripheralUsb[index] = {usbState::ClocksNotReady};
+    }
+    if (clock) clock->release();
+    __atomic_store_n(&peripheralUsbPublished[index], true, __ATOMIC_RELEASE);
 }
 void yogaHidPreflight()
 {
@@ -484,6 +555,12 @@ bool yogaUsbCensusResult(uint64_t &sample)
     if (!__atomic_load_n(&usbCensusPublished, __ATOMIC_ACQUIRE)) return false;
     sample = __atomic_load_n(&usbCensus, __ATOMIC_RELAXED);
     return true;
+}
+
+const yoga::UsbPortProbe *yogaPeripheralUsbResult(unsigned index)
+{
+    return index < 2 && __atomic_load_n(&peripheralUsbPublished[index], __ATOMIC_ACQUIRE)
+        ? &peripheralUsb[index] : nullptr;
 }
 
 const YogaHidProbe *yogaHidResult()
@@ -541,7 +618,11 @@ void yogaSampleReport()
         yoga_gpu_cx_probe();
     }
     yogaSampleProgress(current, 2);
-    if (current == 3 && !yogaCriticalPending()) yogaHidPreflight();
+    if (current == 3 && !yogaCriticalPending()) {
+        yogaHidPreflight();
+        yogaPeripheralUsbPreflight(0);
+        yogaPeripheralUsbPreflight(1);
+    }
     if ((reports >= 30 || reports % 10 == 0) && yoga_display_report)
         yoga_display_report();
     yogaSampleProgress(current, 3);

@@ -94,35 +94,60 @@ inline void IODelay(unsigned us) {
     if (++pauses == unlockAt) unlockDMA();
 }
 
-enum { gIODTPlane = 0 };
+static const int gIODTPlane = 0, mockServicePlane = 1;
+static const int *gIOServicePlane = &mockServicePlane;
+static constexpr unsigned kIORegistryIterateRecursively = 1;
 struct OSData {
     unsigned getLength() { return 0; }
     void *getBytesNoCopy() { return nullptr; }
 };
 struct IORegistryEntry {
+    unsigned flags = 0;
     static IORegistryEntry *fromPath(const char *, int) { return nullptr; }
     OSData *getProperty(const char *) { return nullptr; }
+    void *metaCast(const char *name) {
+        const char *known[] = {"AppleUSBXHCI", "IOUSBHostDevice", "AppleUSBHub", "IOUSBHostHIDDevice", "IOHIDDevice"};
+        for (unsigned n=0; n<5; ++n) {
+            if (!strcmp(name, known[n])) return flags & (1u << n) ? this : nullptr;
+        }
+        return nullptr;
+    }
     void release() {}
 };
 static bool censusEnabled;
-static unsigned censusQueries;
-struct OSIterator {
-    int remaining;
-    void *getNextObject() { return remaining-- > 0 ? this : nullptr; }
+static unsigned censusQueries, censusResets;
+enum class Registry { Normal, Empty, AlwaysInvalid, Retry, NoAllocator, Oversized };
+static Registry registry;
+struct IORegistryIterator {
+    unsigned index = 0;
+    bool fresh = true;
+    IORegistryEntry entry;
+    static IORegistryIterator *iterateOver(const int *p, unsigned flags) {
+        assert(p == &mockServicePlane && flags == kIORegistryIterateRecursively && censusEnabled);
+        ++censusQueries;
+        return registry == Registry::NoAllocator ? nullptr : new IORegistryIterator;
+    }
+    IORegistryEntry *getNextObject() {
+        const unsigned nodes[] = {1, 6, 2, 2, 24, 16, 0};
+        if (registry == Registry::Empty) return nullptr;
+        if (registry == Registry::Oversized) { entry.flags=0; return &entry; }
+        if (index >= sizeof(nodes) / sizeof(nodes[0])) return nullptr;
+        entry.flags = nodes[index++];
+        return &entry;
+    }
+    bool isValid() {
+        return registry != Registry::AlwaysInvalid && (registry != Registry::Retry || !fresh || index == 0);
+    }
+    void reset() { index = 0; fresh = false; ++censusResets; }
     void release() { delete this; }
 };
-struct OSDictionary { int count; void release() { delete this; } };
+struct OSIterator {
+    void *getNextObject() { return nullptr; }
+    void release() { delete this; }
+};
+struct OSDictionary { void release() { delete this; } };
 struct IOService {
-    static OSDictionary *serviceMatching(const char *name) {
-        if (!censusEnabled) return nullptr;
-        if (!strcmp(name, "AppleUSBXHCI")) { ++censusQueries; return new OSDictionary{1}; }
-        if (!strcmp(name, "IOUSBHostDevice")) { ++censusQueries; return new OSDictionary{3}; }
-        if (!strcmp(name, "IOUSBHostHIDDevice")) { ++censusQueries; return new OSDictionary{0}; }
-        if (!strcmp(name, "IOHIDDevice")) { ++censusQueries; return new OSDictionary{-1}; }
-        return nullptr;
-    }
-    static OSIterator *getMatchingServices(OSDictionary *d) {
-        return d->count < 0 ? nullptr : new OSIterator{d->count};
-    }
+    static OSDictionary *serviceMatching(const char *) { return nullptr; }
+    static OSIterator *getMatchingServices(OSDictionary *) { return nullptr; }
 };
 #define OSDynamicCast(type, x) static_cast<type *>(x)

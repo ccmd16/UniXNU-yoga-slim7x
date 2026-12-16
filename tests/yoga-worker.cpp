@@ -11,6 +11,7 @@ static unsigned displayReports, powerReports, pulses;
 extern "C" {
 void yoga_display_report() { ++displayReports; }
 void yoga_gpu_power_report() { ++powerReports; }
+bool yoga_cdc_active() { return false; }
 void yoga_gpu_cx_probe() { assert(progress == ((2ULL << 8) | 21)); ++pulses; }
 bool yoga_safe_mmio_rd32(const volatile uint32_t *addr, uint32_t *value, uint64_t *esr) {
     ++probeReads;
@@ -94,9 +95,10 @@ int main(int argc, char **argv) {
     censusEnabled = mode >= 4;
     yogaInputCensus(1);
     censusEnabled = false;
-    assert(censusQueries == (mode >= 4 ? 4u : 0u));
+    assert(censusQueries == (mode >= 4 ? 1u : 0u));
     assert(yogaUsbCensusResult(c) == (mode >= 4));
-    if (mode >= 4) assert(c == yoga::usbInputCensus(1, 1, 3, 0, -1));
+    const int attached[yoga::kUsbCensusFields] = {1, 3, 1, 1, 2};
+    if (mode >= 4) assert(c == yoga::usbInputCensus(1, attached));
     yoga_bootlog_putc('x');
     mockNowUs += 100;
     yoga_xr10_copy_observed(320000, 0, 5, 13);
@@ -126,8 +128,31 @@ int main(int argc, char **argv) {
     censusEnabled = mode >= 4;
     try { sampler(nullptr, 0); } catch (Finished &) {}
     censusEnabled = false;
-    assert(censusQueries == (mode >= 4 ? 40u : 0u));
-    if (mode >= 4) assert(yogaUsbCensusResult(c) && c == yoga::usbInputCensus(61, 1, 3, 0, -1));
+    assert(censusQueries == (mode >= 4 ? 10u : 0u));
+    if (mode >= 4) assert(yogaUsbCensusResult(c) && c == yoga::usbInputCensus(61, attached));
+    censusEnabled = true;
+    const int missing[yoga::kUsbCensusFields] = {-1, -1, -1, -1, -1};
+    const int empty[yoga::kUsbCensusFields] = {};
+    registry = Registry::Empty;
+    yogaInputCensus(62);
+    assert(yogaUsbCensusResult(c) && c == yoga::usbInputCensus(62, empty));
+    registry = Registry::AlwaysInvalid;
+    yogaInputCensus(63);
+    assert(yogaUsbCensusResult(c) && c == yoga::usbInputCensus(63, missing));
+    registry = Registry::Retry;
+    yogaInputCensus(64);
+    assert(yogaUsbCensusResult(c) && c == yoga::usbInputCensus(64, attached));
+    registry = Registry::NoAllocator;
+    yogaInputCensus(65);
+    assert(yogaUsbCensusResult(c) && c == yoga::usbInputCensus(65, missing));
+    registry = Registry::Oversized;
+    yogaInputCensus(66);
+    assert(yogaUsbCensusResult(c) && c == yoga::usbInputCensus(66, missing));
+    assert(censusResets == 5);
+    registry = Registry::Normal;
+    if (mode >= 4) yogaInputCensus(61);
+    else usbCensusPublished = false;
+    censusEnabled = false;
     assert(ticks == 241 && collecting && maps == 4 && reads == 61 * 33);
     assert(displayReports == 34 && powerReports == 11 && pulses == 1);
     assert(queued == 145 && tries == 0 && syncs == 290);

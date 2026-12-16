@@ -12,7 +12,7 @@ usb = root / "package/yoga-usb"
 read_log = runpy.run_path(str(root / "tools/read-yoga-boot-log.py"))["read_log"]
 with tempfile.TemporaryDirectory() as temp:
     work = Path(temp)
-    for name in ("IOKit/IOReturn.h", "IOKit/IODeviceMemory.h", "IOKit/IOLib.h",
+    for name in ("IOKit/IORegistryEntry.h", "IOKit/IOReturn.h", "IOKit/IODeviceMemory.h", "IOKit/IOLib.h",
                  "IOKit/IOBufferMemoryDescriptor.h", "IOKit/IOService.h",
                  "IOKit/IODeviceTreeSupport.h", "kern/thread.h", "kern/task.h",
                  "pexpert/pexpert.h", "libkern/c++/OSData.h", "libkern/c++/OSIterator.h",
@@ -57,7 +57,7 @@ using display_test::yoga_xr10_copy_observed;
         early = next(row for row in text.splitlines() if b"Yoga writer: tick=5 " in row)
         assert (expected in early) if expected else (b" hid=" not in text)
         if mode >= 4:
-            assert b"usb_census_report=1 usb_xhci=1 usb_host_device=3 usb_hid=0 hid_total=na" in early
+            assert b"usb_census_report=1 usb_xhci=1 usb_host_device=3 usb_hub=1 usb_hid=1 hid_total=2" in early
         else:
             assert b"usb_xhci=" not in text
         assert b"xr10_copies=3 xr10_first_us=100 xr10_last_copy_ticks=192 xr10_last_stored=4" in early

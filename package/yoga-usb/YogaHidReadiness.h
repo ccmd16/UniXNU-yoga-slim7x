@@ -67,16 +67,17 @@ GeniReadiness geniReadiness(uint32_t fw, uint32_t clock, uint32_t fifoDisabled, 
     return {};
 }
 
-// Codes distinguish an absent iterator (0) from an empty one (1). Four
-// bounded counts and the sampler report number use one atomic word.
-// Repeated writer rows may report the same census if the sampler is stuck.
-constexpr uint64_t kUsbCountMask = 0xfff;
-inline uint64_t usbInputCensus(uint64_t report, int controller, int hostDevice, int usbHid, int hidDevice) {
-    const auto code = [](int count) -> uint64_t {
-        return count < 0 ? 0 : count >= 4094 ? 4095 : uint64_t(count) + 1;
-    };
-    const uint64_t boundedReport = report > 65535 ? 65535 : report;
-    return code(controller) | (code(hostDevice) << 12) |
-           (code(usbHid) << 24) | (code(hidDevice) << 36) | (boundedReport << 48);
+// Zero code means unavailable/incomplete traversal; code 1 means observed
+// zero services. Five counts, including hubs, share one atomic sample.
+constexpr unsigned kUsbCensusFields = 5, kUsbCountBits = 9, kUsbReportShift = 48;
+constexpr uint64_t kUsbCountMask = (1u << kUsbCountBits) - 1u;
+inline uint64_t usbInputCensus(uint64_t report, const int (&counts)[kUsbCensusFields]) {
+    uint64_t packed = (report > 65535 ? 65535 : report) << kUsbReportShift;
+    for (unsigned i = 0; i < kUsbCensusFields; ++i) {
+        const int count = counts[i];
+        const uint64_t code = count < 0 ? 0 : count >= 510 ? kUsbCountMask : uint64_t(count) + 1;
+        packed |= code << (i * kUsbCountBits);
+    }
+    return packed;
 }
 }

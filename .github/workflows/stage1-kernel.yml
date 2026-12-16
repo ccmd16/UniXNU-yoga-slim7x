@@ -2,7 +2,7 @@ name: Yoga Slim 7x (macOS 27.3 USB root ESP)
 
 on:
   push:
-    branches: [main, codex/yoga-xr10-resume]
+    branches: [main, codex/yoga-xr10-resume, codex/yoga-input-next]
   workflow_dispatch:
 
 permissions:
@@ -82,6 +82,8 @@ jobs:
 
       - name: Check snapshot progress during a stalled telemetry report
         run: python3 UniXNU-yoga-slim7x/tests/yoga-worker.py
+      - name: Test Yoga USB and I2C HID wire handling
+        run: python3 UniXNU-yoga-slim7x/tests/yoga-peripherals.py
 
       - name: Check Yoga XR10 scanout conversion
         working-directory: UniXNU-yoga-slim7x
