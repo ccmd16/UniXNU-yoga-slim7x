@@ -188,11 +188,12 @@ def patch_nativemetal_for_x185(nm: Path) -> None:
         '}',
         '    // Driver messages carry formats, sizes, selectors and error text only, so they are public.\n'
         '    os_log(nm_v2_os_log(), "nmv2-err #%u: %{public}s", seq, msg);\n'
+        '    (void)mkdir("/private/var/tmp/NativeAdrenoMetal.cache", 0777);\n'
         '    int fd = open("/private/var/tmp/NativeAdrenoMetal.cache/nmv2-err.log", O_WRONLY | O_CREAT | O_APPEND, 0666);\n'
         '    if (fd >= 0) {\n'
         '        char line[640];\n'
         '        int ln = snprintf(line, sizeof(line), "NMV2ERR pid=%d seq=%u: %s\\n", (int)getpid(), seq, msg);\n'
-        '        if (ln > 0) (void)write(fd, line, (size_t)(ln < (int)sizeof(line) ? ln : (int)sizeof(line) - 1));\n'
+        '        if (ln > 0) { ssize_t nw = write(fd, line, (size_t)(ln < (int)sizeof(line) ? ln : (int)sizeof(line) - 1)); (void)nw; }\n'
         '        close(fd);\n'
         '    }\n'
         '}',

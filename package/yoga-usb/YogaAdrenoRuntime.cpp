@@ -19,7 +19,6 @@
 #include <mach/kmod.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
-#include <stdio.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -1156,15 +1155,21 @@ extern "C" void yoga_gpu_live_status_report(void) {
     IOLog("Yoga GPU irq: st=%x rb=%x cnt=%u seen=%x rbbm_int=%x\n",
           gGpuIrqAttachSt, gGpuIrqReadback, gGpuIrqCount, gGpuIrqSeen, gpuRd(A740_RBBM_INT_0_STATUS));
     char mbuf[220];
+    mbuf[0] = '\0';
     int mpos = 0;
     for (unsigned m = 1u; m < 20u && mpos < static_cast<int>(sizeof(mbuf)) - 28; ++m) {
         const uint32_t calls = native_adreno_method_stats[m][0];
         const uint32_t errs = native_adreno_method_stats[m][1];
         const uint32_t last = native_adreno_method_stats[m][2];
         if (!calls) continue;
-        int w = snprintf(mbuf + mpos, sizeof(mbuf) - static_cast<size_t>(mpos),
-                         errs ? " m%u=%u/%u:%x" : " m%u=%u", m, calls, errs, last);
-        if (w > 0) mpos += w;
+        const size_t avail = sizeof(mbuf) - static_cast<size_t>(mpos);
+        int w = errs
+            ? snprintf(mbuf + mpos, avail, " m%u=%u/%u:%x", m, calls, errs, last)
+            : snprintf(mbuf + mpos, avail, " m%u=%u", m, calls);
+        if (w > 0) {
+            const int rem = static_cast<int>(sizeof(mbuf)) - 1 - mpos;
+            mpos += (w < rem) ? w : rem;
+        }
     }
     if (mpos > 0) IOLog("Yoga GPU methods:%s\n", mbuf);
     if (native_adreno_import_diag[0] || native_adreno_import_diag[1]) {
