@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: MIT
+/* Portions derived from Snapintosh's GENI preflight.
+
+MIT License
+
+Copyright (c) 2026 The Snapintosh contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+*/
+#pragma once
+#include <stdint.h>
+
+// Read-only subset of the start checks in Snapintosh-X1E a33e9de,
+// Snapintosh/drivers/snap-i2c-hid/src/geni-i2c.{c,h} (MIT).
+// Never drain a FIFO, acknowledge IRQ state, recover, or change the clock here.
+namespace yoga {
+
+struct GeniReadiness {
+    const char *check = "idle";
+    uint32_t offset = 0, value = 0;
+};
+
+template <typename Read>
+GeniReadiness geniReadiness(uint32_t fw, uint32_t clock, uint32_t fifoDisabled, Read read) {
+    if (((fw >> 8) & 0xffu) != 3u) return {"protocol", 0x068, fw};
+    if (fifoDisabled & 1u) return {"fifo_disabled", 0x064, fifoDisabled};
+    if (!(clock & 1u) || !((clock >> 4) & 0xfffu)) return {"clock", 0x048, clock};
+    const struct Test {
+         uint32_t offset, mask, value, minWords;
+         const char *name;
+    } tests[] = {
+        Test{0x258, 1u, 0, 0, "dma"},
+        Test{0x254, ~0u, 0, 0, "packing"},
+        Test{0x260, ~0u, 0x7f8fe, 0, "packing"},
+        Test{0x264, ~0u, 0xffefe, 0, "packing"},
+        Test{0x284, ~0u, 0x7f8fe, 0, "packing"},
+        Test{0x288, ~0u, 0xffefe, 0, "packing"},
+        Test{0xe24, 63u << 24, 32u << 24, 8, "tx_fifo"},
+        Test{0xe28, 63u << 24, 32u << 24, 8, "rx_fifo"},
+        Test{0x040, 0x1001, 0, 0, "active"},
+        Test{0x800, 0x0fffffffu, 0, 0, "tx_pending"},
+        Test{0x804, 0x01ffffffu, 0, 0, "rx_pending"},
+        Test{0x610, 0x3300360eu, 0, 0, "irq_errors"},
+    };
+    for (const Test &t : tests) {
+        uint32_t value = 0;
+        if (!read(t.offset, value)) return {"access", t.offset, 0};
+        if ((value & t.mask) != t.value || ((value >> 16) & 63u) < t.minWords)
+            return {t.name, t.offset, value};
+    }
+    return {};
+}
+
+// Codes distinguish an absent iterator (0) from an empty one (1). Four
+// bounded counts and the sampler report number use one atomic word.
+// Repeated writer rows may report the same census if the sampler is stuck.
+constexpr uint64_t kUsbCountMask = 0xfff;
+inline uint64_t usbInputCensus(uint64_t report, int controller, int hostDevice, int usbHid, int hidDevice) {
+    const auto code = [](int count) -> uint64_t {
+        return count < 0 ? 0 : count >= 4094 ? 4095 : uint64_t(count) + 1;
+    };
+    const uint64_t boundedReport = report > 65535 ? 65535 : report;
+    return code(controller) | (code(hostDevice) << 12) |
+           (code(usbHid) << 24) | (code(hidDevice) << 36) | (boundedReport << 48);
+}
+}

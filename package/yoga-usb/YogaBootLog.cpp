@@ -199,10 +199,27 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
             literal(" hid_protocol="); decimal((hid->firmware >> 8) & 255);
             literal(" hid_clock="); decimal(hid->clock);
             literal(" hid_fifo_disable="); decimal(hid->fifoDisabled);
+            literal(" hid_check="); literal(hid->readiness.check);
+            if (hid->readiness.offset) {
+                literal(" hid_reg="); decimal(hid->readiness.offset);
+                literal(" hid_raw="); decimal(hid->readiness.value);
+                if (hid->esr) { literal(" hid_esr="); decimal(hid->esr); }
+            }
         } else if (hid->status == YogaHidProbe::ReadFailed) {
             literal(" hid=read_failed hid_esr="); decimal(hid->esr);
         } else {
             literal(" hid=map_failed");
+        }
+    }
+    uint64_t census = 0;
+    if (yogaUsbCensusResult(census)) {
+        literal(" usb_census_report="); decimal(census >> 48);
+        const char *fields[] = {" usb_xhci=", " usb_host_device=", " usb_hid=", " hid_total="};
+        for (unsigned i = 0; i < 4; ++i) {
+            literal(fields[i]);
+            const auto code = (census >> (i * 12)) & yoga::kUsbCountMask;
+            if (code) decimal(code - 1);
+            else literal("na");
         }
     }
     literal("\n");

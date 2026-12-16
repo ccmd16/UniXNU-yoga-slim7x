@@ -15,6 +15,7 @@ inputs = ["Lenovo Yoga Slim 7x (Qualcomm Snapdragon X Elite X1E-78-100, 12x Oryo
 configuration = ["Format 2 board.toml targets macos-27.3-26C5035r with yoga_slim7x_macos_defconfig and the verified source storage runtime."]
 procedure = ["Validate configuration with ./unixnu defconfig yoga_slim7x_macos_defconfig -D ../UniXNU-yoga-slim7x and porting-record.py check."]
 findings = [
+  "Enable the diagnostic USB service census in the packaged arguments. The internal GENI preflight remains opt-in; loader, storage extents and boot sequencing are unchanged.",
   "For the next boot comparison, omit vc-text=1 and exec-log=1 to avoid dual-console rendering and process-wide exec/exit tracing. The USB snapshot writer keeps its own measurements after display handoff.",
   "Added XNU object/fakeroot/xnu-work caching and switched the macOS 27.3 GPU addon build in .github/workflows/stage1-kernel.yml to standalone UniXNU/NativeMetal (NativeAdrenoMetalV2: AIR->NIR->IR3 + PM4, zero metal2vulkan/Vulkan/Turnip).",
   "Snapshot 1102 (#76, 53b80f1) hit wrong externalMethod for IOUserClient2022 @IOUserClient.cpp:6721 at 5.345 s from the legacy offline-mobile-graphics-client=1 probe on macOS 27.3 IOMobileFramebufferUserClient. Removed offline-mobile-graphics-client=1 from board.toml and added gpu-owned-coherent=1 explicitly.",
@@ -104,6 +105,7 @@ inputs = ["Yoga firmware MADT: 12 Oryon v1 cores in three four-core clusters, GI
 configuration = ["ArmCpu and ArmDTPlatform with the SM8750 Oryon fragment, Hamoa affinity support, timebase-hz=19200000, smp=1 and armcpu-self-ipi=1."]
 procedure = ["Verify single-core and SMP bring-up at EL1 with native 4 KiB translation tables."]
 findings = [
+  "Input observability does not change CPU bring-up, timer routing or clock policy. USB counts are from a periodic IORegistry observer, not an interrupt handler.",
   "CI #87 reports all 12 cores online with timer and IPI masks 0xfff. This comparison changes console work while retaining the existing CPU clock and timer settings.",
   "Snapshot 1214 (#76, 53b80f1, 230.8 s, panic=0) reported up=0xfff timer=0xfff ipi=0xfff sched=1 with CPU0 2976 MHz / CPU1-2 3418 MHz; removing offline-mobile-graphics-client=1 and adding gpu-owned-coherent=1 in board.toml leaves CPU topology and timers unchanged.",
   "Expanded dts/yoga_slim7x.dts memory@80000000 span to 0x10_0000_0000 without altering the 12-core Oryon CPU topology or 19.2 MHz timer.",
@@ -212,6 +214,7 @@ inputs = ["Yoga right-side USB 1 SS2, the 26C5035r IPSW System and cryptex volum
 configuration = ["Use the right xHCI controller with 512-byte logical USB sectors, the verified System and cryptex windows, and a packed APFS Data seed held in RAM."]
 procedure = ["Build and verify the root windows, confirm the physical external USB sector ranges, and publish the System and Data devices from the native USB transport."]
 findings = [
+  "The input census counts registered IOKit services only. It does not enumerate on the raw USB bus, reset its controller, drive additional transfers or record USB identifiers; block I/O ownership is unchanged.",
   "Keep the existing log slots and polling schedule. In quiet boots up to eleven extra checkpoints can make previously unchanged snapshots dirty before tick 60. No root or Data layout change.",
   "CI #87 reported 746946560 root bytes read with zero read errors at 96.139 s. Reader wait times overlap across threads. The additional XR10 fields use the existing snapshot format and write schedule.",
   "Snapshot 1855 (#81, 7ede8b4, 324.0 s, panic=0) ran 55625+ root reads (errors=0) and 7281+ Data writes (failures=0) on 4 GiB contiguous data-journal-7ede8b4.bin while staging the 5-file NativeAdrenoMetalV2 addon (GPUBundles stage 5, status 0); #82 updates only YogaAdrenoRuntime.cpp GPU IRQ/method telemetry leaving USB storage/journal unchanged.",
@@ -289,6 +292,7 @@ inputs = ["Qualcomm Adreno X1-85 (chip_id 0x43050c01, A7xx architecture)."]
 configuration = ["Target UniXNU/Adreno740 + UniXNU/AdrenoMetal (ADRENO_7XX_GEN2 lineage) with live EL1 X1E GMU/SMMU/GX bring-up."]
 procedure = ["Keep X1-85 GPUCC/SMMU-CB1/GMU/HFI/OOB GX live from EL1, hand off to Adreno740 SMMU CB0 + NativeAdrenoRing + NativeAdrenoSubmit + native_adreno_publish + AGXAccelerator (IOAccelerator), and pair with macOS 27.3 AdrenoMetal/Turnip bundle."]
 findings = [
+  "The I2C preflight and USB class census do not request GPU/clock transitions or control the storage controller. They execute on the existing sampler, independently of scanout.",
   "The writer samples framebuffer counters independently of the GPU reporter. The source mapping, cache flush and differential conversion are timed separately. XR10 copy timing includes the CPU scanout barrier, not Metal time or presentation latency.",
   "Keep the Metal render path feeding the 'b3a8' surface. Route that format to the XR10-aware CPU copy because the direct and GPU-copy paths describe different pixel formats.",
   "Snapshot 2147 (#84, 9a9a007, 526.9 s, panic=0) showed that withholding supportsExtendedXR10Formats alone did not stop macOS 27.3 WindowServer from requesting mtlFmt=550 (MTLPixelFormatRGB10A8_2P_XR10, 2944x1840 usage=0x5, 111 NMV2ERR hits in data-journal-9a9a007.bin) even with QuartzCore BGRA text-fixup applied (59.89 s) and 8-bit SDR NativeLegacyDisplay; GPU/IRQ stayed completely healthy (fences=1:23/23, cnt=21, rbbm=1 fsr=400 rst=0). Round #85 withholds supportsBGR10A2 and isRGB10A2GammaSupported in NativeAdrenoMetalV2.mm, logs exact XR10 IOSurface fourcc/plane/bpr/alloc, and maps XR10 formats (550/551/554/555 -> Bgr10A2Unorm, plane-1 -> R8Unorm; 552/553 -> Rgba16Float) in nm_v2_map_mtl_pixel_format() so WSCompositeDestinationCreateWithMetalTexture never returns nil / SIGABRT.",
@@ -359,6 +363,7 @@ inputs = ["Yoga with 34359738368 bytes of installed LPDDR5X. Windows reports 336
 configuration = ["Base memory node in dts/yoga_slim7x.dts updated at boot by DarwinBoot."]
 procedure = ["Verify full physical RAM visibility under EL1 4 KiB XNU."]
 findings = [
+  "The input observer adds a small bounded census word and a fixed-size guarded result, with no changes to page-table or memory ownership contracts.",
   "XR10 differential scanout uses the existing per-display shadow allocation with a 64 MiB cap. The Yoga mode needs 21667840 bytes. Allocation failure falls back to the full copy.",
   "Snapshot 1214 (#76, 53b80f1) confirmed 64 GiB DTS memory span fixed VM_WIMG_WCOMB on high DRAM (pwrup_pa=8bd28e000 PAR_EL1=0x44 Normal NC); board.toml adds gpu-owned-coherent=1 so GPU BOs use hardware IO-coherent WB-IS mappings once proved.",
   "Snapshot 1100 (#73, e56337e) exposed that dts/yoga_slim7x.dts dram-size=0x4_0000_0000 (ending at 0x4_8000_0000) excluded Yoga's 6 GiB owned DRAM window at 0x8_8000_4000..0xa_0000_4000 from gDramBase/gDramSize, causing _wimg_to_pte(VM_WIMG_WCOMB) to emit Device-GRE (0x0c) instead of Normal NC (0x44); verified _arm_vm_init disassembly only uses gDramSize for bounds checks and expanded memory@80000000 reg to 0x10_0000_0000.",
@@ -397,13 +402,15 @@ evidence = [
 id = "input"
 status = "planned"
 components = []
-paths = ["package/yoga-usb/YogaHidInput.cpp", "package/yoga-usb/YogaUsbTransport.cpp"]
+paths = ["package/yoga-usb/YogaHidInput.cpp", "package/yoga-usb/YogaUsbTransport.cpp", "package/yoga-usb/YogaUsbTransport.h", "package/yoga-usb/YogaHidReadiness.h"]
 inputs = ["Built-in I2C-HID keyboard and precision touchpad on Yoga Slim 7x."]
 configuration = ["Staged for Stage 4 after Stage 2 userland bring-up."]
 procedure = ["Port I2C-HID keyboard and touchpad driver to UniXNU."]
 findings = [
   "The existing opt-in preflight (off by default) publishes one immutable map failure, guarded read failure, or register sample to the independent writer. No register accesses when disabled; no input driver is enabled. A successful read does not verify HID operation.",
   "The owner reports inactive internal keyboard and trackpad on #89. External USB input was not tested. Storage operation does not verify USB HID enumeration.",
+  "The #89 fileset contains AppleUSBXHCI, IOUSBHostFamily and IOUSBHostHIDDevice; inclusion does not prove a live controller/provider match. The right controller remains owned by the Yoga external-root transport. The opt-in USB census is enabled for this diagnostic build and publishes only service counts and sampler generation. Zero services differs from no iterator and no census. There are no USB transfers, changes to controller/PHY state, or device identifiers in this census.",
+  "Snapintosh-X1E a33e9de has a separate ARM64e SnapI2CHID kext used with its guest ADT and AuxKC path. The native Yoga fileset build does not have that provider or an extra kext input. Port the guarded read-only readiness checks first: permissive FIFO protocol, enabled clock with divider, exact 8-bit packing, 32-bit FIFO capacity and idle/empty/error-free state. The diagnostics never drain a FIFO, acknowledge interrupts, reset or send a transfer. yoga-hid-probe remains off in the packed default.",
   "Linux x1e80100-lenovo-yoga-slim7x.dts places the internal keyboard at 0x3a and trackpad at 0x2c on I2C0. The optional yoga-hid-probe=1 sampler reads the GENI firmware protocol, clock and FIFO configuration via the guarded MMIO helper and leaves I2C registers untouched. The experimental input driver is outside the default build while the bus state and HID integration are unverified.",
 ]
 completion = ["Built-in keyboard and trackpad input work in macOS."]
@@ -448,7 +455,7 @@ inputs = ["Qualcomm PMIC / ADSP GLINK battery and thermal telemetry."]
 configuration = ["CPU observability only. Temporary CX voting does not establish GPU ownership."]
 procedure = ["Integrate battery telemetry and CPU DVFS/thermal limits."]
 findings = [
-  "Reuse the existing opt-in GENI result only. No additional MMIO reads, power transitions or clock changes in the early writer.",
+  "The writer only reads published results. The opt-in sampler checks additional read-only GENI state; there are no power transitions, clock changes or new MMIO in the writer.",
   "The opt-in input preflight reads the GENI clock register once via the MMIO guard. It makes no clock or power votes.",
   "Added yoga_usb_read_zap() in YogaUsbTransport.cpp to read local Lenovo 83ED ZAP firmware from a verified USB extent without changing CPU DVFS or thermal telemetry.",
   "Expanded YogaUsbTransport.cpp journalBlocks to 1048576 (4 GiB) while keeping CPU DVFS/thermal telemetry unchanged.",
@@ -493,7 +500,7 @@ inputs = ["GOP vc-text=1 framebuffer console and USB CDC serial logging."]
 configuration = ["Add vc-text=1 when on-screen kernel text and serial mirroring are needed."]
 procedure = ["Capture early DarwinBoot and XNU console output on screen and serial."]
 findings = [
-  "Snapshot 2334 ended normal console capture at stage 11 (0.758 s); first writer row was tick 60 (120.806 s). Persist a heartbeat every fifth tick before 60, then keep the prior cadence. Exercise the real display counters and mock opt-in HID outcomes through the dual-slot CRC recovery test.",
+  "Snapshot 2334 ended normal console capture at stage 11 (0.758 s); first writer row was tick 60 (120.806 s). Persist a heartbeat every fifth tick before 60, then keep the prior cadence. Exercise display counters, opt-in guarded GENI readiness, USB service census cadence and stale sampler state through the dual-slot CRC recovery test.",
   "USB writer checkpoints persist XR10 copy count, first-copy time relative to the boot log, last copy ticks, and bytes written after the console handoff. The saved writer record tests these fields.",
   "Extended pack-stage1-esp.py to validate optional /chosen/memory-map/GpuAddon slots and 4-module TrustCaches (3 unchanged 26C5035r Apple modules plus 1 sorted owner module) while keeping existing console/panic logging intact.",
   "Snapshot 605 confirmed watchdogd (pid 58) opened IOWatchdog with type=1 rc=0, queried selector=0 rc=0, and exited cleanly with status 0; zero critical exits across 1264 s (tick=628, report=98). Extend yoga-gui-progress.patch to log IONameMatch arrays, IOMatchCategory, IOPropertyMatch first key, and fallback dict matches for WindowServer/loginwindow.",

@@ -431,6 +431,19 @@ uint32_t readStatus(IOMemoryMap *mapping, unsigned offset)
 
 YogaHidProbe hidProbe;
 bool hidPublished;
+uint64_t usbCensus;
+bool usbCensusPublished;
+
+void yogaInputCensus(uint64_t report) {
+    unsigned enabled = 0;
+    if (!PE_parse_boot_argn("yoga-usb-census", &enabled, sizeof(enabled)) || enabled != 1) return;
+    const uint64_t counts = yoga::usbInputCensus(report, yogaServiceCount("AppleUSBXHCI"),
+                                                yogaServiceCount("IOUSBHostDevice"),
+                                                yogaServiceCount("IOUSBHostHIDDevice"),
+                                                yogaServiceCount("IOHIDDevice"));
+    __atomic_store_n(&usbCensus, counts, __ATOMIC_RELAXED);
+    __atomic_store_n(&usbCensusPublished, true, __ATOMIC_RELEASE);
+}
 void yogaHidPreflight()
 {
     unsigned enabled = 0;
@@ -448,9 +461,15 @@ void yogaHidPreflight()
     const bool readable = base && yoga_safe_mmio_rd32(base + 0x68 / 4, &fw, &esr) &&
                           yoga_safe_mmio_rd32(base + 0x48 / 4, &clock, &esr) &&
                           yoga_safe_mmio_rd32(base + 0x64 / 4, &fifoDisabled, &esr);
+    yoga::GeniReadiness readiness;
+    if (readable) {
+        readiness = yoga::geniReadiness(fw, clock, fifoDisabled, [&](unsigned offset, uint32_t &out) {
+            return yoga_safe_mmio_rd32(base + offset / 4, &out, &esr);
+        });
+    }
     mapping->release();
     hidProbe = {readable ? YogaHidProbe::Ready : YogaHidProbe::ReadFailed,
-                fw, clock, fifoDisabled, esr};
+                fw, clock, fifoDisabled, esr, readiness};
     __atomic_store_n(&hidPublished, true, __ATOMIC_RELEASE);
     if (readable)
         printf("Yoga HID: i2c0 fw=0x%x protocol=%u clock=0x%x fifo_disable=0x%x\n",
@@ -458,6 +477,13 @@ void yogaHidPreflight()
     else
         printf("Yoga HID: i2c0 register read failed esr=0x%llx\n", (unsigned long long)esr);
 }
+}
+
+bool yogaUsbCensusResult(uint64_t &sample)
+{
+    if (!__atomic_load_n(&usbCensusPublished, __ATOMIC_ACQUIRE)) return false;
+    sample = __atomic_load_n(&usbCensus, __ATOMIC_RELAXED);
+    return true;
 }
 
 const YogaHidProbe *yogaHidResult()
@@ -523,6 +549,9 @@ void yogaSampleReport()
         (reports >= 30 && (reports == 31 || reports % 5 == 0)))
         yoga_gpu_power_report();
     yogaSampleProgress(current, 4);
+    if (current == 3 || reports % 10 == 0 || reports == 45) {
+        if (!yogaCriticalPending()) yogaInputCensus(current);
+    }
     if (reports % 10 == 0 || reports == 45) {
         printf("Yoga services: IOWatchdog=%d IOMobileFramebuffer=%d\n",
                yogaServiceCount("IOWatchdog"), yogaServiceCount("IOMobileFramebuffer"));

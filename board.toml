@@ -132,6 +132,7 @@ kernel_args = [
   "offline-legacy-validate=1",
   "offline-legacy-cpu-present=1",
   "fb-xr10-diff=1",
+  "yoga-usb-census=1",
   "fb-half=2",
   "vsync=60",
 ]

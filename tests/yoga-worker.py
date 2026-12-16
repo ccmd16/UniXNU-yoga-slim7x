@@ -46,12 +46,20 @@ using display_test::yoga_xr10_copy_observed;
                     "-I", str(work), "-I", str(usb), str(root / "tests/yoga-worker.cpp"),
                     "-o", str(test)], check=True)
     for mode, expected in enumerate((None, b"hid=map_failed", b"hid=read_failed hid_esr=101",
-                                     b"hid=read_ok hid_fw=770 hid_protocol=3 hid_clock=77 hid_fifo_disable=5")):
+                                     b"hid_fifo_disable=5 hid_check=fifo_disabled hid_reg=100 hid_raw=5",
+                                     b"hid_fifo_disable=0 hid_check=idle",
+                                     b"hid_check=packing hid_reg=648 hid_raw=187",
+                                     b"hid_check=active hid_reg=64 hid_raw=1",
+                                     b"hid_check=access hid_reg=596 hid_raw=0 hid_esr=101")):
         output = subprocess.check_output([str(test), str(log), str(mode)], timeout=15)
         assert b"Yoga sampler: report=46 complete" in output
         _, _, text = read_log(log.read_bytes())
         early = next(row for row in text.splitlines() if b"Yoga writer: tick=5 " in row)
         assert (expected in early) if expected else (b" hid=" not in text)
+        if mode >= 4:
+            assert b"usb_census_report=1 usb_xhci=1 usb_host_device=3 usb_hid=0 hid_total=na" in early
+        else:
+            assert b"usb_xhci=" not in text
         assert b"xr10_copies=3 xr10_first_us=100 xr10_last_copy_ticks=192 xr10_last_stored=4" in early
         assert b"xr10_total_ticks=640193 xr10_changed=2 xr10_over_budget=1" in early
         assert b"xr10_map_ticks=15 xr10_flush_ticks=39" in early
@@ -69,4 +77,4 @@ using display_test::yoga_xr10_copy_observed;
     for tick, stage in [(90,0), (94,1), (112,2), (240,3)]:
         row = next(x for x in text.splitlines() if f"Yoga writer: tick={tick} ".encode() in x)
         assert f"critical_pid={173 if stage else 0} critical_stage={stage}".encode() in row
-    print("PASS: early and stalled writer, XR10 budgets, HID off/fail/success, panic retry and CRC recovery")
+    print("PASS: early and stalled writer, XR10 budgets, GENI guarded readiness, USB census cadence, panic retry and CRC recovery")

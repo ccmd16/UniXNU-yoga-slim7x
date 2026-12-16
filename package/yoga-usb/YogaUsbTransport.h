@@ -3,6 +3,7 @@
 
 #include <IOKit/IOReturn.h>
 #include <stdint.h>
+#include "YogaHidReadiness.h"
 
 bool yogaUsbStart(const char **reason);
 bool yogaUsbRootRange(uint64_t *first, uint64_t *last, const char **reason);
@@ -18,8 +19,10 @@ struct YogaHidProbe {
     enum Status { MapFailed, ReadFailed, Ready } status;
     uint32_t firmware, clock, fifoDisabled;
     uint64_t esr;
+    yoga::GeniReadiness readiness;
 };
 const YogaHidProbe *yogaHidResult();
+bool yogaUsbCensusResult(uint64_t &sample);
 void yogaSampleReport();
 uint64_t yogaWriterProgress();
 bool yogaCriticalPending();

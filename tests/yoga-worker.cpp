@@ -14,8 +14,11 @@ void yoga_gpu_power_report() { ++powerReports; }
 void yoga_gpu_cx_probe() { assert(progress == ((2ULL << 8) | 21)); ++pulses; }
 bool yoga_safe_mmio_rd32(const volatile uint32_t *addr, uint32_t *value, uint64_t *esr) {
     ++probeReads;
-    if (probeMode == ProbeMode::ReadFailure) { *esr = 101; return false; }
-    assert(probeMode == ProbeMode::Success);
+    if (probeMode == ProbeMode::ReadFailure || (probeMode == ProbeMode::GuardFault && probeReads == 5)) {
+        *esr = 101;
+        return false;
+    }
+    assert(probeMode >= ProbeMode::FifoDisabled);
     *value = *addr;
     return true;
 }
@@ -28,7 +31,9 @@ static unsigned ticks, syncs, sampled;
 static bool fail;
 void unlockDMA() { releaseBus(); }
 bool PE_parse_boot_argn(const char *name, void *value, unsigned size) {
-    if (probeMode == ProbeMode::Off || strcmp(name, "yoga-hid-probe")) return false;
+    const bool enabled = (!strcmp(name, "yoga-hid-probe") && probeMode != ProbeMode::Off) ||
+                         (!strcmp(name, "yoga-usb-census") && censusEnabled);
+    if (!enabled) return false;
     assert(size == sizeof(unsigned));
     *static_cast<unsigned *>(value) = 1;
     return true;
@@ -82,7 +87,16 @@ int main(int argc, char **argv) {
     probeMode = ProbeMode::Off; // no second publish during the separate sampler test
     assert(probeMaps == unsigned(mode != 0));
     assert(probeReleases == unsigned(mode >= 2));
-    assert(probeReads == (mode == 3 ? 3u : unsigned(mode == 2)));
+    const unsigned expectedReads[] = {0, 0, 1, 3, 15, 9, 12, 5};
+    assert(probeReads == expectedReads[mode]);
+    uint64_t c = 0;
+    assert(!yogaUsbCensusResult(c));
+    censusEnabled = mode >= 4;
+    yogaInputCensus(1);
+    censusEnabled = false;
+    assert(censusQueries == (mode >= 4 ? 4u : 0u));
+    assert(yogaUsbCensusResult(c) == (mode >= 4));
+    if (mode >= 4) assert(c == yoga::usbInputCensus(1, 1, 3, 0, -1));
     yoga_bootlog_putc('x');
     mockNowUs += 100;
     yoga_xr10_copy_observed(320000, 0, 5, 13);
@@ -109,7 +123,11 @@ int main(int argc, char **argv) {
     assert(yogaCriticalPending());
     yoga_critical_stage(0,0);
     assert(!yogaCriticalPending());
+    censusEnabled = mode >= 4;
     try { sampler(nullptr, 0); } catch (Finished &) {}
+    censusEnabled = false;
+    assert(censusQueries == (mode >= 4 ? 40u : 0u));
+    if (mode >= 4) assert(yogaUsbCensusResult(c) && c == yoga::usbInputCensus(61, 1, 3, 0, -1));
     assert(ticks == 241 && collecting && maps == 4 && reads == 61 * 33);
     assert(displayReports == 34 && powerReports == 11 && pulses == 1);
     assert(queued == 145 && tries == 0 && syncs == 290);
