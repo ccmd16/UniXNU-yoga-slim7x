@@ -32,16 +32,17 @@ enum {
     kIOMemoryMapperNone = 64, kernel_task = 0, kIOReturnSuccess = 0,
     kIOReturnBadArgument = -1, kIOReturnBusy = -2, kIOReturnIOError = -3
 };
-enum class ProbeMode { Off, MapFailure, ReadFailure, FifoDisabled, Ready, Packing, Active, GuardFault };
+enum class ProbeMode { Off, MapFailure, ReadFailure, FifoDisabled, Ready, Packing, Active, GuardFault, ClockUnsafe };
 static ProbeMode probeMode;
-static unsigned probeMaps, probeReads, probeReleases;
+static unsigned probeMaps, probeReads, probeReleases, gateReads, gateReleases;
 struct IOMemoryMap {
-    bool temporary = false;
+    bool temporary = false, gate = false;
     uint32_t slots[1024] = {};
     uintptr_t getVirtualAddress() { if (!temporary) ++reads; return reinterpret_cast<uintptr_t>(slots); }
     void release() {
         assert(temporary); // The worker must keep its other mappings for its lifetime.
-        ++probeReleases;
+        if (gate) ++gateReleases;
+        else ++probeReleases;
         delete this;
     }
 };
@@ -53,6 +54,13 @@ struct IODeviceMemory {
     }
     IOMemoryMap *map(unsigned flags) {
         assert(flags == (kIOMapReadOnly | kIOMapInhibitCache | kIOMapAnywhere));
+        if (address == 0x00152000 || address == 0x00123000 || address == 0x00142000) {
+            auto *gate = new IOMemoryMap;
+            gate->temporary = gate->gate = true;
+            if (address == 0x00152000 && probeMode != ProbeMode::ClockUnsafe)
+                gate->slots[0x20 / 4] = (1u<<6) | (1u<<7) | (1u<<10);
+            return gate;
+        }
         if (address == 0x00b80000) {
             assert(probeMode != ProbeMode::Off);
             ++probeMaps;

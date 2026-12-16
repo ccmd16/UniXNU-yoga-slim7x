@@ -133,6 +133,10 @@ kernel_args = [
   "offline-legacy-cpu-present=1",
   "fb-xr10-diff=1",
   "yoga-usb-census=1",
+  # Lab candidate only: read-only, clock-gated probes on the verified non-root
+  # alternate jack and GENI0. No HID traffic, clock writes or role change.
+  "yoga-usb-ss0-probe=1",
+  "yoga-hid-probe=1",
   "fb-half=2",
   "vsync=60",
 ]

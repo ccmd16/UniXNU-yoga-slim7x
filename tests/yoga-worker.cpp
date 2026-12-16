@@ -14,6 +14,11 @@ void yoga_gpu_power_report() { ++powerReports; }
 bool yoga_cdc_active() { return false; }
 void yoga_gpu_cx_probe() { assert(progress == ((2ULL << 8) | 21)); ++pulses; }
 bool yoga_safe_mmio_rd32(const volatile uint32_t *addr, uint32_t *value, uint64_t *esr) {
+    if (gateReads < 4) {
+        ++gateReads;
+        *value = *addr;
+        return true;
+    }
     ++probeReads;
     if (probeMode == ProbeMode::ReadFailure || (probeMode == ProbeMode::GuardFault && probeReads == 5)) {
         *esr = 101;
@@ -86,9 +91,10 @@ int main(int argc, char **argv) {
     assert(yogaHidResult() == nullptr);
     yogaHidPreflight();
     probeMode = ProbeMode::Off; // no second publish during the separate sampler test
-    assert(probeMaps == unsigned(mode != 0));
-    assert(probeReleases == unsigned(mode >= 2));
-    const unsigned expectedReads[] = {0, 0, 1, 3, 15, 9, 12, 5};
+    assert(probeMaps == unsigned(mode != 0 && mode != 8));
+    assert(probeReleases == unsigned(mode >= 2 && mode != 8));
+    assert(gateReads == (mode == 0 ? 0u : mode == 8 ? 1u : 4u) && gateReads == gateReleases);
+    const unsigned expectedReads[] = {0, 0, 1, 3, 15, 9, 12, 5, 0};
     assert(probeReads == expectedReads[mode]);
     uint64_t c = 0;
     assert(!yogaUsbCensusResult(c));

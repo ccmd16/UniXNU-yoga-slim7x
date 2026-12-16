@@ -519,6 +519,21 @@ void yogaHidPreflight()
 {
     unsigned enabled = 0;
     if (!PE_parse_boot_argn("yoga-hid-probe", &enabled, sizeof(enabled)) || enabled != 1) return;
+    const auto unsafe = yoga::stoppedGeniClock([](unsigned reg, uint32_t &value) {
+        auto *m = mapStatus(yoga::kGeniGccBase + (reg & ~4095u));
+        if (!m) return false;
+        const auto *base = reinterpret_cast<const volatile uint32_t *>(m->getVirtualAddress());
+        uint64_t esr = 0;
+        const bool ok = base && yoga_safe_mmio_rd32(base + ((reg & 4095u) / 4), &value, &esr);
+        m->release();
+        return ok;
+    });
+    if (unsafe) {
+        hidProbe.status = YogaHidProbe::ClocksNotReady;
+        hidProbe.clockGate = unsafe;
+        __atomic_store_n(&hidPublished, true, __ATOMIC_RELEASE);
+        return;
+    }
     auto *mapping = mapStatus(0x00b80000);
     if (!mapping) {
         hidProbe.status = YogaHidProbe::MapFailed;

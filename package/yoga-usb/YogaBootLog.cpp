@@ -205,6 +205,8 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
                 literal(" hid_raw="); decimal(hid->readiness.value);
                 if (hid->esr) { literal(" hid_esr="); decimal(hid->esr); }
             }
+        } else if (hid->status == YogaHidProbe::ClocksNotReady) {
+            literal(" hid=clock_unsafe hid_gcc_reg="); decimal(hid->clockGate);
         } else if (hid->status == YogaHidProbe::ReadFailed) {
             literal(" hid=read_failed hid_esr="); decimal(hid->esr);
         } else {

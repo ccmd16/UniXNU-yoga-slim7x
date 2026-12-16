@@ -8,8 +8,9 @@ import tempfile
 
 source = Path(__file__).resolve().parents[1]
 with tempfile.TemporaryDirectory() as tmp:
-    binary = Path(tmp) / "yoga-peripherals"
-    subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-Wall", "-Wextra", "-Werror",
-                    "-fsanitize=address,undefined", "-I", str(source / "package/yoga-usb"),
-                    str(source / "tests/yoga-peripherals.cpp"), "-o", str(binary)], check=True)
-    subprocess.run([str(binary)], check=True, timeout=20)
+    for case in ("yoga-peripherals", "yoga-native-input"):
+        binary = Path(tmp) / case
+        subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-Wall", "-Wextra", "-Werror",
+                        "-fsanitize=address,undefined", "-I", str(source / "package/yoga-usb"),
+                        str(source / "tests" / (case + ".cpp")), "-o", str(binary)], check=True)
+        subprocess.run([str(binary)], check=True, timeout=20)

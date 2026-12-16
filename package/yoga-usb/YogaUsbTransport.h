@@ -17,10 +17,11 @@ bool yogaUsbLogWrite(uint32_t block, const uint8_t *bytes, uint32_t count);
 bool yogaUsbLogSync();
 // The sampler publishes this once only when yoga-hid-probe=1.
 struct YogaHidProbe {
-    enum Status { MapFailed, ReadFailed, Ready } status;
+    enum Status { MapFailed, ReadFailed, Ready, ClocksNotReady } status;
     uint32_t firmware, clock, fifoDisabled;
     uint64_t esr;
     yoga::GeniReadiness readiness;
+    uint32_t clockGate = 0;
 };
 const YogaHidProbe *yogaHidResult();
 bool yogaUsbCensusResult(uint64_t &sample);

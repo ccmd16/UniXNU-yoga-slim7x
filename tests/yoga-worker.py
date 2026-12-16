@@ -50,7 +50,8 @@ using display_test::yoga_xr10_copy_observed;
                                      b"hid_fifo_disable=0 hid_check=idle",
                                      b"hid_check=packing hid_reg=648 hid_raw=187",
                                      b"hid_check=active hid_reg=64 hid_raw=1",
-                                     b"hid_check=access hid_reg=596 hid_raw=0 hid_esr=101")):
+                                     b"hid_check=access hid_reg=596 hid_raw=0 hid_esr=101",
+                                     b"hid=clock_unsafe hid_gcc_reg=335904")):
         output = subprocess.check_output([str(test), str(log), str(mode)], timeout=15)
         assert b"Yoga sampler: report=46 complete" in output
         _, _, text = read_log(log.read_bytes())

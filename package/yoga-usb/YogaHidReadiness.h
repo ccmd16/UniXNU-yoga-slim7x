@@ -31,6 +31,26 @@ SOFTWARE.
 // Never drain a FIFO, acknowledge IRQ state, recover, or change the clock here.
 namespace yoga {
 
+// Hamoa GCC QUPv3 wrap 0: both AHB branch clocks, serial-engine clock,
+// and the enable-vote register. Never turn a gated branch on for a probe.
+struct GeniClockGate {
+    uint32_t offset, mask, expected;
+};
+constexpr GeniClockGate kGeniClockGates[] = {
+    {0x52020, (1u<<6) | (1u<<7) | (1u<<10), (1u<<6) | (1u<<7) | (1u<<10)},
+    {0x23000, 1u<<31, 0}, {0x23004, 1u<<31, 0}, {0x42004, 1u<<31, 0},
+};
+constexpr uint64_t kGeniGccBase = 0x00100000u;
+template <typename Read>
+uint32_t stoppedGeniClock(Read read) {
+    for (const auto &clock : kGeniClockGates) {
+        uint32_t v;
+        if (!read(clock.offset,v) || v == UINT32_MAX || (v & clock.mask) != clock.expected)
+            return clock.offset;
+    }
+    return 0;
+}
+
 struct GeniReadiness {
     const char *check = "idle";
     uint32_t offset = 0, value = 0;
