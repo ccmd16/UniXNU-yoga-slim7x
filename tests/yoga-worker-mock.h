@@ -32,7 +32,8 @@ enum {
     kIOMemoryMapperNone = 64, kernel_task = 0, kIOReturnSuccess = 0,
     kIOReturnBadArgument = -1, kIOReturnBusy = -2, kIOReturnIOError = -3
 };
-enum class ProbeMode { Off, MapFailure, ReadFailure, FifoDisabled, Ready, Packing, Active, GuardFault, ClockUnsafe };
+enum class ProbeMode { Off, MapFailure, ReadFailure, FifoDisabled, Ready, Packing, Active, GuardFault, ClockUnsafe,
+                       LabReady, LabIrq, LabScl, LabLines, LabFault, LabOnly, LabPacking };
 static ProbeMode probeMode;
 static unsigned probeMaps, probeReads, probeReleases, gateReads, gateReleases;
 struct IOMemoryMap {
@@ -67,13 +68,16 @@ struct IODeviceMemory {
             if (probeMode == ProbeMode::MapFailure) return nullptr;
             auto *probe = new IOMemoryMap;
             probe->temporary = true;
-            probe->slots[0x68 / 4] = 0x302;
-            probe->slots[0x48 / 4] = 77;
+            probe->slots[0x68 / 4] = probeMode >= ProbeMode::LabReady ? 0x303 : 0x302;
+            probe->slots[0x48 / 4] = probeMode >= ProbeMode::LabReady ? 0x21 : 77;
+            probe->slots[0x614 / 4] = probeMode == ProbeMode::LabIrq ? 8 : 0;
+            probe->slots[0x278 / 4] = probeMode == ProbeMode::LabScl ? 0 : 0x503018;
+            probe->slots[0x908 / 4] = probeMode == ProbeMode::LabLines ? 1 : 3;
             probe->slots[0x64 / 4] = probeMode == ProbeMode::FifoDisabled ? 5 : 0;
             probe->slots[0x260 / 4] = 0x7f8fe;
             probe->slots[0x264 / 4] = 0xffefe;
             probe->slots[0x284 / 4] = 0x7f8fe;
-            probe->slots[0x288 / 4] = probeMode == ProbeMode::Packing ? 0xbb : 0xffefe;
+            probe->slots[0x288 / 4] = (probeMode == ProbeMode::Packing || probeMode == ProbeMode::LabPacking) ? 0xbb : 0xffefe;
             probe->slots[0xe24 / 4] = (32u << 24) | (16u << 16);
             probe->slots[0xe28 / 4] = (32u << 24) | (16u << 16);
             probe->slots[0x040 / 4] = probeMode == ProbeMode::Active ? 1 : 0;

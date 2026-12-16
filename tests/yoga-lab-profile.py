@@ -1,0 +1,31 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+import runpy
+import tomllib
+from pathlib import Path
+
+tree=Path(__file__).resolve().parents[1]
+pack=runpy.run_path(str(tree/"tools/pack-stage1-esp.py"))
+arg=pack["compose_kernel_args"]
+defaults=tomllib.loads((tree/"board.toml").read_text())["payload"]
+standard=arg(defaults,True,"default")
+assert standard.split()==defaults["kernel_args"]+["native-source-storage=1","yoga-usb-root=1"]
+candidate=arg(defaults,True,"input-display-2424").split()
+assert candidate==defaults["kernel_args"]+["yoga-hid-lab-prereqs=1","fb-xr10-raw-shadow=1",
+                                          "native-source-storage=1","yoga-usb-root=1"]
+off=arg(defaults,False,"default")
+assert "yoga-usb-root=1" not in off and "fb-xr10-raw-shadow" not in off
+def rejects(values,usb=True,profile="input-display-2424"):
+    try:
+        arg({"kernel_args": values},usb,profile)
+    except ValueError:
+        return
+    raise AssertionError((values,usb,profile))
+original=defaults["kernel_args"]
+for extra in ("-yoga-hid-lab-prereqs=0","fb-xr10-raw-shadow=1","yoga-usb-ss1-probe=1",
+              "yoga-early-usb-debug=1","fb-xr10-full-flush=1","-yoga-hid-probe=0","yoga-data-id=x"):
+    rejects(original+[extra])
+rejects(original+["yoga-hid-lab-prereqs=1"],profile="default")
+rejects(original,usb=False)
+rejects(original,profile="anything-else")
+print("PASS: unchanged default and exact #2424 lab profile flags; rejects duplicates and conflicts")

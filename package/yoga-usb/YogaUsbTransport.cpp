@@ -519,6 +519,9 @@ void yogaHidPreflight()
 {
     unsigned enabled = 0;
     if (!PE_parse_boot_argn("yoga-hid-probe", &enabled, sizeof(enabled)) || enabled != 1) return;
+    unsigned labArgument = 0;
+    const bool trialEnabled = PE_parse_boot_argn("yoga-hid-lab-prereqs", &labArgument, sizeof(labArgument)) &&
+                              labArgument == 1;
     const auto unsafe = yoga::stoppedGeniClock([](unsigned reg, uint32_t &value) {
         auto *m = mapStatus(yoga::kGeniGccBase + (reg & ~4095u));
         if (!m) return false;
@@ -531,12 +534,14 @@ void yogaHidPreflight()
     if (unsafe) {
         hidProbe.status = YogaHidProbe::ClocksNotReady;
         hidProbe.clockGate = unsafe;
+        if (trialEnabled) hidProbe.trial = {"clock_gate"};
         __atomic_store_n(&hidPublished, true, __ATOMIC_RELEASE);
         return;
     }
     auto *mapping = mapStatus(0x00b80000);
     if (!mapping) {
         hidProbe.status = YogaHidProbe::MapFailed;
+        if (trialEnabled) hidProbe.trial = {"map_failed"};
         __atomic_store_n(&hidPublished, true, __ATOMIC_RELEASE);
         printf("Yoga HID: i2c0 map failed\n");
         return;
@@ -548,14 +553,17 @@ void yogaHidPreflight()
                           yoga_safe_mmio_rd32(base + 0x48 / 4, &clock, &esr) &&
                           yoga_safe_mmio_rd32(base + 0x64 / 4, &fifoDisabled, &esr);
     yoga::GeniReadiness readiness;
+    yoga::GeniTrialPrerequisites trial;
     if (readable) {
-        readiness = yoga::geniReadiness(fw, clock, fifoDisabled, [&](unsigned offset, uint32_t &out) {
+        auto safe = [&](unsigned offset, uint32_t &out) {
             return yoga_safe_mmio_rd32(base + offset / 4, &out, &esr);
-        });
-    }
+        };
+        readiness = yoga::geniReadiness(fw, clock, fifoDisabled, safe);
+        if (trialEnabled) trial = yoga::geniTrialPrerequisites(fw, clock, readiness, safe);
+    } else if (trialEnabled) trial = {"base_read_fault"};
     mapping->release();
     hidProbe = {readable ? YogaHidProbe::Ready : YogaHidProbe::ReadFailed,
-                fw, clock, fifoDisabled, esr, readiness};
+                fw, clock, fifoDisabled, esr, readiness, 0, trial};
     __atomic_store_n(&hidPublished, true, __ATOMIC_RELEASE);
     if (readable)
         printf("Yoga HID: i2c0 fw=0x%x protocol=%u clock=0x%x fifo_disable=0x%x\n",

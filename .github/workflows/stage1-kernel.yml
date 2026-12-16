@@ -4,6 +4,15 @@ on:
   push:
     branches: [main, codex/yoga-xr10-resume, codex/yoga-input-next]
   workflow_dispatch:
+    inputs:
+      boot_profile:
+        description: Verified default or opt-in 2424 input/display experiment
+        required: true
+        type: choice
+        default: default
+        options:
+          - default
+          - input-display-2424
 
 permissions:
   contents: read
@@ -82,14 +91,18 @@ jobs:
 
       - name: Check snapshot progress during a stalled telemetry report
         run: python3 UniXNU-yoga-slim7x/tests/yoga-worker.py
-      - name: Test Yoga USB and I2C HID wire handling
-        run: python3 UniXNU-yoga-slim7x/tests/yoga-peripherals.py
+      - name: Test Yoga USB and I2C HID wire handling and the opt-in profile
+        run: |
+          python3 UniXNU-yoga-slim7x/tests/yoga-peripherals.py
+          python3 UniXNU-yoga-slim7x/tests/yoga-lab-profile.py
 
       - name: Check Yoga XR10 scanout conversion
         working-directory: UniXNU-yoga-slim7x
         run: |
           clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Ipackage/yoga-usb tests/yoga-xr10.cpp -o "$RUNNER_TEMP/test-yoga-xr10"
           "$RUNNER_TEMP/test-yoga-xr10"
+          clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Ipackage/yoga-usb tests/yoga-xr10-raw.cpp -o "$RUNNER_TEMP/test-yoga-xr10-raw"
+          "$RUNNER_TEMP/test-yoga-xr10-raw"
 
       - name: Resolve defconfig, fetch components & IPSW members, assemble tree
         working-directory: UniXNU
@@ -216,6 +229,8 @@ jobs:
             --out-trust "$RUNNER_TEMP/yoga-owner.trustcache"
 
       - name: Seal and verify the USB root ESP archive
+        env:
+          YOGA_BOOT_PROFILE: ${{ inputs.boot_profile || 'default' }}
         run: |
           set -euo pipefail
           python3 UniXNU-yoga-slim7x/tools/pack-stage1-esp.py \
@@ -228,7 +243,7 @@ jobs:
             --data-seed "$RUNNER_TEMP/yoga-data.dbr" \
             --trust-cache "$RUNNER_TEMP/yoga-owner.trustcache" \
             --gpu-addon "$RUNNER_TEMP/yoga-gpuaddon.bin" \
-            --output-dir stage1-out
+            --output-dir stage1-out --boot-profile "$YOGA_BOOT_PROFILE"
           mkdir -p stage1-out/logs
           find "$UNIXNU_OUT_DIR/logs" -maxdepth 2 -name '*.log' -exec cp {} stage1-out/logs/ \; || true
 

@@ -141,6 +141,31 @@ Write-Host "Safely eject ${DriveLetter}: after verifying the bundle manifest."
 '''
 
 
+LAB_PROFILE_FLAGS = ("yoga-hid-lab-prereqs=1", "fb-xr10-raw-shadow=1")
+
+def compose_kernel_args(payload, usb_root, profile):
+    values = [str(x) for x in payload.get("kernel_args",
+              ["-v", "serial=3", "vc-text=1", "timebase-hz=19200000", "debug=0x14e"])]
+    tokens = " ".join(values).split()
+    keys = [t.lstrip("-").split("=", 1)[0] for t in tokens]
+    if any(t.split("=", 1)[0] in keys for t in LAB_PROFILE_FLAGS):
+        raise ValueError("new experimental switches must be selected via the lab profile")
+    if profile == "input-display-2424":
+        mandatory = {"yoga-hid-probe=1", "fb-xr10-diff=1"}
+        if not usb_root or not mandatory.issubset(tokens) or any(
+               keys.count(t.split("=", 1)[0]) != 1 for t in mandatory):
+            raise ValueError("input-display profile requires unique checked Yoga USB root HID/XR10 defaults")
+        if any(k in keys for k in ("yoga-early-usb-debug", "yoga-usb-ss1-probe",
+                                   "fb-xr10-full-flush", "yoga-data-lba", "yoga-data-id")):
+            raise ValueError("conflicting arguments on the input-display profile")
+        values.extend(LAB_PROFILE_FLAGS)
+    elif profile != "default":
+        raise ValueError("unrecognized lab profile")
+    if usb_root:
+        values.extend(("native-source-storage=1", "yoga-usb-root=1"))
+    return " ".join(values)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--unixnu-root', required=True, type=Path)
@@ -154,6 +179,7 @@ def main():
     parser.add_argument('--gpu-addon', type=Path)
     parser.add_argument('--output-dir', required=True, type=Path)
     parser.add_argument('--unique-chip-id', default='0x1122334455667788')
+    parser.add_argument('--boot-profile', choices=('default','input-display-2424'), default='default')
     args = parser.parse_args()
     usb_root = args.root_policies is not None
     if usb_root != (args.data_seed is not None) or usb_root != (args.trust_cache is not None):
@@ -182,6 +208,18 @@ def main():
 
     unixnu_root = args.unixnu_root.resolve()
     device_root = args.device_root.resolve()
+    status_json = subprocess.check_output(
+        [sys.executable, str(unixnu_root / 'unixnu'), 'status', '-D', str(device_root), '--json'],
+        text=True,
+    )
+    board_config = json.loads(status_json)['board']
+
+    payload_cfg = board_config.get('payload', {})
+    try:
+        kernel_args = compose_kernel_args(payload_cfg, usb_root, args.boot_profile)
+    except ValueError as exc:
+        parser.error(str(exc))
+
     out_dir = args.output_dir.resolve()
     esp_dir = out_dir / 'esp'
     if esp_dir.exists():
@@ -199,12 +237,6 @@ def main():
         check=True,
     )
 
-    status_json = subprocess.check_output(
-        [sys.executable, str(unixnu_root / 'unixnu'), 'status', '-D', str(device_root), '--json'],
-        text=True,
-    )
-    board_config = json.loads(status_json)['board']
-
     sys.path.insert(0, str(unixnu_root / 'scripts'))
     from unixnu import devicetree  # noqa: E402
 
@@ -215,13 +247,10 @@ def main():
     shutil.copy2(args.unixnu_efi, boot_dir / 'BOOTAA64.EFI')
     shutil.copy2(args.darwinboot_efi, payloads_dir / 'DarwinBoot.efi')
 
-    payload_cfg = board_config.get('payload', {})
-    kernel_args = ' '.join(str(x) for x in payload_cfg.get('kernel_args', ['-v', 'serial=3', 'vc-text=1', 'timebase-hz=19200000', 'debug=0x14e']))
     if usb_root:
         check_trust_mapping(adt_bytes, expect_addon=args.gpu_addon is not None)
         (payloads_dir / 'kernel.macho.trustcache').write_bytes(trust)
         print(f'TrustCache ({trust_mode}): {len(trust)} bytes, SHA256={hashlib.sha256(trust).hexdigest()}, ADT slot checked')
-        kernel_args += ' native-source-storage=1 yoga-usb-root=1'
         shutil.copy2(args.root_policies, payloads_dir / 'kernel.macho.vroot')
         shutil.copy2(args.data_seed, payloads_dir / 'scratch-data.img')
         if args.gpu_addon is not None:
@@ -302,6 +331,7 @@ def main():
             hashes[path.relative_to(out_dir).as_posix()] = hashlib.file_digest(stream, 'sha256').hexdigest()
     manifest = {
         'boot_args': kernel_args,
+        'boot_profile': args.boot_profile,
         'usb_root_extent_required': usb_root,
         'unique_chip_id': args.unique_chip_id,
         'files': {p.relative_to(out_dir).as_posix(): p.stat().st_size for p in files},

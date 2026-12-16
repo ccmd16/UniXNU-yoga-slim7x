@@ -87,6 +87,37 @@ GeniReadiness geniReadiness(uint32_t fw, uint32_t clock, uint32_t fifoDisabled, 
     return {};
 }
 
+// Extra, explicitly opted-in reads only after the stock clock and FIFO
+// readiness checks. These controller facts never establish ownership, and
+// this probe has no callback capable of writing or consuming a FIFO.
+struct GeniTrialPrerequisites {
+    const char *reason = nullptr;
+    uint32_t mask = 0, scl = 0, lines = 0, failed = 0;
+    bool observed = false;
+};
+template <typename Read>
+GeniTrialPrerequisites geniTrialPrerequisites(uint32_t firmware, uint32_t clock,
+                                             const GeniReadiness &basic, Read read) {
+    if (basic.offset) return {"base_gate"};
+    if (firmware != 0x303u || clock != 0x21u) return {"profile_changed"};
+    GeniTrialPrerequisites p{};
+    const struct Register { uint32_t offset; uint32_t *value; } registers[] = {
+        {0x614u, &p.mask},  // M_IRQ_EN, not the clear or event register
+        {0x278u, &p.scl},   // I2C SCL high/low/cycle counter fields
+        {0x908u, &p.lines}, // GENI IO line state, not a FIFO data address
+    };
+    for (const auto &reg : registers) {
+        if (!read(reg.offset, *reg.value) || *reg.value == UINT32_MAX)
+            return {"read_fault", 0, 0, 0, reg.offset, false};
+    }
+    p.observed = true;
+    p.reason = p.mask ? "irq_enabled" :
+        ((p.scl >> 30) || !((p.scl >> 20) & 1023u) ||
+         !((p.scl >> 10) & 1023u) || !(p.scl & 1023u)) ? "scl_unset" :
+        (p.lines & 3u) != 3u ? "line_low" : "owner_unproven";
+    return p;
+}
+
 // Zero code means unavailable/incomplete traversal; code 1 means observed
 // zero services. Five counts, including hubs, share one atomic sample.
 constexpr unsigned kUsbCensusFields = 5, kUsbCountBits = 9, kUsbReportShift = 48;

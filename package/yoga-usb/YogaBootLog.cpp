@@ -152,7 +152,7 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
 {
     // Single reservation. A console producer can interrupt this writer
     // without splitting a heartbeat or disturbing the console timestamp.
-    char line[896];
+    char line[1152];
     unsigned used = 0;
     auto literal = [&](const char *s) { while (*s && used < sizeof(line)) line[used++] = *s++; };
     auto decimal = [&](uint64_t v) {
@@ -214,6 +214,17 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
             literal(" hid=read_failed hid_esr="); decimal(hid->esr);
         } else {
             literal(" hid=map_failed");
+        }
+        if (hid->trial.reason) {
+            literal(" hid_lab="); literal(hid->trial.reason);
+            if (hid->trial.observed) {
+                literal(" hid_irqmask="); decimal(hid->trial.mask);
+                literal(" hid_scl="); decimal(hid->trial.scl);
+                literal(" hid_ios="); decimal(hid->trial.lines & 3u);
+            } else if (hid->trial.failed) {
+                literal(" hid_lab_reg="); decimal(hid->trial.failed);
+                if (hid->esr) { literal(" hid_esr="); decimal(hid->esr); }
+            }
         }
     }
     uint64_t census = 0;

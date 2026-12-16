@@ -20,7 +20,8 @@ bool yoga_safe_mmio_rd32(const volatile uint32_t *addr, uint32_t *value, uint64_
         return true;
     }
     ++probeReads;
-    if (probeMode == ProbeMode::ReadFailure || (probeMode == ProbeMode::GuardFault && probeReads == 5)) {
+    if (probeMode == ProbeMode::ReadFailure || (probeMode == ProbeMode::GuardFault && probeReads == 5) ||
+        (probeMode == ProbeMode::LabFault && probeReads == 16)) {
         *esr = 101;
         return false;
     }
@@ -37,7 +38,8 @@ static unsigned ticks, syncs, sampled;
 static bool fail;
 void unlockDMA() { releaseBus(); }
 bool PE_parse_boot_argn(const char *name, void *value, unsigned size) {
-    const bool enabled = (!strcmp(name, "yoga-hid-probe") && probeMode != ProbeMode::Off) ||
+    const bool enabled = (!strcmp(name, "yoga-hid-probe") && probeMode != ProbeMode::Off && probeMode != ProbeMode::LabOnly) ||
+                         (!strcmp(name, "yoga-hid-lab-prereqs") && probeMode >= ProbeMode::LabReady) ||
                          (!strcmp(name, "yoga-usb-census") && censusEnabled);
     if (!enabled) return false;
     assert(size == sizeof(unsigned));
@@ -91,10 +93,11 @@ int main(int argc, char **argv) {
     assert(yogaHidResult() == nullptr);
     yogaHidPreflight();
     probeMode = ProbeMode::Off; // no second publish during the separate sampler test
-    assert(probeMaps == unsigned(mode != 0 && mode != 8));
-    assert(probeReleases == unsigned(mode >= 2 && mode != 8));
-    assert(gateReads == (mode == 0 ? 0u : mode == 8 ? 1u : 4u) && gateReads == gateReleases);
-    const unsigned expectedReads[] = {0, 0, 1, 3, 15, 9, 12, 5, 0};
+    const bool labOnly = mode == int(ProbeMode::LabOnly);
+    assert(probeMaps == unsigned(mode != 0 && mode != 8 && !labOnly));
+    assert(probeReleases == unsigned(mode >= 2 && mode != 8 && !labOnly));
+    assert(gateReads == (mode == 0 || labOnly ? 0u : mode == 8 ? 1u : 4u) && gateReads == gateReleases);
+    const unsigned expectedReads[] = {0, 0, 1, 3, 15, 9, 12, 5, 0, 18, 18, 18, 18, 16, 0, 9};
     assert(probeReads == expectedReads[mode]);
     uint64_t c = 0;
     assert(!yogaUsbCensusResult(c));

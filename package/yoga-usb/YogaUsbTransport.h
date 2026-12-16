@@ -22,6 +22,7 @@ struct YogaHidProbe {
     uint64_t esr;
     yoga::GeniReadiness readiness;
     uint32_t clockGate = 0;
+    yoga::GeniTrialPrerequisites trial{};
 };
 const YogaHidProbe *yogaHidResult();
 bool yogaUsbCensusResult(uint64_t &sample);

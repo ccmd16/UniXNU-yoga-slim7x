@@ -51,12 +51,20 @@ using display_test::yoga_xr10_copy_observed;
                                      b"hid_check=packing hid_reg=648 hid_raw=187",
                                      b"hid_check=active hid_reg=64 hid_raw=1",
                                      b"hid_check=access hid_reg=596 hid_raw=0 hid_esr=101",
-                                     b"hid=clock_unsafe hid_gcc_reg=335904")):
+                                     b"hid=clock_unsafe hid_gcc_reg=335904",
+                                     b"hid_lab=owner_unproven hid_irqmask=0 hid_scl=5255192 hid_ios=3",
+                                     b"hid_lab=irq_enabled hid_irqmask=8",
+                                     b"hid_lab=scl_unset hid_irqmask=0 hid_scl=0",
+                                     b"hid_lab=line_low hid_irqmask=0 hid_scl=5255192 hid_ios=1",
+                                     b"hid_lab=read_fault hid_lab_reg=1556 hid_esr=101",
+                                     None, b"hid_lab=base_gate")):
         output = subprocess.check_output([str(test), str(log), str(mode)], timeout=15)
         assert b"Yoga sampler: report=46 complete" in output
         _, _, text = read_log(log.read_bytes())
         early = next(row for row in text.splitlines() if b"Yoga writer: tick=5 " in row)
         assert (expected in early) if expected else (b" hid=" not in text)
+        if mode < 9 or mode == 14:
+            assert b" hid_lab=" not in text
         if mode >= 4:
             assert b"usb_census_report=1 usb_xhci=1 usb_host_device=3 usb_hub=1 usb_hid=1 hid_total=2" in early
         else:
