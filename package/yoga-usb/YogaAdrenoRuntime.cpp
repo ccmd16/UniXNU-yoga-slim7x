@@ -11,11 +11,15 @@
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
+#include <kern/clock.h>
 #include <kern/task.h>
+#include <kern/thread.h>
 #include <libkern/c++/OSMetaClass.h>
 #include <libkern/c++/OSSymbol.h>
 #include <mach/kmod.h>
+#include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
+#include <stdio.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -66,6 +70,16 @@ extern volatile uint32_t native_adreno_diag;
 extern uint64_t (*native_adreno_vm_now_us)(void);
 extern volatile uint32_t native_adreno_table_switches[8];
 extern volatile uint32_t native_adreno_cp_aperture[4];
+extern volatile uint32_t native_adreno_method_stats[20][4];
+extern volatile uint64_t native_adreno_import_diag[10];
+extern volatile uint32_t native_adreno_map_fail[7][2];
+extern volatile uint32_t native_adreno_window_overflow[4][3];
+extern volatile uint64_t native_adreno_import_fail_pa;
+extern volatile uint64_t native_adreno_import_fail_offset;
+extern void native_adreno_gpu_interrupt(uint32_t status);
+extern IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
+                                  uint32_t *readback, uint64_t *router);
+extern int get_preemption_level(void);
 
 struct YogaAdrenoMetalDiagView {
     uint32_t opens, busy, bad, closes, reports, property_reads, foreign_opens, foreign_type;
@@ -309,8 +323,32 @@ uint64_t vmNowUs(void) {
     return ringNow(nullptr);
 }
 
+volatile bool gGpuIrqAttached = false;
+volatile uint32_t gGpuIrqCount = 0;
+volatile uint32_t gGpuIrqSeen = 0;
+volatile uint32_t gGpuIrqEmpty = 0;
+uint32_t gGpuIrqAttachSt = 0xdead;
+uint32_t gGpuIrqReadback = 0;
+uint64_t gGpuIrqRouter = ~0ull;
+
+void yogaGpuIrq(void *) {
+    const uint32_t status = gpuRd(A740_RBBM_INT_0_STATUS);
+    if (status) gpuWr(A740_RBBM_INT_CLEAR_CMD, status);
+    gGpuIrqSeen = gGpuIrqSeen | status;
+    gGpuIrqCount = gGpuIrqCount + 1u;
+    gGpuIrqEmpty = status ? 0u : (gGpuIrqEmpty + 1u);
+    if (gGpuIrqEmpty > 100000u) gpuWr(A740_RBBM_INT_0_MASK, 0u);
+    native_adreno_gpu_interrupt(status);
+    thread_wakeup(event_t(&gGpuIrqCount));
+}
+
 int ringIdle(void *) {
-    IODelay(25);
+    if (gGpuIrqAttached && ml_get_interrupts_enabled() && !ml_at_interrupt_context() && get_preemption_level() == 0) {
+        assert_wait_timeout(event_t(&gGpuIrqCount), THREAD_UNINT, 1000u, NSEC_PER_USEC);
+        (void)thread_block(THREAD_CONTINUE_NULL);
+    } else {
+        IODelay(25);
+    }
     return 0;
 }
 
@@ -1115,6 +1153,43 @@ extern "C" void yoga_gpu_live_status_report(void) {
     if (d.report[0] || d.report2[0]) {
         IOLog("Yoga Metal diag: r1='%.63s' r2='%.63s'\n", d.report, d.report2);
     }
+    IOLog("Yoga GPU irq: st=%x rb=%x cnt=%u seen=%x rbbm_int=%x\n",
+          gGpuIrqAttachSt, gGpuIrqReadback, gGpuIrqCount, gGpuIrqSeen, gpuRd(A740_RBBM_INT_0_STATUS));
+    char mbuf[220];
+    int mpos = 0;
+    for (unsigned m = 1u; m < 20u && mpos < static_cast<int>(sizeof(mbuf)) - 28; ++m) {
+        const uint32_t calls = native_adreno_method_stats[m][0];
+        const uint32_t errs = native_adreno_method_stats[m][1];
+        const uint32_t last = native_adreno_method_stats[m][2];
+        if (!calls) continue;
+        int w = snprintf(mbuf + mpos, sizeof(mbuf) - static_cast<size_t>(mpos),
+                         errs ? " m%u=%u/%u:%x" : " m%u=%u", m, calls, errs, last);
+        if (w > 0) mpos += w;
+    }
+    if (mpos > 0) IOLog("Yoga GPU methods:%s\n", mbuf);
+    if (native_adreno_import_diag[0] || native_adreno_import_diag[1]) {
+        IOLog("Yoga GPU import: calls=%llu ref=%llu last=%x@%llu(%lluB@%llx) first=%x@%llu(%lluB) fail_pa=%llx+%llx\n",
+              static_cast<unsigned long long>(native_adreno_import_diag[0]),
+              static_cast<unsigned long long>(native_adreno_import_diag[1]),
+              static_cast<unsigned>(native_adreno_import_diag[2]),
+              static_cast<unsigned long long>(native_adreno_import_diag[3]),
+              static_cast<unsigned long long>(native_adreno_import_diag[4]),
+              static_cast<unsigned long long>(native_adreno_import_diag[5]),
+              static_cast<unsigned>(native_adreno_import_diag[6]),
+              static_cast<unsigned long long>(native_adreno_import_diag[7]),
+              static_cast<unsigned long long>(native_adreno_import_diag[8]),
+              static_cast<unsigned long long>(native_adreno_import_fail_pa),
+              static_cast<unsigned long long>(native_adreno_import_fail_offset));
+    }
+    if (native_adreno_map_fail[0][1] || native_adreno_window_overflow[0][0]) {
+        IOLog("Yoga GPU mapfail: rc0=%x(%u) rc1=%x(%u) spans=%u objs=%u pfn=%x h=%u ovf=%u(%uK/%uM)\n",
+              native_adreno_map_fail[0][0], native_adreno_map_fail[0][1],
+              native_adreno_map_fail[1][0], native_adreno_map_fail[1][1],
+              native_adreno_map_fail[5][0], native_adreno_map_fail[5][1],
+              native_adreno_map_fail[6][0], native_adreno_map_fail[6][1],
+              native_adreno_window_overflow[0][0], native_adreno_window_overflow[0][1],
+              native_adreno_window_overflow[0][2]);
+    }
 }
 
 extern "C" bool yoga_gpu_live_bringup(void) {
@@ -1370,6 +1445,19 @@ extern "C" bool yoga_gpu_live_bringup(void) {
     yogaZapAndSecure();
     (void)gIrq.attach(&rio);
     (void)gIrq.programMask(nullptr);
+    // Attach X1E GPU SPI 300 (INTID 332, IRQ_TYPE_LEVEL_HIGH) for IRQ-driven fence retirement.
+    gGpuIrqAttachSt = static_cast<uint32_t>(
+        armcpu_spi_attach(332u, false, yogaGpuIrq, nullptr, &gGpuIrqReadback, &gGpuIrqRouter));
+    gGpuIrqAttached = (gGpuIrqAttachSt == 0u);
+    {
+        const uint32_t irqBefore = gGpuIrqCount;
+        uint32_t nop = 0u;
+        const bool nopOk = (AdrenoPM4Type7(0x10u, 0u, &nop) == AdrenoPM4Success) && cpFence(&nop, 1u);
+        IODelay(1000);
+        IOLog("Yoga GPU irq init: st=%x rb=%x rtr=%llx cnt=%u->%u nop=%u seen=%x\n",
+              gGpuIrqAttachSt, gGpuIrqReadback, static_cast<unsigned long long>(gGpuIrqRouter),
+              irqBefore, gGpuIrqCount, unsigned(nopOk), gGpuIrqSeen);
+    }
 
     NativeAdrenoVm *vm = NativeAdrenoGpuContextVm();
     yogaCoherenceProbe(vm);

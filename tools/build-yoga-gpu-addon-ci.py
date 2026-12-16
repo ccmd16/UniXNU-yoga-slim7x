@@ -169,6 +169,34 @@ def patch_nativemetal_for_x185(nm: Path) -> None:
         '        (chip_id == NM_AIR_CHIP_ADRENO_750 ||\n'
         '         (is_a740_gen2 && a740_preamble_consts_enabled()))) {',
     )
+    # 5. pm4-a740 emitter: treat Adreno X1-85 (a7xx_gen2) identically to A740 for UBWC/SYSMEM/FastSync fast paths.
+    emitter_path = nm / 'cpp/pm4-a740/src/emitter.cpp'
+    em_text = emitter_path.read_text()
+    em_old = 'limits.chip_id == NM_ADRENO740_CHIP_ID'
+    em_new = '(limits.chip_id == NM_ADRENO740_CHIP_ID || limits.chip_id == NM_ADRENO_X185_CHIP_ID)'
+    if em_new not in em_text:
+        em_count = em_text.count(em_old)
+        if em_count < 8:
+            raise SystemExit(f'Expected >=8 chip_id checks in {emitter_path}, found {em_count}')
+        emitter_path.write_text(em_text.replace(em_old, em_new))
+        print(f'Patched {em_count} A740_GEN2 chip_id checks in emitter.cpp', flush=True)
+    # 6. Mirror nm_v2_oslog_err into plain ASCII inside the sandbox-writable shader cache dir so host analysis sees exact Metal errors without tracev3 LZBITMAP decoding.
+    replace_once(
+        nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm',
+        '    // Driver messages carry formats, sizes, selectors and error text only, so they are public.\n'
+        '    os_log(nm_v2_os_log(), "nmv2-err #%u: %{public}s", seq, msg);\n'
+        '}',
+        '    // Driver messages carry formats, sizes, selectors and error text only, so they are public.\n'
+        '    os_log(nm_v2_os_log(), "nmv2-err #%u: %{public}s", seq, msg);\n'
+        '    int fd = open("/private/var/tmp/NativeAdrenoMetal.cache/nmv2-err.log", O_WRONLY | O_CREAT | O_APPEND, 0666);\n'
+        '    if (fd >= 0) {\n'
+        '        char line[640];\n'
+        '        int ln = snprintf(line, sizeof(line), "NMV2ERR pid=%d seq=%u: %s\\n", (int)getpid(), seq, msg);\n'
+        '        if (ln > 0) (void)write(fd, line, (size_t)(ln < (int)sizeof(line) ? ln : (int)sizeof(line) - 1));\n'
+        '        close(fd);\n'
+        '    }\n'
+        '}',
+    )
     print('Patched UniXNU/NativeMetal for Adreno X1-85 (0x43050c01 / Mesa 0xffff43050c01)', flush=True)
 
 
