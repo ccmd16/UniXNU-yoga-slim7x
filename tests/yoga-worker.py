@@ -64,6 +64,7 @@ using display_test::yoga_xr10_copy_observed;
         assert b"xr10_copies=3 xr10_first_us=100 xr10_last_copy_ticks=192 xr10_last_stored=4" in early
         assert b"xr10_total_ticks=640193 xr10_changed=2 xr10_over_budget=1" in early
         assert b"xr10_map_ticks=15 xr10_flush_ticks=39" in early
+        assert b"xr10_path_slow=2 xr10_spared=10838016" in early
         assert b"fb_valid=4 fb_retired=3 fb_rejected=1 fb_faults=2 fb_vsync=60 fb_late=5" in early
     data = bytearray(log.read_bytes())
     seq, panic, text = read_log(data)

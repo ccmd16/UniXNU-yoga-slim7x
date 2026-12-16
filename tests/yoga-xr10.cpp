@@ -59,6 +59,21 @@ static void parity()
 
 int main()
 {
+    constexpr uint64_t plane = 21667840, allocation = 27086848;
+    auto flush = [](uintptr_t va, uint64_t map, uint64_t alloc, uint64_t stride,
+                    uint32_t w, uint32_t h) {
+        return yoga::xr10FlushBytes(va, map, alloc, stride, w, h);
+    };
+    assert(flush(4096, allocation, allocation, 11776, 2944, 1840) == plane);
+    assert(flush(4096, allocation, allocation, 11780, 2944, 1840) == allocation);
+    assert(flush(4096, allocation, allocation, 11776, 2943, 1840) == allocation);
+    assert(flush(4096, allocation, allocation, 11776, 2944, 1841) == allocation);
+    assert(flush(4100, allocation, allocation, 11776, 2944, 1840) == allocation);
+    assert(flush(0, allocation, allocation, 11776, 2944, 1840) == allocation);
+    assert(flush(4096, allocation, plane, 11776, 2944, 1840) == allocation);
+    assert(flush(4096, plane - 4, allocation, 11776, 2944, 1840) == plane - 4);
+    assert(flush(4096, UINT64_MAX, allocation, 11776, 2944, 1840) == UINT64_MAX);
+    assert(flush(UINTPTR_MAX - 4095, allocation, allocation, 11776, 2944, 1840) == allocation);
     parity();
     panelMode();
     uint32_t src[] = {0x3ffu, 0x3ffu << 10, 0x3ffu << 20, 0,

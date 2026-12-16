@@ -9,7 +9,7 @@ namespace yoga {
 // First is xhci_now_us() at copy completion; ticks count raw 19.2 MHz cycles.
 struct DisplaySample {
     uint64_t first, copies, lastTicks, lastBytes;
-    uint64_t totalTicks, changed, slow, mapTicks, flushTicks;
+    uint64_t totalTicks, changed, slow, mapTicks, flushTicks, pathSlow, sparedBytes;
     unsigned validated, retired, rejected, faults, vsyncs, late;
 };
 
@@ -18,6 +18,21 @@ inline bool xr10RowLayout(uint64_t stride, uint64_t bytes, uint32_t width, uint3
     const uint64_t rowBytes = uint64_t(width) * sizeof(uint32_t);
     return width && height && stride >= rowBytes && !(stride & 3u) &&
            bytes >= rowBytes && uint64_t(height - 1) <= (bytes - rowBytes) / stride;
+}
+
+// The b3a8 path only consumes the packed colour plane at offset zero.
+// Narrow cache maintenance only for this panel's page-aligned, tightly packed
+// view. Retain the original full flush on all unrecognised layouts.
+inline uint64_t xr10FlushBytes(uintptr_t address, uint64_t mapped, uint64_t allocation,
+                              uint64_t stride, uint32_t width, uint32_t height)
+{
+    constexpr uint64_t colour = 2944ull * 1840 * 4;
+    static_assert((colour & 4095u) == 0, "colour must end on a Yoga page boundary");
+    if (address && !(address & 4095u) && width == 2944 && height == 1840 &&
+        stride == 2944 * 4 && allocation >= colour + colour / 4 &&
+        mapped >= allocation && mapped <= UINT32_MAX &&
+        address <= UINTPTR_MAX - mapped) return colour;
+    return mapped;
 }
 
 // The shadow stores the last pixels written to the same GOP surface.
