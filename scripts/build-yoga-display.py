@@ -64,6 +64,96 @@ body = once(body, 'attached=display->attach(self);', """
             OSObject *uuid=self->getProperty("IOMFBUUID");
             if(uuid)display->setProperty("IOMFBUUID",uuid);
             attached=display->attach(self);""")
+# macOS 27.3 WindowServer selects 2-plane RGB10A8_2P_XR10 ('b3a8', 0x62336138)
+# for the 2944x1840 OLED panel even with BGR10A2/XR10 capabilities withheld.
+# NativeAdrenoMetalV2 renders plane 0 as 32-bit BGR10A2Unorm (stride=11776),
+# while IOSurface::getBytesPerRow() reports plane-1 stride (2944). Accept 'b3a8'
+# and convert plane 0 to 32-bit BGRA8888 for the GOP scanout.
+body = once(body,
+            'static inline bool nativeHalf(uint32_t format,uint32_t planes) {return format==0x52476841 && !planes;}\n'
+            'static inline bool nativeScanoutFormat(uint32_t format,uint32_t planes) {return nativeBgra(format,planes) || nativeHalf(format,planes);}',
+            """static inline bool nativeHalf(uint32_t format,uint32_t planes) {return format==0x52476841 && !planes;}
+static inline bool nativeXr10(uint32_t format,uint32_t planes) {return format==0x62336138 && planes==2;}
+static inline uint64_t nativeEffectiveStride(uint32_t format,uint32_t planes,uint64_t surfW,uint64_t rawStride) {
+    if(nativeXr10(format,planes) && rawStride<surfW*4)return (surfW*4+63ull)&~63ull;
+    return rawStride;
+}
+static inline bool nativeScanoutFormat(uint32_t format,uint32_t planes) {return nativeBgra(format,planes) || nativeHalf(format,planes) || nativeXr10(format,planes);}
+static bool convertXr10Rows(volatile void *dst,uint64_t dstLength,uint64_t dstStride,const void *src,uint64_t srcLength,uint64_t srcStride,
+                            uint32_t width,uint32_t height) {
+    if(dstStride<uint64_t(width)*4 || srcStride<uint64_t(width)*4 || !height ||
+       dstStride*(height-1)+uint64_t(width)*4>dstLength || srcStride*(height-1)+uint64_t(width)*4>srcLength)return false;
+    for(uint32_t y=0;y<height;++y) {
+        const uint32_t *in=reinterpret_cast<const uint32_t *>(static_cast<const uint8_t *>(src)+srcStride*y);
+        volatile uint32_t *out=reinterpret_cast<volatile uint32_t *>(static_cast<volatile uint8_t *>(dst)+dstStride*y);
+        for(uint32_t x=0;x<width;++x) {
+            const uint32_t p=in[x];
+            const uint32_t b=(p>>2)&0xffu,g=(p>>12)&0xffu,r=(p>>22)&0xffu;
+            out[x]=0xff000000u|(r<<16)|(g<<8)|b;
+        }
+    }
+    return true;
+}""")
+body = once(body,
+            '                    const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);\n'
+            '                    const uint32_t bpp=nativeHalf(format,planes)?8u:4u;\n'
+            '                    if(native_legacy_rect_in_bounds(srcRect,surfW,surfH) &&\n'
+            '                       nativeScanoutFormat(format,planes) &&\n'
+            '                       memory && memory->metaCast("IOMemoryDescriptor") &&\n'
+            '                       native_legacy_surface_bounds_bpp(srcRect[0]+srcRect[2],srcRect[1]+srcRect[3],bpp,\n'
+            '                           native_legacy_surface_stride(surface),\n'
+            '                           native_legacy_surface_allocation(surface),memory->getLength())) {',
+            '                    const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);\n'
+            '                    const uint32_t bpp=nativeHalf(format,planes)?8u:4u;\n'
+            '                    const uint64_t effStride=nativeEffectiveStride(format,planes,surfW,native_legacy_surface_stride(surface));\n'
+            '                    if(native_legacy_rect_in_bounds(srcRect,surfW,surfH) &&\n'
+            '                       nativeScanoutFormat(format,planes) &&\n'
+            '                       memory && memory->metaCast("IOMemoryDescriptor") &&\n'
+            '                       native_legacy_surface_bounds_bpp(srcRect[0]+srcRect[2],srcRect[1]+srcRect[3],bpp,\n'
+            '                           effStride,\n'
+            '                           native_legacy_surface_allocation(surface),memory->getLength())) {')
+body = once(body,
+            '        const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);\n'
+            '        const bool half=nativeHalf(format,planes);\n'
+            '        const uint32_t bpp=half?8u:4u;\n'
+            '        uint64_t length=(uint64_t)width*height*4;\n'
+            '        uint64_t sourceStride=native_legacy_surface_stride(surface);',
+            '        const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);\n'
+            '        const bool half=nativeHalf(format,planes);\n'
+            '        const bool xr10=nativeXr10(format,planes);\n'
+            '        const uint32_t bpp=half?8u:4u;\n'
+            '        uint64_t length=(uint64_t)width*height*4;\n'
+            '        uint64_t sourceStride=nativeEffectiveStride(format,planes,surfW,native_legacy_surface_stride(surface));')
+body = once(body,
+            '        if(half) {\n'
+            '            if(!native_legacy_prepare_scanout()) {OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}',
+            """        if(xr10) {
+            if(!native_legacy_prepare_scanout()) {OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
+            static uint32_t xr10SampleCount=0;
+            if(xr10SampleCount<4) {
+                const uint32_t *midRow=reinterpret_cast<const uint32_t *>(reinterpret_cast<const uint8_t *>(source->getVirtualAddress())+sourceStride*(height/2));
+                const uint32_t c0=midRow[width/2],c1=midRow[width/4],c2=midRow[(width*3)/4];
+                if(c0 || c1 || c2 || xr10SampleCount==0) {
+                    IOLog("Yoga FB: xr10 frame=%u center=0x%08x q1=0x%08x q3=0x%08x stride=%llu\\n",
+                          xr10SampleCount,c0,c1,c2,(unsigned long long)sourceStride);
+                    ++xr10SampleCount;
+                }
+            }
+            uint64_t copyStart;__asm__ volatile("isb\\n\\tmrs %0, cntpct_el0":"=r"(copyStart));
+            if(!convertXr10Rows(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),bootMapping->getLength(),video.v_rowBytes,
+                reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),sourceStride,width,height)) {
+                OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
+            }
+            __asm__ volatile("dsb sy" ::: "memory");
+            {uint64_t copyEnd;__asm__ volatile("isb\\n\\tmrs %0, cntpct_el0":"=r"(copyEnd));native_legacy_copy_timing_observed(copyEnd-copyStart,length);}
+            shadowValid=false;OSSafeReleaseNULL(source);transferred=true;countFormat(9);
+            obsPath(5);
+            native_legacy_transfer_observed(kIOReturnSuccess,request,length);
+            finishTransfer(request,false,mach_absolute_time());
+            return;
+        }
+        if(half) {
+            if(!native_legacy_prepare_scanout()) {OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}""")
 staged.write_text(body)
 script = once(driver.read_text(), 'from kernel_target import',
               f'sys.path.insert(0, {str(driver.parent)!r})\nfrom kernel_target import')
