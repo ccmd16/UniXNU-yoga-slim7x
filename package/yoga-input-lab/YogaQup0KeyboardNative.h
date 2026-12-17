@@ -145,7 +145,7 @@ struct NativeKeyboardTransport {
     enum yoga_input_poll pollSerialized() {
         if(retired || !writeView) return YOGA_INPUT_RETIRED;
         const int pressed=resource.attentionLevel();
-        if(pressed<0) {stopSerialized();return YOGA_INPUT_RETIRED;}
+        if(pressed<0) {worker.input.retire_reason=YOGA_IR_GPIO;stopSerialized();return YOGA_INPUT_RETIRED;}
         if(!pressed) return YOGA_INPUT_IDLE;
         const auto result=yoga_keyboard_worker_poll(&worker,wire,sizeof(wire));
         if(result==YOGA_INPUT_RETIRED) stopSerialized();

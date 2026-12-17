@@ -285,3 +285,18 @@ waiting/ambiguous/attaching/attach failed, `32/33` online/retired, and
 `0x100 | (resource-status << 4) | transport-status` is the bounded start
 failure (published as decimal). `ykb_frames` counts successfully
 accepted reports only and does not log key identities or imply UI focus.
+
+The 8cdd9ee Yoga trial reached state 32 and then state 33 with a single
+accepted report. It did not record the cause or a focused UI response.
+A deasserted attention signal before the donor launches a plain read is
+not a transfer failure: the controller stays pristine, the worker remains
+online and the next regular tick may poll again. No earlier register or IRQ
+writes are allowed for this clean-idle path. Negative GPIO, failed lease,
+clock or MMIO checks, or any write with uncertain completion still retire.
+
+On newer snapshots state 33 also includes a non-sensitive terminal
+`ykb_why`: 1 buffer, 2 endpoint offline, 3 lease lost before publish,
+4 OS publisher rejected report, 5 GPIO unavailable, 6 already inactive,
+7 timer scheduling error, or 16 + transport result. Example: 18 bus not
+ready, 19 unsuccessful transfer, 21 access refused, 22 bus not quiescent.
+No key usage IDs, reports or characters are written to these diagnostics.

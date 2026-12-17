@@ -23,6 +23,9 @@ struct guarded_bus {
     bool reading, input_only;
     uint64_t start, last;
     bool denied;
+    /* Input: keep the proposed read length in software until the final
+     * attention check. No physical write is issued for a cancelled poll. */
+    bool pending_rx, attempted_write, vanished;
 };
 
 static bool tool_owns(const struct guarded_bus *b) {
@@ -80,18 +83,41 @@ static void donor_write(void *ctx,uint32_t reg,uint32_t value) {
         return;
     }
     if (reg==GENI_M_IRQ_EN) return;
+    if (b->input_only && !b->commands && reg==GENI_I2C_RX_TRANS_LEN &&
+        !b->pending_rx && value==b->expected_rx) {
+        b->pending_rx=true;
+        return;
+    }
     if(reg==GENI_M_CMD0) {
         uint32_t clock;
         /* Own the controller first; hardware checks do not create a lease. */
         if(!checked_read(b,GENI_SER_M_CLK_CFG,&clock) || clock!=YOGA_093_DIVIDER ||
-           !b->lease->clocks(b->lease->owner) ||
-           (b->input_only && b->lease->attention(b->lease->owner,b->target)!=1)) {
+           !b->lease->clocks(b->lease->owner)) {
             b->denied=true;
             return;
+        }
+        if (b->input_only) {
+            const int attention=b->lease->attention(b->lease->owner,b->target);
+            if (!b->pending_rx || attention!=1) {
+                b->vanished=b->pending_rx && attention==0 && !b->attempted_write;
+                b->denied=true;
+                return;
+            }
+            /* Both operations use the original board whitelist. Never
+             * launch if ownership, mask or address preconditions changed. */
+            b->attempted_write=true;
+            if (!b->lease->write(b->lease->owner,GENI_I2C_RX_TRANS_LEN,b->expected_rx) ||
+                !checked_read(b,GENI_M_IRQ_EN,&actual) || actual!=b->expected_irq ||
+                b->lease->attention(b->lease->owner,b->target)!=1) {
+                b->denied=true;
+                return;
+            }
+            b->pending_rx=false;
         }
         ++b->commands;
         b->reading=(value>>GENI_OPCODE_SHIFT)==GENI_I2C_OP_READ;
     }
+    b->attempted_write=true;
     if (!b->lease->write(b->lease->owner,reg,value)) b->denied=true;
 }
 static uint64_t donor_time(void *ctx) {
@@ -158,8 +184,10 @@ static enum yoga_snap_result start_transfer(const struct yoga_snap_lease *lease,
                 !lease->irq_quiesced(lease->owner))) return YOGA_SNAP_UNREADY;
     guard->expected_irq=irq;
     if(!pristine_before_donor(guard))return guard->denied?YOGA_SNAP_REFUSED_IO:YOGA_SNAP_UNREADY;
-    if (input && (!lease->attention || lease->attention(lease->owner,target)!=1))
-        return YOGA_SNAP_NO_ATTENTION;
+    if (input) {
+        const int attention=lease->attention ? lease->attention(lease->owner,target) : -1;
+        if (attention!=1) return attention==0 ? YOGA_SNAP_NO_ATTENTION : YOGA_SNAP_REFUSED_IO;
+    }
 
     struct geni_i2c_io io={guard,donor_read,donor_write,donor_time,donor_delay};
     *failure=geni_i2c_start(engine,&io,YOGA_HID_I2C_RATE,GENI_I2C_IRQ_MASKED);
@@ -223,6 +251,17 @@ yoga_snap_read_one(const struct yoga_snap_lease *lease, enum yoga_snap_hid_targe
                                                   report->descriptor.max_input,&failure);
     if (started!=YOGA_SNAP_OK) return started;
     failure=geni_i2c_read(&engine,guard.address,wire,report->descriptor.max_input);
+    if (guard.vanished && !guard.commands && !guard.attempted_write) {
+        /* Only a deasserted GPIO before any physical write can be idle.
+         * Recheck ownership and a pristine bus from the original snapshot;
+         * never clear an interrupt, restore uncertain hardware or retry here.
+         * The donor instance/virtual IRQ mask are entirely stack local. */
+        const uint32_t tx=guard.saved_tx, rx=guard.saved_rx;
+        guard.denied=false;
+        if (pristine_before_donor(&guard) && guard.saved_tx==tx && guard.saved_rx==rx)
+            return YOGA_SNAP_NO_ATTENTION;
+        return YOGA_SNAP_REFUSED_IO;
+    }
     enum yoga_snap_result stopped=end_transfer(&guard,&engine);
     if (stopped!=YOGA_SNAP_OK) return stopped;
     return failure==GENI_I2C_OK?YOGA_SNAP_OK:YOGA_SNAP_FAILED_TRANSFER;

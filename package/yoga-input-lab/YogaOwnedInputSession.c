@@ -60,6 +60,7 @@ enum yoga_snap_result yoga_input_bind(struct yoga_input_session *s,
 enum yoga_input_poll yoga_input_poll_one(struct yoga_input_session *s,uint8_t *wire,uint32_t cap) {
     if(!s || !s->online) return YOGA_INPUT_RETIRED;
     if(!wire || cap<s->report.descriptor.max_input || !s->sink.online(s->sink.context)) {
+        s->retire_reason=(!wire || cap<s->report.descriptor.max_input) ? YOGA_IR_BUFFER : YOGA_IR_SINK;
         yoga_input_stop(s);
         return YOGA_INPUT_RETIRED;
     }
@@ -68,6 +69,7 @@ enum yoga_input_poll yoga_input_poll_one(struct yoga_input_session *s,uint8_t *w
     if(status!=YOGA_SNAP_OK) {
         wipe(wire,n);
         if(status==YOGA_SNAP_NO_ATTENTION) return YOGA_INPUT_IDLE;
+        s->retire_reason=(uint32_t)YOGA_IR_TRANSPORT+(uint32_t)status;
         yoga_input_stop(s);
         return YOGA_INPUT_RETIRED;
     }

@@ -44,13 +44,17 @@ class YogaQup0KeyboardOwner final : public IOService {
             const auto result=owner->device.pollSerialized();
             if(result==YOGA_INPUT_RETIRED) {
                 owner->setProperty("yoga-kbd-retired",kOSBooleanTrue);
-                yogaKbdPhase(33);
+                const uint32_t why=owner->device.worker.input.retire_reason;
+                yogaKbdPhase(33u | ((why ? why : uint32_t(YOGA_IR_INACTIVE))<<16));
                 return;
             }
             if(result==YOGA_INPUT_FRAME)
                 __atomic_add_fetch(&gYogaKbdFrames,1u,__ATOMIC_RELAXED);
         }
-        owner->timer->setTimeoutMS(PollMs);
+        if(owner->timer->setTimeoutMS(PollMs)!=kIOReturnSuccess) {
+            owner->device.stopSerialized();
+            yogaKbdPhase(33u | (uint32_t(YOGA_IR_TIMER)<<16));
+        }
     }
     static IOReturn quiet(OSObject *self,void *,void *,void *,void *) {
         auto *owner=OSDynamicCast(YogaQup0KeyboardOwner,self);

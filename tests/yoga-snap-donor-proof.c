@@ -5,6 +5,19 @@
 #undef main
 #include "../package/yoga-input-lab/YogaOwnedInputSession.h"
 #include "yoga-qtec-fixtures.h"
+#include "../package/yoga-input-lab/YogaKeyboardWorker.h"
+struct mock_pub { unsigned sends, stops; bool reject; };
+static void *publisher_start(void *p,const struct yoga_input_session *s) {
+    CHECK(s->prepared && !s->online && s->target==YOGA_SNAP_KEYBOARD);
+    return p;
+}
+static bool publisher_send(void *p,const struct yoga_input_session *s) {
+    struct mock_pub *m=p;
+    CHECK(s->online && s->route.keyboard_ready);
+    m->sends++;
+    return !m->reject;
+}
+static void publisher_stop(void *p) { ((struct mock_pub *)p)->stops++; }
 
 struct lease_mock {
     bool owner;
@@ -13,6 +26,9 @@ struct lease_mock {
     unsigned reads;
     unsigned writes;
     unsigned commands;
+    unsigned attention_calls,inject_at;
+    int injected_level;
+    bool flip_lease_on_sample;
 };
 static bool owns(void *v) { return ((const struct lease_mock *)v)->owner; }
 static bool yoga_lab_read(void *v,uint32_t off,uint32_t *value) {
@@ -37,7 +53,12 @@ static bool yoga_lab_write(void *v,uint32_t off,uint32_t value) {
 static bool clocks(void *v) { return !((const struct lease_mock *)v)->deny_clocks; }
 static bool irq_held(void *v) { return ((const struct lease_mock *)v)->irq_held; }
 static int yoga_attention(void *v,enum yoga_snap_hid_target target) {
-    if (!((const struct lease_mock *)v)->owner) return -1;
+    struct lease_mock *o=v;
+    if (!o->owner) return -1;
+    if (++o->attention_calls==o->inject_at) {
+        if(o->flip_lease_on_sample) o->owner=false;
+        return o->injected_level;
+    }
     return (target==YOGA_SNAP_KEYBOARD?KBD.qcount:TPAD.qcount)!=0;
 }
 struct stream_sink {
@@ -216,6 +237,17 @@ int main(void) {
     CHECK(yoga_input_poll_one(&keys,frame,sizeof(frame))==YOGA_INPUT_IDLE);
     CHECK(model.commands==stream_start+8 && !report_sink.keys);
     dev_push(&KBD,tab,sizeof(tab));
+    /* Attention was asserted at entry and vanished at command admission.
+     * The donor proposed an RX length but not one physical write escaped.
+     * Repeated polls are distinct workloop ticks, never an in-call retry. */
+    const unsigned before_race=model.writes;
+    for (unsigned i=0;i<32;i++) {
+        model.inject_at=model.attention_calls+2; model.injected_level=0;
+        CHECK(yoga_input_poll_one(&keys,frame,sizeof(frame))==YOGA_INPUT_IDLE);
+        CHECK(keys.online && !keys.retire_reason && model.writes==before_race &&
+              model.commands==stream_start+8 && !KBD.plain_reads);
+    }
+    model.inject_at=0;
     CHECK(yoga_input_poll_one(&keys,frame,sizeof(frame))==YOGA_INPUT_FRAME);
     CHECK(model.commands==stream_start+9 && KBD.plain_reads==1 && report_sink.keys==1 &&
           report_sink.last_usage==0x2b && report_sink.down==1);
@@ -243,6 +275,48 @@ int main(void) {
     CHECK(model.commands==retire && M.irq_en==0x33c0007e &&
           !KBD.power_on && !TPAD.power_on && !KBD.resets && !TPAD.resets &&
           !M.cancels && !M.aborts && !M.illegal_writes);
+    /* Neither inaccessible GPIO, a changed lease during revalidation,
+     * nor a late drop after the RX length write is a recoverable idle. */
+    for(unsigned test=0;test<4;test++) {
+        setup(); model.owner=true; model.irq_held=true;
+        uint8_t data[I2C_HID_MAX_INPUT]={0};
+        struct yoga_snap_report fixture={0};
+        CHECK(yoga_snap_probe_one(&permission,YOGA_SNAP_KEYBOARD,descriptor,sizeof(descriptor),&fixture)==YOGA_SNAP_OK);
+        dev_push(&KBD,tab,sizeof(tab));
+        model.inject_at=model.attention_calls+(test==0?1:test==3?3:2);
+        model.injected_level=test<2?-1:0;
+        model.flip_lease_on_sample=test==2;
+        const unsigned w=model.writes,c=model.commands;
+        CHECK(yoga_snap_read_one(&permission,YOGA_SNAP_KEYBOARD,&fixture,data,sizeof(data))==YOGA_SNAP_REFUSED_IO);
+        CHECK(model.commands==c && model.writes==w+(test==3) && !M.cancels && !M.aborts);
+        model.flip_lease_on_sample=false;model.inject_at=0;
+    }
+    /* Exercise the same owner-facing keyboard worker used by the real
+     * timer, not just the lower FIFO/session model. Clean no-I/O polls
+     * preserve the published endpoint. Publisher failure is still terminal. */
+    setup();model.owner=true;model.irq_held=true;
+    dev_init(&KBD,0x3a,kd,qtec_kbd,sizeof(qtec_kbd));KBD.powered=true;
+    struct yoga_keyboard_worker real={0};
+    struct mock_pub m={0};
+    struct yoga_keyboard_publisher publisher={&m,publisher_start,publisher_send,publisher_stop};
+    CHECK(yoga_keyboard_worker_start(&real,&permission,&publisher,descriptor,sizeof(descriptor))==YOGA_SNAP_OK);
+    for(unsigned i=0;i<64;i++) {
+        dev_push(&KBD,(i&1)?cancel:tab,sizeof(tab));
+        model.inject_at=model.attention_calls+2;model.injected_level=0;
+        const unsigned old_writes=model.writes;
+        CHECK(yoga_keyboard_worker_poll(&real,frame,sizeof(frame))==YOGA_INPUT_IDLE);
+        CHECK(model.writes==old_writes && m.sends==i && !m.stops && !real.input.retire_reason);
+        model.inject_at=0;
+        CHECK(yoga_keyboard_worker_poll(&real,frame,sizeof(frame))==YOGA_INPUT_FRAME);
+    }
+    CHECK(real.state==YOGA_KW_ONLINE && m.sends==64 && !m.stops && !M.illegal_writes);
+    dev_push(&KBD,tab,sizeof(tab));m.reject=true;
+    CHECK(yoga_keyboard_worker_poll(&real,frame,sizeof(frame))==YOGA_INPUT_RETIRED);
+    CHECK(m.sends==65 && m.stops==1 && real.input.retire_reason==YOGA_IR_PUBLISH);
+    CHECK(yoga_keyboard_worker_poll(&real,frame,sizeof(frame))==YOGA_INPUT_RETIRED);
+    CHECK(m.sends==65 && m.stops==1 && !M.cancels && !M.aborts);
+    puts("PASS: production keyboard worker continues over 64 deassertions and publishes all 64 reports; publisher rejection retires once");
+    puts("PASS: 32 disappearing-attention polls cause zero writes and accept the next real report; GPIO errors and unsafe states retire");
     puts("PASS: FIFO to exact QTEC Tab and pointer sink in model; no real OS publisher or board lease");
     puts("PASS: exact donor GENI, HID descriptor and keyboard/touchpad framing through Yoga ownership gate; no power, reset or IRQ writes");
     return 0;
