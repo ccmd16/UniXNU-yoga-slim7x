@@ -2,11 +2,14 @@
 #pragma once
 
 #include "YogaQup0Timing.h"
+#ifndef YOGA_QUP0_HOST_TEST
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOService.h>
+#include <IOKit/IOPlatformExpert.h>
 #include <libkern/c++/OSData.h>
 #include <pexpert/pexpert.h>
 #include <libkern/libkern.h>
+#endif
 
 extern "C" bool yoga_safe_mmio_rd32(const volatile uint32_t *, uint32_t *, uint64_t *);
 
@@ -27,7 +30,7 @@ struct ResourceClaim {
     static constexpr uint64_t QupAddress=0x00b80000, QupSize=0x4000;
     static constexpr uint64_t AttentionAddress=0x0f143000, AttentionSize=0x1000;
     static constexpr uint64_t ClockPage=GccBase+0x42000, ClockSize=0x1000;
-    static constexpr uint32_t ControllerIntid=405;
+    static constexpr uint32_t ControllerIntid=405, ResourceVersion=2;
     IOService *provider=nullptr;
     IOService *client=nullptr;
     IrqDomain irq{};
@@ -45,24 +48,39 @@ struct ResourceClaim {
     static bool match(IOService *provider) {
         static const char compat[]="lenovo,yoga-slim7x-qup0-se0";
         static const uint32_t irqSpec[]={0,373,4};
-        static const uint32_t protocol=3, addr=0x3a, desc=1, pin=67, version=1;
-        return provider && !provider->isInactive() &&
+        static const uint32_t protocol=3, addr=0x3a, desc=1, pin=67;
+        static const uint64_t physical[]={QupAddress,QupSize,AttentionAddress,AttentionSize};
+        return provider && OSDynamicCast(IOPlatformDevice,provider) && !provider->isInactive() &&
+            !provider->getProperty("reg") && !provider->getProperty("ranges") &&
+            !provider->getDeviceMemoryCount() &&
+            property(provider,"yoga-kbd-mmio",physical,sizeof(physical)) &&
             property(provider,"compatible",compat,sizeof(compat)) &&
             property(provider,"interrupts",irqSpec,sizeof(irqSpec)) &&
             property(provider,"qup-protocol",&protocol,sizeof(protocol)) &&
             property(provider,"hid-keyboard-address",&addr,sizeof(addr)) &&
             property(provider,"hid-descriptor-register",&desc,sizeof(desc)) &&
             property(provider,"hid-attention-gpio",&pin,sizeof(pin)) &&
-            property(provider,"ownership-policy-version",&version,sizeof(version));
+            property(provider,"ownership-policy-version",&ResourceVersion,sizeof(ResourceVersion));
     }
-    static bool verifyDeviceMemory(IOService *p,unsigned index,uint64_t start,uint64_t size) {
-        auto *region=p->getDeviceMemoryWithIndex(index);
-        return region && region->getLength()==size && region->getPhysicalAddress()==start;
+    static IOMemoryMap *mapPrivate(uint64_t start,uint64_t size,IOOptionBits options) {
+        auto *descriptor=IODeviceMemory::withRange(start,size);
+        auto *map=descriptor?descriptor->map(options):nullptr;
+        if(descriptor) descriptor->release();
+        if(map && (!map->getVirtualAddress() || map->getLength()!=size)) {
+            map->release();
+            return nullptr;
+        }
+        return map;
     }
 
     bool stillOwns() const {
         return provider && client && opened && reserved && !provider->isInactive() &&
                provider->isOpen(client) && irq.stillMaskedOwner(irq.domain,client,ControllerIntid);
+    }
+    IOMemoryMap *mapEngineForWrite() const {
+        if(!stillOwns() || !match(provider) || !geni || !keyboardGpio || !gcc)
+            return nullptr;
+        return mapPrivate(QupAddress,QupSize,kIOMapAnywhere|kIOMapInhibitCache);
     }
     static bool guardedRead(IOMemoryMap *m,uint64_t offset,uint32_t &value) {
         if (!m || !m->getVirtualAddress() || m->getLength()<4 ||
@@ -132,10 +150,7 @@ struct ResourceClaim {
         if(!PE_parse_boot_argn("ykb",&opt,sizeof(opt)) || opt!=1)
             return Acquire::Disabled;
         if(provider) return Acquire::OpenBusy;
-        if(!owningDriver || owningDriver->getProvider()!=nub || !match(nub) ||
-           nub->getResources()!=kIOReturnSuccess || nub->getDeviceMemoryCount()!=2 ||
-           !verifyDeviceMemory(nub,0,QupAddress,QupSize) ||
-           !verifyDeviceMemory(nub,1,AttentionAddress,AttentionSize))
+        if(!owningDriver || owningDriver->getProvider()!=nub || !match(nub))
             return Acquire::WrongNub;
         if(!d.domain || !d.reserveMasked || !d.stillMaskedOwner || !d.releaseMasked)
             return Acquire::IrqUnavailable;
@@ -147,12 +162,17 @@ struct ResourceClaim {
         }
         reserved=true;
         constexpr IOOptionBits options=kIOMapAnywhere|kIOMapInhibitCache|kIOMapReadOnly;
-        geni=provider->mapDeviceMemoryWithIndex(0,options);
-        keyboardGpio=provider->mapDeviceMemoryWithIndex(1,options);
+        // The platform's singleton arm-io ranges is not extended. The
+        // board-reserved nub has no ordinary reg or mapped resources;
+        // these fixed apertures are privately mapped only while opened
+        // and with the native IRQ reservation held, never from DT offsets.
+        if(!stillOwns() || !match(provider)) {
+            releaseReadOnly();return Acquire::IrqUnavailable;
+        }
+        geni=mapPrivate(QupAddress,QupSize,options);
+        keyboardGpio=mapPrivate(AttentionAddress,AttentionSize,options);
         // This shared GCC page is read-only status, not a GCC power/clock lease.
-        auto *descriptor=IODeviceMemory::withRange(ClockPage,ClockSize);
-        gcc=descriptor?descriptor->map(options):nullptr;
-        if(descriptor) descriptor->release();
+        gcc=mapPrivate(ClockPage,ClockSize,options);
         if(!geni || !keyboardGpio || !gcc) {
             releaseReadOnly();return Acquire::MapUnavailable;
         }

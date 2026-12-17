@@ -3,10 +3,10 @@
 @@ -11,4 +11,5 @@
  #include <pexpert/pexpert.h>
  #include "ArmCpuSleep.h"
-+#include <IOKit/IODeviceMemory.h>
++#include <IOKit/IOPlatformExpert.h>
  
  // Exact private entry from Darwin 23 arm/rtclock.h. Its full data header is
-@@ -1327,4 +1328,80 @@
+@@ -1327,4 +1328,86 @@
  }
  
 +
@@ -31,7 +31,9 @@
 +{
 +  if (!client || client->isInactive()) return false;
 +  auto *nub=client->getProvider();
-+  if (!nub || nub->isInactive() || !nub->isOpen(client) || nub->getDeviceMemoryCount()!=2) return false;
++  if (!nub || !OSDynamicCast(IOPlatformDevice,nub) || nub->isInactive() ||
++      !nub->isOpen(client) || nub->getDeviceMemoryCount() ||
++      nub->getProperty("reg") || nub->getProperty("ranges")) return false;
 +  static constexpr char compatible[]="lenovo,yoga-slim7x-qup0-se0";
 +  const auto *compat=OSDynamicCast(OSData,nub->getProperty("compatible"));
 +  if (!compat || compat->getLength()!=sizeof(compatible) ||
@@ -39,10 +41,14 @@
 +  static constexpr uint32_t spec[]={0,373,4};
 +  const auto *irq=OSDynamicCast(OSData,nub->getProperty("interrupts"));
 +  if (!irq || irq->getLength()!=sizeof(spec) || memcmp(irq->getBytesNoCopy(),spec,sizeof(spec))) return false;
-+  auto *engine=nub->getDeviceMemoryWithIndex(0);
-+  auto *pin=nub->getDeviceMemoryWithIndex(1);
-+  return engine && engine->getPhysicalAddress()==0x00b80000 && engine->getLength()==0x4000 &&
-+         pin && pin->getPhysicalAddress()==0x0f143000 && pin->getLength()==0x1000;
++  static constexpr uint64_t apertures[]={0x00b80000,0x4000,0x0f143000,0x1000};
++  static constexpr uint32_t version=2;
++  const auto *windows=OSDynamicCast(OSData,nub->getProperty("yoga-kbd-mmio"));
++  const auto *policy=OSDynamicCast(OSData,nub->getProperty("ownership-policy-version"));
++  return windows && windows->getLength()==sizeof(apertures) &&
++         !memcmp(windows->getBytesNoCopy(),apertures,sizeof(apertures)) &&
++         policy && policy->getLength()==sizeof(version) &&
++         !memcmp(policy->getBytesNoCopy(),&version,sizeof(version));
 +}
 +extern "C" void *armcpu_yoga_kbd_irq_domain()
 +{
@@ -87,13 +93,13 @@
 +
  // Readback after configuration: bit 0 group 1, bit 1 enabled, bit 2 edge, bits 8..15 priority; IROUTER separately.
  static IOReturn spiAttachUnlocked (uint32_t intid, bool edge, void (*handler) (void *), void *context,
-@@ -1334,4 +1411,5 @@
+@@ -1334,4 +1417,5 @@
    const unsigned interrupts = ((read32 (gDist, 4) & 31) + 1) * 32;
    if (intid < 32 || intid >= 1020 || intid >= interrupts) { return kIOReturnBadArgument; }
 +  if (intid==kYogaKbdSpi && gYogaKbdMaskedOwner) { return kIOReturnExclusiveAccess; }
    const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
    for (uint32_t slot = 0; slot < used; slot++) {
-@@ -1380,4 +1458,5 @@
+@@ -1380,4 +1464,5 @@
    IOLockLock (lock);
    const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
 +  if (intid==kYogaKbdSpi && gYogaKbdMaskedOwner) { IOLockUnlock(lock); return kIOReturnExclusiveAccess; }

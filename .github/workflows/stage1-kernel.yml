@@ -23,15 +23,15 @@ permissions:
   contents: read
 
 env:
-  YOGA_KEYBOARD_SOURCE_AUDIT: ${{ (github.event_name == 'workflow_dispatch' && inputs.keyboard_source_audit) || (github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == 'd6670b36c26fccfe3287390f7a26f4c8627b1c7a' && !github.event.deleted) }}
-  YOGA_KEYBOARD_OWNED_LINK: ${{ github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == 'd6670b36c26fccfe3287390f7a26f4c8627b1c7a' && !github.event.deleted }}
+  YOGA_KEYBOARD_SOURCE_AUDIT: ${{ (github.event_name == 'workflow_dispatch' && inputs.keyboard_source_audit) || (github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == '57eea68ab8c9fd5a0593ab88fa1ece72d4eb5c98' && !github.event.deleted) }}
+  YOGA_KEYBOARD_OWNED_LINK: ${{ github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == '57eea68ab8c9fd5a0593ab88fa1ece72d4eb5c98' && !github.event.deleted }}
   HOMEBREW_NO_AUTO_UPDATE: 1
   HOMEBREW_NO_INSTALL_CLEANUP: 1
   HOMEBREW_NO_ENV_HINTS: 1
 
 jobs:
   build-stage1-esp:
-    if: ${{ github.event_name != 'push' || github.ref != 'refs/heads/lab/yoga-native-keyboard-source' || (github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == 'd6670b36c26fccfe3287390f7a26f4c8627b1c7a' && !github.event.deleted) }}
+    if: ${{ github.event_name != 'push' || github.ref != 'refs/heads/lab/yoga-native-keyboard-source' || (github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == '57eea68ab8c9fd5a0593ab88fa1ece72d4eb5c98' && !github.event.deleted) }}
     runs-on: macos-26
     timeout-minutes: 240
     steps:
@@ -109,6 +109,15 @@ jobs:
         run: |
           python3 UniXNU-yoga-slim7x/tests/yoga-peripherals.py
           python3 UniXNU-yoga-slim7x/tests/yoga-lab-profile.py
+
+      - name: Reproduce the CPU singleton range regression and test private QUP ownership
+        if: ${{ env.YOGA_KEYBOARD_OWNED_LINK == 'true' }}
+        working-directory: UniXNU-yoga-slim7x
+        run: |
+          python3 tests/yoga-qup0-adt.py
+          clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Ipackage/yoga-input-lab \
+            tests/yoga-qup0-resource-claim.cpp -o "$RUNNER_TEMP/test-yoga-qup0-claim"
+          "$RUNNER_TEMP/test-yoga-qup0-claim"
 
       - name: Check Yoga XR10 scanout conversion
         working-directory: UniXNU-yoga-slim7x
@@ -253,10 +262,10 @@ jobs:
           cmp "$shadow/ArmCpu.cpp" "$arm/ArmCpu.cpp"
           git -C "$shadow" apply --no-index --check "$patchdir/yoga-qup0-irq-lease.patch"
           git -C "$shadow" apply --no-index "$patchdir/yoga-qup0-irq-lease.patch"
-          report_sha owned-replay "$shadow/ArmCpu.cpp" 56740b4040f7840fc02a13abc48ff23f3d21b15f9e03a52f82a6c240c9fa0ab1
+          report_sha owned-replay "$shadow/ArmCpu.cpp" 2cd25309c342db1f2a09d04e9981b02d95b94bd35d9e691ab89c1fef12bbb56a
           git -C "$arm" apply --check "$patchdir/yoga-qup0-irq-lease.patch"
           git -C "$arm" apply "$patchdir/yoga-qup0-irq-lease.patch"
-          report_sha owned-checkout "$arm/ArmCpu.cpp" 56740b4040f7840fc02a13abc48ff23f3d21b15f9e03a52f82a6c240c9fa0ab1
+          report_sha owned-checkout "$arm/ArmCpu.cpp" 2cd25309c342db1f2a09d04e9981b02d95b94bd35d9e691ab89c1fef12bbb56a
           cmp "$shadow/ArmCpu.cpp" "$arm/ArmCpu.cpp"
           YOGA_OWNED_QUP0_BUILD=1 YOGA_INERT_KEYBOARD_AUDIT="$audit" ./unixnu build kernel --skip-prelink
           ./unixnu build prelink

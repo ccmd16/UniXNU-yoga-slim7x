@@ -18,6 +18,8 @@ GENI = 0x00b80000, 0x4000
 ATTN_GPIO67 = 0x0f143000, 0x1000
 SPI = 373
 ENDIAN32 = b"\x02\0\0\0"
+ORIGINAL_SOC_MAP = (0, 0x17000000, 0x1000000)
+LAYOUT_CONTRACT = 2
 
 def need(ok, msg):
     if not ok:
@@ -85,9 +87,6 @@ def resolve(records, address, size):
     return unique(phys + address - child for child,phys,length in records
                   if child <= address and address+size <= child+length)
 
-def align(n,power):
-    return (n + power - 1) & ~(power-1)
-
 def entries(root):
     yield root
     for child in root.children:
@@ -103,7 +102,9 @@ def plan(data):
          and arm.props["#size-cells"].data == ENDIAN32, "unsupported cell layout")
     old = arm.props["ranges"]
     existing = ranges(old.data)
-    need(existing[0][0] == 0 and existing[0][1] != 0, "would alter PE SoC base")
+    # ArmCpu::mapGic requires exactly one uint64_t[3] tuple. Even
+    # preserving the first tuple byte-for-byte is not sufficient.
+    need(existing == [ORIGINAL_SOC_MAP], "unexpected original ArmCpu /arm-io/ranges ABI")
     need(all(n.props["name"].data != NAME and
              (n.props.get("compatible") is None or COMPAT.rstrip(b"\0") not in n.props["compatible"].data.split(b"\0"))
              for n in arm.children), "provider already present")
@@ -122,43 +123,44 @@ def plan(data):
             need(all(unpack_from("<2I",raw,i)!=(0,SPI) for i in range(0,len(raw),12)),
                  "existing client claims the keyboard SPI")
         need("interrupts-extended" not in p, "baseline needs an extended-IRQ conflict audit")
-    regs = []
-    extra = []
-    cursor = align(max(base+size for base,_,size in existing),0x4000)
-    for target, length in (GENI,ATTN_GPIO67):
-        need(all(not overlaps(target,length,old_phys,old_size) for _,old_phys,old_size in existing+extra),
-             "target range already appears in arm-io; do not create an alias")
-        need(all(not overlaps(cursor,length,old_io,old_size) for old_io,_,old_size in existing+extra),
-             "new bus offset would overlap")
-        extra.append((cursor,target,length))
-        regs.append((cursor,length))
-        cursor = align(cursor+length,0x1000)
+    # Verify both original GIC windows still resolve under the unmodified
+    # singleton range; the source ArmCpu boot implementation rejects any
+    # shape other than two uint64_t pairs and a single bus tuple.
+    raw_gic = gic.props["reg"].data
+    need(len(raw_gic)==32, "unexpected ArmCpu GIC register shape")
+    for address,length in (unpack_from("<QQ",raw_gic,0),unpack_from("<QQ",raw_gic,16)):
+        resolve(existing,address,length)
+    for target,length in (GENI,ATTN_GPIO67):
+        need(all(not overlaps(target,length,old_phys,old_size) for _,old_phys,old_size in existing),
+             "private physical aperture would alias the original arm-io bus")
 
-    encoded_ranges = old.data + b"".join(pack("<QQQ",*one) for one in extra)
     blob = plist([
         ("name", NAME), ("compatible", COMPAT), ("device_type", b"yoga-reserved-i2c\0"),
-        ("reg", b"".join(pack("<QQ",*one) for one in regs)),
+        # Private contract, not ordinary reg/ranges; no automatic bus mapping
+        # and no mutable address supplied to IOService.
+        ("yoga-kbd-mmio", pack("<4Q",*GENI,*ATTN_GPIO67)),
         ("interrupt-parent", handle), ("interrupts", pack("<3I",0,SPI,4)),
         ("qup-protocol", pack("<I",3)), ("hid-keyboard-address", pack("<I",0x3a)),
         ("hid-descriptor-register", pack("<I",1)), ("hid-attention-gpio", pack("<I",67)),
-        ("ownership-policy-version", pack("<I",1)),
+        ("ownership-policy-version", pack("<I",LAYOUT_CONTRACT)),
     ])
     out = (data[:arm.start+4] + pack("<I",len(arm.children)+1) +
-           data[arm.start+8:old.start+32] + pack("<I",len(encoded_ranges)) + encoded_ranges +
-           data[old.end:arm.end]+blob+data[arm.end:])
-    mod = parse(out).child(b"arm-io")
-    actual = ranges(mod.props["ranges"].data)
-    need(actual[:len(existing)] == existing, "existing arm-io ranges moved")
+           data[arm.start+8:arm.end] + blob + data[arm.end:])
+    transformed = parse(out)
+    mod = transformed.child(b"arm-io")
+    need(transformed.end == len(out), "trailing data in new ADT")
+    need(mod.props["ranges"].data == old.data and len(old.data)==24,
+         "shared ArmCpu singleton range ABI changed")
     need(len(mod.children) == len(arm.children)+1, "unplanned provider count")
-    for before,after in zip(arm.children,mod.children[:-1]):
-        need(data[before.start:before.end] == out[after.start:after.end], "existing native provider changed")
-    for (address,length),(target,_) in zip(regs,(GENI,ATTN_GPIO67)):
-        need(resolve(actual,address,length) == target, "inaccurate hardware translation")
-    # Enforce that the change can be exactly undone, including byte alignment.
-    modified = mod.props["ranges"]
-    original = (out[:mod.start+4]+pack("<I",len(arm.children))+out[mod.start+8:modified.start]+
-                data[old.start:old.end]+out[modified.end:mod.children[-1].start]+out[mod.end:])
-    need(original == data, "transformation touched more than the isolated nub")
+    new_nub = mod.children[-1]
+    need("reg" not in new_nub.props and "ranges" not in new_nub.props and
+         new_nub.props["yoga-kbd-mmio"].data == pack("<4Q",*GENI,*ATTN_GPIO67),
+         "private resource became ordinary bus space or changed physical geometry")
+    # Exact byte reversibility is stronger than subtree property comparison:
+    # only the arm-io child count and one private leaf may have changed.
+    original = (out[:mod.start+4]+pack("<I",len(arm.children))+
+                out[mod.start+8:new_nub.start]+out[new_nub.end:])
+    need(original == data, "transformation touched pre-existing ADT bytes")
     return out
 
 def main():

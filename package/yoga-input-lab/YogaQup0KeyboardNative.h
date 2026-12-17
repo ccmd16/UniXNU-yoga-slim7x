@@ -132,7 +132,7 @@ struct NativeKeyboardTransport {
                             armcpu_yoga_kbd_irq_owned,armcpu_yoga_kbd_irq_release};
         lastClaim=resource.acquireReadOnly(nub,ioserviceOwner,irq);
         if(lastClaim!=Acquire::ReadyReadOnly) return YOGA_SNAP_UNOWNED;
-        writeView=nub->mapDeviceMemoryWithIndex(0,kIOMapAnywhere|kIOMapInhibitCache);
+        writeView=resource.mapEngineForWrite();
         if(!writeView || writeView->getLength()!=ResourceClaim::QupSize || !originals() || !safelyIdle()) {
             stopSerialized();return YOGA_SNAP_UNREADY;
         }
