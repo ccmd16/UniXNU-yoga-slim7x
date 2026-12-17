@@ -113,3 +113,6 @@ extern "C" unsigned test_yoga_bootstrap_count() { return calls; }
         row = next(x for x in text.splitlines() if f"Yoga writer: tick={tick} ".encode() in x)
         assert f"critical_pid={173 if stage else 0} critical_stage={stage}".encode() in row
     print("PASS: early and stalled writer, XR10 budgets, GENI guarded readiness, USB census cadence, panic retry and CRC recovery")
+
+# Also exercise the human-facing XR10 interval reader on a synthetic CRC log.
+runpy.run_path(str(root / "tests/yoga-xr10-intervals.py"), run_name="__main__")
