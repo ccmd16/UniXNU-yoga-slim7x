@@ -2,7 +2,7 @@ name: Yoga Slim 7x (macOS 27.3 USB root ESP)
 
 on:
   push:
-    branches: [main, codex/yoga-xr10-resume, codex/yoga-input-next, lab/yoga-internal-input-2424, lab/yoga-native-keyboard-source]
+    branches: [main, codex/yoga-xr10-resume, codex/yoga-input-next, lab/yoga-internal-input-2424, lab/yoga-native-keyboard-source, lab/yoga-shared-legacy-pointer]
   workflow_dispatch:
     inputs:
       boot_profile:
@@ -18,6 +18,15 @@ on:
         required: false
         type: boolean
         default: false
+      pointer_audit:
+        description: Isolated read-only touchpad audit (pointer branch only, no boot image)
+        required: false
+        type: choice
+        default: 'off'
+        options:
+          - 'off'
+          - stock-only
+          - link-contract
 
 permissions:
   contents: read
@@ -31,7 +40,7 @@ env:
 
 jobs:
   build-stage1-esp:
-    if: ${{ github.event_name != 'push' || github.ref != 'refs/heads/lab/yoga-native-keyboard-source' || (github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == 'd095a02e7f1ee73b279bda03bc4eeea0cebb0ccd' && !github.event.deleted) }}
+    if: ${{ github.ref != 'refs/heads/lab/yoga-shared-legacy-pointer' && (inputs.pointer_audit == '' || inputs.pointer_audit == 'off') && (github.event_name != 'push' || github.ref != 'refs/heads/lab/yoga-native-keyboard-source' || (github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == 'd095a02e7f1ee73b279bda03bc4eeea0cebb0ccd' && !github.event.deleted)) }}
     runs-on: macos-26
     timeout-minutes: 240
     steps:
@@ -427,4 +436,178 @@ jobs:
           name: yoga-slim7x-prelinked-kernel
           path: prelink-out/
           if-no-files-found: error
+          retention-days: 7
+
+
+  # One stock-only run on initial creation of this exact branch. Later
+  # pushes do not run it. Manual audit dispatches remain branch-scoped;
+  # this branch cannot run ESP even with mistaken boot-profile options.
+  pointer-stock:
+    if: ${{ github.ref == 'refs/heads/lab/yoga-shared-legacy-pointer' && ((github.event_name == 'push' && github.event.created && !github.event.deleted && github.event.before == '0000000000000000000000000000000000000000') || (github.event_name == 'workflow_dispatch' && (inputs.pointer_audit == 'stock-only' || inputs.pointer_audit == 'link-contract') && !inputs.keyboard_source_audit && inputs.boot_profile == 'default')) }}
+    name: Read stock legacy-pointer selectors
+    runs-on: macos-26
+    timeout-minutes: 75
+    outputs:
+      eligible: ${{ steps.scan.outputs.eligible }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: UniXNU-yoga-slim7x
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ccmd16/UniXNU
+          ref: 6f346bb4616a5e04e97f7d8fbc5d6a301fb2e7f4
+          path: UniXNU
+          persist-credentials: false
+      - name: Install the IPSW image reader
+        run: brew install blacktop/tap/ipsw
+      - name: Read the digest-verified System without policy, Data or kernel build
+        id: scan
+        working-directory: UniXNU
+        env:
+          YOGA_VERIFY_STOCK_HID: '1'
+          YOGA_VERIFY_STOCK_LEGACY_POINTER: '1'
+        run: |
+          set -euo pipefail
+          ./unixnu defconfig yoga_slim7x_macos_defconfig -D ../UniXNU-yoga-slim7x
+          scan="$RUNNER_TEMP/yoga-pointer-stock"
+          python3 ../UniXNU-yoga-slim7x/tools/prepare-usb-root-ci.py --stock-pointer-only "$scan"
+          python3 ../UniXNU-yoga-slim7x/tools/qualify-yoga-legacy-pointer.py \
+            --unixnu-root . --stock-pointer-receipt "$scan/yoga-stock-legacy-pointer.json" \
+            --stock-status > "$scan/yoga-stock-pointer-result.json"
+          python3 -c 'import json,sys; x=json.load(open(sys.argv[1])); print("eligible="+str(x["eligible"]).lower())' \
+            "$scan/yoga-stock-pointer-result.json" >> "$GITHUB_OUTPUT"
+          cat "$scan/yoga-stock-pointer-result.json"
+      - name: Retain read-only stock results even with no matching personality
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: yoga-legacy-pointer-stock-audit
+          path: |
+            ${{ runner.temp }}/yoga-pointer-stock/yoga-stock-legacy-pointer.json
+            ${{ runner.temp }}/yoga-pointer-stock/yoga-stock-hid.json
+            ${{ runner.temp }}/yoga-pointer-stock/yoga-stock-pointer-result.json
+          if-no-files-found: warn
+          retention-days: 7
+
+  pointer-link-contract:
+    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/lab/yoga-shared-legacy-pointer' && inputs.pointer_audit == 'link-contract' && !inputs.keyboard_source_audit && inputs.boot_profile == 'default' && needs.pointer-stock.outputs.eligible == 'true' }}
+    name: Qualify inert native legacy pointer
+    needs: pointer-stock
+    runs-on: macos-26
+    timeout-minutes: 210
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: UniXNU-yoga-slim7x
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ccmd16/UniXNU
+          ref: 6f346bb4616a5e04e97f7d8fbc5d6a301fb2e7f4
+          path: UniXNU
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU-sheng
+          ref: 00ba90984e831e4c6ce30ec3d8a56e6434e9f1af
+          path: storage-reference
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU-sheng
+          ref: 632d260efe314b07a481d260367b4d4984a2c4b2
+          path: display-reference
+          sparse-checkout: |
+            scripts
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ccmd16/Snapintosh-X1E
+          ref: a33e9de7dcdf7f6b5615c5b37a60a2cfacfb90a8
+          path: yoga-pointer-donor
+          sparse-checkout: |
+            Snapintosh/drivers/snap-i2c-hid/src
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: yoga-legacy-pointer-stock-audit
+          path: ${{ runner.temp }}/yoga-pointer-stock
+      - name: Install native compiler dependencies without the GPU addon toolchain
+        run: |
+          set -euo pipefail
+          brew install llvm lld mtools dtc openssl@3 bison pkgconf ninja blacktop/tap/ipsw
+          if ! command -v unifdef >/dev/null; then
+            brew install unifdef
+            echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+          fi
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+      - name: Resolve the native profile and source tree
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          ./unixnu defconfig yoga_slim7x_macos_defconfig -D ../UniXNU-yoga-slim7x
+          ./unixnu fetch
+          ./unixnu tree
+          out="$(./unixnu status --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["output"])')"
+          echo "UNIXNU_OUT_DIR=$out" >> "$GITHUB_ENV"
+          echo "YOGA_DISPLAY_REFERENCE=$GITHUB_WORKSPACE/display-reference" >> "$GITHUB_ENV"
+          echo "YOGA_STORAGE_REFERENCE=$GITHUB_WORKSPACE/storage-reference" >> "$GITHUB_ENV"
+          echo "YOGA_ROOT_POLICIES=$RUNNER_TEMP/yoga-root-policies" >> "$GITHUB_ENV"
+      - name: Restore an exact matching native object cache without saving
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            UniXNU/out/yoga-slim7x/macos-27.3-26C5035r/yoga_slim7x_macos/tree/build/xnu/ios-obj
+            UniXNU/out/yoga-slim7x/macos-27.3-26C5035r/yoga_slim7x_macos/tree/build/xnu/obj
+            UniXNU/out/yoga-slim7x/macos-27.3-26C5035r/yoga_slim7x_macos/tree/.cache/fakeroot
+            UniXNU/out/yoga-slim7x/macos-27.3-26C5035r/yoga_slim7x_macos/tree/.cache/xnu-work
+            UniXNU/out/yoga-slim7x/macos-27.3-26C5035r/yoga_slim7x_macos/xnu-inputs.json
+          key: yoga-xnu-v1-6f346bb4-${{ hashFiles('UniXNU-yoga-slim7x/feeds.toml', 'UniXNU-yoga-slim7x/configs/yoga_slim7x_macos_defconfig', 'UniXNU-yoga-slim7x/patches/**') }}
+      - name: Create scratch inputs required by the unchanged native archives
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          formatter="$RUNNER_TEMP/prepare_qemu_isc.py"
+          curl --fail --silent --show-error --retry 3 -o "$formatter" 'https://raw.githubusercontent.com/CrossDarwin/macOS-ForSheng/ca57db73c066162323e77156a9f0f1d72b1de4ff/scripts/prepare_qemu_isc.py'
+          echo "2c74e18057449e92e51afa670dfd84e73ba6e1e5f99eedf9985f50807cc44410  $formatter" | shasum -a 256 -c -
+          sudo python3 "$formatter" --output "$RUNNER_TEMP/yoga-isc"
+          python3 UniXNU-yoga-slim7x/tools/pack-yoga-isc.py "$RUNNER_TEMP/yoga-isc" "$RUNNER_TEMP/YogaIscSeed.h"
+          python3 UniXNU-yoga-slim7x/tools/fetch-yoga-gpu-fw.py "$RUNNER_TEMP/YogaGen70500Fw.h"
+          echo "YOGA_ISC_HEADER=$RUNNER_TEMP/YogaIscSeed.h" >> "$GITHUB_ENV"
+          echo "YOGA_GPU_FW_HEADER=$RUNNER_TEMP/YogaGen70500Fw.h" >> "$GITHUB_ENV"
+      - name: Build and prelink only the baseline with no pointer owner
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          python3 ../UniXNU-yoga-slim7x/tools/prepare-usb-root-ci.py --policies-only "$UNIXNU_OUT_DIR/tree" "$RUNNER_TEMP"
+          git -C "$UNIXNU_OUT_DIR/tree/drivers/ArmCpu" apply "$GITHUB_WORKSPACE/UniXNU-yoga-slim7x/patches/armcpu/hamoa-12-cpu.patch"
+          ./unixnu build kernel --skip-prelink
+          ./unixnu build prelink
+      - name: Compile the pointer and compare its exact original bindings
+        run: |
+          set -euo pipefail
+          audit="$RUNNER_TEMP/yoga-pointer-compiler"
+          fixture="$GITHUB_WORKSPACE/display-reference/scripts/hid-device-26C5035r.json"
+          python3 UniXNU-yoga-slim7x/tools/build-yoga-hid-profile-object.py \
+            --unixnu-root UniXNU --tree "$UNIXNU_OUT_DIR/tree" --donor yoga-pointer-donor \
+            --out "$audit" --legacy-pointer --registrar-source-audit --hid-slot-fixture "$fixture"
+          python3 UniXNU-yoga-slim7x/tools/qualify-yoga-legacy-pointer.py \
+            --unixnu-root UniXNU --stock-pointer-receipt "$RUNNER_TEMP/yoga-pointer-stock/yoga-stock-legacy-pointer.json" \
+            --audit "$audit" --fixture "$fixture" --baseline "$UNIXNU_OUT_DIR/kernel/kernel.macho" \
+            --llvm-objcopy "$(brew --prefix llvm)/bin/llvm-objcopy" --out "$RUNNER_TEMP/yoga-pointer-plan"
+      - name: Retain compiler diagnostics and the inert link-contract receipt only
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: yoga-legacy-pointer-link-contract
+          path: |
+            ${{ runner.temp }}/yoga-pointer-compiler/report.json
+            ${{ runner.temp }}/yoga-pointer-compiler/*.log
+            ${{ runner.temp }}/yoga-pointer-plan/legacy-pointer-binding-plan.json
+          if-no-files-found: warn
           retention-days: 7

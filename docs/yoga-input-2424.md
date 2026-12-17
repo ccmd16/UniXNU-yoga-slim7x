@@ -356,3 +356,21 @@ LLVM objcopy to `qualify-yoga-legacy-pointer.py`. This produces only an
 inert object and an original-target binding plan, not a linked fileset or
 bootable proof. Its exact native execution and active hardware remain
 unverified.
+
+The first creation of the exact `lab/yoga-shared-legacy-pointer` remote
+branch also runs stock-only; branch updates and deletions do not. To rerun
+it explicitly, dispatch the already-registered Stage 1 workflow:
+`gh workflow run stage1-kernel.yml --repo ccmd16/UniXNU-yoga-slim7x
+--ref lab/yoga-shared-legacy-pointer -f boot_profile=default
+-f pointer_audit=stock-only`. This downloads only the pinned OS image
+and uploads two stock inspection receipts and the explicit eligibility
+result. It does not depend on or start a compiler job. Substitute
+`pointer_audit=link-contract` to ask for the extra exact-Mach-O check:
+the expensive build is gated by a positive normal pointer match, and
+restores only an exact native cache key, never publishes a new cache.
+It prepares an unchanged baseline without making a Data seed, then
+checks the dormant pointer source separately. Neither lane signs or
+packages a kernel, writes an ESP, activates any device, or uploads
+an OS image or kernel binary. If there is no positive matcher, retain
+the diagnostic evidence and further investigate stock matching rather
+than activate the class.

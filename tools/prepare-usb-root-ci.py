@@ -174,7 +174,36 @@ def stock_hid_scan_scope(env):
     return inspect_hid, inspect_pointer
 
 
-def main(tree, work):
+def collect_pointer_stock_only(work):
+    """Fetch only the exact OS component. Never build kernels, policy or Data here."""
+    inspect_hid, inspect_pointer = stock_hid_scan_scope(os.environ)
+    if not inspect_pointer:
+        raise ValueError("stock-only pointer scan requires the isolated CI pointer flag")
+    sys.path.insert(0, str(Path.cwd() / 'scripts'))
+    from unixnu.ipsw import decrypt_aea
+
+    image=fetch("OS")
+    if image.suffix==".aea":
+        image=decrypt_aea(image)
+    core=Path.cwd()
+    system_pin=tomllib.loads((core/"profiles/os/macos-27.3-26C5035r/profile.toml").read_text())["root"]["os_image_sha256"]
+    with image.open("rb") as stream:
+        actual=hashlib.file_digest(stream,"sha256").hexdigest()
+    if actual!=system_pin:
+        raise ValueError("OS: IPSW image digest differs from the pinned Yoga profile")
+
+    inspect=runpy.run_path(str(Path(__file__).resolve().with_name("inspect-yoga-stock-hid.py")))
+    mount=runpy.run_path("scripts/make-macos-data-seed.py")["os_mount"]
+    work.mkdir(exist_ok=False,parents=True)
+    with mount(image) as root:
+        receipt=inspect["receipt_for_root"](root.resolve(),system_pin,legacy_pointer=True)
+        (work/"yoga-stock-legacy-pointer.json").write_text(json.dumps(receipt,indent=2,default=lambda _: "<data>")+"\n")
+        if inspect_hid:
+            receipt=inspect["receipt_for_root"](root.resolve(),system_pin)
+            (work/"yoga-stock-hid.json").write_text(json.dumps(receipt,indent=2,default=lambda _: "<data>")+"\n")
+
+
+def main(tree, work, *, policies_only=False):
     inspect_hid, inspect_pointer = stock_hid_scan_scope(os.environ)
     sys.path.insert(0, str(Path.cwd() / 'scripts'))
     from unixnu.ipsw import decrypt_aea
@@ -206,10 +235,20 @@ def main(tree, work):
         manifest = tree / f'build/verified-root-{name}/manifest.bin'
         shutil.copyfile(manifest, policies / name / manifest.name)
 
-    subprocess.run(['sudo', sys.executable, yoga_seed_builder(), str(system),
-                    str(work / 'yoga-data.dbr'), '--gib', '64',
-                    '--volume-uuid', 'D6B9737F-DDF2-4D54-B58C-0C465914AA11'], check=True)
+    if not policies_only:
+        subprocess.run(['sudo', sys.executable, yoga_seed_builder(), str(system),
+                        str(work / 'yoga-data.dbr'), '--gib', '64',
+                        '--volume-uuid', 'D6B9737F-DDF2-4D54-B58C-0C465914AA11'], check=True)
 
 
 if __name__ == '__main__':
-    main(*(Path(path).resolve() for path in sys.argv[1:]))
+    argv=sys.argv[1:]
+    if len(argv)==2 and argv[0]=="--stock-pointer-only":
+        collect_pointer_stock_only(Path(argv[1]).resolve())
+    elif len(argv)==3 and argv[0]=="--policies-only":
+        stock_hid_scan_scope({**os.environ,"YOGA_VERIFY_STOCK_LEGACY_POINTER":"1"})
+        main(*(Path(path).resolve() for path in argv[1:]),policies_only=True)
+    elif len(argv)==2:
+        main(*(Path(path).resolve() for path in argv))
+    else:
+        raise SystemExit("usage: prepare-usb-root-ci.py [--policies-only] <tree> <work> | --stock-pointer-only <new-work>")

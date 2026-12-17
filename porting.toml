@@ -15,6 +15,7 @@ inputs = ["Lenovo Yoga Slim 7x (Qualcomm Snapdragon X Elite X1E-78-100, 12x Oryo
 configuration = ["Format 2 board.toml targets macos-27.3-26C5035r with yoga_slim7x_macos_defconfig and the verified source storage runtime."]
 procedure = ["Validate configuration with ./unixnu defconfig yoga_slim7x_macos_defconfig -D ../UniXNU-yoga-slim7x and porting-record.py check."]
 findings = [
+  "On the exact isolated pointer ref, only ref creation can schedule a stock-only try without manual dispatch; later pushes and deletions do not. Explicit link contract remains dispatch-only, and the pointer branch cannot build an ESP.",
   "The failed keyboard prototype expanded the shared arm-io ranges from 24 to 72 bytes. ArmCpu mapGic rejects that shape before initializing the host GIC; the next isolated keyboard profile preserves the original tuple and maps two private resources only after the native IRQ lease.",
   "Check the pinned ArmCpu component HEAD and all three byte-exact native Git patch stages before compiling the one-shot owned input profile.",
   "Rearm exactly one owned-input qualification after the native Darwin host regression rejected an undefined optional hook. The experimental build scope is unchanged.",
@@ -234,6 +235,7 @@ inputs = ["Yoga right-side USB 1 SS2, the 26C5035r IPSW System and cryptex volum
 configuration = ["Use the right xHCI controller with 512-byte logical USB sectors, the verified System and cryptex windows, and a packed APFS Data seed held in RAM."]
 procedure = ["Build and verify the root windows, confirm the physical external USB sector ranges, and publish the System and Data devices from the native USB transport."]
 findings = [
+  "Stock-only audit fetches the hash-pinned System image and scans both HID personalities in a single read-only mount; optional exact native ABI audit uses temporary root-policy files without making a Data seed.",
   "The optional future pointer receipt reads only stock HID personality metadata inside the existing hash-pinned System signature mount. It does not change System bytes, disk extents or Data seeding.",
   "Default and host storage workers link real no-op weak keyboard hooks; only the explicit owned-input archive provides their overrides. This does not change root/data setup.",
   "The isolated keyboard package may use only RAM copy-on-write. Normal ESP, boot-log/root extent and original journal behavior are unchanged.",
@@ -437,6 +439,7 @@ inputs = ["Built-in I2C-HID keyboard and precision touchpad on Yoga Slim 7x."]
 configuration = ["Staged for Stage 4 after Stage 2 userland bring-up."]
 procedure = ["Port I2C-HID keyboard and touchpad driver to UniXNU."]
 findings = [
+  "Keep a complete negative stock pointer receipt distinct from invalid provenance, and skip the compiler when there is no reviewed ordinary match. No property coercion or endpoint activation.",
   "The exact mounted System can collect an explicit legacy-pointer selector receipt beside the keyboard scan on an isolated branch. Reject a keyboard-filtered receipt, Safe Boot-only match, unknown match selector or wrong image pin instead of pretending a pointer would match.",
   "The native pointer preflight replays the real selected-profile compiler and reuses the digest-pinned 26C5035r slot fixture with a distinct pointer vtable. It compares original target addresses and strips the metaclass initializer in disposable output; no owner, registration or boot packaging.",
   "Inert touchpad source reuses one serialized QUP0 lease and separately proves the opt-in read-only GPIO3 resource. Bind only physical 0x06 mouse-compatible reports with three buttons, signed relative motion and wheel; reject precision multitouch and do not arm a production boot profile.",
@@ -628,6 +631,7 @@ inputs = ["UniXNU Format 2 packaging and macos-26 GitHub Actions CI."]
 configuration = ["stage1-kernel.yml validates the porting record, signs and validates the pinned IPSW windows, prelinks the native EL1 4 KiB kernel, and packages it with the EFI loaders, verified policy bundle and Data seed."]
 procedure = ["Run stage1-kernel.yml and porting-record.yml on every push to main."]
 findings = [
+  "Split the legacy-pointer stock receipt from the gated native link-contract job. A stock-only audit never builds or seals a kernel. The contract job restores an exact native cache without saving and uploads diagnostics and JSON receipts only.",
   "An isolated future pointer validation can collect a second stock receipt within the existing read-only boot-signature mount. No active CI workflow, deployment packaging, or keyboard candidate is changed.",
   "Extend the original donor build-and-test harness with the shared-lease pointer worker and generic mouse publisher smoke check, without adding them to any installable boot payload.",
   "The isolated keyboard workflow keeps Apple Clang warnings fatal, asserts exactly three read-only maps, and rearms only from the first range-fix commit.",

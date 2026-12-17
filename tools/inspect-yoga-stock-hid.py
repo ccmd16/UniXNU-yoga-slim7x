@@ -113,6 +113,10 @@ def receipt_for_root(root, verified_pin, legacy_pointer=False):
         result.update(endpoint="generic-legacy-pointer",pointer_audit_schema=POINTER_AUDIT_SCHEMA)
     return result
 
+class NoLegacyPointerMatch(ValueError):
+    pass
+
+
 def verified_legacy_pointer_candidates(receipt, exact_pin):
     """This validates a pointer-specific scan from a separately trusted run.
     A filtered keyboard receipt cannot prove presence or absence of a mouse."""
@@ -138,7 +142,7 @@ def verified_legacy_pointer_candidates(receipt, exact_pin):
                 selectors.get("IOClass") in POINTER_CLASSES[bundle["id"]]):
                 candidates.append({"bundle":bundle["id"],"personality":row["name"]})
     if not candidates:
-        raise ValueError("no ordinary stock Generic Desktop Mouse personality qualified")
+        raise NoLegacyPointerMatch("no ordinary stock Generic Desktop Mouse personality qualified")
     return sorted(candidates,key=lambda c:(c["bundle"],c["personality"]))
 
 def main():

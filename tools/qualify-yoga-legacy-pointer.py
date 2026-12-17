@@ -53,12 +53,23 @@ def main():
     p.add_argument("--baseline",type=Path)
     p.add_argument("--llvm-objcopy",type=Path)
     p.add_argument("--out",type=Path,help="new folder for inert link inputs (not a boot artifact)")
+    p.add_argument("--stock-status",action="store_true",help="return an explicit negative for a complete stock-only audit")
     a=p.parse_args()
     stock_pin=tomllib.loads((a.unixnu_root/"profiles/os/macos-27.3-26C5035r/profile.toml").read_text())["root"]["os_image_sha256"]
     REQUIRE(stock_pin==PIN,"wrong exact OS profile")
-    candidates=STOCK["verified_legacy_pointer_candidates"](json.loads(a.stock_pointer_receipt.read_text()),stock_pin)
-    if not any((a.audit,a.fixture,a.baseline,a.llvm_objcopy,a.out)):
-        print(json.dumps({"stock_pointer_candidates":candidates,"runtime_qualified":False},indent=2))
+    has_build_inputs=any((a.audit,a.fixture,a.baseline,a.llvm_objcopy,a.out))
+    REQUIRE(not (a.stock_status and has_build_inputs),"stock-status cannot authorize a build")
+    reason=None
+    try:
+        candidates=STOCK["verified_legacy_pointer_candidates"](json.loads(a.stock_pointer_receipt.read_text()),stock_pin)
+    except STOCK["NoLegacyPointerMatch"] as exc:
+        if not a.stock_status:
+            raise
+        candidates=[]
+        reason=str(exc)
+    if not has_build_inputs:
+        print(json.dumps({"stock_pointer_candidates":candidates,"runtime_qualified":False,
+                          "eligible":bool(candidates),"reason":reason},indent=2))
         return
     REQUIRE(platform.system()=="Darwin" and all((a.audit,a.fixture,a.baseline,a.llvm_objcopy,a.out)),
             "need macOS exact compiler receipt, ABI fixture, baseline fileset + JSON, objcopy and isolated output")
