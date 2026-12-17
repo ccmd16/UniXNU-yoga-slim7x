@@ -239,3 +239,21 @@ For a qualified follow-up, only the two project-authored relocatable audit
 objects may accompany the receipt: the publisher and the minimal size
 witness. Original Apple kernel/cache/header and both OSKext objects remain
 runner-local. Both published object digests are recorded in the receipt.
+
+### Inert native prelink (isolated CI only)
+
+Once the exact 26C5035r publisher, 334 slots and registrar compile checks
+pass, the isolated workflow derives the remaining original-family targets
+from a fresh baseline fileset. The same archive builder used for native
+GopFramebuffer/AES/Ethernet strips the keyboard's automatic initializer and
+uses its proven original-method relocation path. A temporary runner checkout
+adds the audited board-class Registrar into the native kernel source after
+the original build; the isolated job never saves a patched baseline cache.
+
+The second fileset must contain the class, dormant lifecycle entries and
+the registrar and attest all 75 method relocations into the original
+IOHIDFamily. The receipt is not an installable kernel package. There is no
+boot-time registration or GENI transfer, and no controller, hardware,
+or pre-login operation is implied. A regular build never enables this
+runner-only path. The unresolved physical gate is a verified board resource
+owner and exclusive post-ExitBootServices I2C lease.

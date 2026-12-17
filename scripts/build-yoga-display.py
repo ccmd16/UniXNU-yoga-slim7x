@@ -370,6 +370,39 @@ extra_objects += [eth_late, *eth_bind_objs]
 extra_sources += [eth_abi_path, eth_src]
 print(f'Yoga Ethernet: {len(eth_used)} original bindings, {eth_vt} matches {len(eth_slots)} diversities')
 
+
+# Disposable isolated-build witness only: link the exact qualified publisher
+# without its constructor-section entry, IOKit registration or a board caller.
+keyboard_audit = os.environ.get('YOGA_INERT_KEYBOARD_AUDIT')
+if keyboard_audit:
+    require(os.environ.get('GITHUB_ACTIONS') == 'true' and
+            os.environ.get('GITHUB_REF') == 'refs/heads/lab/yoga-native-keyboard-source',
+            'keyboard prelink witness only in isolated CI')
+    from runpy import run_path
+    auditor = device / 'tools/qualify-yoga-hid-inert-link.py'
+    hid_plan = run_path(str(auditor))
+    folder = Path(keyboard_audit).resolve()
+    plan_path = folder / 'binding-plan.json'
+    plan = json.loads(plan_path.read_text())
+    obj = folder / 'YogaNativeKeyboard.o'
+    digest = ctx['sha']
+    require(digest(obj) == plan['object_sha256'] and
+            plan['original_sha256'] == ctx['abi']['kernelcache_sha256'] and
+            len(plan['bindings']) == 77 and plan['runtime_enabled'] is False,
+            'inert keyboard plan provenance and original kernelcache')
+    hid_plan['check_no_mod_init'](obj.read_bytes(), True)
+    late = folder / 'YogaNativeKeyboard.late.o'
+    run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+         '--globalize-symbol=' + hid_plan['LATE'], obj, late])
+    hid_plan['check_no_mod_init'](late.read_bytes(), False)
+    bindings = {n: int(v, 16) for n, v in plan['bindings'].items()}
+    extra_objects += [late, *emit_collection_bindings(folder, 'keyboard', bindings, bindings)]
+    extra_sources += [obj, late, plan_path, auditor,
+                      device / 'tools/check-yoga-hid-slot-abi.py',
+                      device / 'tools/check-yoga-legacy-input-link.py',
+                      device / 'package/yoga-input-lab/YogaNativeKeyboard.cpp']
+    print('Yoga keyboard inert link only: 334 typed slots, no automatic initialization')
+
 archive = out / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
 ctx['run'](['xcrun', 'ar', 'rcs', archive, ctx['late'], out / 'original-bindings.o',
