@@ -23,15 +23,15 @@ permissions:
   contents: read
 
 env:
-  YOGA_KEYBOARD_SOURCE_AUDIT: ${{ (github.event_name == 'workflow_dispatch' && inputs.keyboard_source_audit) || (github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == '127bf91d417de139f05431e061ec192dc5a10b35' && !github.event.deleted) }}
-  YOGA_KEYBOARD_OWNED_LINK: ${{ github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == '127bf91d417de139f05431e061ec192dc5a10b35' && !github.event.deleted }}
+  YOGA_KEYBOARD_SOURCE_AUDIT: ${{ (github.event_name == 'workflow_dispatch' && inputs.keyboard_source_audit) || (github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == '07b2050133475761789482b80bc1cae5c4e7b09d' && !github.event.deleted) }}
+  YOGA_KEYBOARD_OWNED_LINK: ${{ github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == '07b2050133475761789482b80bc1cae5c4e7b09d' && !github.event.deleted }}
   HOMEBREW_NO_AUTO_UPDATE: 1
   HOMEBREW_NO_INSTALL_CLEANUP: 1
   HOMEBREW_NO_ENV_HINTS: 1
 
 jobs:
   build-stage1-esp:
-    if: ${{ github.event_name != 'push' || github.ref != 'refs/heads/lab/yoga-native-keyboard-source' || (github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == '127bf91d417de139f05431e061ec192dc5a10b35' && !github.event.deleted) }}
+    if: ${{ github.event_name != 'push' || github.ref != 'refs/heads/lab/yoga-native-keyboard-source' || (github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == '07b2050133475761789482b80bc1cae5c4e7b09d' && !github.event.deleted) }}
     runs-on: macos-26
     timeout-minutes: 240
     steps:

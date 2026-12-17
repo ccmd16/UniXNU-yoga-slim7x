@@ -6,6 +6,9 @@ static uint64_t mockNowUs = 1;
 extern "C" unsigned yoga_paced_opens(void) { return 23; }
 #include "YogaBootLog.cpp"
 #include "display-sample.cpp"
+#ifdef VERIFY_STRONG_YOGA_KBD_HOOKS
+extern "C" unsigned test_yoga_bootstrap_count();
+#endif
 
 static unsigned displayReports, powerReports, pulses;
 extern "C" {
@@ -163,6 +166,9 @@ int main(int argc, char **argv) {
     else usbCensusPublished = false;
     censusEnabled = false;
     assert(ticks == 241 && collecting && maps == 4 && reads == 61 * 33);
+#ifdef VERIFY_STRONG_YOGA_KBD_HOOKS
+    assert(test_yoga_bootstrap_count() > 0);
+#endif
     assert(displayReports == 34 && powerReports == 11 && pulses == 1);
     assert(queued == 145 && tries == 0 && syncs == 290);
     assert(!yogaUsbLogLock(false) && tries == 1);

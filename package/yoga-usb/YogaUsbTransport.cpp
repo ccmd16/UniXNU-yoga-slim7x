@@ -10,7 +10,7 @@
 #include <pexpert/pexpert.h>
 
 extern "C" void yoga_bootlog_start(void);
-extern "C" void yoga_qup0_bootstrap(void) __attribute__((weak));
+extern "C" __attribute__((weak,noinline)) void yoga_qup0_bootstrap(void) {}
 extern "C" void yoga_display_report(void) __attribute__((weak));
 extern "C" void yoga_gpu_power_report(void);
 extern "C" void yoga_gpu_cx_probe(void);
@@ -647,7 +647,7 @@ void yogaSampleReport()
         yogaPeripheralUsbPreflight(0);
         yogaPeripheralUsbPreflight(1);
     }
-    if (current >= 3 && !yogaCriticalPending() && yoga_qup0_bootstrap)
+    if (current >= 3 && !yogaCriticalPending())
         yoga_qup0_bootstrap();
     if ((reports >= 30 || reports % 10 == 0) && yoga_display_report)
         yoga_display_report();

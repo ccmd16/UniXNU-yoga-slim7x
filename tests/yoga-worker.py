@@ -42,9 +42,27 @@ using display_test::yoga_xr10_copy_observed;
 """)
     test = work / "test"
     log = work / "snapshot.bin"
-    subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-Wall", "-Werror",
-                    "-I", str(work), "-I", str(usb), str(root / "tests/yoga-worker.cpp"),
-                    "-o", str(test)], check=True)
+    compile_host = [os.environ.get("CXX", "c++"), "-std=c++17", "-Wall", "-Werror",
+                    "-I", str(work), "-I", str(usb), str(root / "tests/yoga-worker.cpp")]
+    subprocess.run([*compile_host, "-o", str(test)], check=True)
+    # Use a different translation unit, like the real native archive: actual
+    # ld64 has to replace both weak definitions with their strong variants.
+    override = work / "kbd-override.cpp"
+    override.write_text("""
+#include <stdint.h>
+static unsigned calls;
+extern "C" uint64_t yoga_kbd_snapshot() { return (3ull << 32) | 32; }
+extern "C" void yoga_qup0_bootstrap() { ++calls; }
+extern "C" unsigned test_yoga_bootstrap_count() { return calls; }
+""")
+    with_keyboard = work / "test-strong-kbd"
+    subprocess.run([*compile_host, "-DVERIFY_STRONG_YOGA_KBD_HOOKS", str(override),
+                    "-o", str(with_keyboard)], check=True)
+    strong_log = work / "kbd-snapshot.bin"
+    subprocess.run([str(with_keyboard), str(strong_log), "0"], timeout=15, check=True,
+                   capture_output=True)
+    _, _, strong = read_log(strong_log.read_bytes())
+    assert b" ykb_state=32 ykb_frames=3" in strong
     for mode, expected in enumerate((None, b"hid=map_failed", b"hid=read_failed hid_esr=101",
                                      b"hid_fifo_disable=5 hid_check=fifo_disabled hid_reg=100 hid_raw=5",
                                      b"hid_fifo_disable=0 hid_check=idle",
@@ -62,6 +80,7 @@ using display_test::yoga_xr10_copy_observed;
         assert b"Yoga sampler: report=46 complete" in output
         _, _, text = read_log(log.read_bytes())
         early = next(row for row in text.splitlines() if b"Yoga writer: tick=5 " in row)
+        assert b" ykb_state=" not in text and b" ykb_frames=" not in text
         assert (expected in early) if expected else (b" hid=" not in text)
         if mode < 9 or mode == 14:
             assert b" hid_lab=" not in text

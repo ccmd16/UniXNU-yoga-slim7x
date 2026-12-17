@@ -3,7 +3,7 @@
 #include <IOKit/IOCommandGate.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOWorkLoop.h>
-#include <libkern/c++/OSKext.h>
+#include <libkern/OSKextLib.h>
 #include <mach/kmod.h>
 
 extern "C" kmod_info_t g_kernel_kmod_info;

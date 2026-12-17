@@ -9,7 +9,9 @@
 
 extern "C" void yoga_bootlog_putc(char);
 extern "C" unsigned yoga_paced_opens(void);
-extern "C" uint64_t yoga_kbd_snapshot() __attribute__((weak));
+// An actual definition is required for Darwin's host tests and/or a baseline
+// kernel without the optional owner; the owned archive supplies the strong one.
+extern "C" __attribute__((weak,noinline)) uint64_t yoga_kbd_snapshot() { return 0; }
 extern "C" void yoga_display_sample(yoga::DisplaySample *) __attribute__((weak));
 static void storeByte(uint64_t index, char value);
 
@@ -228,12 +230,10 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
             }
         }
     }
-    if (yoga_kbd_snapshot) {
-        const uint64_t kbd = yoga_kbd_snapshot();
-        if (uint32_t(kbd)) {
-            literal(" ykb_state="); decimal(uint32_t(kbd));
-            literal(" ykb_frames="); decimal(kbd >> 32);
-        }
+    const uint64_t kbd = yoga_kbd_snapshot();
+    if (uint32_t(kbd)) {
+        literal(" ykb_state="); decimal(uint32_t(kbd));
+        literal(" ykb_frames="); decimal(kbd >> 32);
     }
     uint64_t census = 0;
     if (yogaUsbCensusResult(census)) {
