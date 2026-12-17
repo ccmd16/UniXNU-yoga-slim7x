@@ -439,6 +439,7 @@ inputs = ["Built-in I2C-HID keyboard and precision touchpad on Yoga Slim 7x."]
 configuration = ["Staged for Stage 4 after Stage 2 userland bring-up."]
 procedure = ["Port I2C-HID keyboard and touchpad driver to UniXNU."]
 findings = [
+  "The valid snapshot 2448 shows the native keyboard delivered one report before its worker retired. Retry only clean pre-command attention deassertions with no hardware write, retain terminal ownership and transport error handling, and test 64 recoveries with subsequent press/release delivery. The on-device terminal cause remains unconfirmed.",
   "The isolated keyboard owner now publishes a reservation-only IOPlatformDevice and opens and reserves IRQ 405 before privately mapping exactly the tagged fixed apertures. It does not alter the original bus or GIC layout. Negative controls verify zero writes and no mapping without the explicit owner, and the happy path requires exactly three read-only maps before a separate write view.",
   "Both dormant baseline hooks have defined weak no-op behavior; the host regression also links the actual strong symbol variants from a separate translation unit before the owned build.",
   "The experimental owner uses the existing exact arm64e HID publisher, board-private QUP0/IRQ lease, exact GPIO and preserved clock, and directly reused bounded FIFO donor. No reset, SET_POWER, DMA, consumer events or keystroke logs. On-device input is not yet demonstrated.",
