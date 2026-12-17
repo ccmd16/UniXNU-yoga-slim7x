@@ -115,7 +115,10 @@ int main() {
  nub.allowOpen=true;allowIrq=false;assert(claim.acquireReadOnly(&nub,&client,d)==Acquire::IrqUnavailable&&!maps&&reserves==1&&!nub.isOpen(&client));
  allowIrq=true;failMap=0xf143000;assert(claim.acquireReadOnly(&nub,&client,d)==Acquire::MapUnavailable&&!liveMaps&&releases==1&&!nub.isOpen(&client));
  failMap=0;slowGcc=0x80000000;assert(claim.acquireReadOnly(&nub,&client,d)==Acquire::ClockUnverified&&!liveMaps&&releases==2&&!nub.isOpen(&client));
- slowGcc=0;assert(claim.acquireReadOnly(&nub,&client,d)==Acquire::ReadyReadOnly&&liveMaps==3&&mapsRW==0);
+ const int readOnlyBefore=mapsRO;
+ slowGcc=0;
+ assert(claim.acquireReadOnly(&nub,&client,d)==Acquire::ReadyReadOnly &&
+        liveMaps==3 && mapsRO==readOnlyBefore+3 && mapsRW==0);
  assert(claim.attentionLevel()==1);
  auto *view=claim.mapEngineForWrite();assert(view&&view->getLength()==0x4000&&mapsRW==1);
  view->release();claim.releaseReadOnly();assert(!liveMaps&&releases==3&&!nub.isOpen(&client)&&!currentlyOwned);

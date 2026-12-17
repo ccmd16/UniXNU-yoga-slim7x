@@ -436,6 +436,7 @@ inputs = ["Built-in I2C-HID keyboard and precision touchpad on Yoga Slim 7x."]
 configuration = ["Staged for Stage 4 after Stage 2 userland bring-up."]
 procedure = ["Port I2C-HID keyboard and touchpad driver to UniXNU."]
 findings = [
+  "The isolated keyboard owner now publishes a reservation-only IOPlatformDevice and opens and reserves IRQ 405 before privately mapping exactly the tagged fixed apertures. It does not alter the original bus or GIC layout. Negative controls verify zero writes and no mapping without the explicit owner, and the happy path requires exactly three read-only maps before a separate write view.",
   "Both dormant baseline hooks have defined weak no-op behavior; the host regression also links the actual strong symbol variants from a separate translation unit before the owned build.",
   "The experimental owner uses the existing exact arm64e HID publisher, board-private QUP0/IRQ lease, exact GPIO and preserved clock, and directly reused bounded FIFO donor. No reset, SET_POWER, DMA, consumer events or keystroke logs. On-device input is not yet demonstrated.",
   "The separate inert link checks every 26C5035r keyboard vtable entry, verifies the original targets and strips the publisher's automatic initializer. No IOService is registered, no controller access or event delivery is wired, and no boot image is distributed.",
@@ -622,6 +623,7 @@ inputs = ["UniXNU Format 2 packaging and macos-26 GitHub Actions CI."]
 configuration = ["stage1-kernel.yml validates the porting record, signs and validates the pinned IPSW windows, prelinks the native EL1 4 KiB kernel, and packages it with the EFI loaders, verified policy bundle and Data seed."]
 procedure = ["Run stage1-kernel.yml and porting-record.yml on every push to main."]
 findings = [
+  "The isolated keyboard workflow keeps Apple Clang warnings fatal, asserts exactly three read-only maps, and rearms only from the first range-fix commit.",
   "Host negatives reject malformed resources, duplicate SPI, broken ranges, wrong clock and missing native ownership. The exact ADT packaging guard preserves the CPU/GIC and all prior bytes after undoing the isolated private leaf.",
   "Reproduce and log the expected and actual ArmCpu tree digests from an independent Git replay; every provenance mismatch still aborts before a keyboard artifact can seal.",
   "The second isolated build first proves the Darwin fallback and strong-override linker cases, and retains the existing stock-matcher, link, ADT and RAM-only packaging guards.",
