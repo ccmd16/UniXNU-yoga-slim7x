@@ -142,7 +142,8 @@ Write-Host "Safely eject ${DriveLetter}: after verifying the bundle manifest."
 '''
 
 
-LAB_PROFILE_FLAGS = ("yoga-hid-lab-prereqs=1", "fb-xr10-raw-shadow=1")
+RAW_SHADOW_FLAG = "fb-xr10-raw-shadow=1"
+LAB_PROFILE_FLAGS = ("yoga-hid-lab-prereqs=1", RAW_SHADOW_FLAG)
 KEYBOARD_LAB_FLAG = "ykb=1"
 KEYBOARD_LAB_PROFILE = "native-keyboard-ram"
 LAB_COMPACT = {
@@ -190,7 +191,12 @@ def compose_kernel_args(payload, usb_root, profile):
     elif profile == KEYBOARD_LAB_PROFILE:
         if not usb_root or any(k in keys for k in ("yoga-data-lba", "yoga-data-id")):
             raise ValueError("native keyboard lab requires ordinary USB root with RAM COW")
-        values.append(KEYBOARD_LAB_FLAG)
+        # seq2448 used the keyboard but silently reverted to the slower converted
+        # shadow. Reuse the #94 colour-only fast path, not its extra GENI probe.
+        if (tokens.count("fb-xr10-diff=1") != 1 or keys.count("fb-xr10-diff") != 1
+                or "fb-xr10-full-flush" in keys):
+            raise ValueError("keyboard lab requires the unique checked Yoga XR10 diff baseline")
+        values.extend((KEYBOARD_LAB_FLAG, RAW_SHADOW_FLAG))
     elif profile != "default":
         raise ValueError("unrecognized lab profile")
     if usb_root:

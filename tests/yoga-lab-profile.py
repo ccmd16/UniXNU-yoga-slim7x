@@ -41,4 +41,15 @@ for extra in ("-yoga-hid-lab-prereqs=0","fb-xr10-raw-shadow=1","yoga-usb-ss1-pro
 rejects(original+["yoga-hid-lab-prereqs=1"],profile="default")
 rejects(original,usb=False)
 rejects(original,profile="anything-else")
-print("PASS: unchanged default and exact #2424 lab profile flags; rejects duplicates and conflicts")
+keyboard=pack["KEYBOARD_LAB_PROFILE"]
+kbd=arg(defaults,True,keyboard)
+assert kbd.split()==original+["ykb=1","fb-xr10-raw-shadow=1","native-source-storage=1","yoga-usb-root=1"]
+assert len(checked(kbd,pack["MAX_USB_RAM_SUFFIX"]))<=1023
+for extra in ("fb-xr10-raw-shadow", "-fb-xr10-raw-shadow=0", "fb-xr10-raw-shadow=1",
+              "ykb=1", "-ykb=0", "fb-xr10-diff=0", "fb-xr10-diff=1",
+              "fb-xr10-full-flush=1", "yoga-data-lba=1", "yoga-data-id=x"):
+    rejects(original+[extra],profile=keyboard)
+rejects([x for x in original if x!="fb-xr10-diff=1"],profile=keyboard)
+rejects(original,usb=False,profile=keyboard)
+rejects(original+["fb-xr10-raw-shadow=1"],profile="default")
+print("PASS: unchanged default, #2424 and native keyboard/display RAM profiles; conflicts rejected")
