@@ -79,6 +79,7 @@ inputs = ["Stock Lenovo ARM64 UEFI firmware with GOP 2944x1840 eDP scanout and e
 configuration = ["Boot UniXNU.efi / Payloads/DarwinBoot.efi directly from external USB ESP without modifying internal NVMe."]
 procedure = ["Build DarwinBoot.efi and verify UEFI handoff to EL1 kernel entry."]
 findings = [
+  "DarwinBoot still receives printable ASCII under its 1023-byte limit: the native keyboard plus packed XR10 profile reserves 1014 bytes with the worst-case RAM USB suffix and retains its unchanged ADT and firmware resource policy.",
   "The source-only keyboard lab packages the same EFI binaries and preserves the original SoC base. Its independently qualified ADT adds only the exact input resource and leaves all firmware code and defaults unchanged.",
   "DarwinBoot at 59fcf5d has CommandLine[1024] with space for NUL, returning EFI_BAD_BUFFER_SIZE before loading the kernel at 1024 bytes or more. The installer checks this before media writes and again on the final concrete arguments.",
   "The dedicated input-display-2424 seal passes two fixed opt-in flags through the unchanged EFI loader. No EFI or ACPI ownership grant, reset, trust configuration, or boot-device behavior is introduced.",
@@ -540,6 +541,7 @@ inputs = ["GOP vc-text=1 framebuffer console and USB CDC serial logging."]
 configuration = ["Add vc-text=1 when on-screen kernel text and serial mirroring are needed."]
 procedure = ["Capture early DarwinBoot and XNU console output on screen and serial."]
 findings = [
+  "The host writer test now exercises the CRC-verified XR10 timing reader and rejects gaps, inconsistent counters and corrupt slots; raw snapshot output remains unchanged.",
   "The keyboard CRC stub now has a genuine weak definition and the host test checks no output with it, plus the independent strong aggregate diagnostics override.",
   "The isolated input trial publishes only a stage/reason code and accepted report count into the existing CRC log. No key identities, raw input reports or UUIDs.",
   "External logger geometry and identity remain unchanged by the #94 menu correction. The guard regression covers 1023/1024/1025 bytes with the dynamic root/log/ZAP suffix.",
