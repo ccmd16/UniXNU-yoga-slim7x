@@ -15,6 +15,7 @@ inputs = ["Lenovo Yoga Slim 7x (Qualcomm Snapdragon X Elite X1E-78-100, 12x Oryo
 configuration = ["Format 2 board.toml targets macos-27.3-26C5035r with yoga_slim7x_macos_defconfig and the verified source storage runtime."]
 procedure = ["Validate configuration with ./unixnu defconfig yoga_slim7x_macos_defconfig -D ../UniXNU-yoga-slim7x and porting-record.py check."]
 findings = [
+  "Rearm the one-shot audited lab branch transition from 8cdd9ee after physical snapshot 2448. Only this exact non-deletion push qualifies for the audited keyboard RAM package; all other job and branch rules are unchanged.",
   "The failed keyboard prototype expanded the shared arm-io ranges from 24 to 72 bytes. ArmCpu mapGic rejects that shape before initializing the host GIC; the next isolated keyboard profile preserves the original tuple and maps two private resources only after the native IRQ lease.",
   "Check the pinned ArmCpu component HEAD and all three byte-exact native Git patch stages before compiling the one-shot owned input profile.",
   "Rearm exactly one owned-input qualification after the native Darwin host regression rejected an undefined optional hook. The experimental build scope is unchanged.",
@@ -625,6 +626,7 @@ configuration = ["stage1-kernel.yml validates the porting record, signs and vali
 procedure = ["Run stage1-kernel.yml and porting-record.yml on every push to main."]
 findings = [
   "Regression-test the offline XR10 parser through the public CLI, preserving the raw reader by default and rejecting corrupt slots or inconsistent intervals.",
+  "Carry the snapshot-2448 one-shot predecessor through all three existing CI conditions, without creating a second build on unrelated branch updates.",
   "The packer verifies the keyboard RAM profile also preserves the packed XR10 fast path within the worst-case USB argument budget and rejects duplicate or contradictory settings.",
   "The isolated keyboard workflow keeps Apple Clang warnings fatal, asserts exactly three read-only maps, and rearms only from the first range-fix commit.",
   "Host negatives reject malformed resources, duplicate SPI, broken ranges, wrong clock and missing native ownership. The exact ADT packaging guard preserves the CPU/GIC and all prior bytes after undoing the isolated private leaf.",
