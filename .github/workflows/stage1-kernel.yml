@@ -2,7 +2,7 @@ name: Yoga Slim 7x (macOS 27.3 USB root ESP)
 
 on:
   push:
-    branches: [main, codex/yoga-xr10-resume, codex/yoga-input-next, lab/yoga-internal-input-2424]
+    branches: [main, codex/yoga-xr10-resume, codex/yoga-input-next, lab/yoga-internal-input-2424, lab/yoga-native-keyboard-source]
   workflow_dispatch:
     inputs:
       boot_profile:
@@ -23,12 +23,14 @@ permissions:
   contents: read
 
 env:
+  YOGA_KEYBOARD_SOURCE_AUDIT: ${{ (github.event_name == 'workflow_dispatch' && inputs.keyboard_source_audit) || (github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == 'b5c4db6668ee052dbe95eadd3d23e690596c9c69' && !github.event.deleted) }}
   HOMEBREW_NO_AUTO_UPDATE: 1
   HOMEBREW_NO_INSTALL_CLEANUP: 1
   HOMEBREW_NO_ENV_HINTS: 1
 
 jobs:
   build-stage1-esp:
+    if: ${{ github.event_name != 'push' || github.ref != 'refs/heads/lab/yoga-native-keyboard-source' || (github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == 'b5c4db6668ee052dbe95eadd3d23e690596c9c69' && !github.event.deleted) }}
     runs-on: macos-26
     timeout-minutes: 240
     steps:
@@ -178,7 +180,7 @@ jobs:
           ./unixnu build kernel --skip-prelink
 
       - name: Check out exact Snapintosh headers for the isolated audit
-        if: inputs.keyboard_source_audit
+        if: ${{ env.YOGA_KEYBOARD_SOURCE_AUDIT == 'true' }}
         uses: actions/checkout@v4
         with:
           repository: ccmd16/Snapintosh-X1E
@@ -188,7 +190,7 @@ jobs:
           persist-credentials: false
 
       - name: Compile the Yoga keyboard against the real ARM64e profile (not linked)
-        if: inputs.keyboard_source_audit
+        if: ${{ env.YOGA_KEYBOARD_SOURCE_AUDIT == 'true' }}
         run: |
           set -euo pipefail
           python3 UniXNU-yoga-slim7x/tools/build-yoga-hid-profile-object.py \
@@ -196,7 +198,7 @@ jobs:
             --donor yoga-keyboard-donor --out "$RUNNER_TEMP/yoga-keyboard-source-audit" --registrar-source-audit
 
       - name: Retain only the keyboard source audit receipt
-        if: inputs.keyboard_source_audit
+        if: ${{ env.YOGA_KEYBOARD_SOURCE_AUDIT == 'true' }}
         uses: actions/upload-artifact@v4
         with:
           name: yoga-keyboard-source-audit
@@ -205,7 +207,7 @@ jobs:
           retention-days: 7
 
       - name: Prelink the macOS kernel and extensions
-        if: ${{ !inputs.keyboard_source_audit }}
+        if: ${{ env.YOGA_KEYBOARD_SOURCE_AUDIT != 'true' }}
         id: prelink
         working-directory: UniXNU
         run: |
@@ -229,7 +231,7 @@ jobs:
           shasum -a 256 kernel.prelinked.macho > SHA256SUMS
 
       - name: Build UniXNU.efi and EL2-capable DarwinBoot.efi
-        if: ${{ !inputs.keyboard_source_audit }}
+        if: ${{ env.YOGA_KEYBOARD_SOURCE_AUDIT != 'true' }}
         run: |
           set -euo pipefail
           (
@@ -248,7 +250,7 @@ jobs:
                  "$UNIXNU_OUT_DIR/tree/build/DarwinBoot/RELEASE_CLANGPDB/AARCH64/DarwinBoot.efi"
 
       - name: Restore Rust Cargo, NativeMetal V2 & Mesa IR3 cache
-        if: ${{ !inputs.keyboard_source_audit }}
+        if: ${{ env.YOGA_KEYBOARD_SOURCE_AUDIT != 'true' }}
         uses: actions/cache@v4
         with:
           path: |
@@ -261,7 +263,7 @@ jobs:
             yoga-nativemetal-v2-macos27-
 
       - name: Build macOS 27.3 UniXNU/NativeMetal (NativeAdrenoMetalV2) GPU addon and extended TrustCache
-        if: ${{ !inputs.keyboard_source_audit }}
+        if: ${{ env.YOGA_KEYBOARD_SOURCE_AUDIT != 'true' }}
         run: |
           set -euo pipefail
           python3 UniXNU-yoga-slim7x/tools/build-yoga-gpu-addon-ci.py \
@@ -271,7 +273,7 @@ jobs:
             --out-trust "$RUNNER_TEMP/yoga-owner.trustcache"
 
       - name: Seal and verify the USB root ESP archive
-        if: ${{ !inputs.keyboard_source_audit }}
+        if: ${{ env.YOGA_KEYBOARD_SOURCE_AUDIT != 'true' }}
         env:
           YOGA_BOOT_PROFILE: ${{ inputs.boot_profile || (github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-internal-input-2424' && 'input-display-2424') || 'default' }}
         run: |
@@ -291,7 +293,7 @@ jobs:
           find "$UNIXNU_OUT_DIR/logs" -maxdepth 2 -name '*.log' -exec cp {} stage1-out/logs/ \; || true
 
       - name: Record the macOS prelink result
-        if: ${{ !inputs.keyboard_source_audit && (always()) }}
+        if: ${{ env.YOGA_KEYBOARD_SOURCE_AUDIT != 'true' && (always()) }}
         env:
           PRELINK_OUTCOME: ${{ steps.prelink.outcome }}
         run: |
@@ -302,14 +304,14 @@ jobs:
           fi
 
       - name: Collect failure logs if anything failed
-        if: ${{ !inputs.keyboard_source_audit && (failure()) }}
+        if: ${{ env.YOGA_KEYBOARD_SOURCE_AUDIT != 'true' && (failure()) }}
         run: |
           set -euo pipefail
           mkdir -p stage1-out/logs
           find UniXNU/out -path '*/logs/*.log' -exec cp {} stage1-out/logs/ \; || true
 
       - name: Upload the USB root ESP
-        if: ${{ !inputs.keyboard_source_audit }}
+        if: ${{ env.YOGA_KEYBOARD_SOURCE_AUDIT != 'true' }}
         uses: actions/upload-artifact@v4
         with:
           name: yoga-slim7x-usb-root-esp
@@ -319,7 +321,7 @@ jobs:
           retention-days: 7
 
       - name: Upload build logs
-        if: ${{ !inputs.keyboard_source_audit && (always()) }}
+        if: ${{ env.YOGA_KEYBOARD_SOURCE_AUDIT != 'true' && (always()) }}
         uses: actions/upload-artifact@v4
         with:
           name: yoga-slim7x-usb-root-logs
@@ -328,7 +330,7 @@ jobs:
           retention-days: 7
 
       - name: Upload the prelinked macOS kernel and binding report
-        if: ${{ !inputs.keyboard_source_audit && (steps.prelink.outcome == 'success') }}
+        if: ${{ env.YOGA_KEYBOARD_SOURCE_AUDIT != 'true' && (steps.prelink.outcome == 'success') }}
         uses: actions/upload-artifact@v4
         with:
           name: yoga-slim7x-prelinked-kernel
