@@ -54,6 +54,7 @@ def main():
                str(ROOT / 'package/yoga-input-lab/YogaSnapI2CProof.c'),
                str(ROOT / 'package/yoga-input-lab/YogaPhysicalInput.c'),
                str(ROOT / 'package/yoga-input-lab/YogaOwnedInputSession.c'),
+               str(ROOT / 'package/yoga-input-lab/YogaKeyboardWorker.c'),
                *(str(src / f) for f in SOURCES), '-o', str(out)]
         subprocess.run(cmd, check=True, timeout=90)
         subprocess.run([str(out)], check=True, timeout=60)
@@ -103,6 +104,7 @@ def main():
             files=[ROOT / 'package/yoga-input-lab/YogaSnapI2CProof.c',
                    ROOT / 'package/yoga-input-lab/YogaPhysicalInput.c',
                    ROOT / 'package/yoga-input-lab/YogaOwnedInputSession.c',
+                   ROOT / 'package/yoga-input-lab/YogaKeyboardWorker.c',
                    *(src / f for f in ('geni-i2c.c','i2c-hid.c','hid-rdesc.c','hid-keyboard.c','hid-pointer.c'))]
             objects=[]
             for file in files:

@@ -50,8 +50,9 @@ using display_test::yoga_xr10_copy_observed;
     override = work / "kbd-override.cpp"
     override.write_text("""
 #include <stdint.h>
+#include <stdlib.h>
 static unsigned calls;
-extern "C" uint64_t yoga_kbd_snapshot() { return (3ull << 32) | 32; }
+extern "C" uint64_t yoga_kbd_snapshot() { return (3ull << 32) | (getenv("YOGA_TEST_RETIRED") ? (33u | (21u << 16)) : 32u); }
 extern "C" void yoga_qup0_bootstrap() { ++calls; }
 extern "C" unsigned test_yoga_bootstrap_count() { return calls; }
 """)
@@ -62,7 +63,12 @@ extern "C" unsigned test_yoga_bootstrap_count() { return calls; }
     subprocess.run([str(with_keyboard), str(strong_log), "0"], timeout=15, check=True,
                    capture_output=True)
     _, _, strong = read_log(strong_log.read_bytes())
-    assert b" ykb_state=32 ykb_frames=3" in strong
+    assert b" ykb_state=32 ykb_frames=3" in strong and b" ykb_why=" not in strong
+    stopped = work / "kbd-retired.bin"
+    subprocess.run([str(with_keyboard), str(stopped), "0"], timeout=15, check=True,
+                   capture_output=True, env={**os.environ, "YOGA_TEST_RETIRED": "1"})
+    _, _, history = read_log(stopped.read_bytes())
+    assert b" ykb_state=33 ykb_frames=3 ykb_why=21" in history
     for mode, expected in enumerate((None, b"hid=map_failed", b"hid=read_failed hid_esr=101",
                                      b"hid_fifo_disable=5 hid_check=fifo_disabled hid_reg=100 hid_raw=5",
                                      b"hid_fifo_disable=0 hid_check=idle",

@@ -20,7 +20,14 @@ struct yoga_input_session {
     const struct yoga_snap_lease *owner;
     struct yoga_input_sink sink;
     enum yoga_snap_hid_target target;
+    /* Aggregate terminal cause only: no input bytes or usage identifiers. */
+    uint32_t retire_reason;
     bool attempted, prepared, online;
+};
+enum yoga_input_retire {
+    YOGA_IR_NONE=0, YOGA_IR_BUFFER=1, YOGA_IR_SINK, YOGA_IR_LEASE,
+    YOGA_IR_PUBLISH, YOGA_IR_GPIO, YOGA_IR_INACTIVE, YOGA_IR_TIMER,
+    YOGA_IR_TRANSPORT=16  /* add enum yoga_snap_result */
 };
 enum yoga_input_poll {
     YOGA_INPUT_IDLE=0, YOGA_INPUT_FRAME, YOGA_INPUT_FILTERED, YOGA_INPUT_RETIRED

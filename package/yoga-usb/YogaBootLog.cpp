@@ -232,8 +232,11 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
     }
     const uint64_t kbd = yoga_kbd_snapshot();
     if (uint32_t(kbd)) {
-        literal(" ykb_state="); decimal(uint32_t(kbd));
+        literal(" ykb_state="); decimal(uint32_t(kbd) & 0xffffu);
         literal(" ykb_frames="); decimal(kbd >> 32);
+        if ((uint32_t(kbd) & 0xffffu)==33 && (uint32_t(kbd)>>16)) {
+            literal(" ykb_why="); decimal(uint32_t(kbd)>>16);
+        }
     }
     uint64_t census = 0;
     if (yogaUsbCensusResult(census)) {
