@@ -11,6 +11,10 @@
  * functions for exactly the ACPI I2C1/Linux i2c0 register window. The
  * interface deliberately cannot map, enable, poll, configure, or claim a
  * physical controller by itself. No built-in kernel caller is linked. */
+enum yoga_snap_hid_target {
+    YOGA_SNAP_KEYBOARD=1,
+    YOGA_SNAP_TOUCHPAD=2
+};
 struct yoga_snap_lease {
     void *owner;
     uint64_t controller_phys;
@@ -21,17 +25,21 @@ struct yoga_snap_lease {
     void (*pause)(void *owner, uint32_t microseconds);
     /* Verify board GCC branch/vote state through protected reads; never enable a clock. */
     bool (*clocks)(void *owner);
-};
-
-enum yoga_snap_hid_target {
-    YOGA_SNAP_KEYBOARD=1,
-    YOGA_SNAP_TOUCHPAD=2
+    /* Required for the intact #94 common/error mask. The native platform
+     * must already own this exact interrupt source and guarantee the
+     * polled operation has no concurrent handler (e.g. source held in its
+     * interrupt domain). Merely observing M_IRQ_EN is NOT proof. A false
+     * or missing callback refuses all access on the nonzero path. */
+    bool (*irq_quiesced)(void *owner);
+    /* Provider's verified per-endpoint attention line sampler: 1
+     * asserted, 0 inactive, negative unavailable. No GPIO writes. */
+    int (*attention)(void *owner, enum yoga_snap_hid_target target);
 };
 
 enum yoga_snap_result {
     YOGA_SNAP_OK=0, YOGA_SNAP_UNOWNED, YOGA_SNAP_UNREADY,
     YOGA_SNAP_FAILED_TRANSFER, YOGA_SNAP_INVALID_DESC, YOGA_SNAP_REFUSED_IO,
-    YOGA_SNAP_NOT_QUIESCENT, YOGA_SNAP_ALREADY_ATTEMPTED
+    YOGA_SNAP_NOT_QUIESCENT, YOGA_SNAP_ALREADY_ATTEMPTED, YOGA_SNAP_NO_ATTENTION
 };
 struct yoga_snap_report {
     struct i2c_hid_desc descriptor;
@@ -44,6 +52,12 @@ struct yoga_snap_report {
 enum yoga_snap_result
 yoga_snap_probe_one(const struct yoga_snap_lease *lease, enum yoga_snap_hid_target target,
                     uint8_t *desc_buffer, uint32_t capacity, struct yoga_snap_report *result);
+/* One attention-gated plain input read. No pointer write, RESET, SET_POWER,
+ * features or output reports. Consume the buffer only on OK. Validated
+ * descriptor and caller-owned serialized work loop required. */
+enum yoga_snap_result
+yoga_snap_read_one(const struct yoga_snap_lease *, enum yoga_snap_hid_target,
+                  const struct yoga_snap_report *, uint8_t *, uint32_t);
 /* Native lab-facing entry. Allocate the work buffer in the provider, not the
  * kernel stack. State belongs to the one controller and must not be reset
  * during an active boot. It never claims reservation on its own or logs data. */

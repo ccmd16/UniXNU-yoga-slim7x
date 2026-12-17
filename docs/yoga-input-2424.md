@@ -2,9 +2,9 @@
 
 ## Evidence
 - External log's CRC-valid snapshot `2424` (prior `2403`), panic=0, through about 135 s. The new XR10 fields and SS0 probe identify #93. No new Data journal; the previous verified #93 menu selected RAM-only Data.
-- GENI0 `0x00b80000`: `hid=read_ok hid_fw=771 hid_protocol=3 hid_clock=33 hid_fifo_disable=0 hid_check=idle`. This verifies the guard's known clocks, I铏廋 firmware and divider, exact packing/FIFO capability, idle primary/secondary, empty FIFOs and no sampled error. It does **not** record IRQ enable, SCL counters/line state, GPIO or protocol traffic. There is no affirmative ownership handoff, no matching service and no keyboard/touchpad descriptor yet. Independently parsed all 25 sealed ADT nodes: no I²C, GENI, QUP, QTEC or QCOM0C10 name/compatible and no reference to the 0x00b80000 resource in a reg/ranges/AAPL,address property.
+- GENI0 `0x00b80000`: `hid=read_ok hid_fw=771 hid_protocol=3 hid_clock=33 hid_fifo_disable=0 hid_check=idle`. This verifies the guard's known clocks, I閾忓粙 firmware and divider, exact packing/FIFO capability, idle primary/secondary, empty FIFOs and no sampled error. It does **not** record IRQ enable, SCL counters/line state, GPIO or protocol traffic. There is no affirmative ownership handoff, no matching service and no keyboard/touchpad descriptor yet. Independently parsed all 25 sealed ADT nodes: no I虏C, GENI, QUP, QTEC or QCOM0C10 name/compatible and no reference to the 0x00b80000 resource in a reg/ranges/AAPL,address property.
 - SS0 reports xHCI halted while two logical ports report power/connection. Stable service traversal returns zero xHCI, host devices, hubs and HID services, not #91's unknown. The user no longer has external input to test. Keep the external boot port URS2 untouched.
-- Exact Windows ACPI and same-model public device tree maps internal `QTEC0001` to address `0x3a` / descriptor pointer `0x01` on I铏廋1 and `QTEC0002` to `0x2c` / `0x20` on the same controller. I铏廋9 touchscreen is out of this experiment.
+- Exact Windows ACPI and same-model public device tree maps internal `QTEC0001` to address `0x3a` / descriptor pointer `0x01` on I閾忓粙1 and `QTEC0002` to `0x2c` / `0x20` on the same controller. I閾忓粙9 touchscreen is out of this experiment.
 
 ## Independently compiled descriptor transaction, not built into #93
 `YogaSnapI2CProof` wraps audited, unmodified Snapintosh GENI, HID transport and Report Descriptor parser at `a33e9de7dcdf7f6b5615c5b37a60a2cfacfb90a8`. New keyboard entry `yoga_snap_keyboard_trial` consumes one provider-owned per-boot token and takes preallocated work memory. It returns only outcome/lengths. It can issue exactly the two expected register-pointer/read pairs, does not ingest input reports, wipes the scratch buffer, and never logs keys, device serials or raw descriptor data.
@@ -37,3 +37,178 @@ passing remains `owner_unproven`. `xr10_raw` counts the optional CPU scanout
 compare path. Use `xr10_*_ticks` and actual visual response together; do
 not claim Metal acceleration or panel FPS. Only re-test once after
 combining the changes; no external keyboard or mouse needed.
+
+
+## #94 launch-length regression
+The CI seal covered the packed 847-byte arguments, not the installer-appended
+178 bytes: the deployed RAM menu was 1025 bytes. The exact DarwinBoot 59fcf5d
+driver rejects input at index 1023, before opening the native kernel. #93's
+known-good RAM menu was 981 bytes. The physical #94 early-return observation
+left its shared log identical to the CRC-valid #93 sequence 2424.
+
+The separately authorized menu-only correction has a 1007-byte argument line.
+Only nine allowlisted numeric PE flags replace an explicit '=1' with the
+equivalent bare spelling. Boot storage, log and ZAP argument bytes, loader,
+kernel, trust and Data settings remain unchanged. The exact pinned Apple XNU
+parser and the exact project source seal were tested offline against the pair;
+each flag stayed integer 1 and the sealed kernel and POST report were unchanged.
+The normal pack path reserves the longest RAM storage suffix, and this
+independent future installer adds the correct RAM/Data reservation and checks
+the concrete final line before the first ESP write.
+
+Regression commands: python3 tests/yoga-lab-profile.py and PowerShell
+tests/yoga-darwinboot-budget.ps1. The validated payload is 1023 ASCII
+bytes maximum, excluding the required NUL. Defaults and fallbacks are retained.
+
+## After #94: Windows-confirmed report routing (local source only)
+Opened only the matching QTEC0001/0002 HID interfaces with zero desired access,
+queried the Windows HID preparsed capability metadata, and decoded **synthetic
+buffers in memory** with HidP APIs. No input reports were requested or read and
+no events emitted. The non-vendor legacy keyboard's report 0x32 has one numbered
+ID byte, an E0–E7 modifier byte, one ignored byte and six key-array slots. The
+touchpad's distinct 0x06 relative mouse collection is ID + three low button bits
++ X/Y/wheel bytes, all signed relative eight-bit values with limits -127..127
+verified through HidP_GetValueCaps. The 0x01 Precision Touchpad, 0x33 consumer and feature/control
+reports are explicitly excluded. These are HID lengths **9 / 5**; the verified
+I2C-HID prefix for those packet bodies must be **11 / 7**. Valid transfer
+padding never counts as another event.
+
+The source tests only bind the real class after its own HID report descriptor
+matches those layouts. Use the original Snapintosh keyboard translation after
+strict 0x32 normalization and its descriptor-driven mouse translation after
+exact shape checks. These host tests consume synthetic descriptors/events,
+not real Yoga I2C bytes. A real publisher still needs exclusive verified
+ownership and a source-qualified IOHIKeyboard legacy ABI. First on-device
+acceptance: a physical Tab key moves focus in Setup Assistant, with one clean press/release and no stuck modifier. The exact #93 standard
+symbol table also defines the stock HID-to-legacy mapping and stock keymap:
+Apple's [Cosmo table](https://github.com/apple-oss-distributions/IOHIDFamily/blob/IOHIDFamily-2238.120.5/IOHIDFamily/Cosmo_USB2ADB.c#L78)
+maps page-7 Tab usage 0x2b to legacy keycode 0x30. Do not call the mapping
+through a raw symbol address or inject fake operating-system events.
+
+
+## Physical #94 result (CRC-valid snapshot 2436)
+The compact #94 menu booted. CRC persisted through 100.747 s with no panic.
+GENI retained I2C firmware 0x303, clock configuration 0x21 and enabled idle
+FIFOs. SCL counters were 0x702818 and both bus lines sampled high (IOS=3).
+M_IRQ_EN was 0x33c0007e on every sample: exactly the common GENI mask defined
+in Linux's include/linux/soc/qcom/geni-se.h, not proof of any owner or of an
+IRQ being pending. It has no DONE/RX/TX FIFO service bits. There was no HID
+transfer; zero external xHCI/IOKit USB/HID counts and zero connected SS0 ports
+do not establish a USB hardware failure when there is no device attached.
+
+The isolated input prototype now preserves this entire physical IRQ mask; the
+donor's requested mask changes are virtual and emit no IRQ-register writes.
+It still requires an external exclusive controller lease, independently held
+IRQ dispatch, exact clock/SCL/FIFO configuration, and both bus lines idle.
+After validating the two actual device descriptors, it permits at most one
+plain input-FIFO read per asserted endpoint attention, using the donor
+classification and the measured report layouts. A failed lease/transport
+retires the session and releases its held keys/buttons through the already
+registered sink. No GPIO writes, DMA, power/reset/feature commands, hardware
+recovery loop, report capture or logs. Touchpad test is only the 0x06
+relative-mouse collection if the current device mode emits it; no gestures
+or switch to that mode is implied.
+
+Host end-to-end acceptance uses the original donor's bus model and generated
+Windows-capability fixtures, not captured physical input. One Tab down/up
+and relative move/button/wheel reach model sinks; media is ignored, no
+attention sends no transfer, and lost IRQ ownership retires both sinks.
+The freestanding arm64e compile does not link IOKit or install a driver.
+
+### What a defensible native lease needs
+* Use live board ACPI resources for identity (QUP0 SE0, I2C1 and its two
+  devices/attention pins) and the pinned platform resources for matching,
+  not the numerical IRQ register pattern. Existing #94 ADT has no
+  mapped resource or native matching provider for it. A boot argument,
+  disabled stock driver or IORegistry node is not sufficient ownership.
+* Look for a documented UEFI platform handoff: PI I2C I/O protocols are
+  preboot abstractions; PI 1.8 section 17 makes the post-ExitBootServices I2C
+  configuration platform-specific. The current loader has no QUP0 handoff
+  or supported firmware runtime claim. OpenProtocolInformation from a
+  future firmware-only probe can identify Boot Services consumers, not
+  certify firmware/SMM/remote-controller release after handoff. No evidence
+  justifies unbinding firmware or writing these registers from #94.
+* Implement one board-exact kernel provider with an assigned/checked MMIO
+  range and IRQ domain ownership; require provenance for firmware release.
+  Publish only an opt-in lab provider (no default matching); serialize start,
+  reads, stop and terminal fault retirement. Disable/deregister its own
+  claimed IRQ while polling with the pre-existing mask, never a bare
+  whole-controller GIC write or guessed claim. Linux DTS and Windows
+  ownership prove it is usable by those platform drivers, not by ours.
+* Separately bind an exact-build supported physical HID publisher (currently
+  no verified native ABI or external kext path). Standard XNU attach/open
+  only establishes OS registry exclusivity, not firmware relinquishment.
+  Do not substitute raw symbol addresses or synthetic OS key injection.
+  Native acceptance requires a physical Tab moving Setup Assistant focus;
+  model events alone do not satisfy it.
+
+
+## Upstream native source reuse (local prototype, no shipped bootstrap)
+
+[Sheng's arm64e public-source builder](https://github.com/UniXNU/UniXNU/blob/6f346bb4616a5e04e97f7d8fbc5d6a301fb2e7f4/scripts/build-sheng-source-drivers.py)
+is a compile audit, not a family link. The user is correct that source
+adaptation is the normal route: [Asteroids' actual 24A446 recipe](https://github.com/filipnavara/UniXNU-asteroids/blob/9f07af3b0bb431a01de12ab92f531619a7104083/scripts/build-native-legacy-display-27.py#L392-L512)
+compiles the IOHIDDevice publisher, qualifies stock ABI bindings, strips
+the eager module initializer, and links the late object into its native board
+archive. [The on-device input notes](https://unixnu.com/devices/asteroids-filipnavara#input)
+record the later lock-order correction. This does not require a third-party
+kext loader or user-space virtual HID service. Do not port old binary
+addresses, slot fixtures, or the phone-specific event-driver gesture hook.
+
+The Yoga macOS profile already pins the public IOHIDFamily 2238.120.5
+(e31e90a24c27ad6cbe981650d12a1a4124065b03) at build time; the stock
+26C5035r IOHIDFamily in the sealed fileset is newer (2360.60.6). Use the
+known public source/SDK compile pipeline first, then verify the actual
+target ABI/imports. A name table is never evidence of layout or runtime
+registration. The optional --publisher-object report accepts only an actual
+arm64e object from the selected profile compiler and checks the named import
+set; it explicitly does not claim slot or ptrauth qualification.
+
+The local YogaNativeKeyboard source is a deliberately minimal built-in
+IOHIDDevice publisher. It accepts a previously matched physical QTEC
+keyboard and checks the same provider lease *before* it will start. The bus
+preparation step reads and verifies the real HID descriptor; only then can
+an owning work loop instantiate the publisher and connect its sink. Each
+successful physical poll supplies one standard full key state through
+handleReport; final release precedes detach. No consumer/trackpad controls,
+user-space equivalent, physical input capture, or automatic boot hooks.
+ASan/UBSan exercises lifecycle, rejected ownership, descriptor-to-register
+order, registrar/start failure, canonical Tab and final release in the host
+model. It does not validate C++ layout or run the class in an Apple kernel.
+
+Companion patch xnu-board-class-registration.patch is the exact upstream
+Asteroids lock-order helper, checked with git apply --check against the
+XNU source pinned by #94 (ac9718f, xnu-12377.121.6). It is deliberately
+not in the kernel build series. It serializes the original board class
+constructors with normal kext loading; it does not change any code-sign,
+HID entitlement or boot policy. The actual installed #94 kernel has no such
+registrar definition. Do not reuse naked preModLoad in a later matching
+thread: upstream observed a lock inversion with postModLoad.
+
+The Linux 32-MHz regression [reported on the exact Yoga model](https://lists.openwall.net/linux-kernel/2026/09/29/437)
+is a real bring-up warning. Our CRC was clock divider 2, SCL high/low/cycle
+7/10/24 (consistent with 400 kHz if the source is 19.2 MHz); it is not the
+report's failing divider-4/high-3 setting. A clock-select readback plus
+known rate or measurement is necessary to claim actual tSCL. Preserve the
+current clock and timings until the owner is known; no clock writes added.
+
+
+### Compile-only keyboard audit, still disabled on normal builds
+
+The isolated device branch adds an optional keyboard_source_audit dispatch to
+the same macos-26 workflow that produced #94. It uses the already built XNU
+compile records and Apple generated Kernel.framework declarations. The
+upstream board-class registration patch is compiled only in a disposable
+source copy against the actual OSKext recipe; no active build series or boot
+payload is changed. Audit mode intentionally skips prelink, packaging and
+firmware. Its sole optional retained artifact is report.json (pins, hashes,
+tool version and undefined symbol names; no kernel, SDK headers, code/signing
+material, HID reports or system logs).
+
+After verifying an approved run's provenance, feed the report and the
+exact existing sealed #94 kernel into tools/check-yoga-native-hid-link-contract.py
+with --publisher-report to compare the real compiler's IOHID imports with the
+original family. That's a prerequisite for a target-aware link, not proof of
+C++ layout, a cross-family linker binding or runtime registration. The Windows
+executor cannot run Apple's compiler/SDK preparation; Windows tests use
+models solely for behavior and do not substitute any header for Apple ABI.

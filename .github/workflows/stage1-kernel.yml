@@ -13,6 +13,11 @@ on:
         options:
           - default
           - input-display-2424
+      keyboard_source_audit:
+        description: Compile the source keyboard only on the isolated lab branch (no boot bundle)
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -27,6 +32,12 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 240
     steps:
+      - name: Keep the keyboard audit on its isolated branch
+        if: inputs.keyboard_source_audit && github.ref != 'refs/heads/lab/yoga-native-keyboard-source'
+        run: |
+          echo 'The keyboard compiler audit requires the isolated source branch.'
+          exit 1
+
       - name: Check out device repository
         uses: actions/checkout@v4
         with:
@@ -166,7 +177,35 @@ jobs:
           git -C "$UNIXNU_OUT_DIR/tree/drivers/ArmCpu" apply "$GITHUB_WORKSPACE/UniXNU-yoga-slim7x/patches/armcpu/hamoa-12-cpu.patch"
           ./unixnu build kernel --skip-prelink
 
+      - name: Check out exact Snapintosh headers for the isolated audit
+        if: inputs.keyboard_source_audit
+        uses: actions/checkout@v4
+        with:
+          repository: ccmd16/Snapintosh-X1E
+          ref: a33e9de7dcdf7f6b5615c5b37a60a2cfacfb90a8
+          path: yoga-keyboard-donor
+          sparse-checkout: Snapintosh/drivers/snap-i2c-hid/src
+          persist-credentials: false
+
+      - name: Compile the Yoga keyboard against the real ARM64e profile (not linked)
+        if: inputs.keyboard_source_audit
+        run: |
+          set -euo pipefail
+          python3 UniXNU-yoga-slim7x/tools/build-yoga-hid-profile-object.py \
+            --unixnu-root UniXNU --tree "$UNIXNU_OUT_DIR/tree" \
+            --donor yoga-keyboard-donor --out "$RUNNER_TEMP/yoga-keyboard-source-audit" --registrar-source-audit
+
+      - name: Retain only the keyboard source audit receipt
+        if: inputs.keyboard_source_audit
+        uses: actions/upload-artifact@v4
+        with:
+          name: yoga-keyboard-source-audit
+          path: ${{ runner.temp }}/yoga-keyboard-source-audit/report.json
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Prelink the macOS kernel and extensions
+        if: ${{ !inputs.keyboard_source_audit }}
         id: prelink
         working-directory: UniXNU
         run: |
@@ -190,6 +229,7 @@ jobs:
           shasum -a 256 kernel.prelinked.macho > SHA256SUMS
 
       - name: Build UniXNU.efi and EL2-capable DarwinBoot.efi
+        if: ${{ !inputs.keyboard_source_audit }}
         run: |
           set -euo pipefail
           (
@@ -208,6 +248,7 @@ jobs:
                  "$UNIXNU_OUT_DIR/tree/build/DarwinBoot/RELEASE_CLANGPDB/AARCH64/DarwinBoot.efi"
 
       - name: Restore Rust Cargo, NativeMetal V2 & Mesa IR3 cache
+        if: ${{ !inputs.keyboard_source_audit }}
         uses: actions/cache@v4
         with:
           path: |
@@ -220,6 +261,7 @@ jobs:
             yoga-nativemetal-v2-macos27-
 
       - name: Build macOS 27.3 UniXNU/NativeMetal (NativeAdrenoMetalV2) GPU addon and extended TrustCache
+        if: ${{ !inputs.keyboard_source_audit }}
         run: |
           set -euo pipefail
           python3 UniXNU-yoga-slim7x/tools/build-yoga-gpu-addon-ci.py \
@@ -229,6 +271,7 @@ jobs:
             --out-trust "$RUNNER_TEMP/yoga-owner.trustcache"
 
       - name: Seal and verify the USB root ESP archive
+        if: ${{ !inputs.keyboard_source_audit }}
         env:
           YOGA_BOOT_PROFILE: ${{ inputs.boot_profile || (github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-internal-input-2424' && 'input-display-2424') || 'default' }}
         run: |
@@ -248,7 +291,7 @@ jobs:
           find "$UNIXNU_OUT_DIR/logs" -maxdepth 2 -name '*.log' -exec cp {} stage1-out/logs/ \; || true
 
       - name: Record the macOS prelink result
-        if: always()
+        if: ${{ !inputs.keyboard_source_audit && (always()) }}
         env:
           PRELINK_OUTCOME: ${{ steps.prelink.outcome }}
         run: |
@@ -259,13 +302,14 @@ jobs:
           fi
 
       - name: Collect failure logs if anything failed
-        if: failure()
+        if: ${{ !inputs.keyboard_source_audit && (failure()) }}
         run: |
           set -euo pipefail
           mkdir -p stage1-out/logs
           find UniXNU/out -path '*/logs/*.log' -exec cp {} stage1-out/logs/ \; || true
 
       - name: Upload the USB root ESP
+        if: ${{ !inputs.keyboard_source_audit }}
         uses: actions/upload-artifact@v4
         with:
           name: yoga-slim7x-usb-root-esp
@@ -275,7 +319,7 @@ jobs:
           retention-days: 7
 
       - name: Upload build logs
-        if: always()
+        if: ${{ !inputs.keyboard_source_audit && (always()) }}
         uses: actions/upload-artifact@v4
         with:
           name: yoga-slim7x-usb-root-logs
@@ -284,7 +328,7 @@ jobs:
           retention-days: 7
 
       - name: Upload the prelinked macOS kernel and binding report
-        if: steps.prelink.outcome == 'success'
+        if: ${{ !inputs.keyboard_source_audit && (steps.prelink.outcome == 'success') }}
         uses: actions/upload-artifact@v4
         with:
           name: yoga-slim7x-prelinked-kernel

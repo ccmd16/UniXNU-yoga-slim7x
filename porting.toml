@@ -15,6 +15,7 @@ inputs = ["Lenovo Yoga Slim 7x (Qualcomm Snapdragon X Elite X1E-78-100, 12x Oryo
 configuration = ["Format 2 board.toml targets macos-27.3-26C5035r with yoga_slim7x_macos_defconfig and the verified source storage runtime."]
 procedure = ["Validate configuration with ./unixnu defconfig yoga_slim7x_macos_defconfig -D ../UniXNU-yoga-slim7x and porting-record.py check."]
 findings = [
+  "The explicitly selected input-display-2424 profile uses pinned-XNU-verified compact numeric spellings for nine flags. Normal profile argument values are unchanged.",
   "The default packer path remains the prior kernel argument set. An explicit workflow profile selects two opt-in lab switches for GENI prerequisites and packed XR10 comparison without enabling physical HID transfers.",
   "The independent input/display lab menu explicitly enables only the clock-gated SS0 and GENI probes, with early CDC and SS1 disabled. No other board boot flags or kernel config are changed.",
   "Enable the diagnostic USB service census in the packaged arguments. The internal GENI preflight remains opt-in; loader, storage extents and boot sequencing are unchanged.",
@@ -71,6 +72,7 @@ inputs = ["Stock Lenovo ARM64 UEFI firmware with GOP 2944x1840 eDP scanout and e
 configuration = ["Boot UniXNU.efi / Payloads/DarwinBoot.efi directly from external USB ESP without modifying internal NVMe."]
 procedure = ["Build DarwinBoot.efi and verify UEFI handoff to EL1 kernel entry."]
 findings = [
+  "DarwinBoot at 59fcf5d has CommandLine[1024] with space for NUL, returning EFI_BAD_BUFFER_SIZE before loading the kernel at 1024 bytes or more. The installer checks this before media writes and again on the final concrete arguments.",
   "The dedicated input-display-2424 seal passes two fixed opt-in flags through the unchanged EFI loader. No EFI or ACPI ownership grant, reset, trust configuration, or boot-device behavior is introduced.",
   "Expanded memory@80000000 in dts/yoga_slim7x.dts from 16 GiB (0x4_0000_0000) to 64 GiB span (0x10_0000_0000) covering Yoga's high DRAM window (0x8_8000_4000..0xa_0000_4000) so XNU _wimg_to_pte(VM_WIMG_WCOMB) maps DRAM BOs as Normal NC (0x44) instead of Device-GRE (0x0c), and extended pack-stage1-esp.py to validate optional GpuAddon ADT slots and 4-module extended TrustCaches.",
   "Require the X1E GPUCC base and size as well as chip ID in the packed ADT. No new firmware.",
@@ -158,6 +160,7 @@ inputs = ["UEFI GOP framebuffer for 14.5-inch 2944x1840 OLED eDP panel."]
 configuration = ["Stage 1 uses macos-verbose-text-console (vc-text=1) on DarwinBoot GOP PE_state.video; GopFramebuffer is enabled for the IOBSD transition."]
 procedure = ["Confirm vc-text=1 kernel console renders on panel during Stage 1 boot."]
 findings = [
+  "The compact XR10 diff and raw-shadow spellings are numerically equivalent in the pinned XNU parser; display behavior is unchanged from the intended #94 diagnostics.",
   "The input-display-2424 profile adds fb-xr10-raw-shadow=1 and the independent xr10_raw counter over #93. Validate pixel parity and separate boot-log map/flush/copy ticks from visual responsiveness.",
   "Opt-in fb-xr10-raw-shadow=1 compares packed XR10 pixels before CPU colour conversion, retaining the original volatile 32-bit GOP stores and cache synchronization. The shadow has the same size; representation changes and mapping/layout rebinds invalidate it. The independent writer counts the selected path as xr10_raw. Host benchmarks and pixel parity are not panel FPS. Hardware A/B pending; keep off by default.",
   "For the 2944x1840 b3a8 colour-plane CPU path only, maintain all 21667840 colour bytes before any read but omit unused trailing alpha/padding from cache maintenance. Require page-aligned mapping, exact stride and sufficient allocation; fb-xr10-full-flush=1 restores the previous full flush. Keep the original volatile GOP stores, barrier, shadow, and GPU handoff policy. xr10_spared accumulates omitted bytes and xr10_path_slow counts map + flush + copy over 1/60 s; neither measures presentation FPS. Hardware A/B pending.",
@@ -222,6 +225,7 @@ inputs = ["Yoga right-side USB 1 SS2, the 26C5035r IPSW System and cryptex volum
 configuration = ["Use the right xHCI controller with 512-byte logical USB sectors, the verified System and cryptex windows, and a packed APFS Data seed held in RAM."]
 procedure = ["Build and verify the root windows, confirm the physical external USB sector ranges, and publish the System and Data devices from the native USB transport."]
 findings = [
+  "The installer now reserves worst-case valid USB geometry/log/optional Data and ZAP suffix bytes before allocating media extents, and checks the exact final line before replacing the ESP menu.",
   "The USB/HID probes are isolated from the external-root SS2 controller. No changes to root storage rings, disk layout, filesystem, Data journal, or integrity checks.",
   "The input census counts registered IOKit services only. It does not enumerate on the raw USB bus, reset its controller, drive additional transfers or record USB identifiers; block I/O ownership is unchanged.",
   "Keep the existing log slots and polling schedule. In quiet boots up to eleven extra checkpoints can make previously unchanged snapshots dirty before tick 60. No root or Data layout change.",
@@ -414,7 +418,7 @@ evidence = [
 id = "input"
 status = "planned"
 components = []
-paths = ["package/yoga-usb/YogaHidInput.cpp", "package/yoga-usb/YogaUsbTransport.cpp", "package/yoga-usb/YogaUsbTransport.h", "package/yoga-usb/YogaHidReadiness.h", "package/yoga-usb/YogaPeripheralProbe.h", "package/yoga-usb/YogaInputWire.h", "package/yoga-usb/YogaGeniHid.h", "package/yoga-usb/YogaUsbNativePath.h", "tests/yoga-peripherals.cpp", "tests/yoga-native-input.cpp", "tests/yoga-peripherals.py", "docs/yoga-input-next.md", "docs/yoga-input-2424.md", "docs/yoga-input-firmware-lab.md", "package/yoga-input-lab/**", "tests/yoga-snap-donor-proof.c", "tests/yoga-efi-input-proof.c"]
+paths = ["package/yoga-usb/YogaHidInput.cpp", "package/yoga-usb/YogaUsbTransport.cpp", "package/yoga-usb/YogaUsbTransport.h", "package/yoga-usb/YogaHidReadiness.h", "package/yoga-usb/YogaPeripheralProbe.h", "package/yoga-usb/YogaInputWire.h", "package/yoga-usb/YogaGeniHid.h", "package/yoga-usb/YogaUsbNativePath.h", "tests/yoga-peripherals.cpp", "tests/yoga-native-input.cpp", "tests/yoga-peripherals.py", "docs/yoga-input-next.md", "docs/yoga-input-2424.md", "docs/yoga-input-firmware-lab.md", "package/yoga-input-lab/**", "tests/yoga-snap-donor-proof.c", "tests/yoga-efi-input-proof.c", "tests/yoga-physical-input.c", "tests/yoga-qtec-fixtures.h", "tests/yoga-native-keyboard-publisher.cpp", "tests/yoga-keyboard-iokit-model.h", "tools/test-yoga-snap-donor.py", "tools/check-yoga-native-hid-link-contract.py", "tools/build-yoga-hid-profile-object.py"]
 inputs = ["Built-in I2C-HID keyboard and precision touchpad on Yoga Slim 7x."]
 configuration = ["Staged for Stage 4 after Stage 2 userland bring-up."]
 procedure = ["Port I2C-HID keyboard and touchpad driver to UniXNU."]
@@ -514,6 +518,7 @@ inputs = ["GOP vc-text=1 framebuffer console and USB CDC serial logging."]
 configuration = ["Add vc-text=1 when on-screen kernel text and serial mirroring are needed."]
 procedure = ["Capture early DarwinBoot and XNU console output on screen and serial."]
 findings = [
+  "External logger geometry and identity remain unchanged by the #94 menu correction. The guard regression covers 1023/1024/1025 bytes with the dynamic root/log/ZAP suffix.",
   "Add a CRC-tested hid_lab outcome plus optional aggregate IRQ mask, SCL counter, and line values. The boot worker never reads a FIFO element or writes a register in this opt-in probe. Record it even when the actual transport has no owner.",
   "Host mock coverage checks failed clock gates and skipped MMIO, registry scan instability and CRC persistence. The display sample separately logs XR10 path budget and avoided cache bytes.",
   "Snapshot 2334 ended normal console capture at stage 11 (0.758 s); first writer row was tick 60 (120.806 s). Persist a heartbeat every fifth tick before 60, then keep the prior cadence. Exercise display counters, opt-in guarded GENI readiness, USB service census cadence and stale sampler state through the dual-slot CRC recovery test.",
@@ -591,11 +596,12 @@ evidence = [
 id = "packaging"
 status = "planned"
 components = ["XnuPrelink"]
-paths = ["tests/yoga-lab-profile.py", "tests/yoga-launch-policy.py", "scripts/build-yoga-usb-storage.py", "tools/pack-yoga-isc.py", "scripts/package.sh", ".github/workflows/package.yml", ".github/workflows/stage1-kernel.yml", "tools/**", "patches/armcpu/**", "patches/unixnu/**"]
+paths = ["tests/yoga-lab-profile.py", "tests/yoga-darwinboot-budget.ps1", "tests/yoga-launch-policy.py", "scripts/build-yoga-usb-storage.py", "tools/pack-yoga-isc.py", "scripts/package.sh", ".github/workflows/package.yml", ".github/workflows/stage1-kernel.yml", "tools/**", "patches/armcpu/**", "patches/unixnu/**"]
 inputs = ["UniXNU Format 2 packaging and macos-26 GitHub Actions CI."]
 configuration = ["stage1-kernel.yml validates the porting record, signs and validates the pinned IPSW windows, prelinks the native EL1 4 KiB kernel, and packages it with the EFI loaders, verified policy bundle and Data seed."]
 procedure = ["Run stage1-kernel.yml and porting-record.yml on every push to main."]
 findings = [
+  "New reusable PowerShell and Python preflights reject overlength DarwinBoot menus at 1024/1025 bytes; packaging checks a bounded RAM suffix and installation checks the selected Data/RAM suffix too.",
   "Workflow dispatch input-display-2424, or a push to the one isolated lab/yoga-internal-input-2424 ref, packs exactly two new lab arguments through the normal seal path; default leaves both off. Test that contradictory flags and implicit enablement are refused, and run the XR10 raw-shadow test before packaging.",
   "Run the XR10 conversion regression on the macOS runner before assembling Yoga ESP artifacts.",
   "Extended tools/build-yoga-gpu-addon-ci.py to withhold supportsBGR10A2 and isRGB10A2GammaSupported alongside supportsExtendedXR10Formats=NO in NativeAdrenoMetalV2.mm, log exact XR10 IOSurface fourcc/plane/bpr/alloc, and map XR10 pixel formats (550/551/554/555 -> Bgr10A2Unorm + plane-1 R8Unorm, 552/553 -> Rgba16Float) in rust/native-metal-v2-ffi/src/lib.rs.",

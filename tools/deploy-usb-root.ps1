@@ -9,6 +9,14 @@ param(
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
+function Assert-DarwinBootBudget([string]$BootLine) {
+    # DarwinBoot reserves CommandLine[1024] with space for a final NUL.
+    if ($BootLine -cnotmatch '^[\x20-\x7e]+$' -or $BootLine.Length -gt 1023) {
+        throw ('DarwinBoot command line must be 1..1023 printable ASCII bytes; got ' + $BootLine.Length +
+               '. Refusing to install a menu the loader would reject.')
+    }
+}
+
 $partition = Get-Partition -DriveLetter $DataDrive
 $disk = Get-Disk -Number $partition.DiskNumber
 $volume = Get-Volume -DriveLetter $DataDrive
@@ -21,6 +29,18 @@ if ($disk.BusType -ne 'USB' -or $disk.IsBoot -or $disk.IsSystem -or $disk.Logica
     $espVolume[0].FileSystem -ne 'FAT32') {
     throw 'Expected the Yoga USB exFAT data partition and its FAT32 EFI partition on the same external disk.'
 }
+
+$bundleRoot = (Resolve-Path -LiteralPath $Bundle).ProviderPath
+$manifest = Get-Content -Raw -LiteralPath (Join-Path $bundleRoot 'manifest.json') | ConvertFrom-Json
+if (-not $manifest.usb_root_extent_required) { throw 'Expected a verified USB root ESP bundle.' }
+
+# Guard the largest representable USB geometry before allocating a log, ZAP
+# or Data extent. The final concrete line is checked before any ESP change.
+$maxSuffix = ' yoga-usb-root-lba=4294967295 yoga-usb-root-sectors=4294967295 yoga-usb-log-lba=4294967295 yoga-usb-log-id=' +
+             ('f' * 32)
+if ($EnableDataJournal) { $maxSuffix += ' yoga-data-lba=4294967295 yoga-data-id=' + ('f' * 32) }
+$maxSuffix += ' yoga-zap-lba=4294967295 yoga-zap-bytes=16384'
+Assert-DarwinBootBudget ($manifest.boot_args + $maxSuffix)
 
 $media = "${DataDrive}:\UniXNU\macos-27.3-26C5035r"
 $layout = Get-Content -Raw -LiteralPath (Join-Path $media 'usb-media-layout.json') | ConvertFrom-Json
@@ -248,9 +268,6 @@ try {
     }
 } finally { $raw.Dispose() }
 
-$bundleRoot = (Resolve-Path -LiteralPath $Bundle).ProviderPath
-$manifest = Get-Content -Raw -LiteralPath (Join-Path $bundleRoot 'manifest.json') | ConvertFrom-Json
-if (-not $manifest.usb_root_extent_required) { throw 'Expected a verified USB root ESP bundle.' }
 $deployment = 'Payloads\UsbRoot-' + $Revision
 $installed = $espRoot + 'EFI\UniXNU\' + $deployment
 $source = Join-Path $bundleRoot 'esp\EFI\UniXNU\Payloads'
@@ -281,7 +298,9 @@ if ([regex]::Matches($config, [regex]::Escape($arg)).Count -ne 1) { throw 'Unexp
 $storageArgs = "yoga-usb-root-lba=$lba yoga-usb-root-sectors=$sectors yoga-usb-log-lba=$logLba yoga-usb-log-id=$logId"
 if ($EnableDataJournal) { $storageArgs += " yoga-data-lba=$dataLba yoga-data-id=$dataId" }
 if ($zapLba -gt 0 -and $zapBytes -gt 0) { $storageArgs += " yoga-zap-lba=$zapLba yoga-zap-bytes=$zapBytes" }
-$config = $config.Replace($arg, ('args = "' + $manifest.boot_args + ' ' + $storageArgs + '"'))
+$fullBootArgs = $manifest.boot_args + ' ' + $storageArgs
+Assert-DarwinBootBudget $fullBootArgs
+$config = $config.Replace($arg, ('args = "' + $fullBootArgs + '"'))
 
 $null = [IO.Directory]::CreateDirectory($installed)
 foreach ($name in $files) {

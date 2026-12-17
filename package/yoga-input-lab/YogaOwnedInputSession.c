@@ -1,0 +1,88 @@
+/* SPDX-License-Identifier: MIT */
+#include "YogaOwnedInputSession.h"
+
+static void wipe(uint8_t *p,uint32_t n) {
+    volatile uint8_t *v=p;
+    while(n--) *v++=0;
+}
+void yoga_input_stop(struct yoga_input_session *s) {
+    if(!s || !s->online) return;
+    s->online=false;
+    s->prepared=false;
+    const bool live=s->sink.online(s->sink.context);
+    yoga_physical_release(&s->route,live?s->sink.key:0,live?s->sink.move:0,s->sink.context);
+    s->owner=0;
+    s->sink=(struct yoga_input_sink){0};
+}
+
+static bool sink_ready(enum yoga_snap_hid_target target,const struct yoga_input_sink *sink) {
+    return sink && sink->online && sink->online(sink->context) &&
+        (target==YOGA_SNAP_KEYBOARD ? sink->key!=0 :
+         target==YOGA_SNAP_TOUCHPAD ? sink->move && sink->scroll : false);
+}
+enum yoga_snap_result yoga_input_prepare(struct yoga_input_session *s,
+     const struct yoga_snap_lease *lease, enum yoga_snap_hid_target target, uint8_t *work, uint32_t cap) {
+    if(!s || !lease || !lease->attention || !work || !cap || cap>I2C_HID_MAX_RDESC ||
+        (target!=YOGA_SNAP_KEYBOARD && target!=YOGA_SNAP_TOUCHPAD)) return YOGA_SNAP_UNOWNED;
+    if(s->attempted) return YOGA_SNAP_ALREADY_ATTEMPTED;
+    s->attempted=true;
+    enum yoga_snap_result status=yoga_snap_probe_one(lease,target,work,cap,&s->report);
+    if(status==YOGA_SNAP_OK) {
+        const bool bound=target==YOGA_SNAP_KEYBOARD?
+            yoga_physical_bind_keyboard(&s->route,work,s->report.descriptor.rdesc_length):
+            yoga_physical_bind_pointer(&s->route,work,s->report.descriptor.rdesc_length);
+        if(!bound) status=YOGA_SNAP_INVALID_DESC;
+    }
+    wipe(work,cap);
+    if(status==YOGA_SNAP_OK) {
+        s->owner=lease;
+        s->target=target;
+        s->prepared=true;
+    }
+    return status;
+}
+bool yoga_input_connect(struct yoga_input_session *s,const struct yoga_input_sink *sink) {
+    if(!s || !s->prepared || s->online || !s->owner ||
+       !s->owner->exclusive(s->owner->owner) || !sink_ready(s->target,sink)) return false;
+    s->sink=*sink;
+    s->online=true;
+    return true;
+}
+enum yoga_snap_result yoga_input_bind(struct yoga_input_session *s,
+     const struct yoga_snap_lease *lease, enum yoga_snap_hid_target target,
+     const struct yoga_input_sink *sink, uint8_t *work, uint32_t cap) {
+    if(!sink_ready(target,sink)) return YOGA_SNAP_UNOWNED;
+    const enum yoga_snap_result status=yoga_input_prepare(s,lease,target,work,cap);
+    if(status!=YOGA_SNAP_OK) return status;
+    return yoga_input_connect(s,sink)?YOGA_SNAP_OK:YOGA_SNAP_UNOWNED;
+}
+
+enum yoga_input_poll yoga_input_poll_one(struct yoga_input_session *s,uint8_t *wire,uint32_t cap) {
+    if(!s || !s->online) return YOGA_INPUT_RETIRED;
+    if(!wire || cap<s->report.descriptor.max_input || !s->sink.online(s->sink.context)) {
+        yoga_input_stop(s);
+        return YOGA_INPUT_RETIRED;
+    }
+    const uint32_t n=s->report.descriptor.max_input;
+    enum yoga_snap_result status=yoga_snap_read_one(s->owner,s->target,&s->report,wire,cap);
+    if(status!=YOGA_SNAP_OK) {
+        wipe(wire,n);
+        if(status==YOGA_SNAP_NO_ATTENTION) return YOGA_INPUT_IDLE;
+        yoga_input_stop(s);
+        return YOGA_INPUT_RETIRED;
+    }
+    enum yoga_input_poll verdict=YOGA_INPUT_FILTERED;
+    struct i2c_hid_input frame;
+    if(i2c_hid_classify_input(&s->report.layout,wire,n,&frame)==I2C_HID_IN_REPORT &&
+       s->sink.online(s->sink.context)) {
+        if (s->target==YOGA_SNAP_KEYBOARD) {
+            const int r=yoga_physical_keys(&s->route,wire,n,s->sink.key,s->sink.context);
+            if(r==HID_KBD_EVENTS) verdict=YOGA_INPUT_FRAME;
+        } else {
+            const int r=yoga_physical_pointer(&s->route,wire,n,s->sink.move,s->sink.scroll,s->sink.context);
+            if(r==HID_POINTER_EVENTS) verdict=YOGA_INPUT_FRAME;
+        }
+    }
+    wipe(wire,n);
+    return verdict;
+}

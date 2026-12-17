@@ -142,6 +142,27 @@ Write-Host "Safely eject ${DriveLetter}: after verifying the bundle manifest."
 
 
 LAB_PROFILE_FLAGS = ("yoga-hid-lab-prereqs=1", "fb-xr10-raw-shadow=1")
+LAB_COMPACT = {
+    "fb-xr10-diff", "fb-xr10-raw-shadow", "yoga-cx-probe",
+    "yoga-gpu-bringup", "yoga-gpu-live", "yoga-hid-lab-prereqs", "yoga-hid-probe",
+    "yoga-usb-census", "yoga-usb-ss0-probe",
+}
+DARWINBOOT_ARG_BYTES = 1023
+MAX_USB_RAM_SUFFIX = (
+    " yoga-usb-root-lba=4294967295 yoga-usb-root-sectors=4294967295"
+    " yoga-usb-log-lba=4294967295 yoga-usb-log-id=" + "f"*32 +
+    " yoga-zap-lba=4294967295 yoga-zap-bytes=16384"
+)
+
+
+def checked_boot_args(args, suffix=""):
+    complete=args+suffix
+    if not complete or any(not 32 <= ord(ch) <= 126 for ch in complete):
+        raise ValueError("DarwinBoot requires a nonempty printable ASCII command line")
+    if len(complete)>DARWINBOOT_ARG_BYTES:
+        raise ValueError(f"DarwinBoot supports {DARWINBOOT_ARG_BYTES} argument bytes; "
+                         f"selected arguments plus reserved USB suffix occupy {len(complete)}")
+    return complete
 
 def compose_kernel_args(payload, usb_root, profile):
     values = [str(x) for x in payload.get("kernel_args",
@@ -158,12 +179,19 @@ def compose_kernel_args(payload, usb_root, profile):
         if any(k in keys for k in ("yoga-early-usb-debug", "yoga-usb-ss1-probe",
                                    "fb-xr10-full-flush", "yoga-data-lba", "yoga-data-id")):
             raise ValueError("conflicting arguments on the input-display profile")
+        if any(keys.count(name) > 1 for name in LAB_COMPACT):
+            raise ValueError("ambiguous duplicate numeric flag in the compact lab profile")
         values.extend(LAB_PROFILE_FLAGS)
+        # These nine consumers were checked against the pinned XNU parser.
+        values=[t[:-2] if t.endswith("=1") and t[:-2] in LAB_COMPACT else t for t in values]
     elif profile != "default":
         raise ValueError("unrecognized lab profile")
     if usb_root:
         values.extend(("native-source-storage=1", "yoga-usb-root=1"))
-    return " ".join(values)
+    args=" ".join(values)
+    # The concrete installer separately checks the actual RAM or Data suffix.
+    checked_boot_args(args, MAX_USB_RAM_SUFFIX if usb_root else "")
+    return args
 
 
 def main():
@@ -257,6 +285,8 @@ def main():
             shutil.copy2(args.gpu_addon, payloads_dir / 'kernel.macho.gpuaddon')
             print(f'GPU addon: {args.gpu_addon.stat().st_size} bytes, GpuAddon ADT slot checked')
     early_reset_args = f'yoga-early-reset=1 {kernel_args}'
+    if not usb_root:
+        checked_boot_args(early_reset_args)
     early_reset_kernel = 'kernel.early-reset.macho'
     reset_after = '_PE_init_platform'
     reset_delay = 4

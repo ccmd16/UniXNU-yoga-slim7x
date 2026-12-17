@@ -1,0 +1,2 @@
+# Preserve the exact upstream patch blob and its diff context whitespace.
+xnu-board-class-registration.patch -text -whitespace
