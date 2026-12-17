@@ -257,3 +257,31 @@ boot-time registration or GENI transfer, and no controller, hardware,
 or pre-login operation is implied. A regular build never enables this
 runner-only path. The unresolved physical gate is a verified board resource
 owner and exclusive post-ExitBootServices I2C lease.
+
+### Native keyboard trial (`native-keyboard-ram`)
+
+Only the exact source branch may run this build. The experimental
+kernel links the 26C5035r typed publisher, masked ArmCpu IRQ
+reservation, source-owned Yoga provider and audited Snapintosh
+FIFO logic. Verification requires the stock generic keyboard
+personality from the hash-pinned OS mount (not a spoofed Apple VID)
+before a package can exist. CI leaves XNU caches restore-only.
+
+The trial ADT exports the sole QUP0 SE0 register window and GPIO67
+input as disjoint IOPlatformDevice resources, without moving the
+existing first arm-io range or any old nub. The `ykb=1` command-line
+boot profile remains within the checked RAM COW budget, refuses a
+persistent journal and installs no stock System changes. No standard
+profile activates the driver. Runtime adopts only an already coherent
+source-clock/firmware state and an exclusive, already masked INTID405.
+The donor polls only this physical QTEC keyboard and never programs
+power, resets, DMA, clocks, pins, masks, or another controller. Failure
+retires the driver and sends release if registered. The first runtime
+check is a physical Tab key changing focus in Setup Assistant. Neither
+the package nor prelink receipt asserts that hardware test passed.
+
+CRC-latched diagnostics are aggregate only. `ykb_state=1/2/3/4` means
+waiting/ambiguous/attaching/attach failed, `32/33` online/retired, and
+`0x100 | (resource-status << 4) | transport-status` is the bounded start
+failure (published as decimal). `ykb_frames` counts successfully
+accepted reports only and does not log key identities or imply UI focus.

@@ -22,6 +22,10 @@ CLASS = "18YogaNativeKeyboard"
 ENTRY = {"_yoga_native_keyboard_start", "_yoga_native_keyboard_deliver",
          "_yoga_native_keyboard_stop", REGISTRAR, ABI["TABLE"]}
 LATE = "__GLOBAL__sub_I_YogaNativeKeyboard.cpp"
+OWNED_ENTRY = {"_yoga_qup0_bootstrap","_yoga_qup0_attach_keyboard_owner","_yoga_kbd_snapshot",
+               "_armcpu_yoga_kbd_irq_domain","_armcpu_yoga_kbd_irq_reserve",
+               "_armcpu_yoga_kbd_irq_owned","_armcpu_yoga_kbd_irq_release",
+               "_yoga_keyboard_worker_start","_yoga_input_prepare","_yoga_snap_probe_one"}
 OWN = {0, 1, 7, 190, 191, 275, 277, 284}
 PATCH_BLOB = "48ca709e0d4ee10c3cc411f727a794d5ee4829ea"
 REQUIRE = ABI["require"]
@@ -154,10 +158,11 @@ def check_no_mod_init(obj, expect_init):
     REQUIRE(init == expected, "unexpected automatic keyboard initializer placement")
 
 
-def result(plan, data, record):
-    native = macho_names(data, MACH["select"](data, KERNEL), ENTRY)
+def result(plan, data, record, owned=False):
+    required = ENTRY | (OWNED_ENTRY if owned else set())
+    native = macho_names(data, MACH["select"](data, KERNEL), required)
     stock = macho_names(data, MACH["select"](data, HID), plan["bindings"])
-    REQUIRE(set(native) == ENTRY and all(
+    REQUIRE(set(native) == required and all(
         info[1] == b"__TEXT_EXEC" for n, info in native.items() if n != ABI["TABLE"]),
         "final native kernel lacks the linked class, registrar or lifecycle entries")
     REQUIRE({n: hex(info[0]) for n, info in stock.items()} == plan["bindings"],
@@ -168,7 +173,8 @@ def result(plan, data, record):
             and all(b["owner"] == HID.decode() for b in branches),
             "the exact original-method branches were not relocated into retained IOHIDFamily")
     return {
-        "stage": "inert-fileset-linked", "supported_profile": "macos-27.3-26C5035r",
+        "stage": "owned-provider-linked" if owned else "inert-fileset-linked",
+        "supported_profile": "macos-27.3-26C5035r",
         "fileset_sha256": record["candidate_sha256"], "original_sha256": plan["original_sha256"],
         "baseline_sha256": plan["baseline_sha256"], "publisher_sha256": plan["object_sha256"],
         "virtual_slots": plan["slots"], "original_relocated_methods": len(branches),
@@ -182,6 +188,7 @@ def main():
     p.add_argument("--audit", type=Path, required=True)
     p.add_argument("--fixture", type=Path, required=True)
     p.add_argument("--fileset", type=Path, required=True)
+    p.add_argument("--owned", action="store_true", help="require actual native provider and IRQ symbols")
     a = p.parse_args()
     REQUIRE(os.environ.get("GITHUB_ACTIONS") == "true" and
             os.environ.get("GITHUB_REF") == "refs/heads/lab/yoga-native-keyboard-source",
@@ -216,7 +223,7 @@ def main():
         REQUIRE(SHA((audit / "YogaNativeKeyboard.o").read_bytes()) == plan["object_sha256"],
                 "the linked-object plan changed")
         REQUIRE(data and record["candidate_sha256"] != plan["baseline_sha256"], "unchanged baseline is not a link")
-        json_write(report_path, result(plan, data, record))
+        json_write(report_path, result(plan, data, record, a.owned))
         print("PASS dormant Yoga keyboard class and registrar linked into an isolated MH_FILESET (not packaged or run)")
 
 

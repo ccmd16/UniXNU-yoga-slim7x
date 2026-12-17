@@ -8,6 +8,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tomllib
 import zipfile
 from pathlib import Path
 
@@ -142,6 +143,8 @@ Write-Host "Safely eject ${DriveLetter}: after verifying the bundle manifest."
 
 
 LAB_PROFILE_FLAGS = ("yoga-hid-lab-prereqs=1", "fb-xr10-raw-shadow=1")
+KEYBOARD_LAB_FLAG = "ykb=1"
+KEYBOARD_LAB_PROFILE = "native-keyboard-ram"
 LAB_COMPACT = {
     "fb-xr10-diff", "fb-xr10-raw-shadow", "yoga-cx-probe",
     "yoga-gpu-bringup", "yoga-gpu-live", "yoga-hid-lab-prereqs", "yoga-hid-probe",
@@ -169,7 +172,7 @@ def compose_kernel_args(payload, usb_root, profile):
               ["-v", "serial=3", "vc-text=1", "timebase-hz=19200000", "debug=0x14e"])]
     tokens = " ".join(values).split()
     keys = [t.lstrip("-").split("=", 1)[0] for t in tokens]
-    if any(t.split("=", 1)[0] in keys for t in LAB_PROFILE_FLAGS):
+    if any(t.split("=", 1)[0] in keys for t in (*LAB_PROFILE_FLAGS,KEYBOARD_LAB_FLAG)):
         raise ValueError("new experimental switches must be selected via the lab profile")
     if profile == "input-display-2424":
         mandatory = {"yoga-hid-probe=1", "fb-xr10-diff=1"}
@@ -184,6 +187,10 @@ def compose_kernel_args(payload, usb_root, profile):
         values.extend(LAB_PROFILE_FLAGS)
         # These nine consumers were checked against the pinned XNU parser.
         values=[t[:-2] if t.endswith("=1") and t[:-2] in LAB_COMPACT else t for t in values]
+    elif profile == KEYBOARD_LAB_PROFILE:
+        if not usb_root or any(k in keys for k in ("yoga-data-lba", "yoga-data-id")):
+            raise ValueError("native keyboard lab requires ordinary USB root with RAM COW")
+        values.append(KEYBOARD_LAB_FLAG)
     elif profile != "default":
         raise ValueError("unrecognized lab profile")
     if usb_root:
@@ -193,6 +200,36 @@ def compose_kernel_args(payload, usb_root, profile):
     checked_boot_args(args, MAX_USB_RAM_SUFFIX if usb_root else "")
     return args
 
+
+
+def keyboard_lab_receipt(args,usb_root):
+    if args.boot_profile != KEYBOARD_LAB_PROFILE:
+        if args.kbd_stock_receipt or args.kbd_link_receipt:
+            raise ValueError("the normal package may not request the physical keyboard resource")
+        return None
+    if not usb_root or not args.kbd_stock_receipt or not args.kbd_link_receipt:
+        raise ValueError("keyboard lab requires exact verified System and link receipts")
+    receipt = json.loads(args.kbd_stock_receipt.read_text())
+    profile = args.unixnu_root / "profiles/os/macos-27.3-26C5035r/profile.toml"
+    exact_os = tomllib.loads(profile.read_text())["root"]["os_image_sha256"]
+    bundles = [b for b in receipt["bundles"].values() if b]
+    subjects = {"com.apple.iokit.IOHIDEventDriver", "com.apple.AppleUserHIDDrivers"}
+    candidates = sorted({b["id"] for b in bundles if b["id"] in subjects and any(
+        p["kind"] == "generic-keyboard-candidate" and
+        p["selectors"].get("IOClass") in ("IOHIDEventDriver","AppleUserHIDEventService","IOUserHIDEventService")
+        for p in b["personalities"])})
+    if receipt["os_image_sha256"] != exact_os or not candidates:
+        raise ValueError("the exact verified OS did not establish a stock compatible keyboard matcher")
+    linked = json.loads(args.kbd_link_receipt.read_text())
+    with args.kernel.open("rb") as kernel:
+        actual_sha = hashlib.file_digest(kernel,"sha256").hexdigest()
+    if linked["stage"] != "owned-provider-linked" or linked["fileset_sha256"] != actual_sha or \
+       linked["virtual_slots"] != 334 or linked["original_relocated_methods"] != 75 or \
+       linked["automatic_initializer"] is not False or linked["hardware_active"] is not False:
+        raise ValueError("native keyboard owner is not link-qualified for this kernel")
+    return {"stock_system_image_sha256":exact_os,"matching_candidates":candidates,
+            "original_fileset_sha256":actual_sha,"runtime_qualified":False,
+            "persistence":"ram-only","no_endpoint_power_or_reset":True}
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -207,7 +244,9 @@ def main():
     parser.add_argument('--gpu-addon', type=Path)
     parser.add_argument('--output-dir', required=True, type=Path)
     parser.add_argument('--unique-chip-id', default='0x1122334455667788')
-    parser.add_argument('--boot-profile', choices=('default','input-display-2424'), default='default')
+    parser.add_argument('--boot-profile', choices=('default','input-display-2424',KEYBOARD_LAB_PROFILE), default='default')
+    parser.add_argument('--kbd-stock-receipt', type=Path, help='digest-verified stock HID selectors from the exact System mount')
+    parser.add_argument('--kbd-link-receipt', type=Path, help='receipt for this exact native keyboard fileset')
     args = parser.parse_args()
     usb_root = args.root_policies is not None
     if usb_root != (args.data_seed is not None) or usb_root != (args.trust_cache is not None):
@@ -245,6 +284,7 @@ def main():
     payload_cfg = board_config.get('payload', {})
     try:
         kernel_args = compose_kernel_args(payload_cfg, usb_root, args.boot_profile)
+        keyboard_lab = keyboard_lab_receipt(args, usb_root)
     except ValueError as exc:
         parser.error(str(exc))
 
@@ -271,6 +311,11 @@ def main():
     adt_bytes = devicetree.generate(dtb_path, board_config, unique_chip_id=args.unique_chip_id,
                                    root_policies=usb_root, data=usb_root, trust=usb_root,
                                    addon=args.gpu_addon is not None)
+
+    if keyboard_lab is not None:
+        from runpy import run_path
+        overlay = args.device_root / "tools/prepare-yoga-qup0-resource-adt.py"
+        adt_bytes = run_path(str(overlay))["plan"](adt_bytes)
 
     shutil.copy2(args.unixnu_efi, boot_dir / 'BOOTAA64.EFI')
     shutil.copy2(args.darwinboot_efi, payloads_dir / 'DarwinBoot.efi')
@@ -367,6 +412,8 @@ def main():
         'files': {p.relative_to(out_dir).as_posix(): p.stat().st_size for p in files},
         'sha256': hashes,
     }
+    if keyboard_lab is not None:
+        manifest['native_keyboard_lab'] = keyboard_lab
     if not usb_root:
         manifest['early_reset'] = {'after': reset_after, 'delay_seconds': reset_delay, 'boot_args': early_reset_args}
     manifest_path = out_dir / 'manifest.json'

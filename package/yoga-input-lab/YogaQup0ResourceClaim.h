@@ -1,0 +1,165 @@
+/* SPDX-License-Identifier: MIT */
+#pragma once
+
+#include "YogaQup0Timing.h"
+#include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOService.h>
+#include <libkern/c++/OSData.h>
+#include <pexpert/pexpert.h>
+#include <libkern/libkern.h>
+
+extern "C" bool yoga_safe_mmio_rd32(const volatile uint32_t *, uint32_t *, uint64_t *);
+
+namespace yoga::keylease {
+/* Implemented in ArmCpu under the same lock used by native SPI attach/share.
+ * Exactly INTID405, level, APPS group1, masked/nonpending/inactive at claim.
+ * A snapshot or a local driver mutex is not an acceptable implementation. */
+struct IrqDomain {
+    void *domain;
+    bool (*reserveMasked)(void *, IOService *, uint32_t);
+    bool (*stillMaskedOwner)(void *, IOService *, uint32_t);
+    void (*releaseMasked)(void *, IOService *, uint32_t);
+};
+
+enum class Acquire { ReadyReadOnly, Disabled, WrongNub, OpenBusy, IrqUnavailable,
+                     MapUnavailable, ClockUnverified };
+struct ResourceClaim {
+    static constexpr uint64_t QupAddress=0x00b80000, QupSize=0x4000;
+    static constexpr uint64_t AttentionAddress=0x0f143000, AttentionSize=0x1000;
+    static constexpr uint64_t ClockPage=GccBase+0x42000, ClockSize=0x1000;
+    static constexpr uint32_t ControllerIntid=405;
+    IOService *provider=nullptr;
+    IOService *client=nullptr;
+    IrqDomain irq{};
+    IOMemoryMap *geni=nullptr, *keyboardGpio=nullptr, *gcc=nullptr;
+    bool reserved=false, opened=false, quarantined=false;
+
+    ResourceClaim()=default;
+    ResourceClaim(const ResourceClaim &)=delete;
+    ResourceClaim &operator=(const ResourceClaim &)=delete;
+
+    static bool property(IOService *n,const char *k,const void *v,unsigned count) {
+        auto *p=OSDynamicCast(OSData,n->getProperty(k));
+        return p && p->getLength()==count && !memcmp(p->getBytesNoCopy(),v,count);
+    }
+    static bool match(IOService *provider) {
+        static const char compat[]="lenovo,yoga-slim7x-qup0-se0";
+        static const uint32_t irqSpec[]={0,373,4};
+        static const uint32_t protocol=3, addr=0x3a, desc=1, pin=67, version=1;
+        return provider && !provider->isInactive() &&
+            property(provider,"compatible",compat,sizeof(compat)) &&
+            property(provider,"interrupts",irqSpec,sizeof(irqSpec)) &&
+            property(provider,"qup-protocol",&protocol,sizeof(protocol)) &&
+            property(provider,"hid-keyboard-address",&addr,sizeof(addr)) &&
+            property(provider,"hid-descriptor-register",&desc,sizeof(desc)) &&
+            property(provider,"hid-attention-gpio",&pin,sizeof(pin)) &&
+            property(provider,"ownership-policy-version",&version,sizeof(version));
+    }
+    static bool verifyDeviceMemory(IOService *p,unsigned index,uint64_t start,uint64_t size) {
+        auto *region=p->getDeviceMemoryWithIndex(index);
+        return region && region->getLength()==size && region->getPhysicalAddress()==start;
+    }
+
+    bool stillOwns() const {
+        return provider && client && opened && reserved && !provider->isInactive() &&
+               provider->isOpen(client) && irq.stillMaskedOwner(irq.domain,client,ControllerIntid);
+    }
+    static bool guardedRead(IOMemoryMap *m,uint64_t offset,uint32_t &value) {
+        if (!m || !m->getVirtualAddress() || m->getLength()<4 ||
+            offset>m->getLength()-4 || (offset&3u)) return false;
+        auto *p=reinterpret_cast<const volatile uint32_t *>(m->getVirtualAddress()+offset);
+        uint64_t esr=0;
+        return yoga_safe_mmio_rd32(p,&value,&esr);
+    }
+    bool cpuRead(uint64_t address, uint32_t &value) const {
+        if(!stillOwns()) return false;
+        if(address>=ClockPage && address-ClockPage<ClockSize) {
+            const uint32_t offset=uint32_t(address-GccBase);
+            if(offset==GccBranch || offset==GccRcgr || offset==GccDfs || offset==GccRcgr+4 ||
+               (offset>=GccRcgr+0x1c && offset<=GccRcgr+0x38 && (offset&3u)==0))
+                return guardedRead(gcc,address-ClockPage,value);
+            return false;
+        }
+        if(address==QupAddress+GeniSelect || address==QupAddress+GeniDivider ||
+           address==QupAddress+GeniScl)
+            return guardedRead(geni,address-QupAddress,value);
+        if(address==AttentionAddress || address==AttentionAddress+4)
+            return guardedRead(keyboardGpio,address-AttentionAddress,value);
+        return false;
+    }
+    int attentionLevel() const {
+        auto read=[this](uint64_t a,uint32_t &v){return cpuRead(a,v);};
+        return keylease::attention(read,KbdPin);
+    }
+    Timing liveTiming() const {
+        auto read=[this](uint64_t a,uint32_t &v){return cpuRead(a,v);};
+        uint32_t state=0;
+        /* Linux programs the selected SE clock performance index into
+         * SE_GENI_CLK_SEL. The first lab version qualifies that same active
+         * DFS level and stable physical 19.2 MHz XO path only. If DFS is
+         * disabled, no mapping from an arbitrary selector is asserted. */
+        if(!read(GccBase+GccDfs,state)) return Timing::Unreadable;
+        const uint32_t level=(state>>1)&15;
+        const Timing why=keylease::timing(read,(state&1u) && level<8,level);
+        uint32_t after=0;
+        if(why==Timing::Good &&
+           (!read(GccBase+GccDfs,after) || state!=after)) return Timing::Changing;
+        return why;
+    }
+
+    void clearMaps() {
+        if(gcc) { gcc->release(); gcc=nullptr; }
+        if(keyboardGpio) { keyboardGpio->release(); keyboardGpio=nullptr; }
+        if(geni) { geni->release(); geni=nullptr; }
+    }
+    void detachMapsButQuarantine() {
+        clearMaps();
+        quarantined=true; // keep both the open and native IRQ claim until reboot
+    }
+    void releaseReadOnly() {
+        if(quarantined) return;
+        clearMaps();
+        if(reserved) { irq.releaseMasked(irq.domain,client,ControllerIntid); reserved=false; }
+        if(opened) { provider->close(client); opened=false; }
+        if(client) { client->release(); client=nullptr; }
+        if(provider) { provider->release(); provider=nullptr; }
+        irq={};
+    }
+
+    Acquire acquireReadOnly(IOService *nub,IOService *owningDriver,const IrqDomain &d) {
+        // Lifecycle is owned by a single serialized IOKit gate.
+        unsigned opt=0;
+        if(!PE_parse_boot_argn("ykb",&opt,sizeof(opt)) || opt!=1)
+            return Acquire::Disabled;
+        if(provider) return Acquire::OpenBusy;
+        if(!owningDriver || owningDriver->getProvider()!=nub || !match(nub) ||
+           nub->getResources()!=kIOReturnSuccess || nub->getDeviceMemoryCount()!=2 ||
+           !verifyDeviceMemory(nub,0,QupAddress,QupSize) ||
+           !verifyDeviceMemory(nub,1,AttentionAddress,AttentionSize))
+            return Acquire::WrongNub;
+        if(!d.domain || !d.reserveMasked || !d.stillMaskedOwner || !d.releaseMasked)
+            return Acquire::IrqUnavailable;
+        if(!nub->open(owningDriver,0,nullptr)) return Acquire::OpenBusy; // never seize
+        provider=nub;provider->retain();client=owningDriver;client->retain();
+        irq=d;opened=true;
+        if(!irq.reserveMasked(irq.domain,client,ControllerIntid)) {
+            releaseReadOnly();return Acquire::IrqUnavailable;
+        }
+        reserved=true;
+        constexpr IOOptionBits options=kIOMapAnywhere|kIOMapInhibitCache|kIOMapReadOnly;
+        geni=provider->mapDeviceMemoryWithIndex(0,options);
+        keyboardGpio=provider->mapDeviceMemoryWithIndex(1,options);
+        // This shared GCC page is read-only status, not a GCC power/clock lease.
+        auto *descriptor=IODeviceMemory::withRange(ClockPage,ClockSize);
+        gcc=descriptor?descriptor->map(options):nullptr;
+        if(descriptor) descriptor->release();
+        if(!geni || !keyboardGpio || !gcc) {
+            releaseReadOnly();return Acquire::MapUnavailable;
+        }
+        if(liveTiming()!=Timing::Good || attentionLevel()<0) {
+            releaseReadOnly();return Acquire::ClockUnverified;
+        }
+        return Acquire::ReadyReadOnly;
+    }
+};
+} // namespace yoga::keylease

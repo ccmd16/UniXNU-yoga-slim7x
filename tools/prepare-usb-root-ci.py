@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Prepare verified policy inputs from the pinned IPSW on the macOS runner."""
 import hashlib
+import json
+import os
 from pathlib import Path
 import re
 import runpy
@@ -62,7 +64,7 @@ def signature_cache(component, index):
     return 'unknown', None
 
 
-def audit_boot_signatures(system, index):
+def audit_boot_signatures(system, index, stock_hid=None, system_pin=None):
     # Use the framework's read-only attachment. Never follow an absolute
     # image symlink into the host filesystem, or execute guest programs.
     mount = runpy.run_path('scripts/make-macos-data-seed.py')['os_mount']
@@ -100,6 +102,11 @@ def audit_boot_signatures(system, index):
                               'Runtime launch is unverified.')
                         continue
                 raise ValueError('signature verification failed for ' + rel)
+
+        if stock_hid:
+            inspect = runpy.run_path(str(Path(__file__).resolve().with_name("inspect-yoga-stock-hid.py")))
+            proof = inspect["receipt_for_root"](root,system_pin)
+            stock_hid.write_text(json.dumps(proof,indent=2,default=lambda _: "<data>")+"\n")
 
 
 def yoga_seed_builder():
@@ -174,7 +181,12 @@ def main(tree, work):
         if name == 'OS':
             system = image
 
-    audit_boot_signatures(system, cache_index((work / 'yoga.trustcache').read_bytes()))
+    inspect_hid = os.environ.get("YOGA_VERIFY_STOCK_HID") == "1"
+    if inspect_hid and (os.environ.get("GITHUB_ACTIONS") != "true" or
+                       os.environ.get("GITHUB_REF") != "refs/heads/lab/yoga-native-keyboard-source"):
+        raise ValueError("stock HID evidence is only generated in the exact keyboard CI branch")
+    audit_boot_signatures(system, cache_index((work / 'yoga.trustcache').read_bytes()),
+                          work/"yoga-stock-hid.json" if inspect_hid else None,pins["os_image_sha256"])
     policies = work / 'yoga-root-policies'
     subprocess.run([sys.executable, str(tree / 'scripts/make-root-policies.py'), '--tree', str(tree),
                     '--output', str(policies), *windows], check=True)

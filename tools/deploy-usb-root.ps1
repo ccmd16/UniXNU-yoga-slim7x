@@ -33,6 +33,10 @@ if ($disk.BusType -ne 'USB' -or $disk.IsBoot -or $disk.IsSystem -or $disk.Logica
 $bundleRoot = (Resolve-Path -LiteralPath $Bundle).ProviderPath
 $manifest = Get-Content -Raw -LiteralPath (Join-Path $bundleRoot 'manifest.json') | ConvertFrom-Json
 if (-not $manifest.usb_root_extent_required) { throw 'Expected a verified USB root ESP bundle.' }
+if ($manifest.boot_profile -eq 'native-keyboard-ram' -and
+    ($EnableDataJournal -or $manifest.native_keyboard_lab.persistence -ne 'ram-only')) {
+    throw 'The experimental native keyboard profile is RAM COW only; no persistent Data journal is allowed.'
+}
 
 # Guard the largest representable USB geometry before allocating a log, ZAP
 # or Data extent. The final concrete line is checked before any ESP change.

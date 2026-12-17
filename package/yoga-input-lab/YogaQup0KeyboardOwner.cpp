@@ -1,0 +1,173 @@
+/* SPDX-License-Identifier: MIT */
+#include "YogaQup0KeyboardNative.h"
+#include <IOKit/IOCommandGate.h>
+#include <IOKit/IOTimerEventSource.h>
+#include <IOKit/IOWorkLoop.h>
+#include <libkern/c++/OSKext.h>
+#include <mach/kmod.h>
+
+extern "C" kmod_info_t g_kernel_kmod_info;
+extern "C" OSReturn OSKextRegisterBoardClasses(const char *,void (*)(void));
+extern "C" void yoga_qup0_owner_static_init(void)
+    __asm__("__GLOBAL__sub_I_YogaQup0KeyboardOwner.cpp");
+
+static uint32_t gYogaKbdPhase=0;
+static uint32_t gYogaKbdFrames=0;
+static void yogaKbdPhase(uint32_t phase) {
+    __atomic_store_n(&gYogaKbdPhase,phase,__ATOMIC_RELEASE);
+}
+extern "C" uint64_t yoga_kbd_snapshot() {
+    return (uint64_t(__atomic_load_n(&gYogaKbdFrames,__ATOMIC_RELAXED))<<32) |
+           __atomic_load_n(&gYogaKbdPhase,__ATOMIC_ACQUIRE);
+}
+
+class YogaQup0KeyboardOwner final : public IOService {
+    OSDeclareDefaultStructors(YogaQup0KeyboardOwner)
+    yoga::keylease::NativeKeyboardTransport device;
+    IOWorkLoop *loop=nullptr;
+    IOTimerEventSource *timer=nullptr;
+    IOCommandGate *command=nullptr;
+    bool timerAdded=false,commandAdded=false,attempted=false,stopping=false;
+    static constexpr unsigned PollMs=8;
+
+    static void fired(OSObject *self,IOTimerEventSource *) {
+        auto *owner=OSDynamicCast(YogaQup0KeyboardOwner,self);
+        if(!owner || owner->stopping || !owner->timer) return;
+        if(!owner->attempted) {
+            owner->attempted=true;
+            const auto status=owner->device.startSerialized(owner->getProvider(),owner);
+            owner->setProperty("yoga-kbd-start-result",uint32_t(status),32);
+            yogaKbdPhase(status==YOGA_SNAP_OK ? 32u :
+                        0x100u | (uint32_t(owner->device.lastClaim)<<4) | uint32_t(status));
+            if(status!=YOGA_SNAP_OK) return;
+        } else {
+            const auto result=owner->device.pollSerialized();
+            if(result==YOGA_INPUT_RETIRED) {
+                owner->setProperty("yoga-kbd-retired",kOSBooleanTrue);
+                yogaKbdPhase(33);
+                return;
+            }
+            if(result==YOGA_INPUT_FRAME)
+                __atomic_add_fetch(&gYogaKbdFrames,1u,__ATOMIC_RELAXED);
+        }
+        owner->timer->setTimeoutMS(PollMs);
+    }
+    static IOReturn quiet(OSObject *self,void *,void *,void *,void *) {
+        auto *owner=OSDynamicCast(YogaQup0KeyboardOwner,self);
+        if(!owner) return kIOReturnBadArgument;
+        owner->stopping=true;
+        if(owner->timer) owner->timer->cancelTimeout();
+        owner->device.stopSerialized();
+        return kIOReturnSuccess;
+    }
+    void disposeSources() {
+        if(timer) {
+            timer->cancelTimeout();
+            if(timerAdded) loop->removeEventSource(timer);
+            timerAdded=false;
+            timer->release();timer=nullptr;
+        }
+        if(command) {
+            if(commandAdded) loop->removeEventSource(command);
+            commandAdded=false;
+            command->release();command=nullptr;
+        }
+        if(loop) {loop->release();loop=nullptr;}
+    }
+
+public:
+    bool start(IOService *nub) override {
+        // The qualified UI/event driver comes from the stock verified OS.
+        // A later boot caller supplies this real IOPlatformDevice, and the
+        // lab profile must explicitly select the compact ykb flag.
+        if(!yoga::keylease::ResourceClaim::match(nub) || !IOService::start(nub)) return false;
+        loop=IOWorkLoop::workLoop();
+        if(loop) {command=IOCommandGate::commandGate(this,quiet);timer=IOTimerEventSource::timerEventSource(this,fired);}
+        commandAdded=command && timer && loop->addEventSource(command)==kIOReturnSuccess;
+        timerAdded=commandAdded && loop->addEventSource(timer)==kIOReturnSuccess;
+        if(!timerAdded) {disposeSources();IOService::stop(nub);return false;}
+        // This work loop runs no bus I/O until the explicit guarded start.
+        // No waits, registration work or I2C logic run on the boot thread.
+        if(timer->setTimeoutMS(250)!=kIOReturnSuccess) {
+            disposeSources();IOService::stop(nub);return false;
+        }
+        return true;
+    }
+    void stop(IOService *nub) override {
+        if(command && commandAdded && command->runAction(quiet)!=kIOReturnSuccess) {
+            // Removing the source goes through the same work-loop gate.
+            // No callback can re-arm after it is detached, even if the
+            // command gate is being torn down by its provider.
+            if(timer && timerAdded) {
+                timer->cancelTimeout();
+                (void)loop->removeEventSource(timer);
+                timerAdded=false;
+            }
+            (void)quiet(this,nullptr,nullptr,nullptr,nullptr);
+        }
+        disposeSources();
+        IOService::stop(nub);
+    }
+    void free() override {
+        disposeSources();
+        IOService::free();
+    }
+};
+OSDefineMetaClassAndStructors(YogaQup0KeyboardOwner,IOService)
+
+/* Verified prepare/attach function; no eager caller in this translation
+ * unit. The lab build strips the owner's automatic static init. */
+extern "C" IOService *yoga_qup0_attach_keyboard_owner(IOService *nub) {
+    unsigned armed=0;
+    if(!PE_parse_boot_argn("ykb",&armed,sizeof(armed)) || armed!=1 ||
+       !yoga::keylease::ResourceClaim::match(nub))
+        return nullptr;
+    static bool attempted=false;
+    if(__atomic_exchange_n(&attempted,true,__ATOMIC_ACQ_REL) ||
+       OSKextRegisterBoardClasses(g_kernel_kmod_info.name,yoga_qup0_owner_static_init)!=kOSReturnSuccess)
+        return nullptr;
+    auto *owner=OSTypeAlloc(YogaQup0KeyboardOwner);
+    if(!owner) return nullptr;
+    const bool attached=owner->init() && owner->attach(nub);
+    if(attached && owner->start(nub)) return owner;
+    if(attached) owner->detach(nub);
+    owner->release();
+    return nullptr;
+}
+
+/* Called from the board's existing asynchronous post-start worker, after
+ * the platform has published its ADT nubs. Default boots return before
+ * registry lookup and never instantiate this class. Match exactly one
+ * resource; polling the IOKit registry is not retrying a bus operation. */
+extern "C" void yoga_qup0_bootstrap(void) {
+    unsigned armed=0;
+    if(!PE_parse_boot_argn("ykb",&armed,sizeof(armed)) || armed!=1) return;
+    static bool chosen=false;
+    static IOService *lifetime=nullptr;
+    if(__atomic_load_n(&chosen,__ATOMIC_ACQUIRE)) return;
+    yogaKbdPhase(1);
+    auto *matching=IOService::nameMatching("yoga-kbd-qup0");
+    if(!matching) return;
+    auto *iter=IOService::getMatchingServices(matching);
+    matching->release();
+    if(!iter) return;
+    IOService *want=nullptr;
+    unsigned found=0;
+    while(auto *item=iter->getNextObject()) {
+        auto *candidate=OSDynamicCast(IOService,item);
+        if(!yoga::keylease::ResourceClaim::match(candidate)) continue;
+        if(!want) {want=candidate;want->retain();}
+        ++found;
+    }
+    iter->release();
+    if(found>1) yogaKbdPhase(2);
+    if(found==1 && !__atomic_exchange_n(&chosen,true,__ATOMIC_ACQ_REL)) {
+        yogaKbdPhase(3);
+        lifetime=yoga_qup0_attach_keyboard_owner(want);
+        if(!lifetime) yogaKbdPhase(4);
+    }
+    if(want) want->release();
+    /* Hold the commissioning reference until shutdown. No ownership or
+     * device record leaves the kernel. */
+    (void)lifetime;
+}

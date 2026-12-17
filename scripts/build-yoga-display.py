@@ -397,6 +397,29 @@ if keyboard_audit:
     hid_plan['check_no_mod_init'](late.read_bytes(), False)
     bindings = {n: int(v, 16) for n, v in plan['bindings'].items()}
     extra_objects += [late, *emit_collection_bindings(folder, 'keyboard', bindings, bindings)]
+    if os.environ.get('YOGA_OWNED_QUP0_BUILD') == '1':
+        report = json.loads((folder / 'report.json').read_text())
+        native = report['owned_provider_compile']['objects']
+        expected = {'YogaQup0KeyboardOwner.o', 'YogaPhysicalInput.o', 'YogaOwnedInputSession.o',
+                    'YogaSnapI2CProof.o', 'YogaKeyboardWorker.o', 'geni-i2c.o',
+                    'hid-rdesc.o', 'i2c-hid.o', 'hid-keyboard.o', 'hid-pointer.o'}
+        require(set(native) == expected, 'exact source-owned Yoga keyboard units')
+        owned_dir = folder / 'owned-input'
+        for name, expected_sha in sorted(native.items()):
+            old = owned_dir / name
+            require(digest(old) == expected_sha, 'qualified original ARM64e compiler output ' + name)
+            if name == 'YogaQup0KeyboardOwner.o':
+                new = owned_dir / 'YogaQup0KeyboardOwner.late.o'
+                hid_plan['check_no_mod_init'](old.read_bytes(), True)
+                run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+                     '--globalize-symbol=__GLOBAL__sub_I_YogaQup0KeyboardOwner.cpp', old, new])
+                hid_plan['check_no_mod_init'](new.read_bytes(), False)
+                extra_objects.append(new)
+                extra_sources.append(new)
+            else:
+                extra_objects.append(old)
+            extra_sources.append(old)
+        print('Included the verified source-owned QUP0 keyboard lifecycle and donor FIFO')
     extra_sources += [obj, late, plan_path, auditor,
                       device / 'tools/check-yoga-hid-slot-abi.py',
                       device / 'tools/check-yoga-legacy-input-link.py',

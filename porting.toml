@@ -15,6 +15,7 @@ inputs = ["Lenovo Yoga Slim 7x (Qualcomm Snapdragon X Elite X1E-78-100, 12x Oryo
 configuration = ["Format 2 board.toml targets macos-27.3-26C5035r with yoga_slim7x_macos_defconfig and the verified source storage runtime."]
 procedure = ["Validate configuration with ./unixnu defconfig yoga_slim7x_macos_defconfig -D ../UniXNU-yoga-slim7x and porting-record.py check."]
 findings = [
+  "Only the reviewed isolated keyboard transition may select native-keyboard-ram with the single ykb switch. Normal arguments and board profile selection are unchanged.",
   "A single isolated keyboard branch transition may link a dormant fileset in CI with a restore-only cache. The stage still excludes package generation, device boot, hardware changes and ordinary branch outputs.",
   "The independent keyboard source audit checks the actual profile compiler's class size and authenticated slots against its pinned 26C5035r HID fixture. No defaults, boot arguments, or security settings changed.",
   "The explicitly selected input-display-2424 profile uses pinned-XNU-verified compact numeric spellings for nine flags. Normal profile argument values are unchanged.",
@@ -112,6 +113,7 @@ inputs = ["Yoga firmware MADT: 12 Oryon v1 cores in three four-core clusters, GI
 configuration = ["ArmCpu and ArmDTPlatform with the SM8750 Oryon fragment, Hamoa affinity support, timebase-hz=19200000, smp=1 and armcpu-self-ipi=1."]
 procedure = ["Verify single-core and SMP bring-up at EL1 with native 4 KiB translation tables."]
 findings = [
+  "The optional Yoga input driver reserves only the existing nonsecure masked, level INTID 405 with the native registration lock. No GIC writes or global interrupt ownership change.",
   "The lab board adds only read-only SS0 and GENI enable flags. CPU topology, clock rates, scheduler policy and CPU driver are unchanged; device evidence is pending.",
   "Input observability does not change CPU bring-up, timer routing or clock policy. USB counts are from a periodic IORegistry observer, not an interrupt handler.",
   "CI #87 reports all 12 cores online with timer and IPI masks 0xfff. This comparison changes console work while retaining the existing CPU clock and timer settings.",
@@ -162,6 +164,7 @@ inputs = ["UEFI GOP framebuffer for 14.5-inch 2944x1840 OLED eDP panel."]
 configuration = ["Stage 1 uses macos-verbose-text-console (vc-text=1) on DarwinBoot GOP PE_state.video; GopFramebuffer is enabled for the IOBSD transition."]
 procedure = ["Confirm vc-text=1 kernel console renders on panel during Stage 1 boot."]
 findings = [
+  "The keyboard archive addition is limited to the isolated build and keeps the default display/Metal/XR10 profile and original first arm-io range unchanged.",
   "The compact XR10 diff and raw-shadow spellings are numerically equivalent in the pinned XNU parser; display behavior is unchanged from the intended #94 diagnostics.",
   "The input-display-2424 profile adds fb-xr10-raw-shadow=1 and the independent xr10_raw counter over #93. Validate pixel parity and separate boot-log map/flush/copy ticks from visual responsiveness.",
   "Opt-in fb-xr10-raw-shadow=1 compares packed XR10 pixels before CPU colour conversion, retaining the original volatile 32-bit GOP stores and cache synchronization. The shadow has the same size; representation changes and mapping/layout rebinds invalidate it. The independent writer counts the selected path as xr10_raw. Host benchmarks and pixel parity are not panel FPS. Hardware A/B pending; keep off by default.",
@@ -227,6 +230,7 @@ inputs = ["Yoga right-side USB 1 SS2, the 26C5035r IPSW System and cryptex volum
 configuration = ["Use the right xHCI controller with 512-byte logical USB sectors, the verified System and cryptex windows, and a packed APFS Data seed held in RAM."]
 procedure = ["Build and verify the root windows, confirm the physical external USB sector ranges, and publish the System and Data devices from the native USB transport."]
 findings = [
+  "The isolated keyboard package may use only RAM copy-on-write. Normal ESP, boot-log/root extent and original journal behavior are unchanged.",
   "The installer now reserves worst-case valid USB geometry/log/optional Data and ZAP suffix bytes before allocating media extents, and checks the exact final line before replacing the ESP menu.",
   "The USB/HID probes are isolated from the external-root SS2 controller. No changes to root storage rings, disk layout, filesystem, Data journal, or integrity checks.",
   "The input census counts registered IOKit services only. It does not enumerate on the raw USB bus, reset its controller, drive additional transfers or record USB identifiers; block I/O ownership is unchanged.",
@@ -307,6 +311,7 @@ inputs = ["Qualcomm Adreno X1-85 (chip_id 0x43050c01, A7xx architecture)."]
 configuration = ["Target UniXNU/Adreno740 + UniXNU/AdrenoMetal (ADRENO_7XX_GEN2 lineage) with live EL1 X1E GMU/SMMU/GX bring-up."]
 procedure = ["Keep X1-85 GPUCC/SMMU-CB1/GMU/HFI/OOB GX live from EL1, hand off to Adreno740 SMMU CB0 + NativeAdrenoRing + NativeAdrenoSubmit + native_adreno_publish + AGXAccelerator (IOAccelerator), and pair with macOS 27.3 AdrenoMetal/Turnip bundle."]
 findings = [
+  "The shared board report worker can start the optional Yoga input owner after phase three without changing GPU, scanout or power policy.",
   "Packed XR10 comparison changes only a CPU scanout representation and no GPU responsibility. An explicit lab pack can opt in, with the current mode retained when the profile is not selected.",
   "This candidate changes framebuffer cache maintenance, not Adreno ownership, firmware, power votes, or Metal ABI. Keep the prior full flush available and compare real hardware timing before declaring a GPU acceleration improvement.",
   "The I2C preflight and USB class census do not request GPU/clock transitions or control the storage controller. They execute on the existing sampler, independently of scanout.",
@@ -425,6 +430,7 @@ inputs = ["Built-in I2C-HID keyboard and precision touchpad on Yoga Slim 7x."]
 configuration = ["Staged for Stage 4 after Stage 2 userland bring-up."]
 procedure = ["Port I2C-HID keyboard and touchpad driver to UniXNU."]
 findings = [
+  "The experimental owner uses the existing exact arm64e HID publisher, board-private QUP0/IRQ lease, exact GPIO and preserved clock, and directly reused bounded FIFO donor. No reset, SET_POWER, DMA, consumer events or keystroke logs. On-device input is not yet demonstrated.",
   "The separate inert link checks every 26C5035r keyboard vtable entry, verifies the original targets and strips the publisher's automatic initializer. No IOService is registered, no controller access or event delivery is wired, and no boot image is distributed.",
   "Apple clang 21 compiled the keyboard and both exact stock/patched OSKext replays in run 50031175266, but no native kernel or hardware test resulted. All 77 HID-family and 283 kernel imports match exact #94; the new registrar is supplied by its isolated patch.",
   "CRC snapshot 2424 confirmed the #93 GENI0 clocks, firmware 0x303, divider 0x21 and guarded FIFO gate. A separate lab opt-in reads mask/SCL/IOS and reports owner_unproven when the observed state qualifies. No GENI write, HID transfer, GPIO, input report or ownership claim.",
@@ -476,6 +482,7 @@ inputs = ["Qualcomm PMIC / ADSP GLINK battery and thermal telemetry."]
 configuration = ["CPU observability only. Temporary CX voting does not establish GPU ownership."]
 procedure = ["Integrate battery telemetry and CPU DVFS/thermal limits."]
 findings = [
+  "The candidate only accepts the existing qualified active clock state and does not change clocks, pins, regulators or the shared QUP wrapper. Dirty release is quarantined.",
   "The newly enabled probes check GCC branch status before attempting reads. They do not vote on clocks, force power states, or change QoS or thermal policies.",
   "The writer only reads published results. The opt-in sampler checks additional read-only GENI state; there are no power transitions, clock changes or new MMIO in the writer.",
   "The opt-in input preflight reads the GENI clock register once via the MMIO guard. It makes no clock or power votes.",
@@ -522,6 +529,7 @@ inputs = ["GOP vc-text=1 framebuffer console and USB CDC serial logging."]
 configuration = ["Add vc-text=1 when on-screen kernel text and serial mirroring are needed."]
 procedure = ["Capture early DarwinBoot and XNU console output on screen and serial."]
 findings = [
+  "The isolated input trial publishes only a stage/reason code and accepted report count into the existing CRC log. No key identities, raw input reports or UUIDs.",
   "External logger geometry and identity remain unchanged by the #94 menu correction. The guard regression covers 1023/1024/1025 bytes with the dynamic root/log/ZAP suffix.",
   "Add a CRC-tested hid_lab outcome plus optional aggregate IRQ mask, SCL counter, and line values. The boot worker never reads a FIFO element or writes a register in this opt-in probe. Record it even when the actual transport has no owner.",
   "Host mock coverage checks failed clock gates and skipped MMIO, registry scan instability and CRC persistence. The display sample separately logs XR10 path budget and avoided cache bytes.",
@@ -605,6 +613,8 @@ inputs = ["UniXNU Format 2 packaging and macos-26 GitHub Actions CI."]
 configuration = ["stage1-kernel.yml validates the porting record, signs and validates the pinned IPSW windows, prelinks the native EL1 4 KiB kernel, and packages it with the EFI loaders, verified policy bundle and Data seed."]
 procedure = ["Run stage1-kernel.yml and porting-record.yml on every push to main."]
 findings = [
+  "Fail closed on exact verified System keyboard matching, full owned-provider fileset linkage and the independent isolated ADT and command-line gates before sealing the disposable RAM COW package.",
+  "The one-shot dormant keyboard build verifies its fileset in CI but is never packaged, sealed for deployment, or installed. Its registrar and late constructor stay uncalled; no prior artifacts or caches are changed.",
   "The isolated keyboard ABI path emits the device's compiler receipt, targeted diagnostics and its own two compile-only objects, no prelinked kernel or ESP bundle. The one-shot trigger checks the exact previous branch head.",
   "New reusable PowerShell and Python preflights reject overlength DarwinBoot menus at 1024/1025 bytes; packaging checks a bounded RAM suffix and installation checks the selected Data/RAM suffix too.",
   "Workflow dispatch input-display-2424, or a push to the one isolated lab/yoga-internal-input-2424 ref, packs exactly two new lab arguments through the normal seal path; default leaves both off. Test that contradictory flags and implicit enablement are refused, and run the XR10 raw-shadow test before packaging.",

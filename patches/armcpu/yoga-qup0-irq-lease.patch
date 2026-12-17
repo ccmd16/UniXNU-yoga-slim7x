@@ -1,0 +1,101 @@
+--- a/ArmCpu.cpp
++++ b/ArmCpu.cpp
+@@ -11,4 +11,5 @@
+ #include <pexpert/pexpert.h>
+ #include "ArmCpuSleep.h"
++#include <IOKit/IODeviceMemory.h>
+ 
+ // Exact private entry from Darwin 23 arm/rtclock.h. Its full data header is
+@@ -1327,4 +1328,80 @@
+ }
+ 
++
++// A polling Yoga QUP0 experiment owns only this pre-masked SPI. The
++// reservation uses the existing attach/share lock and never configures GICD.
++static IOService *gYogaKbdMaskedOwner;
++static uint8_t gYogaKbdMaskedDomain;
++static constexpr uint32_t kYogaKbdSpi = 405;
++
++static bool yogaKbdGicReadOnly(bool initiallyIdle)
++{
++  if (!gDist || !armcpu_gic_ready || (read32(gDist, 0) & (1u<<31))) return false;
++  const uint32_t lines=((read32(gDist, 4) & 31u)+1)*32;
++  if (kYogaKbdSpi>=lines || __atomic_load_n(&gSpiRoutes[kYogaKbdSpi],__ATOMIC_ACQUIRE)) return false;
++  const uint32_t word=(kYogaKbdSpi/32)*4, bit=1u<<(kYogaKbdSpi%32);
++  const uint32_t cfg=0xc00+(kYogaKbdSpi/16)*4, edge=2u<<((kYogaKbdSpi%16)*2);
++  return (read32(gDist,0x80+word)&bit) && !(read32(gDist,0xd00+word)&bit) &&
++         !(read32(gDist,0x100+word)&bit) && !(read32(gDist,0x300+word)&bit) &&
++         !(read32(gDist,cfg)&edge) && (!initiallyIdle || !(read32(gDist,0x200+word)&bit));
++}
++static bool yogaKbdIrqNub(IOService *client)
++{
++  if (!client || client->isInactive()) return false;
++  auto *nub=client->getProvider();
++  if (!nub || nub->isInactive() || !nub->isOpen(client) || nub->getDeviceMemoryCount()!=2) return false;
++  static constexpr char compatible[]="lenovo,yoga-slim7x-qup0-se0";
++  const auto *compat=OSDynamicCast(OSData,nub->getProperty("compatible"));
++  if (!compat || compat->getLength()!=sizeof(compatible) ||
++      memcmp(compat->getBytesNoCopy(),compatible,sizeof(compatible))) return false;
++  static constexpr uint32_t spec[]={0,373,4};
++  const auto *irq=OSDynamicCast(OSData,nub->getProperty("interrupts"));
++  if (!irq || irq->getLength()!=sizeof(spec) || memcmp(irq->getBytesNoCopy(),spec,sizeof(spec))) return false;
++  auto *engine=nub->getDeviceMemoryWithIndex(0);
++  auto *pin=nub->getDeviceMemoryWithIndex(1);
++  return engine && engine->getPhysicalAddress()==0x00b80000 && engine->getLength()==0x4000 &&
++         pin && pin->getPhysicalAddress()==0x0f143000 && pin->getLength()==0x1000;
++}
++extern "C" void *armcpu_yoga_kbd_irq_domain()
++{
++  return &gYogaKbdMaskedDomain;
++}
++extern "C" bool armcpu_yoga_kbd_irq_reserve(void *domain,IOService *owner,uint32_t intid)
++{
++  if (domain!=&gYogaKbdMaskedDomain || intid!=kYogaKbdSpi || !yogaKbdIrqNub(owner)) return false;
++  auto *lock=spiRegistrationLock();
++  if (!lock) return false;
++  IOLockLock(lock);
++  const bool ok=!gYogaKbdMaskedOwner && yogaKbdGicReadOnly(true);
++  if (ok) { owner->retain(); gYogaKbdMaskedOwner=owner; }
++  IOLockUnlock(lock);
++  return ok;
++}
++extern "C" bool armcpu_yoga_kbd_irq_owned(void *domain,IOService *owner,uint32_t intid)
++{
++  if (domain!=&gYogaKbdMaskedDomain || intid!=kYogaKbdSpi || !owner) return false;
++  auto *lock=spiRegistrationLock();
++  if (!lock) return false;
++  IOLockLock(lock);
++  // During our own transfer a level may be pending while delivery stays
++  // disabled; acquire/release separately require no pending source.
++  const bool ok=gYogaKbdMaskedOwner==owner && yogaKbdGicReadOnly(false);
++  IOLockUnlock(lock);
++  return ok;
++}
++extern "C" void armcpu_yoga_kbd_irq_release(void *domain,IOService *owner,uint32_t intid)
++{
++  if (domain!=&gYogaKbdMaskedDomain || intid!=kYogaKbdSpi || !owner) return;
++  auto *lock=spiRegistrationLock();
++  if (!lock) return;
++  IOLockLock(lock);
++  const bool clean=gYogaKbdMaskedOwner==owner && yogaKbdGicReadOnly(true);
++  // Keep the OS ownership slot reserved on a dirty release. There is no
++  // interrupt write, ISR, reconfiguration, sharing, retry or reset here.
++  if (clean) gYogaKbdMaskedOwner=nullptr;
++  IOLockUnlock(lock);
++  if (clean) owner->release();
++}
++
+ // Readback after configuration: bit 0 group 1, bit 1 enabled, bit 2 edge, bits 8..15 priority; IROUTER separately.
+ static IOReturn spiAttachUnlocked (uint32_t intid, bool edge, void (*handler) (void *), void *context,
+@@ -1334,4 +1411,5 @@
+   const unsigned interrupts = ((read32 (gDist, 4) & 31) + 1) * 32;
+   if (intid < 32 || intid >= 1020 || intid >= interrupts) { return kIOReturnBadArgument; }
++  if (intid==kYogaKbdSpi && gYogaKbdMaskedOwner) { return kIOReturnExclusiveAccess; }
+   const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
+   for (uint32_t slot = 0; slot < used; slot++) {
+@@ -1380,4 +1458,5 @@
+   IOLockLock (lock);
+   const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
++  if (intid==kYogaKbdSpi && gYogaKbdMaskedOwner) { IOLockUnlock(lock); return kIOReturnExclusiveAccess; }
+   bool found = false; IOReturn result = kIOReturnSuccess;
+   for (uint32_t slot = 0; slot < used; ++slot) {

@@ -122,6 +122,46 @@ def save_report(path, report):
     tmp.write_text(json.dumps(report,indent=2)+"\n")
     tmp.replace(path)
 
+
+def compile_owned_yoga(core, tree, donor, out, target, helpers, upstream, workdir, includes,
+                       donorheaders, kernel_sdk, roots, report):
+    """Compile one real hardware-owner stack; do not activate any driver."""
+    root = DEVICE / "package/yoga-input-lab"
+    inputs = out / "owned-input"
+    inputs.mkdir(exist_ok=False)
+    owner = root / "YogaQup0KeyboardOwner.cpp"
+    own_out = inputs / "YogaQup0KeyboardOwner.o"
+    cmd = helpers["compile_command"](
+        upstream, owner, own_out, ["-I", str(includes), "-I", str(donorheaders),
+                                 "-idirafter", str(kernel_sdk)],
+        ["-I", str(tree/".cache/xnu-work/osfmk")])
+    need(compile_logged(cmd,workdir,out/"owned-provider-compile.log",roots)==0,
+         "exact arm64e provider failed to compile")
+    target["check_object"](own_out.read_bytes(),"exact-profile keyboard owner")
+    # Use the real profile C record used by the existing native storage
+    # recipe, not an inferred user-space triple or branch-protection mode.
+    c_record = tree / OBJDIR / "osfmk/DEVELOPMENT/startup.o.json"
+    base_c = json.loads(c_record.read_text().strip().rstrip(","))
+    c_workdir = Path(base_c["directory"]).resolve()
+    need(c_workdir.is_relative_to(tree),"non-profile C compile directory")
+    donor_src = donor / DONOR_SRC
+    donor_names = ("geni-i2c.c","hid-rdesc.c","i2c-hid.c","hid-keyboard.c","hid-pointer.c")
+    owned_names = ("YogaPhysicalInput.c","YogaOwnedInputSession.c","YogaSnapI2CProof.c","YogaKeyboardWorker.c")
+    names_paths = [(donor_src,n) for n in donor_names] + [(root,n) for n in owned_names]
+    objects = {own_out.name: sha(own_out)}
+    for directory,name in names_paths:
+        source=directory/name
+        output=inputs/(name[:-2]+".o")
+        cmd=helpers["compile_command"](base_c,source,output,
+                                         ["-I",str(donorheaders),"-I",str(root)],[])
+        need(compile_logged(cmd,c_workdir,out/("owned-"+name+".log"),roots)==0,
+             f"real profile physical input unit failed to compile: {name}")
+        target["check_object"](output.read_bytes(),name)
+        objects[output.name]=sha(output)
+    report["owned_provider_compile"]={"objects": objects,"without_auto_registration": True,
+        "armcpu_binding_included":False,"hardware_active":False}
+    save_report(out/"report.json",report)
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--unixnu-root",type=Path,required=True)
@@ -132,6 +172,7 @@ def main():
     ap.add_argument("--hid-slot-fixture",type=Path,help="check actual compiler object against reviewed original IOHIDDevice ABI")
     ap.add_argument("--registrar-source-audit",action="store_true",
                     help="also compile exact upstream registrar patch in a disposable source copy (not linked)")
+    ap.add_argument("--owned-provider",action="store_true",help="compile the exact native QUP owner (isolated lab)")
     args = ap.parse_args()
     core, tree, donor, out = (p.resolve() for p in (args.unixnu_root,args.tree,args.donor,args.out))
     need(platform.system()=="Darwin" and shutil.which("xcrun"),
@@ -230,6 +271,13 @@ def main():
             report["typed_slot_audit"]={"status":"failed","message":sanitize_diagnostics(str(e),roots)[:2500]}
             save_report(filename,report)
             raise SystemExit(report["typed_slot_audit"]["message"])
+    if args.owned_provider:
+        need(os.environ.get("GITHUB_ACTIONS")=="true" and
+             os.environ.get("GITHUB_REF")=="refs/heads/lab/yoga-native-keyboard-source" and
+             args.registrar_source_audit and args.hid_slot_fixture,
+             "owned provider compilation requires isolated CI with exact provenance")
+        compile_owned_yoga(core,tree,donor,out,target,helpers,upstream,workdir,includes,donorheaders,
+                           kernel_sdk,roots,report)
     if args.sealed_kernel:
         audit=capture([sys.executable,str(DEVICE/"tools/check-yoga-native-hid-link-contract.py"),
                        str(args.sealed_kernel.resolve()),"--publisher-object",str(obj)])

@@ -9,6 +9,7 @@
 
 extern "C" void yoga_bootlog_putc(char);
 extern "C" unsigned yoga_paced_opens(void);
+extern "C" uint64_t yoga_kbd_snapshot() __attribute__((weak));
 extern "C" void yoga_display_sample(yoga::DisplaySample *) __attribute__((weak));
 static void storeByte(uint64_t index, char value);
 
@@ -225,6 +226,13 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
                 literal(" hid_lab_reg="); decimal(hid->trial.failed);
                 if (hid->esr) { literal(" hid_esr="); decimal(hid->esr); }
             }
+        }
+    }
+    if (yoga_kbd_snapshot) {
+        const uint64_t kbd = yoga_kbd_snapshot();
+        if (uint32_t(kbd)) {
+            literal(" ykb_state="); decimal(uint32_t(kbd));
+            literal(" ykb_frames="); decimal(kbd >> 32);
         }
     }
     uint64_t census = 0;

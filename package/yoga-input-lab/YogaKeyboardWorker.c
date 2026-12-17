@@ -1,0 +1,67 @@
+/* SPDX-License-Identifier: MIT */
+#include "YogaKeyboardWorker.h"
+
+static bool canonical_sink_online(void *owner) {
+    const struct yoga_keyboard_worker *w=owner;
+    return w && w->device &&
+           (w->state==YOGA_KW_ATTACHING || w->state==YOGA_KW_ONLINE);
+}
+static void collect_only(void *owner, uint32_t page, uint32_t usage, uint32_t down) {
+    /* The physical route already applied this event to its canonical state.
+     * The native publisher sends one full report after polling that frame,
+     * never one injected event per decoded transition. */
+    (void)owner; (void)page; (void)usage; (void)down;
+}
+void yoga_keyboard_worker_stop(struct yoga_keyboard_worker *w) {
+    if(!w || w->state==YOGA_KW_RETIRED) return;
+    w->state=YOGA_KW_RETIRED;  /* no reentrant poll during synchronous stop */
+    yoga_input_stop(&w->input);
+    w->input.owner=0;
+    w->input.prepared=false;
+    void *device=w->device;
+    w->device=0;
+    if(device) w->publisher.stop(device);
+    w->publisher=(struct yoga_keyboard_publisher){0};
+}
+enum yoga_snap_result yoga_keyboard_worker_start(
+     struct yoga_keyboard_worker *w, const struct yoga_snap_lease *lease,
+     const struct yoga_keyboard_publisher *p, uint8_t *work, uint32_t cap) {
+    if(!w || !lease || !lease->owner || !lease->exclusive ||
+       !p || !p->provider || !p->start || !p->send || !p->stop)
+        return YOGA_SNAP_UNOWNED;
+    if(w->state!=YOGA_KW_NEW) return YOGA_SNAP_ALREADY_ATTEMPTED;
+    if(!lease->exclusive(lease->owner)) return YOGA_SNAP_UNOWNED;
+    w->state=YOGA_KW_ATTACHING;
+    w->publisher=*p;
+    /* Reads one actual descriptor through the acquired controller lease
+     * and verifies the keyboard layout before creating an IOHID child. */
+    enum yoga_snap_result status=yoga_input_prepare(
+        &w->input,lease,YOGA_SNAP_KEYBOARD,work,cap);
+    if(status!=YOGA_SNAP_OK) { yoga_keyboard_worker_stop(w); return status; }
+    void *created=p->start(p->provider,&w->input);
+    if(w->state!=YOGA_KW_ATTACHING) {
+        if(created) p->stop(created);
+        return YOGA_SNAP_UNOWNED;
+    }
+    w->device=created;
+    if(!w->device || !yoga_input_connect(&w->input,
+            &(const struct yoga_input_sink){w,canonical_sink_online,collect_only,0,0})) {
+        yoga_keyboard_worker_stop(w);
+        return YOGA_SNAP_UNOWNED;
+    }
+    w->state=YOGA_KW_ONLINE;
+    return YOGA_SNAP_OK;
+}
+enum yoga_input_poll yoga_keyboard_worker_poll(
+      struct yoga_keyboard_worker *w,uint8_t *bytes,uint32_t cap) {
+    if(!w || w->state!=YOGA_KW_ONLINE) return YOGA_INPUT_RETIRED;
+    const enum yoga_input_poll status=yoga_input_poll_one(&w->input,bytes,cap);
+    if(status==YOGA_INPUT_RETIRED ||
+       (status==YOGA_INPUT_FRAME && (!w->input.owner ||
+        !w->input.owner->exclusive(w->input.owner->owner) ||
+        !w->publisher.send(w->device,&w->input)))) {
+        yoga_keyboard_worker_stop(w);
+        return YOGA_INPUT_RETIRED;
+    }
+    return w->state==YOGA_KW_ONLINE?status:YOGA_INPUT_RETIRED;
+}
