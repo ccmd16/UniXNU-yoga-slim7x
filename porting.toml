@@ -237,6 +237,7 @@ inputs = ["Yoga right-side USB 1 SS2, the 26C5035r IPSW System and cryptex volum
 configuration = ["Use the right xHCI controller with 512-byte logical USB sectors, the verified System and cryptex windows, and a packed APFS Data seed held in RAM."]
 procedure = ["Build and verify the root windows, confirm the physical external USB sector ranges, and publish the System and Data devices from the native USB transport."]
 findings = [
+  "The keyboard liveness change leaves root, Data, and USB snapshot extents unchanged. The CRC writer only adds a bounded keyboard retirement reason, not any key identities or payloads.",
   "Default and host storage workers link real no-op weak keyboard hooks; only the explicit owned-input archive provides their overrides. This does not change root/data setup.",
   "The isolated keyboard package may use only RAM copy-on-write. Normal ESP, boot-log/root extent and original journal behavior are unchanged.",
   "The installer now reserves worst-case valid USB geometry/log/optional Data and ZAP suffix bytes before allocating media extents, and checks the exact final line before replacing the ESP menu.",
@@ -542,6 +543,7 @@ inputs = ["GOP vc-text=1 framebuffer console and USB CDC serial logging."]
 configuration = ["Add vc-text=1 when on-screen kernel text and serial mirroring are needed."]
 procedure = ["Capture early DarwinBoot and XNU console output on screen and serial."]
 findings = [
+  "Record a terminal ykb_why code separately from accepted-frame count. The CRC harness checks online and retired cases without logging key identities or raw reports.",
   "The host writer test now exercises the CRC-verified XR10 timing reader and rejects gaps, inconsistent counters and corrupt slots; raw snapshot output remains unchanged.",
   "The keyboard CRC stub now has a genuine weak definition and the host test checks no output with it, plus the independent strong aggregate diagnostics override.",
   "The isolated input trial publishes only a stage/reason code and accepted report count into the existing CRC log. No key identities, raw input reports or UUIDs.",
