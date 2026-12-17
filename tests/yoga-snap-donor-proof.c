@@ -6,6 +6,22 @@
 #include "../package/yoga-input-lab/YogaOwnedInputSession.h"
 #include "yoga-qtec-fixtures.h"
 #include "../package/yoga-input-lab/YogaKeyboardWorker.h"
+#include "../package/yoga-input-lab/YogaPointerWorker.h"
+struct mock_pointer { unsigned sends,stops; uint8_t bytes[4]; };
+static void *pointer_start(void *p,const struct yoga_input_session *s) {
+    CHECK(s->prepared && !s->online && s->target==YOGA_SNAP_TOUCHPAD && s->route.pointer_ready);
+    return p;
+}
+static bool pointer_send(void *p,const struct yoga_legacy_pointer_report *r) {
+    struct mock_pointer *m=p;
+    memcpy(m->bytes,r->bytes,sizeof(m->bytes)); ++m->sends;
+    return true;
+}
+static void pointer_stop(void *p) {
+    struct mock_pointer *m=p;
+    ++m->stops;
+    memset(m->bytes,0,sizeof(m->bytes));
+}
 struct mock_pub { unsigned sends, stops; bool reject; };
 static void *publisher_start(void *p,const struct yoga_input_session *s) {
     CHECK(s->prepared && !s->online && s->target==YOGA_SNAP_KEYBOARD);
@@ -315,6 +331,53 @@ int main(void) {
     CHECK(m.sends==65 && m.stops==1 && real.input.retire_reason==YOGA_IR_PUBLISH);
     CHECK(yoga_keyboard_worker_poll(&real,frame,sizeof(frame))==YOGA_INPUT_RETIRED);
     CHECK(m.sends==65 && m.stops==1 && !M.cancels && !M.aborts);
+    /* Bind both actual serialized workers to the one controller lease.
+     * Inbound mouse compatibility only: no PTP, pan or cross-route report. */
+    setup();model.owner=true;model.irq_held=true;
+    dev_init(&KBD,0x3a,kd,qtec_kbd,sizeof(qtec_kbd));
+    dev_init(&TPAD,0x2c,md,qtec_mouse,sizeof(qtec_mouse));
+    KBD.powered=TPAD.powered=1;TPAD.reg_desc=0x20;
+    struct yoga_keyboard_worker shared_keyboard={0};
+    struct yoga_pointer_worker shared_pointer={0};
+    struct mock_pub mk={0};
+    struct mock_pointer mp={0};
+    const struct yoga_keyboard_publisher pk={&mk,publisher_start,publisher_send,publisher_stop};
+    const struct yoga_pointer_publisher pm={&mp,pointer_start,pointer_send,pointer_stop};
+    CHECK(yoga_keyboard_worker_start(&shared_keyboard,&permission,&pk,descriptor,sizeof(descriptor))==YOGA_SNAP_OK);
+    const unsigned before_pointer=model.writes;
+    model.inject_at=model.attention_calls+1;model.injected_level=-1;
+    CHECK(yoga_pointer_worker_start(&shared_pointer,&permission,&pm,descriptor,sizeof(descriptor))==YOGA_SNAP_UNOWNED);
+    CHECK(!shared_pointer.attempted && model.writes==before_pointer);
+    model.inject_at=0;
+    CHECK(yoga_pointer_worker_start(&shared_pointer,&permission,&pm,descriptor,sizeof(descriptor))==YOGA_SNAP_OK);
+    CHECK(shared_keyboard.input.owner==shared_pointer.input.owner);
+    dev_push(&KBD,tab,sizeof(tab)); dev_push(&TPAD,move,sizeof(move));
+    CHECK(yoga_keyboard_worker_poll(&shared_keyboard,frame,sizeof(frame))==YOGA_INPUT_FRAME);
+    CHECK(mp.sends==0 && mk.sends==1);
+    CHECK(yoga_pointer_worker_poll(&shared_pointer,frame,sizeof(frame))==YOGA_INPUT_FRAME);
+    CHECK(mp.sends==1 && !memcmp(mp.bytes,(const uint8_t[]){1,5,0xf9,1},4));
+    const uint8_t wheel[]={6,1,0,0,0xff}, still[]={6,1,0,0,0}, clear[]={6,0,0,0,0};
+    const uint8_t ptp[]={1,9,2,3,4,5,6,7};
+    dev_push(&TPAD,wheel,sizeof(wheel));
+    CHECK(yoga_pointer_worker_poll(&shared_pointer,frame,sizeof(frame))==YOGA_INPUT_FRAME);
+    CHECK(mp.sends==2 && !memcmp(mp.bytes,(const uint8_t[]){1,0,0,0xff},4));
+    dev_push(&TPAD,still,sizeof(still));
+    CHECK(yoga_pointer_worker_poll(&shared_pointer,frame,sizeof(frame))==YOGA_INPUT_FILTERED);
+    dev_push(&TPAD,ptp,sizeof(ptp));
+    CHECK(yoga_pointer_worker_poll(&shared_pointer,frame,sizeof(frame))==YOGA_INPUT_FILTERED);
+    CHECK(mp.sends==2 && mk.sends==1);
+    dev_push(&TPAD,clear,sizeof(clear));
+    CHECK(yoga_pointer_worker_poll(&shared_pointer,frame,sizeof(frame))==YOGA_INPUT_FRAME);
+    CHECK(mp.sends==3 && !memcmp(mp.bytes,(const uint8_t[]){0,0,0,0},4));
+    dev_push(&TPAD,move,sizeof(move));model.owner=false;
+    const unsigned writes=model.writes;
+    CHECK(yoga_pointer_worker_poll(&shared_pointer,frame,sizeof(frame))==YOGA_INPUT_RETIRED);
+    CHECK(mp.sends==3 && mp.stops==1 && model.writes==writes &&
+          shared_pointer.input.retire_reason==(uint32_t)YOGA_IR_TRANSPORT+YOGA_SNAP_UNOWNED);
+    yoga_keyboard_worker_stop(&shared_keyboard); /* serialized owner retires both on lease loss */
+    CHECK(mk.stops==1 && model.writes==writes && !M.cancels && !M.aborts &&
+          !M.illegal_writes && !TPAD.power_on && !TPAD.resets);
+    puts("PASS: one modeled lease, separate guarded workers; legacy pointer buttons, relative deltas, wheel, release and no duplicated movement");
     puts("PASS: production keyboard worker continues over 64 deassertions and publishes all 64 reports; publisher rejection retires once");
     puts("PASS: 32 disappearing-attention polls cause zero writes and accept the next real report; GPIO errors and unsafe states retire");
     puts("PASS: FIFO to exact QTEC Tab and pointer sink in model; no real OS publisher or board lease");

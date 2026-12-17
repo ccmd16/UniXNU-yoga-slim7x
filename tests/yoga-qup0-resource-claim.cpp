@@ -34,9 +34,10 @@ struct IOService: OSObject {
   template<class T>void put(const char *k,const T &t){props.insert_or_assign(k,OSData(&t,sizeof(t)));}
 };
 struct IOPlatformDevice: IOService {};
-static bool allow=true, allowIrq=true, currentlyOwned=false;
+static bool allow=true, pointerOpt=false, allowIrq=true, currentlyOwned=false;
 static int maps=0, mapsRO=0, mapsRW=0, liveMaps=0, reserves=0,releases=0;
 static uint64_t failMap=0, slowGcc=0;
+static uint32_t pointerCfg=0,pointerInput=1;
 struct IOMemoryMap {
   uint64_t address,length;
   IOMemoryMap(uint64_t a,uint64_t b):address(a),length(b){++liveMaps;}
@@ -49,7 +50,7 @@ struct IODeviceMemory {
   uint64_t a,s;
   IOMemoryMap *map(IOOptionBits f){
     assert(currentlyOwned);
-    assert(a==0xb80000 || a==0xf143000 || a==0x142000);
+    assert(a==0xb80000 || a==0xf143000 || a==0x142000 || a==0xf103000);
     ++maps;
     if(f&kIOMapReadOnly) ++mapsRO;
     else {assert(a==0xb80000);++mapsRW;}
@@ -58,13 +59,16 @@ struct IODeviceMemory {
   void release(){delete this;}
 };
 static bool PE_parse_boot_argn(const char*k,void *v,unsigned s) {
-  assert(!strcmp(k,"ykb") && s==4);
-  *(unsigned*)v=allow?1:0;
-  return allow;
+  assert(s==4 && (!strcmp(k,"ykb") || !strcmp(k,"ytp")));
+  const bool selected=(!strcmp(k,"ykb")?allow:pointerOpt);
+  *(unsigned*)v=selected?1:0;
+  return selected;
 }
 extern "C" bool yoga_safe_mmio_rd32(const volatile uint32_t *v,uint32_t *out,uint64_t*){
   assert(currentlyOwned);
   switch(reinterpret_cast<uint64_t>(v)){
+   case 0xf103000: *out=pointerCfg;return true;
+   case 0xf103004: *out=pointerInput;return true;
    case 0x142004: *out=slowGcc;return true;
    case 0x142024: *out=1;return true;
    case 0xb80048: *out=0x21;return true;
@@ -120,8 +124,38 @@ int main() {
  assert(claim.acquireReadOnly(&nub,&client,d)==Acquire::ReadyReadOnly &&
         liveMaps==3 && mapsRO==readOnlyBefore+3 && mapsRW==0);
  assert(claim.attentionLevel()==1);
+ const int pointerRo=mapsRO, pointerReservations=reserves;
+ const uint64_t pointerMmio[]={0xf103000,0x1000};
+ const uint32_t pointerIdent[]={0x2c,0x20,3};
+ nub.put("yoga-legacy-pointer-gpio-ro",pointerMmio);
+ assert(!claim.mapLegacyPointerAttention() && mapsRO==pointerRo);
+ pointerOpt=true;
+ assert(!claim.mapLegacyPointerAttention() && mapsRO==pointerRo);
+ const uint32_t swapped[]={0x3a,0x20,3};
+ nub.put("yoga-legacy-pointer-hid",swapped);
+ assert(!claim.mapLegacyPointerAttention() && mapsRO==pointerRo);
+ nub.put("yoga-legacy-pointer-hid",pointerIdent);
+ const uint64_t overbroad[]={0xf103000,0x2000};
+ nub.put("yoga-legacy-pointer-gpio-ro",overbroad);
+ assert(!claim.mapLegacyPointerAttention() && mapsRO==pointerRo);
+ nub.put("yoga-legacy-pointer-gpio-ro",pointerMmio);
+ pointerCfg=1u<<9;
+ assert(!claim.mapLegacyPointerAttention() && mapsRO==pointerRo+1 && liveMaps==3 && mapsRW==0);
+ pointerCfg=0;
+ assert(claim.mapLegacyPointerAttention() && mapsRO==pointerRo+2 && liveMaps==4 && mapsRW==0);
+ assert(reserves==pointerReservations && !claim.mapLegacyPointerAttention());
+ assert(claim.pointerAttentionLevel()==0 && claim.attentionLevel()==1);
+ pointerInput=0;
+ assert(claim.pointerAttentionLevel()==1);
+ uint32_t irrelevant=0;
+ assert(!claim.cpuRead(0xf103004,irrelevant) && !claim.cpuRead(0xf103008,irrelevant));
+ nub.put("yoga-legacy-pointer-hid",swapped);
+ assert(claim.pointerAttentionLevel()==-1 && claim.attentionLevel()==1);
+ nub.put("yoga-legacy-pointer-hid",pointerIdent);
  auto *view=claim.mapEngineForWrite();assert(view&&view->getLength()==0x4000&&mapsRW==1);
  view->release();claim.releaseReadOnly();assert(!liveMaps&&releases==3&&!nub.isOpen(&client)&&!currentlyOwned);
  assert(!claim.mapEngineForWrite()&&mapsRW==1);
+ assert(claim.pointerAttentionLevel()==-1);
+ puts("PASS: exact pointer GPIO3 needs opt-in metadata, is read-only and shares one existing reservation");
  puts("PASS real ResourceClaim host simulation: flags, exact native private metadata, no maps before open + IRQ, fail-closed clean release, RO only before clock/pin gate and bounded write mapping.");
 }

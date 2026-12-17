@@ -55,6 +55,7 @@ def main():
                str(ROOT / 'package/yoga-input-lab/YogaPhysicalInput.c'),
                str(ROOT / 'package/yoga-input-lab/YogaOwnedInputSession.c'),
                str(ROOT / 'package/yoga-input-lab/YogaKeyboardWorker.c'),
+               str(ROOT / 'package/yoga-input-lab/YogaPointerWorker.c'),
                *(str(src / f) for f in SOURCES), '-o', str(out)]
         subprocess.run(cmd, check=True, timeout=90)
         subprocess.run([str(out)], check=True, timeout=60)
@@ -84,6 +85,20 @@ def main():
                        check=True,timeout=90)
         for mode in ('publish','no-start','failed-registrar'):
             subprocess.run([str(publisher),mode],check=True,timeout=20)
+        common=['-Wall','-Wextra','-Werror','-O1','-g','-fsanitize=address,undefined',
+                '-fno-sanitize-recover=all','-I',str(src)]
+        geometry=[]
+        for c_file in ('hid-rdesc.c','hid-pointer.c'):
+            obj=work/(c_file+'.o')
+            subprocess.run([compiler,'-std=c11',*common,'-c',str(src/c_file),'-o',str(obj)],check=True)
+            geometry.append(str(obj))
+        mouse=work/'yoga-inert-native-pointer'
+        subprocess.run([cxx,'-std=c++17',*common,'-I',str(mock),'-I',str(ROOT/'tests'),
+                        str(ROOT/'tests/yoga-native-pointer-publisher.cpp'),
+                        str(ROOT/'package/yoga-input-lab/YogaNativeLegacyPointer.cpp'), *geometry,
+                        '-o',str(mouse)],check=True,timeout=90)
+        for mode in ('publish','no-start','failed-registrar'):
+            subprocess.run([str(mouse),mode],check=True,timeout=20)
         if args.arm64e_objects:
             # The adapter + these three unchanged donor objects use only
             # standard C memory primitives. No IOKit or SDK shim: this checks
@@ -105,6 +120,7 @@ def main():
                    ROOT / 'package/yoga-input-lab/YogaPhysicalInput.c',
                    ROOT / 'package/yoga-input-lab/YogaOwnedInputSession.c',
                    ROOT / 'package/yoga-input-lab/YogaKeyboardWorker.c',
+                   ROOT / 'package/yoga-input-lab/YogaPointerWorker.c',
                    *(src / f for f in ('geni-i2c.c','i2c-hid.c','hid-rdesc.c','hid-keyboard.c','hid-pointer.c'))]
             objects=[]
             for file in files:

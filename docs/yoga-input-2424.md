@@ -300,3 +300,36 @@ On newer snapshots state 33 also includes a non-sensitive terminal
 7 timer scheduling error, or 16 + transport result. Example: 18 bus not
 ready, 19 unsuccessful transfer, 21 access refused, 22 bus not quiescent.
 No key usage IDs, reports or characters are written to these diagnostics.
+
+### Isolated legacy touchpad preparation
+
+Hardware: NOT RUN. No profile or timer starts the new publisher. The
+existing keyboard CI candidate is unaffected. Reuse the controller's
+single command gate, its original open and the masked INTID405 lease.
+The experimental pointer binding needs its own explicit opt-in, exact
+0x2c/0x20/GPIO3 metadata, and the exact separate 4 KiB read-only GPIO3
+page. Reading it never grants access to any other pin, changes pinmux, or
+adds a second controller/IRQ claim. The pinned [Linux Yoga board DTS](https://kernel.googlesource.com/pub/scm/linux/kernel/git/torvalds/linux/%2B/e739acbe05b06de78ef7089470f122432f651faa/arch/arm64/boot/dts/qcom/x1e80100-lenovo-yoga-slim7x.dts#817)
+corroborates I2C0 at 400 kHz, touchpad 0x2c, descriptor 0x20 and GPIO3
+active low; it does not prove firmware-preserved pin state in macOS. Keyboard-only claims
+still use the same three stand-alone read-only maps and one write view.
+
+The shared laboratory worker publishes only the hardware's ordinary 0x06
+relative mouse collection. One four-byte report represents buttons, X/Y
+relative motion and wheel; scroll-only frames do not replay prior movement.
+0x01 precision/gestures, features and unrelated reports are unsupported.
+No SET_POWER, RESET, DMA, event injection or input payload logging.
+
+Before plugging it into a testable profile, collect the exact stock
+`inspect-yoga-stock-hid.py --legacy-pointer` receipt, check the real
+macOS 26C5035r arm64e compiler's pointer class vtable/imports against the
+stock fileset, and strip its automatic class initializer before static
+linking. Extend the existing board owner to select only the validated
+endpoint for each synchronous operation, using 0x2c in the second
+MMIO write envelope only during a pointer slot. Do not add a second
+owner. Any shared transport/lease failure retires both endpoints; a
+clean pointer publisher failure can retire only that endpoint after the
+owner proves the bus idle. Emit a release before termination. Then run
+the combined package hardware test: physical touchpad movement, one
+click/release, scroll, and a separate physical keyboard press/release.
+No precision or touchscreen support is implied by this test.

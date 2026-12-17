@@ -29,12 +29,13 @@ enum class Acquire { ReadyReadOnly, Disabled, WrongNub, OpenBusy, IrqUnavailable
 struct ResourceClaim {
     static constexpr uint64_t QupAddress=0x00b80000, QupSize=0x4000;
     static constexpr uint64_t AttentionAddress=0x0f143000, AttentionSize=0x1000;
+    static constexpr uint64_t PointerAttentionAddress=TlmmBase+0x1000*TpadPin;
     static constexpr uint64_t ClockPage=GccBase+0x42000, ClockSize=0x1000;
     static constexpr uint32_t ControllerIntid=405, ResourceVersion=2;
     IOService *provider=nullptr;
     IOService *client=nullptr;
     IrqDomain irq{};
-    IOMemoryMap *geni=nullptr, *keyboardGpio=nullptr, *gcc=nullptr;
+    IOMemoryMap *geni=nullptr, *keyboardGpio=nullptr, *gcc=nullptr, *pointerGpio=nullptr;
     bool reserved=false, opened=false, quarantined=false;
 
     ResourceClaim()=default;
@@ -105,6 +106,36 @@ struct ResourceClaim {
             return guardedRead(keyboardGpio,address-AttentionAddress,value);
         return false;
     }
+    /* Caller is the existing controller owner's serialized work loop, never
+     * a second IOService. No production profile advertises or calls this
+     * yet. Partial/malformed metadata and a missing flag do not even map. */
+    static bool pointerBinding(IOService *nub) {
+        static constexpr uint32_t identity[]={0x2c,0x20,TpadPin};
+        static constexpr uint64_t window[]={PointerAttentionAddress,AttentionSize};
+        return match(nub) &&
+            property(nub,"yoga-legacy-pointer-hid",identity,sizeof(identity)) &&
+            property(nub,"yoga-legacy-pointer-gpio-ro",window,sizeof(window));
+    }
+    bool mapLegacyPointerAttention() {
+        unsigned opt=0;
+        if(pointerGpio || !stillOwns() || !geni || !gcc || !keyboardGpio ||
+           !PE_parse_boot_argn("ytp",&opt,sizeof(opt)) || opt!=1 ||
+           !pointerBinding(provider)) return false;
+        pointerGpio=mapPrivate(PointerAttentionAddress,AttentionSize,
+                              kIOMapAnywhere|kIOMapInhibitCache|kIOMapReadOnly);
+        if(!pointerGpio) return false;
+        if(pointerAttentionLevel()>=0) return true;
+        pointerGpio->release();pointerGpio=nullptr;
+        return false;
+    }
+    int pointerAttentionLevel() const {
+        auto read=[this](uint64_t address,uint32_t &value) {
+            return stillOwns() && pointerGpio && pointerBinding(provider) &&
+                (address==PointerAttentionAddress || address==PointerAttentionAddress+4) &&
+                guardedRead(pointerGpio,address-PointerAttentionAddress,value);
+        };
+        return keylease::attention(read,TpadPin);
+    }
     int attentionLevel() const {
         auto read=[this](uint64_t a,uint32_t &v){return cpuRead(a,v);};
         return keylease::attention(read,KbdPin);
@@ -126,6 +157,7 @@ struct ResourceClaim {
     }
 
     void clearMaps() {
+        if(pointerGpio) { pointerGpio->release(); pointerGpio=nullptr; }
         if(gcc) { gcc->release(); gcc=nullptr; }
         if(keyboardGpio) { keyboardGpio->release(); keyboardGpio=nullptr; }
         if(geni) { geni->release(); geni=nullptr; }

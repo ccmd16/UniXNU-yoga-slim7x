@@ -25,6 +25,8 @@ public:
 extern unsigned model_reports,model_stops,model_starts,model_registers,model_ctors,model_attached;
 extern bool model_start_ok,model_registrar_ok;
 extern uint8_t model_report[8];
+inline size_t model_report_bytes=8;
+inline bool (*model_descriptor_check)(const uint8_t *,size_t)=nullptr;
 struct kmod_info_t { const char *name; };
 
 class IOService : public OSObject {
@@ -45,8 +47,9 @@ protected:
     virtual OSString *newTransportString() const {return nullptr;}
     virtual IOReturn newReportDescriptor(IOMemoryDescriptor **) const=0;
     IOReturn handleReport(IOMemoryDescriptor *report,unsigned type,unsigned) {
-        assert(!isInactive() && type==kIOHIDReportTypeInput && report->length==8);
-        memcpy(model_report,report->bytes,8);++model_reports;return kIOReturnSuccess;
+        assert(!isInactive() && type==kIOHIDReportTypeInput && report->length==model_report_bytes);
+        memset(model_report,0,sizeof(model_report));
+        memcpy(model_report,report->bytes,model_report_bytes);++model_reports;return kIOReturnSuccess;
     }
 public:
     bool start(IOService *p) override {
@@ -55,6 +58,7 @@ public:
         IOMemoryDescriptor *descriptor=nullptr;
         assert(newReportDescriptor(&descriptor)==0 && descriptor && descriptor->bytes[0]==0x05 &&
                descriptor->bytes[descriptor->length-1]==0xc0);
+        assert(!model_descriptor_check || model_descriptor_check(descriptor->bytes,descriptor->length));
         descriptor->release();
         ++model_starts;return true;
     }
