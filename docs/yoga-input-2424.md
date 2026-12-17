@@ -212,3 +212,13 @@ original family. That's a prerequisite for a target-aware link, not proof of
 C++ layout, a cross-family linker binding or runtime registration. The Windows
 executor cannot run Apple's compiler/SDK preparation; Windows tests use
 models solely for behavior and do not substitute any header for Apple ABI.
+
+### Second compile-only audit: isolate the registrar failure
+
+Run the stock and patched OSKext source with the same actual recorded Clang
+flags. Only the source, object output and dependency destinations are moved
+to the temporary audit directory; the original build tree is not changed.
+The previously working publisher emits its receipt before either replay.
+The runner prints the first registrar errors and retains both complete
+sanitized diagnostics even if the registrar fails. This is still not a
+linked kernel artifact, device activation, or boot package.

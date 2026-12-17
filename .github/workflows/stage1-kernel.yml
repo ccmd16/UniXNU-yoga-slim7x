@@ -23,14 +23,14 @@ permissions:
   contents: read
 
 env:
-  YOGA_KEYBOARD_SOURCE_AUDIT: ${{ (github.event_name == 'workflow_dispatch' && inputs.keyboard_source_audit) || (github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == 'b5c4db6668ee052dbe95eadd3d23e690596c9c69' && !github.event.deleted) }}
+  YOGA_KEYBOARD_SOURCE_AUDIT: ${{ (github.event_name == 'workflow_dispatch' && inputs.keyboard_source_audit) || (github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == '7a1bf7f51398ac58f773c6c50ba8f7b503a9d135' && !github.event.deleted) }}
   HOMEBREW_NO_AUTO_UPDATE: 1
   HOMEBREW_NO_INSTALL_CLEANUP: 1
   HOMEBREW_NO_ENV_HINTS: 1
 
 jobs:
   build-stage1-esp:
-    if: ${{ github.event_name != 'push' || github.ref != 'refs/heads/lab/yoga-native-keyboard-source' || (github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == 'b5c4db6668ee052dbe95eadd3d23e690596c9c69' && !github.event.deleted) }}
+    if: ${{ github.event_name != 'push' || github.ref != 'refs/heads/lab/yoga-native-keyboard-source' || (github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == '7a1bf7f51398ac58f773c6c50ba8f7b503a9d135' && !github.event.deleted) }}
     runs-on: macos-26
     timeout-minutes: 240
     steps:
@@ -197,13 +197,18 @@ jobs:
             --unixnu-root UniXNU --tree "$UNIXNU_OUT_DIR/tree" \
             --donor yoga-keyboard-donor --out "$RUNNER_TEMP/yoga-keyboard-source-audit" --registrar-source-audit
 
-      - name: Retain only the keyboard source audit receipt
-        if: ${{ env.YOGA_KEYBOARD_SOURCE_AUDIT == 'true' }}
+      - name: Retain keyboard compile receipt and sanitized diagnostics
+        if: ${{ always() && env.YOGA_KEYBOARD_SOURCE_AUDIT == 'true' }}
         uses: actions/upload-artifact@v4
         with:
           name: yoga-keyboard-source-audit
-          path: ${{ runner.temp }}/yoga-keyboard-source-audit/report.json
-          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/yoga-keyboard-source-audit/report.json
+            ${{ runner.temp }}/yoga-keyboard-source-audit/compile.log
+            ${{ runner.temp }}/yoga-keyboard-source-audit/registrar-stock.log
+            ${{ runner.temp }}/yoga-keyboard-source-audit/registrar-patched.log
+            ${{ runner.temp }}/yoga-keyboard-source-audit/registrar-patch.log
+          if-no-files-found: warn
           retention-days: 7
 
       - name: Prelink the macOS kernel and extensions

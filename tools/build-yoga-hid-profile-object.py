@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 from runpy import run_path
 import shutil
 import subprocess
@@ -35,6 +36,91 @@ def sha(path):
 
 def import_names(names):
     return sorted({line.strip() for line in names.splitlines() if line.strip().startswith("_")})
+
+def replay_oskext_command(record, source, output):
+    """Replay the same XNU C++ rules. Never add, drop or reorder semantic flags."""
+    args = list(record["arguments"])
+    # A response/config file could hide a second original input/output.
+    need(not any(a.startswith(("@", "--config")) for a in args[1:]),
+         "cannot safely relocate a recorded response/config argument")
+    file = record["file"]
+    remaining = 0
+    replacements = 0
+    output_count = 0
+    rebuilt = [args[0]]
+    # Prevent all of Clang's ordinary auxiliary writes from touching the
+    # already built tree. Preserve the original option text and its order.
+    destinations = {
+        "-o": output, "-MF": output.with_suffix(".d"),
+        "-MT": output, "-MQ": output, "-MJ": output.with_suffix(".json"),
+        "-serialize-diagnostics": output.with_suffix(".dia"),
+        "--serialize-diagnostics": output.with_suffix(".dia"),
+    }
+    index = 1
+    while index < len(args):
+        a = args[index]
+        if a in destinations:
+            need(index+1 < len(args) and args[index+1] != file,
+                 f"missing destination in recorded option {a}")
+            rebuilt.extend([a,str(destinations[a])])
+            output_count += a == "-o"
+            index += 2
+            continue
+        if a.startswith(("-MF", "-MT", "-MQ", "-MJ")):
+            flag = a[:3]
+            rebuilt.append(flag+str(destinations[flag]))
+        elif a.startswith(("-fdiagnostics-serialization-file", "-serialize-diagnostic-file",
+                           "-fmodule-output", "-index-store-path", "-save-temps")):
+            raise SystemExit(f"cannot safely relocate compiler side output {a.split('=')[0]}")
+        elif a == file:
+            rebuilt.append(str(source))
+            replacements += 1
+        else:
+            rebuilt.append(a)
+            remaining += a == "-c"
+        index += 1
+    need(replacements == 1 and output_count == 1 and remaining == 1,
+         "expected a single compile input, -o destination and -c in real OSKext recipe")
+    return rebuilt
+
+def sanitize_diagnostics(data, paths):
+    text = (data or b"").decode(errors="replace") if isinstance(data,bytes) else data or ""
+    for path,name in sorted(((str(p),n) for p,n in paths), key=lambda e: -len(e[0])):
+        if path:
+            text = text.replace(path,name)
+    return re.sub(r"(?i)\b(?:github_pat_|gh[opusr]_)[a-z0-9_]{20,}\b", "[redacted]", text)
+
+def compile_logged(command, workdir, log, roots):
+    """Keep all compiler lines, and print the first errors without tail truncation."""
+    try:
+        r = subprocess.run(command,cwd=workdir,stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,timeout=180)
+        status, data = r.returncode,r.stdout
+    except subprocess.TimeoutExpired as e:
+        status, data = 124,(e.stdout or b"")+b"\nCompile timed out.\n"
+    diag=sanitize_diagnostics(data,roots)
+    log.write_text(diag)
+    if status:
+        lines=diag.splitlines()
+        errors=[i for i,line in enumerate(lines) if re.search(r"\b(?:fatal )?error:",line)]
+        indexes=sorted(set(j for i in errors[:18] for j in range(max(i-1,0),min(i+3,len(lines)))))
+        print(f"{log.name}: compiler exit {status}. Full sanitized diagnostics retained.")
+        excerpt=("\n".join(lines[j] for j in indexes) if indexes else "\n".join(lines[:50]))
+        print(excerpt[:14000])
+    return status
+
+def make_registrar_source(scratch, original):
+    """Keep the recorded quote-include search route for both scratch sources."""
+    scratch.parent.mkdir(parents=True)
+    for sibling in original.parent.iterdir():
+        if sibling.name != original.name:
+            (scratch.parent/sibling.name).symlink_to(sibling,target_is_directory=sibling.is_dir())
+    shutil.copyfile(original,scratch)
+
+def save_report(path, report):
+    tmp=path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(report,indent=2)+"\n")
+    tmp.replace(path)
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
@@ -101,10 +187,10 @@ def main():
     cmd=helpers["compile_command"](upstream,src,obj,
         ["-I",str(includes),"-I",str(donorheaders),"-idirafter",str(kernel_sdk)],
         ["-I",str(tree/".cache/xnu-work/osfmk")])
-    with (out/"compile.log").open("w") as log:
-        result=subprocess.run(cmd,cwd=workdir,stdout=log,stderr=subprocess.STDOUT,timeout=180)
-    if result.returncode:
-        raise SystemExit("real profile compilation failed:\n"+(out/"compile.log").read_text()[-5000:])
+    roots=((out,"<audit>"),(tree,"<xnu-tree>"),(core,"<core>"),
+           (sdk,"<sdk>"),(DEVICE,"<device>"),(Path.home(),"<runner-home>"))
+    if compile_logged(cmd,workdir,out/"compile.log",roots):
+        raise SystemExit("real profile publisher compilation failed")
     target["check_object"](obj.read_bytes(),"native keyboard profile object")
     undefined=import_names(capture(["xcrun","nm","-j","-u",str(obj)]))
     defined=import_names(capture(["xcrun","nm","-j",str(obj)]))
@@ -112,51 +198,80 @@ def main():
          "the real object did not record the mandatory IOHIDDevice/board registrar imports")
     need("___GLOBAL__sub_I_YogaNativeKeyboard.cpp" in defined or
          "__GLOBAL__sub_I_YogaNativeKeyboard.cpp" in defined, "missing late metaclass initializer")
-    registrar=None
-    if args.registrar_source_audit:
-        records=list((tree/OBJDIR).rglob("OSKext.cpo.json"))
-        need(len(records)==1,"expected one real selected-profile OSKext C++ compilation record")
-        manifest=records[0]
-        original=json.loads(manifest.read_text().strip().rstrip(","))
-        original_dir=Path(original["directory"]).resolve()
-        original_src=(original_dir/Path(original["file"])).resolve()
-        need(original_dir.is_relative_to(tree) and original_src.is_relative_to(tree)
-             and original_src.name=="OSKext.cpp","unsafe or mismatched OSKext compilation record")
-        target["check_object"]((original_dir/"OSKext.cpo").read_bytes(),"selected-profile OSKext object")
-        isolated=out/"registrar-source"
-        scratch=isolated/"libkern/c++/OSKext.cpp"
-        scratch.parent.mkdir(parents=True)
-        shutil.copyfile(original_src,scratch)
-        patch=DEVICE/"package/yoga-input-lab/xnu-board-class-registration.patch"
-        subprocess.run(["git","apply","--check",str(patch)],cwd=isolated,check=True,timeout=40)
-        subprocess.run(["git","apply",str(patch)],cwd=isolated,check=True,timeout=40)
-        registrar_obj=out/"OSKext-registry-audit.o"
-        registrar_cmd=helpers["compile_command"](original,scratch,registrar_obj,
-            ["-iquote",str(original_src.parent)],[])
-        with (out/"registrar-compile.log").open("w") as log:
-            result=subprocess.run(registrar_cmd,cwd=original_dir,stdout=log,stderr=subprocess.STDOUT,timeout=180)
-        if result.returncode:
-            raise SystemExit("isolated registrar compile failed:\\n"+(out/"registrar-compile.log").read_text()[-5000:])
-        target["check_object"](registrar_obj.read_bytes(),"isolated registrar profile object")
-        names=import_names(capture(["xcrun","nm","-j",str(registrar_obj)]))
-        need("_OSKextRegisterBoardClasses" in names,"compiled registrar definition missing")
-        registrar=dict(exact_patch_sha256=sha(patch),original_source_sha256=sha(original_src),
-                       patched_source_sha256=sha(scratch),object_sha256=sha(registrar_obj),
-                       registration_runtime_test=False)
-    if args.sealed_kernel:
-        audit=capture([sys.executable,str(DEVICE/"tools/check-yoga-native-hid-link-contract.py"),
-                       str(args.sealed_kernel.resolve()),"--publisher-object",str(obj)])
-    else:
-        audit="not run; supply exact hash-pinned sealed #94 for stock symbol-name audit"
     report=dict(profile="macos-27.3-26C5035r",architecture="arm64e-apple-ios27.0",
         core_commit=CORE, hid_public_commit=HID, donor_commit=DONOR, selected_compiler=version,
         kernel_recipe_sha256=sha(recorded), generated_hid_header_sha256=sha(generated),
         header_sha256=inputs,publisher_sha256=sha(src), object_sha256=sha(obj),
-        undefined_imports=undefined, isolated_registrar=registrar, sealed_stock_named_import_comparison=audit,
+        undefined_imports=undefined, isolated_registrar=None,
+        sealed_stock_named_import_comparison="not run; supply exact hash-pinned sealed #94 for stock symbol-name audit",
         compile_pass=True,link_qualified=False,runtime_qualified=False,publisher_enabled=False)
-    (out/"report.json").write_text(json.dumps(report,indent=2)+"\n")
-    print("PASS real profile arm64e keyboard object/import audit (not linked, deployed or registered)")
-    print(audit)
+    filename=out/"report.json"
+    save_report(filename,report)
+    print("PASS real profile arm64e keyboard object/import audit (not linked, deployed or registered)",flush=True)
+    if args.registrar_source_audit:
+        registrar=dict(status="preparing",registration_runtime_test=False)
+        report.update(isolated_registrar=registrar)
+        save_report(filename,report)
+        try:
+            replay_registrar(tree,target,out,roots,registrar)
+        except (OSError, SystemExit, subprocess.SubprocessError, ValueError) as e:
+            if registrar["status"] not in {"stock_replay_failed","patch_compile_failed"}:
+                registrar["status"]="failed"
+            registrar["failure"]=sanitize_diagnostics(str(e),roots)[:2000]
+            raise SystemExit(registrar["failure"])
+        finally:
+            save_report(filename,report)
+    if args.sealed_kernel:
+        audit=capture([sys.executable,str(DEVICE/"tools/check-yoga-native-hid-link-contract.py"),
+                       str(args.sealed_kernel.resolve()),"--publisher-object",str(obj)])
+        report["sealed_stock_named_import_comparison"]=audit
+        save_report(filename,report)
+        print(audit)
+
+def replay_registrar(tree,target,out,roots,registrar):
+    records=list((tree/OBJDIR).rglob("OSKext.cpo.json"))
+    need(len(records)==1,"expected one real selected-profile OSKext C++ compilation record")
+    manifest=records[0]
+    original=json.loads(manifest.read_text().strip().rstrip(","))
+    original_dir=Path(original["directory"]).resolve()
+    original_src=(original_dir/Path(original["file"])).resolve()
+    need(original_dir.is_relative_to(tree) and original_src.is_relative_to(tree)
+         and original_src.name=="OSKext.cpp","unsafe or mismatched OSKext compilation record")
+    target["check_object"]((original_dir/"OSKext.cpo").read_bytes(),"selected-profile OSKext object")
+    result={}
+    registrar.update(original_source_sha256=sha(original_src),record_sha256=sha(manifest),
+                     compiler_flags_unchanged=True,replays=result)
+    patch=DEVICE/"package/yoga-input-lab/xnu-board-class-registration.patch"
+    registrar["exact_patch_sha256"]=sha(patch)
+    for kind in ("stock","patched"):
+        isolated=out/f"registrar-{kind}"
+        src=isolated/"libkern/c++/OSKext.cpp"
+        make_registrar_source(src,original_src)
+        if kind=="patched":
+            for mode in (["--check"],[]):
+                r=subprocess.run(["git","apply",*mode,str(patch)],cwd=isolated,
+                     stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=40)
+                if r.returncode:
+                    diag=sanitize_diagnostics(r.stdout,roots)
+                    (out/"registrar-patch.log").write_text(diag)
+                    raise SystemExit("isolated registrar patch did not apply:\n"+diag[:5000])
+        obj=out/f"registrar-{kind}.o"
+        command=replay_oskext_command(original,src,obj)
+        code=compile_logged(command,original_dir,out/f"registrar-{kind}.log",roots)
+        data=result[kind]=dict(exit_code=code,source_sha256=sha(src),object_sha256=None)
+        if code==0:
+            target["check_object"](obj.read_bytes(),f"isolated {kind} registrar profile object")
+            names=import_names(capture(["xcrun","nm","-j",str(obj)]))
+            data.update(object_sha256=sha(obj),
+                        registrar_symbol="_OSKextRegisterBoardClasses" in names)
+    if result["stock"]["exit_code"] or result["stock"]["registrar_symbol"]:
+        registrar["status"]="stock_replay_failed"
+        raise SystemExit("Stock OSKext replay did not provide a valid compiler control; compare both logs")
+    if result["patched"]["exit_code"] or not result["patched"]["registrar_symbol"]:
+        registrar["status"]="patch_compile_failed"
+        raise SystemExit("Patched OSKext failed while exact stock replay compiled; see first errors and full logs")
+    registrar["status"]="passed"
+    print("PASS stock and patched OSKext compile with identical recorded flags; not linked or registered")
 
 if __name__=="__main__":
     main()
