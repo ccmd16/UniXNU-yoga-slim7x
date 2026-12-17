@@ -23,15 +23,15 @@ permissions:
   contents: read
 
 env:
-  YOGA_KEYBOARD_SOURCE_AUDIT: ${{ (github.event_name == 'workflow_dispatch' && inputs.keyboard_source_audit) || (github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == '07b2050133475761789482b80bc1cae5c4e7b09d' && !github.event.deleted) }}
-  YOGA_KEYBOARD_OWNED_LINK: ${{ github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == '07b2050133475761789482b80bc1cae5c4e7b09d' && !github.event.deleted }}
+  YOGA_KEYBOARD_SOURCE_AUDIT: ${{ (github.event_name == 'workflow_dispatch' && inputs.keyboard_source_audit) || (github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == 'd6670b36c26fccfe3287390f7a26f4c8627b1c7a' && !github.event.deleted) }}
+  YOGA_KEYBOARD_OWNED_LINK: ${{ github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == 'd6670b36c26fccfe3287390f7a26f4c8627b1c7a' && !github.event.deleted }}
   HOMEBREW_NO_AUTO_UPDATE: 1
   HOMEBREW_NO_INSTALL_CLEANUP: 1
   HOMEBREW_NO_ENV_HINTS: 1
 
 jobs:
   build-stage1-esp:
-    if: ${{ github.event_name != 'push' || github.ref != 'refs/heads/lab/yoga-native-keyboard-source' || (github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == '07b2050133475761789482b80bc1cae5c4e7b09d' && !github.event.deleted) }}
+    if: ${{ github.event_name != 'push' || github.ref != 'refs/heads/lab/yoga-native-keyboard-source' || (github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == 'd6670b36c26fccfe3287390f7a26f4c8627b1c7a' && !github.event.deleted) }}
     runs-on: macos-26
     timeout-minutes: 240
     steps:
@@ -232,11 +232,32 @@ jobs:
           ./unixnu build prelink
           python3 "$tool" prepare --audit "$audit" --fixture "$fixture" --fileset "$fileset"
           arm="$UNIXNU_OUT_DIR/tree/drivers/ArmCpu"
-          test "$(git -C "$arm" rev-parse HEAD)" = '7620b6517dd101e13467d1bf7eb27602ea6b2d2a'
-          test "$(shasum -a 256 "$arm/ArmCpu.cpp" | awk '{print $1}')" = '10d479cf5676fcf7c71819d865b9df41429e3eeb9e5f78163637a2c090d1026b'
-          git -C "$arm" apply --check "$GITHUB_WORKSPACE/UniXNU-yoga-slim7x/patches/armcpu/yoga-qup0-irq-lease.patch"
-          git -C "$arm" apply "$GITHUB_WORKSPACE/UniXNU-yoga-slim7x/patches/armcpu/yoga-qup0-irq-lease.patch"
-          test "$(shasum -a 256 "$arm/ArmCpu.cpp" | awk '{print $1}')" = '08e911617330152f84038a4bf2d1d3293c92852564f77580686ef6f5d889cfc9'
+          arm_pin='7620b6517dd101e13467d1bf7eb27602ea6b2d2a'
+          arm_head="$(git -C "$arm" rev-parse HEAD)"
+          printf 'ArmCpu component HEAD: observed %s expected %s\n' "$arm_head" "$arm_pin"
+          test "$arm_head" = "$arm_pin"
+          patchdir="$GITHUB_WORKSPACE/UniXNU-yoga-slim7x/patches/armcpu"
+          shadow="$(mktemp -d "$RUNNER_TEMP/yoga-armcpu.XXXXXX")"
+          git -C "$arm" show "$arm_pin:ArmCpu.cpp" > "$shadow/ArmCpu.cpp"
+          report_sha() {
+            local label="$1" file="$2" expected="$3" actual
+            actual="$(shasum -a 256 "$file" | awk '{print $1}')"
+            printf 'ArmCpu %s SHA-256: observed %s expected %s\n' "$label" "$actual" "$expected"
+            test "$actual" = "$expected"
+          }
+          report_sha pristine "$shadow/ArmCpu.cpp" 8cc7acb1cbdc20017647cd62c265d209cc0dfa1793c0b1c060fbd1acd6d12030
+          git -C "$shadow" apply --no-index --check "$patchdir/hamoa-12-cpu.patch"
+          git -C "$shadow" apply --no-index "$patchdir/hamoa-12-cpu.patch"
+          report_sha hamoa-replay "$shadow/ArmCpu.cpp" 65b5d512ff2a27cb6423817c13d90b5db5984c71df7ca9e354ace49668e62caa
+          report_sha hamoa-checkout "$arm/ArmCpu.cpp" 65b5d512ff2a27cb6423817c13d90b5db5984c71df7ca9e354ace49668e62caa
+          cmp "$shadow/ArmCpu.cpp" "$arm/ArmCpu.cpp"
+          git -C "$shadow" apply --no-index --check "$patchdir/yoga-qup0-irq-lease.patch"
+          git -C "$shadow" apply --no-index "$patchdir/yoga-qup0-irq-lease.patch"
+          report_sha owned-replay "$shadow/ArmCpu.cpp" 56740b4040f7840fc02a13abc48ff23f3d21b15f9e03a52f82a6c240c9fa0ab1
+          git -C "$arm" apply --check "$patchdir/yoga-qup0-irq-lease.patch"
+          git -C "$arm" apply "$patchdir/yoga-qup0-irq-lease.patch"
+          report_sha owned-checkout "$arm/ArmCpu.cpp" 56740b4040f7840fc02a13abc48ff23f3d21b15f9e03a52f82a6c240c9fa0ab1
+          cmp "$shadow/ArmCpu.cpp" "$arm/ArmCpu.cpp"
           YOGA_OWNED_QUP0_BUILD=1 YOGA_INERT_KEYBOARD_AUDIT="$audit" ./unixnu build kernel --skip-prelink
           ./unixnu build prelink
           python3 "$tool" verify --owned --audit "$audit" --fixture "$fixture" --fileset "$fileset"

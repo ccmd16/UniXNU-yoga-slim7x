@@ -15,6 +15,7 @@ inputs = ["Lenovo Yoga Slim 7x (Qualcomm Snapdragon X Elite X1E-78-100, 12x Oryo
 configuration = ["Format 2 board.toml targets macos-27.3-26C5035r with yoga_slim7x_macos_defconfig and the verified source storage runtime."]
 procedure = ["Validate configuration with ./unixnu defconfig yoga_slim7x_macos_defconfig -D ../UniXNU-yoga-slim7x and porting-record.py check."]
 findings = [
+  "Check the pinned ArmCpu component HEAD and all three byte-exact native Git patch stages before compiling the one-shot owned input profile.",
   "Rearm exactly one owned-input qualification after the native Darwin host regression rejected an undefined optional hook. The experimental build scope is unchanged.",
   "Only the reviewed isolated keyboard transition may select native-keyboard-ram with the single ykb switch. Normal arguments and board profile selection are unchanged.",
   "A single isolated keyboard branch transition may link a dormant fileset in CI with a restore-only cache. The stage still excludes package generation, device boot, hardware changes and ordinary branch outputs.",
@@ -620,6 +621,7 @@ inputs = ["UniXNU Format 2 packaging and macos-26 GitHub Actions CI."]
 configuration = ["stage1-kernel.yml validates the porting record, signs and validates the pinned IPSW windows, prelinks the native EL1 4 KiB kernel, and packages it with the EFI loaders, verified policy bundle and Data seed."]
 procedure = ["Run stage1-kernel.yml and porting-record.yml on every push to main."]
 findings = [
+  "Reproduce and log the expected and actual ArmCpu tree digests from an independent Git replay; every provenance mismatch still aborts before a keyboard artifact can seal.",
   "The second isolated build first proves the Darwin fallback and strong-override linker cases, and retains the existing stock-matcher, link, ADT and RAM-only packaging guards.",
   "Fail closed on exact verified System keyboard matching, full owned-provider fileset linkage and the independent isolated ADT and command-line gates before sealing the disposable RAM COW package.",
   "The one-shot dormant keyboard build verifies its fileset in CI but is never packaged, sealed for deployment, or installed. Its registrar and late constructor stay uncalled; no prior artifacts or caches are changed.",
