@@ -222,3 +222,20 @@ The previously working publisher emits its receipt before either replay.
 The runner prints the first registrar errors and retains both complete
 sanitized diagnostics even if the registrar fails. This is still not a
 linked kernel artifact, device activation, or boot package.
+
+### Exact 26C5035r class boundary
+
+The pinned display-reference includes the same build's HID ABI fixture
+(`hid-device-26C5035r.json`, Git blob 11dbf0ab). On the independently
+sealed #94, the four fixture anchors land at precisely the tracked collection
+placement. The real published compiler receipt resolves 77 names to the stock
+HID family and 283 to the native kernel. The single missing name is the new
+registrar, compiled in the same audit. A stricter optional real-compiler check
+compares all 334 authenticated virtual slots and the compiled superclass
+instance size before any real link. It never rewrites or bypasses pointer
+authentication, activates the driver, or creates a boot package.
+
+For a qualified follow-up, only the two project-authored relocatable audit
+objects may accompany the receipt: the publisher and the minimal size
+witness. Original Apple kernel/cache/header and both OSKext objects remain
+runner-local. Both published object digests are recorded in the receipt.

@@ -23,14 +23,14 @@ permissions:
   contents: read
 
 env:
-  YOGA_KEYBOARD_SOURCE_AUDIT: ${{ (github.event_name == 'workflow_dispatch' && inputs.keyboard_source_audit) || (github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == '7a1bf7f51398ac58f773c6c50ba8f7b503a9d135' && !github.event.deleted) }}
+  YOGA_KEYBOARD_SOURCE_AUDIT: ${{ (github.event_name == 'workflow_dispatch' && inputs.keyboard_source_audit) || (github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == '7021b7edf745e54a85feb3d2f9fcb06cfacc6d51' && !github.event.deleted) }}
   HOMEBREW_NO_AUTO_UPDATE: 1
   HOMEBREW_NO_INSTALL_CLEANUP: 1
   HOMEBREW_NO_ENV_HINTS: 1
 
 jobs:
   build-stage1-esp:
-    if: ${{ github.event_name != 'push' || github.ref != 'refs/heads/lab/yoga-native-keyboard-source' || (github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == '7a1bf7f51398ac58f773c6c50ba8f7b503a9d135' && !github.event.deleted) }}
+    if: ${{ github.event_name != 'push' || github.ref != 'refs/heads/lab/yoga-native-keyboard-source' || (github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == '7021b7edf745e54a85feb3d2f9fcb06cfacc6d51' && !github.event.deleted) }}
     runs-on: macos-26
     timeout-minutes: 240
     steps:
@@ -195,7 +195,8 @@ jobs:
           set -euo pipefail
           python3 UniXNU-yoga-slim7x/tools/build-yoga-hid-profile-object.py \
             --unixnu-root UniXNU --tree "$UNIXNU_OUT_DIR/tree" \
-            --donor yoga-keyboard-donor --out "$RUNNER_TEMP/yoga-keyboard-source-audit" --registrar-source-audit
+            --donor yoga-keyboard-donor --out "$RUNNER_TEMP/yoga-keyboard-source-audit" --registrar-source-audit \
+            --hid-slot-fixture "$GITHUB_WORKSPACE/display-reference/scripts/hid-device-26C5035r.json"
 
       - name: Retain keyboard compile receipt and sanitized diagnostics
         if: ${{ always() && env.YOGA_KEYBOARD_SOURCE_AUDIT == 'true' }}
@@ -208,6 +209,10 @@ jobs:
             ${{ runner.temp }}/yoga-keyboard-source-audit/registrar-stock.log
             ${{ runner.temp }}/yoga-keyboard-source-audit/registrar-patched.log
             ${{ runner.temp }}/yoga-keyboard-source-audit/registrar-patch.log
+            ${{ runner.temp }}/yoga-keyboard-source-audit/abi-size-compile.log
+            ${{ runner.temp }}/yoga-keyboard-source-audit/abi-slot-check.log
+            ${{ runner.temp }}/yoga-keyboard-source-audit/YogaNativeKeyboard.o
+            ${{ runner.temp }}/yoga-keyboard-source-audit/YogaHidBaseSizeWitness.o
           if-no-files-found: warn
           retention-days: 7
 

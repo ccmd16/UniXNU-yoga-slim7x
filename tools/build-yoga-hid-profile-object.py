@@ -129,6 +129,7 @@ def main():
     ap.add_argument("--donor",type=Path,required=True)
     ap.add_argument("--out",type=Path,required=True,help="new compile-only output directory")
     ap.add_argument("--sealed-kernel",type=Path,help="optional exact sealed #94 to compare imported symbol names")
+    ap.add_argument("--hid-slot-fixture",type=Path,help="check actual compiler object against reviewed original IOHIDDevice ABI")
     ap.add_argument("--registrar-source-audit",action="store_true",
                     help="also compile exact upstream registrar patch in a disposable source copy (not linked)")
     args = ap.parse_args()
@@ -221,12 +222,49 @@ def main():
             raise SystemExit(registrar["failure"])
         finally:
             save_report(filename,report)
+    if args.hid_slot_fixture:
+        try:
+            qualify_hid_slots(tree,helpers,upstream,workdir,includes,donorheaders,kernel_sdk,out,roots,report,
+                              args.hid_slot_fixture.resolve(),obj,filename)
+        except (OSError,SystemExit,subprocess.SubprocessError,ValueError) as e:
+            report["typed_slot_audit"]={"status":"failed","message":sanitize_diagnostics(str(e),roots)[:2500]}
+            save_report(filename,report)
+            raise SystemExit(report["typed_slot_audit"]["message"])
     if args.sealed_kernel:
         audit=capture([sys.executable,str(DEVICE/"tools/check-yoga-native-hid-link-contract.py"),
                        str(args.sealed_kernel.resolve()),"--publisher-object",str(obj)])
         report["sealed_stock_named_import_comparison"]=audit
         save_report(filename,report)
         print(audit)
+
+def qualify_hid_slots(tree,helpers,upstream,workdir,includes,donorheaders,kernel_sdk,out,roots,report,
+                      fixture,obj,filename):
+    # Reuse the same profile's real compiler/config; never infer sizeof or
+    # flatten a target vtable. This witness is compiled and read, not loaded.
+    witness=out/"YogaHidBaseSizeWitness.cpp"
+    witness.write_text('#include <IOKit/hid/IOHIDDevice.h>\nextern "C" {\n'
+        'unsigned long long YogaHidBaseSizeWitness __attribute__((used)) = sizeof(IOHIDDevice);\n}\n')
+    witness_obj=out/"YogaHidBaseSizeWitness.o"
+    cmd=helpers["compile_command"](upstream,witness,witness_obj,
+        ["-I",str(includes),"-I",str(donorheaders),"-idirafter",str(kernel_sdk)],
+        ["-I",str(tree/".cache/xnu-work/osfmk")])
+    if compile_logged(cmd,workdir,out/"abi-size-compile.log",roots):
+        raise SystemExit("actual IOHIDDevice sizeof witness did not compile")
+    report["size_witness_sha256"]=sha(witness_obj)
+    save_report(filename,report)
+    r=subprocess.run([sys.executable,str(DEVICE/"tools/check-yoga-hid-slot-abi.py"),
+          "--receipt",str(filename),"--object",str(obj),"--fixture",str(fixture),
+          "--size-witness",str(witness_obj)],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=40)
+    diag=sanitize_diagnostics(r.stdout,roots)
+    (out/"abi-slot-check.log").write_text(diag)
+    print(diag,flush=True)
+    if r.returncode:
+        raise SystemExit("compiler-derived HID slot/instance audit refused binding; see ABI log")
+    typed=json.loads(diag)
+    need(typed.get("slot_layout_pass") is True and typed.get("link_qualified") is False,
+         "invalid compiler-derived HID evidence")
+    report["typed_slot_audit"]={"status":"passed",**typed}
+    save_report(filename,report)
 
 def replay_registrar(tree,target,out,roots,registrar):
     records=list((tree/OBJDIR).rglob("OSKext.cpo.json"))
