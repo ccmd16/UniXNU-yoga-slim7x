@@ -333,3 +333,26 @@ owner proves the bus idle. Emit a release before termination. Then run
 the combined package hardware test: physical touchpad movement, one
 click/release, scroll, and a separate physical keyboard press/release.
 No precision or touchscreen support is implied by this test.
+
+The exact keyboard-build receipt (artifact 17137953412) confirms only a
+conditional Safe Boot pointing shim among the relevant rows it retained.
+Because the keyboard projection deliberately removes `different-usage`
+entries, it cannot prove there is no ordinary pointing matcher. Do not
+manufacture `HIDCompatibilityInterface` or change Safe Boot policy.
+
+For an isolated future run on `lab/yoga-shared-legacy-pointer`, set
+`YOGA_VERIFY_STOCK_LEGACY_POINTER=1` for `prepare-usb-root-ci.py` after
+preparing the pinned profile. This adds a read-only stock scan within the
+same verified System mount. Optionally keep `YOGA_VERIFY_STOCK_HID=1`
+to write both receipts. The selector gate requires the pointer-specific
+receipt, reviewed selectors and a normal stock Generic Desktop Mouse
+candidate. A refused receipt is a build gate, not a device finding.
+
+Compile with the real profile using `build-yoga-hid-profile-object.py
+--legacy-pointer --registrar-source-audit --hid-slot-fixture …` and the
+pinned donor, then supply it, the separate stock-pointer scan, the original
+ABI fixture, a baseline unsealed fileset + its verified kernel.json, and
+LLVM objcopy to `qualify-yoga-legacy-pointer.py`. This produces only an
+inert object and an original-target binding plan, not a linked fileset or
+bootable proof. Its exact native execution and active hardware remain
+unverified.

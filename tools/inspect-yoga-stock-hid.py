@@ -16,6 +16,18 @@ BUNDLES = (
     BASE / "Extensions/IOHIDFamily.kext/Contents/PlugIns/IOHIDEventDriver.kext",
     BASE / "Extensions/IOHIDFamily.kext/Contents/PlugIns/IOHIDEventDriverSafeBoot.kext",
 )
+POINTER_AUDIT_SCHEMA = 1
+POINTER_CLASSES = {
+    "com.apple.iokit.IOHIDEventDriver": {"IOHIDEventDriver"},
+    "com.apple.AppleUserHIDDrivers": {"AppleUserHIDEventService","IOUserHIDEventService"},
+}
+# Fail closed on any unexamined personality selector, not just familiar
+# exact-match keys. Values in this list are ordinary descriptive plumbing.
+POINTER_REVIEWED_KEYS = {
+    "CFBundleIdentifier", "CFBundleIdentifierKernel", "IOProviderClass", "IOClass",
+    "IOUserClass", "IOUserServerName", "DeviceUsagePairs", "PrimaryUsagePage",
+    "PrimaryUsage", "Transport", "IOMatchDefer", "IOProbeScore",
+}
 BASE_KEYS = {
     "CFBundleIdentifier", "IOProviderClass", "IOClass", "IOUserClass", "IOUserServerName",
     "DeviceUsagePairs", "PrimaryUsagePage", "PrimaryUsage", "IOMatchDefer",
@@ -39,6 +51,8 @@ def classify(value, legacy_pointer=False):
     if transport is not None and transport != "I2C" and not (isinstance(transport, list) and "I2C" in transport):
         return "different-transport"
     pairs = value.get("DeviceUsagePairs")
+    if legacy_pointer and pairs is not None and not isinstance(pairs,list):
+        return "unreviewed-usage-pairs"
     if pairs is not None and not any(isinstance(pair, dict) and pair.get("DeviceUsagePage") == 1 and
                                      pair.get("DeviceUsage") in (None, *usages) for pair in pairs):
         return "different-usage"
@@ -48,7 +62,16 @@ def classify(value, legacy_pointer=False):
     if any(k in value for k in ("IOPropertyMatch", "IOPropertyExists", "IOResourceMatch",
                                 "HIDCompatibilityInterface")):
         return "additional-match-requirements"
-    return "generic-pointer-candidate" if legacy_pointer else "generic-keyboard-candidate"
+    if not legacy_pointer:
+        return "generic-keyboard-candidate"
+    if set(value) - POINTER_REVIEWED_KEYS:
+        return "unreviewed-selector"
+    if pairs is not None and (not isinstance(pairs,list) or not all(
+            isinstance(p,dict) and set(p) <= {"DeviceUsagePage","DeviceUsage"} for p in pairs)):
+        return "unreviewed-usage-pairs"
+    exact = pg==1 and use==2 or bool(pairs and any(
+        p=={"DeviceUsagePage":1,"DeviceUsage":2} for p in pairs))
+    return "generic-pointer-candidate" if exact else "no-explicit-mouse-usage"
 
 def inspect(bundle, legacy_pointer=False):
     classifications = []
@@ -58,8 +81,11 @@ def inspect(bundle, legacy_pointer=False):
         state = classify(p, legacy_pointer)
         if state == "different-usage":
             continue
-        classifications.append({"name": name, "kind": state,
-                                "selectors": {k: p[k] for k in sorted(p.keys() & BASE_KEYS)}})
+        entry = {"name": name, "kind": state,
+                 "selectors": {k: p[k] for k in sorted(p.keys() & BASE_KEYS)}}
+        if legacy_pointer:
+            entry["all_selector_keys"] = sorted(p.keys())
+        classifications.append(entry)
     return {"id": bundle.get("CFBundleIdentifier"), "version": bundle.get("CFBundleVersion"),
             "OSBundleRequired": bundle.get("OSBundleRequired"),
             "codeless": not bool(bundle.get("CFBundleExecutable")), "personalities": classifications}
@@ -84,8 +110,36 @@ def receipt_for_root(root, verified_pin, legacy_pointer=False):
     result = {"profile": "macos-27.3-26C5035r", "os_image_sha256": verified_pin,
               "runtime_matching": False, "bundles": receipt}
     if legacy_pointer:
-        result["endpoint"] = "generic-legacy-pointer"
+        result.update(endpoint="generic-legacy-pointer",pointer_audit_schema=POINTER_AUDIT_SCHEMA)
     return result
+
+def verified_legacy_pointer_candidates(receipt, exact_pin):
+    """This validates a pointer-specific scan from a separately trusted run.
+    A filtered keyboard receipt cannot prove presence or absence of a mouse."""
+    if (receipt.get("endpoint") != "generic-legacy-pointer" or
+        receipt.get("profile") != "macos-27.3-26C5035r" or
+        receipt.get("pointer_audit_schema") != POINTER_AUDIT_SCHEMA or
+        receipt.get("runtime_matching") is not False or
+        receipt.get("os_image_sha256") != exact_pin or
+        set(receipt.get("bundles", {})) != {str(path) for path in BUNDLES}):
+        raise ValueError("need a pointer-specific complete scan of the pinned stock OS image")
+    candidates=[]
+    for bundle in receipt["bundles"].values():
+        if not bundle or bundle["id"] not in POINTER_CLASSES or bundle["OSBundleRequired"]=="Safe Boot":
+            continue
+        for row in bundle["personalities"]:
+            if row["kind"]!="generic-pointer-candidate":
+                continue
+            selectors=row["selectors"]
+            keys=row.get("all_selector_keys",[])
+            if keys!=sorted(set(keys)) or set(keys)-POINTER_REVIEWED_KEYS or set(keys)&BASE_KEYS!=set(selectors):
+                raise ValueError("missing or unreviewed stock pointer matching selector")
+            if (classify(selectors,True)=="generic-pointer-candidate" and
+                selectors.get("IOClass") in POINTER_CLASSES[bundle["id"]]):
+                candidates.append({"bundle":bundle["id"],"personality":row["name"]})
+    if not candidates:
+        raise ValueError("no ordinary stock Generic Desktop Mouse personality qualified")
+    return sorted(candidates,key=lambda c:(c["bundle"],c["personality"]))
 
 def main():
     args = argparse.ArgumentParser(description=__doc__)

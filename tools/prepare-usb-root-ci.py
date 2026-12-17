@@ -64,7 +64,7 @@ def signature_cache(component, index):
     return 'unknown', None
 
 
-def audit_boot_signatures(system, index, stock_hid=None, system_pin=None):
+def audit_boot_signatures(system, index, stock_hid=None, system_pin=None, stock_pointer=None):
     # Use the framework's read-only attachment. Never follow an absolute
     # image symlink into the host filesystem, or execute guest programs.
     mount = runpy.run_path('scripts/make-macos-data-seed.py')['os_mount']
@@ -103,10 +103,12 @@ def audit_boot_signatures(system, index, stock_hid=None, system_pin=None):
                         continue
                 raise ValueError('signature verification failed for ' + rel)
 
-        if stock_hid:
+        if stock_hid or stock_pointer:
             inspect = runpy.run_path(str(Path(__file__).resolve().with_name("inspect-yoga-stock-hid.py")))
-            proof = inspect["receipt_for_root"](root,system_pin)
-            stock_hid.write_text(json.dumps(proof,indent=2,default=lambda _: "<data>")+"\n")
+            for output, mouse in ((stock_hid,False),(stock_pointer,True)):
+                if output:
+                    proof = inspect["receipt_for_root"](root,system_pin,legacy_pointer=mouse)
+                    output.write_text(json.dumps(proof,indent=2,default=lambda _: "<data>")+"\n")
 
 
 def yoga_seed_builder():
@@ -160,7 +162,20 @@ def yoga_watchdog_policy(volume, verify):
     return str(target)
 
 
+def stock_hid_scan_scope(env):
+    inspect_hid = env.get("YOGA_VERIFY_STOCK_HID") == "1"
+    inspect_pointer = env.get("YOGA_VERIFY_STOCK_LEGACY_POINTER") == "1"
+    ref = env.get("GITHUB_REF") if env.get("GITHUB_ACTIONS") == "true" else None
+    pointer_lane = ref == "refs/heads/lab/yoga-shared-legacy-pointer"
+    if inspect_pointer and not pointer_lane:
+        raise ValueError("stock pointer evidence is only generated in the isolated pointer CI branch")
+    if inspect_hid and ref != "refs/heads/lab/yoga-native-keyboard-source" and not (pointer_lane and inspect_pointer):
+        raise ValueError("stock HID evidence is only generated in an isolated HID CI branch")
+    return inspect_hid, inspect_pointer
+
+
 def main(tree, work):
+    inspect_hid, inspect_pointer = stock_hid_scan_scope(os.environ)
     sys.path.insert(0, str(Path.cwd() / 'scripts'))
     from unixnu.ipsw import decrypt_aea
 
@@ -181,12 +196,9 @@ def main(tree, work):
         if name == 'OS':
             system = image
 
-    inspect_hid = os.environ.get("YOGA_VERIFY_STOCK_HID") == "1"
-    if inspect_hid and (os.environ.get("GITHUB_ACTIONS") != "true" or
-                       os.environ.get("GITHUB_REF") != "refs/heads/lab/yoga-native-keyboard-source"):
-        raise ValueError("stock HID evidence is only generated in the exact keyboard CI branch")
     audit_boot_signatures(system, cache_index((work / 'yoga.trustcache').read_bytes()),
-                          work/"yoga-stock-hid.json" if inspect_hid else None,pins["os_image_sha256"])
+                          work/"yoga-stock-hid.json" if inspect_hid else None,pins["os_image_sha256"],
+                          work/"yoga-stock-legacy-pointer.json" if inspect_pointer else None)
     policies = work / 'yoga-root-policies'
     subprocess.run([sys.executable, str(tree / 'scripts/make-root-policies.py'), '--tree', str(tree),
                     '--output', str(policies), *windows], check=True)

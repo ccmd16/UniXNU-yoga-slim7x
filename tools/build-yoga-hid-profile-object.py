@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Compile the experimental keyboard against a prepared real UniXNU macOS profile, without linking."""
+"""Compile a real experimental Yoga HID profile object, without linking."""
 import argparse
 import hashlib
 import json
@@ -172,8 +172,14 @@ def main():
     ap.add_argument("--hid-slot-fixture",type=Path,help="check actual compiler object against reviewed original IOHIDDevice ABI")
     ap.add_argument("--registrar-source-audit",action="store_true",
                     help="also compile exact upstream registrar patch in a disposable source copy (not linked)")
+    ap.add_argument("--legacy-pointer",action="store_true",
+                    help="compile the separate inert pointer, requiring the exact HID base fixture")
     ap.add_argument("--owned-provider",action="store_true",help="compile the exact native QUP owner (isolated lab)")
     args = ap.parse_args()
+    if args.legacy_pointer:
+        need(args.hid_slot_fixture and args.registrar_source_audit and not args.owned_provider and
+             not args.sealed_kernel,
+             "pointer audit requires exact typed fixture and registrar compile replay, no owner or link")
     core, tree, donor, out = (p.resolve() for p in (args.unixnu_root,args.tree,args.donor,args.out))
     need(platform.system()=="Darwin" and shutil.which("xcrun"),
          "requires the real macos-26 profile runner with Apple's xcrun and SDK; refusing host stand-ins")
@@ -224,8 +230,9 @@ def main():
         dest.write_bytes(subprocess.check_output(
             ["git","-C",str(donor),"show",DONOR+":"+DONOR_SRC+"/"+name],timeout=10))
         inputs[str(dest.relative_to(includes))]=sha(dest)
-    src=DEVICE/"package/yoga-input-lab/YogaNativeKeyboard.cpp"
-    obj=out/"YogaNativeKeyboard.o"
+    unit="YogaNativeLegacyPointer" if args.legacy_pointer else "YogaNativeKeyboard"
+    src=DEVICE/"package/yoga-input-lab"/(unit+".cpp")
+    obj=out/(unit+".o")
     cmd=helpers["compile_command"](upstream,src,obj,
         ["-I",str(includes),"-I",str(donorheaders),"-idirafter",str(kernel_sdk)],
         ["-I",str(tree/".cache/xnu-work/osfmk")])
@@ -238,8 +245,8 @@ def main():
     defined=import_names(capture(["xcrun","nm","-j",str(obj)]))
     need(any("11IOHIDDevice" in name for name in undefined) and "_OSKextRegisterBoardClasses" in undefined,
          "the real object did not record the mandatory IOHIDDevice/board registrar imports")
-    need("___GLOBAL__sub_I_YogaNativeKeyboard.cpp" in defined or
-         "__GLOBAL__sub_I_YogaNativeKeyboard.cpp" in defined, "missing late metaclass initializer")
+    need(any(prefix+unit+".cpp" in defined for prefix in
+             ("___GLOBAL__sub_I_","__GLOBAL__sub_I_")), "missing late metaclass initializer")
     report=dict(profile="macos-27.3-26C5035r",architecture="arm64e-apple-ios27.0",
         core_commit=CORE, hid_public_commit=HID, donor_commit=DONOR, selected_compiler=version,
         kernel_recipe_sha256=sha(recorded), generated_hid_header_sha256=sha(generated),
@@ -247,9 +254,11 @@ def main():
         undefined_imports=undefined, isolated_registrar=None,
         sealed_stock_named_import_comparison="not run; supply exact hash-pinned sealed #94 for stock symbol-name audit",
         compile_pass=True,link_qualified=False,runtime_qualified=False,publisher_enabled=False)
+    if args.legacy_pointer:
+        report["endpoint"]="legacy-pointer"
     filename=out/"report.json"
     save_report(filename,report)
-    print("PASS real profile arm64e keyboard object/import audit (not linked, deployed or registered)",flush=True)
+    print("PASS real profile arm64e "+unit+" object/import audit (not linked, deployed or registered)",flush=True)
     if args.registrar_source_audit:
         registrar=dict(status="preparing",registration_runtime_test=False)
         report.update(isolated_registrar=registrar)
@@ -300,9 +309,12 @@ def qualify_hid_slots(tree,helpers,upstream,workdir,includes,donorheaders,kernel
         raise SystemExit("actual IOHIDDevice sizeof witness did not compile")
     report["size_witness_sha256"]=sha(witness_obj)
     save_report(filename,report)
-    r=subprocess.run([sys.executable,str(DEVICE/"tools/check-yoga-hid-slot-abi.py"),
+    abi_cmd=[sys.executable,str(DEVICE/"tools/check-yoga-hid-slot-abi.py"),
           "--receipt",str(filename),"--object",str(obj),"--fixture",str(fixture),
-          "--size-witness",str(witness_obj)],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=40)
+          "--size-witness",str(witness_obj)]
+    if report.get("endpoint")=="legacy-pointer":
+        abi_cmd.append("--legacy-pointer")
+    r=subprocess.run(abi_cmd,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=40)
     diag=sanitize_diagnostics(r.stdout,roots)
     (out/"abi-slot-check.log").write_text(diag)
     print(diag,flush=True)

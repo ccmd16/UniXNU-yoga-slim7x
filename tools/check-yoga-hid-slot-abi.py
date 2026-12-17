@@ -10,6 +10,9 @@ ORIGINAL_KC="d1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9"
 CLASS="18YogaNativeKeyboard"
 TABLE="__ZTV"+CLASS
 DESCRIPTOR="__ZNK"+CLASS+"19newReportDescriptorEPP18IOMemoryDescriptor"
+POINTER_CLASS="23YogaNativeLegacyPointer"
+POINTER_TABLE="__ZTV"+POINTER_CLASS
+POINTER_DESCRIPTOR="__ZNK"+POINTER_CLASS+"19newReportDescriptorEPP18IOMemoryDescriptor"
 
 def require(ok,message):
     if not ok:
@@ -66,9 +69,9 @@ def witness_size(image):
     require(0<=v-va<=length-8 and where+v-va+8<=len(image),"size witness outside its section")
     return unpack_from("<Q",image,where+v-va)[0]
 
-def slots(image, expected):
+def slots(image, expected, *, table=TABLE):
     sections,syms=layout(image)
-    matched=[(sec,va) for name,k,sec,va in syms if name==TABLE and k&0xe==0xe and 0<sec<=len(sections)]
+    matched=[(sec,va) for name,k,sec,va in syms if name==table and k&0xe==0xe and 0<sec<=len(sections)]
     require(len(matched)==1,"expected one definition of the Yoga native vtable")
     (sect,va),=matched
     start,span,fileoff,rel,nrel=sections[sect-1]
@@ -94,7 +97,7 @@ def slots(image, expected):
             f"publisher vtable contains {len(found)} relocatable slots; original class requires {expected}")
     return [found[begin+8*i] for i in range(expected)]
 
-def compare(actual,f,header_bytes):
+def compare(actual,f,header_bytes, *, descriptor=DESCRIPTOR):
     size=int(f["instance_size"],16)
     require(header_bytes==size,
             f"profile IOHIDDevice instance size {header_bytes:#x} differs from original {size:#x}")
@@ -105,14 +108,14 @@ def compare(actual,f,header_bytes):
     for i,((name,got),(target,div)) in enumerate(zip(actual,expected)):
         if got!=int(div,16):
             errors.append(f"slot {i} ({name}): actual discriminator {got:#x}, original {div}")
-        if target==f["pure_target"] and name!=DESCRIPTOR:
+        if target==f["pure_target"] and name!=descriptor:
             errors.append(f"slot {i}: stock abstract slot is not the exact Yoga descriptor override ({name})")
         names.append(name)
-    if names.count(DESCRIPTOR)!=1:
+    if names.count(descriptor)!=1:
         errors.append("descriptor override absent or duplicated")
     require(not errors,f"{len(errors)} class slot mismatches; no binding:\n"+"\n".join(errors[:32]))
     return dict(instance_size=size,slots=len(actual),base_slots=f["base_slots"],
-                descriptor_slot=names.index(DESCRIPTOR),slot_layout_pass=True,link_qualified=False)
+                descriptor_slot=names.index(descriptor),slot_layout_pass=True,link_qualified=False)
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
@@ -120,14 +123,20 @@ def main():
     p.add_argument("--object",type=Path,required=True)
     p.add_argument("--fixture",type=Path,required=True)
     p.add_argument("--size-witness",type=Path,required=True)
+    p.add_argument("--legacy-pointer",action="store_true")
     a=p.parse_args()
     receipt=json.loads(a.receipt.read_text()); obj=a.object.read_bytes(); witness=a.size_witness.read_bytes()
     require(receipt.get("architecture")=="arm64e-apple-ios27.0" and
             receipt.get("profile")=="macos-27.3-26C5035r" and receipt.get("compile_pass") is True and
             receipt.get("object_sha256")==digest(obj) and receipt.get("size_witness_sha256")==digest(witness),
             "objects are not bound to a provenance-verified real profile receipt")
+    endpoint="legacy-pointer" if a.legacy_pointer else "keyboard"
+    require(receipt.get("endpoint","keyboard")==endpoint,"object receipt belongs to a different HID endpoint")
     f=load_fixture(a.fixture.read_bytes())
-    print(json.dumps(compare(slots(obj,len(f["slots"])),f,witness_size(witness)),indent=2))
+    table=POINTER_TABLE if a.legacy_pointer else TABLE
+    descriptor=POINTER_DESCRIPTOR if a.legacy_pointer else DESCRIPTOR
+    result=compare(slots(obj,len(f["slots"]),table=table),f,witness_size(witness),descriptor=descriptor)
+    print(json.dumps(result,indent=2))
 
 if __name__=="__main__":
     try:

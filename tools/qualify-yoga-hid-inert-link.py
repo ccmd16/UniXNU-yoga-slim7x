@@ -92,7 +92,15 @@ def code_target(name):
     return not (name.endswith("10gMetaClassE") or name.startswith("__ZTV"))
 
 
-def derive(fixture, obj, witness, receipt, baseline, record):
+def derive(fixture, obj, witness, receipt, baseline, record, *, legacy_pointer=False):
+    class_name=ABI["POINTER_CLASS"] if legacy_pointer else CLASS
+    table=ABI["POINTER_TABLE"] if legacy_pointer else ABI["TABLE"]
+    descriptor=ABI["POINTER_DESCRIPTOR"] if legacy_pointer else ABI["DESCRIPTOR"]
+    nonstock=ENTRY if not legacy_pointer else ENTRY | {table, "_yoga_native_pointer_start",
+                                                      "_yoga_native_pointer_deliver",
+                                                      "_yoga_native_pointer_stop"}
+    REQUIRE(receipt.get("endpoint","keyboard")==("legacy-pointer" if legacy_pointer else "keyboard"),
+            "wrong publisher endpoint")
     REQUIRE(receipt.get("architecture") == "arm64e-apple-ios27.0"
             and receipt.get("profile") == "macos-27.3-26C5035r"
             and receipt.get("compile_pass") is True
@@ -100,15 +108,15 @@ def derive(fixture, obj, witness, receipt, baseline, record):
             and receipt.get("isolated_registrar", {}).get("status") == "passed"
             and receipt["object_sha256"] == SHA(obj)
             and receipt["size_witness_sha256"] == SHA(witness), "unverified audit inputs")
-    actual = ABI["slots"](obj, len(fixture["slots"]))
-    ABI["compare"](actual, fixture, ABI["witness_size"](witness))
+    actual = ABI["slots"](obj, len(fixture["slots"]),table=table)
+    ABI["compare"](actual, fixture, ABI["witness_size"](witness),descriptor=descriptor)
     _, symbols = ABI["layout"](obj)
     imports = {n for n, typ, _, value in symbols if typ == 1 and value == 0}
     REQUIRE(imports == set(receipt["undefined_imports"]) and REGISTRAR in imports
             and all(re.fullmatch(r"_[a-zA-Z0-9_]+", n) for n in imports), "unreviewed imports")
     family = {n for n in imports if FAMILY in n}
     stock = macho_names(baseline, MACH["select"](baseline, HID), imports)
-    root = macho_names(baseline, MACH["select"](baseline, KERNEL), imports | ENTRY)
+    root = macho_names(baseline, MACH["select"](baseline, KERNEL), imports | nonstock)
     REQUIRE(set(stock) == family and set(root) == imports - family - {REGISTRAR},
             "extra, missing or ambiguous native/HID definitions")
     targets = {name: info[0] for name, info in stock.items()}
@@ -121,7 +129,7 @@ def derive(fixture, obj, witness, receipt, baseline, record):
             "the four original ABI anchors no longer have their recorded slide")
     own, family_count = set(), 0
     for i, ((name, _), (target, _)) in enumerate(zip(actual, fixture["slots"])):
-        if CLASS in name:
+        if class_name in name:
             own.add(i)
         elif name in stock:
             family_count += 1
