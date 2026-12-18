@@ -262,6 +262,7 @@ inputs = ["Yoga right-side USB 1 SS2, the 26C5035r IPSW System and cryptex volum
 configuration = ["Use the right xHCI controller with 512-byte logical USB sectors, the verified System and cryptex windows, and a packed APFS Data seed held in RAM."]
 procedure = ["Build and verify the root windows, confirm the physical external USB sector ranges, and publish the System and Data devices from the native USB transport."]
 findings = [
+  "The read-only boot-evidence summary keeps native window publication, the bounded matching ancestor and first I/O separate from stock root-mount milestones. The existing lookup exits early, so one observed candidate is never proof of global uniqueness. The known-good external window digest comparison is offline evidence, not confirmation of the mounted Data.",
   "Keep the existing root image and Data contract. The ESP build alone does not exercise media or persistence.",
   "Stage1 #118 failed before input/display testing at Root storage start. The photographed memcpy+0x3c in yogaUsbRead4k used gScratch at residue 12 mod 16, shifted four bytes after the ISC counter. Align the three static block buffers explicitly and check gScratch again after prelink. No change to media geometry.",
   "Keep disk geometry unchanged. Compare volatile BSD unit masks for whole, sliced, writable and empty Content media. Separate root, RAM and ISC errors. No device identified by the alert yet.",
@@ -641,6 +642,7 @@ inputs = ["GOP vc-text=1 framebuffer console and USB CDC serial logging."]
 configuration = ["Add vc-text=1 when on-screen kernel text and serial mirroring are needed."]
 procedure = ["Capture early DarwinBoot and XNU console output on screen and serial."]
 findings = [
+  "tools/read-yoga-boot-log.py --boot-evidence accepts CRC-checked snapshots and prints bounded role/status observations. It intentionally reports Data mount, launchd and Setup Assistant as unknown without an authoritative source. No policy, wire format, window identity or storage behavior changes.",
   "The CRC-tested writer records p0_base, p0_offset, p0_pitch, p0_elem and p0_bad without recording pixel values. USB port census remains diagnostic.",
   "Stage1 #118 failed before input/display testing at Root storage start. The photographed memcpy+0x3c in yogaUsbRead4k used gScratch at residue 12 mod 16, shifted four bytes after the ISC counter. Align the three static block buffers explicitly and check gScratch again after prelink. No change to media geometry.",
   "Correlate the stable registry traversal with short reads, first failure class and key drop counts. No volume labels, pixels or keyboard usages recorded.",

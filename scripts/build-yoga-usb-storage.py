@@ -37,12 +37,21 @@ def adapt_diagnostics(native):
                      r'  IOLog ("Yoga root: %s\n", gRootDiagnosticText);')
     native = replace(native, '  char label[32] = {};', '''  char label[32] = {};
   uint32_t yogaReadSeen = 0;
+  uint32_t yogaReadDetailSeen = 0;
   uint32_t yogaReadError = 0;''')
     native = replace(native, '    rootDiagnosticFailure ("root window read failed");',
                      r'''    native_ufs_root_failure = "root window read failed";
     __atomic_store_n (&yogaReadError, static_cast<uint32_t> (result), __ATOMIC_RELAXED);
   }
-  if (gRootDiagnosticEnabled && !__atomic_exchange_n (&yogaReadSeen, 1u, __ATOMIC_RELAXED)) {
+  if (!__atomic_load_n (&yogaReadSeen, __ATOMIC_RELAXED) &&
+      !__atomic_exchange_n (&yogaReadSeen, 1u, __ATOMIC_RELAXED)) {
+    // Diagnostic only. Never report an address, UUID, block contents or name
+    // from the media. The optional detailed log remains unchanged.
+    IOLog ("Yoga storage proof: first role=%s result=%u complete=%u\n",
+           windowLabel (), result == kIOReturnSuccess ? 0u : 1u,
+           count != 0 && done == count * 512u ? 1u : 0u);
+  }
+  if (gRootDiagnosticEnabled && !__atomic_exchange_n (&yogaReadDetailSeen, 1u, __ATOMIC_RELAXED)) {
     IOLog ("Yoga root: %s first completion sector=%llu count=%llu done=%llu status=0x%x\n",
            windowLabel (), static_cast<unsigned long long> (block), static_cast<unsigned long long> (count),
            static_cast<unsigned long long> (done), static_cast<unsigned> (result));''')
@@ -56,6 +65,13 @@ def adapt_diagnostics(native):
     native = replace(native, '        ready = mediaWithUuidExists (uuid, device);',
                      r'''        unsigned candidates = 0;
         ready = mediaWithUuidExists (uuid, device, candidates);
+        if (ready || tick == 0) {
+          // The association uses the existing verified window and ancestry
+          // predicate. This is not APFS mount or trust-policy evidence.
+          IOLog ("Yoga storage proof: match role=%s seen=%u ancestor=%u integrity=%u\n",
+                 device->windowLabel (), candidates, ready ? 1u : 0u,
+                 __atomic_load_n (&native_ufs_integrity_failures, __ATOMIC_RELAXED) ? 1u : 0u);
+        }
         if (gRootDiagnosticEnabled && (ready || tick % 50 == 0)) {
           IOLog ("Yoga root: window=%u %s tick=%u uuid_matches=%u ancestor=%u published=%u "
                  "total_requests=%llu bytes=%llu verified=%llu failures=%llu integrity=%u last_read_error=0x%x\n",
