@@ -439,11 +439,11 @@ jobs:
           retention-days: 7
 
 
-  # One stock-only run on initial creation of this exact branch. Later
-  # pushes do not run it. Manual audit dispatches remain branch-scoped;
-  # this branch cannot run ESP even with mistaken boot-profile options.
+  # Rearm only the first ordinary fast-forward from the exact failed #105
+  # revision. Branch creation, deletion, force pushes and later updates cannot
+  # auto-run this lane. ESP is always excluded; link-contract is manual only.
   pointer-stock:
-    if: ${{ github.ref == 'refs/heads/lab/yoga-shared-legacy-pointer' && ((github.event_name == 'push' && github.event.created && !github.event.deleted && github.event.before == '0000000000000000000000000000000000000000') || (github.event_name == 'workflow_dispatch' && (inputs.pointer_audit == 'stock-only' || inputs.pointer_audit == 'link-contract') && !inputs.keyboard_source_audit && inputs.boot_profile == 'default')) }}
+    if: ${{ github.ref == 'refs/heads/lab/yoga-shared-legacy-pointer' && ((github.event_name == 'push' && !github.event.created && !github.event.deleted && !github.event.forced && github.event.before == '7444b6dc53c23932370f5369631f7144fd2ae24e') || (github.event_name == 'workflow_dispatch' && (inputs.pointer_audit == 'stock-only' || inputs.pointer_audit == 'link-contract') && !inputs.keyboard_source_audit && inputs.boot_profile == 'default')) }}
     name: Read stock legacy-pointer selectors
     runs-on: macos-26
     timeout-minutes: 75
@@ -460,6 +460,11 @@ jobs:
           ref: 6f346bb4616a5e04e97f7d8fbc5d6a301fb2e7f4
           path: UniXNU
           persist-credentials: false
+      - name: Check stock-only entry point in the clean pinned checkout
+        run: |
+          python3 -I -B UniXNU-yoga-slim7x/tests/yoga-stock-pointer-workflow.py
+          python3 -I -B UniXNU-yoga-slim7x/tests/yoga-stock-pointer-cli.py UniXNU
+          python3 -I -B UniXNU-yoga-slim7x/tests/yoga-stock-pointer-selectors.py
       - name: Install the IPSW image reader
         run: brew install blacktop/tap/ipsw
       - name: Read the digest-verified System without policy, Data or kernel build

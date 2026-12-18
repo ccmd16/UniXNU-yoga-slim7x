@@ -2,11 +2,14 @@
 # SPDX-License-Identifier: MIT
 """Identify ordinary physical HID keyboard or legacy mouse event personalities in exact stock OS."""
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 from pathlib import Path
 import plistlib
-from runpy import run_path
+import re
+import subprocess
+import tempfile
 import tomllib
 
 BASE = Path("System/Library")
@@ -145,6 +148,39 @@ def verified_legacy_pointer_candidates(receipt, exact_pin):
         raise NoLegacyPointerMatch("no ordinary stock Generic Desktop Mouse personality qualified")
     return sorted(candidates,key=lambda c:(c["bundle"],c["personality"]))
 
+@contextmanager
+def read_only_os_mount(image):
+    """Attach one already hash-checked IPSW image, never import Data seeding."""
+    tmp=Path(tempfile.mkdtemp(prefix="yoga-stock-os-"))
+    point=tmp/"os"
+    point.mkdir()
+    dev=None
+    attached=False
+    detached=False
+    try:
+        result=subprocess.check_output(["/usr/bin/hdiutil","attach","-readonly","-nobrowse",
+                                        "-noverify","-mountpoint",str(point),"-plist",str(image.resolve())])
+        attached=True
+        entries=plistlib.loads(result)["system-entities"]
+        if not entries or not re.fullmatch(r"/dev/disk[0-9]+",entries[0].get("dev-entry","")):
+            raise ValueError("cannot identify the newly attached whole image device")
+        dev=entries[0]["dev-entry"]
+        paths=[Path(item["mount-point"]).resolve() for item in entries if item.get("mount-point")]
+        launchd=(point/"sbin/launchd").resolve()
+        if paths != [point.resolve()] or not launchd.is_relative_to(point.resolve()) or not launchd.is_file():
+            raise ValueError("the requested mount is not a macOS System volume")
+        yield point
+    finally:
+        if dev:
+            subprocess.run(["/usr/bin/hdiutil","detach",dev],check=True)
+            detached=True
+        # Never recurse into a mounted image, including on a non-detachable failure.
+        if not attached or detached:
+            if point.exists():
+                point.rmdir()
+            tmp.rmdir()
+
+
 def main():
     args = argparse.ArgumentParser(description=__doc__)
     args.add_argument("--core", type=Path, required=True)
@@ -156,8 +192,7 @@ def main():
     pin = tomllib.loads(profile.read_text())["root"]["os_image_sha256"]
     if digest(a.os_image) != pin:
         raise SystemExit("Not the exact profile OS volume")
-    os_mount = run_path(str(a.core / "scripts/make-macos-data-seed.py"))["os_mount"]
-    with os_mount(a.os_image) as path:
+    with read_only_os_mount(a.os_image) as path:
         receipt = receipt_for_root(path.resolve(), pin, a.legacy_pointer)
     print(json.dumps(receipt, indent=2, default=lambda _: "<data>"))
 

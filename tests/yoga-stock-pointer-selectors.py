@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import plistlib
 import subprocess
+from unittest.mock import patch
 from tempfile import TemporaryDirectory
 from runpy import run_path
 
@@ -140,3 +141,35 @@ void yoga_native_pointer_stop(void) {}
         rejected(lambda:gate["strip_initializer"](inert,scratch/"unexpected.o",args.llvm_objcopy),
                  "unexpected automatic")
     print("PASS ARM64e Mach-O strip fixture removes auto initializer while retaining named explicit constructor and C entries")
+
+
+# Check actual stock-only mount orchestration without a disk image, root,
+# DarwinBoot checkout, any OS bytes, or a real hdiutil process.
+mount=model["read_only_os_mount"]
+with TemporaryDirectory() as td:
+    image=Path(td)/"mock.dmg"
+    image.touch()
+    events=[]
+    mounted={}
+    def attach(cmd):
+        assert cmd[:6]==["/usr/bin/hdiutil","attach","-readonly","-nobrowse","-noverify","-mountpoint"]
+        assert cmd[7:]==["-plist",str(image)]
+        point=Path(cmd[6])
+        mounted["path"]=point
+        (point/"sbin").mkdir()
+        (point/"sbin/launchd").touch()
+        events.append("readonly")
+        return plistlib.dumps({"system-entities":[{"dev-entry":"/dev/disk77"},
+            {"dev-entry":"/dev/disk77s1","mount-point":str(point if len(events)==1 else image)}]})
+    def detach(cmd, *, check):
+        assert check and cmd==["/usr/bin/hdiutil","detach","/dev/disk77"]
+        (mounted["path"]/"sbin/launchd").unlink()
+        (mounted["path"]/"sbin").rmdir()
+        events.append("detached")
+    with patch.object(subprocess,"check_output",attach),patch.object(subprocess,"run",detach):
+        with mount(image) as path:
+            assert (path/"sbin/launchd").is_file()
+        assert events==["readonly","detached"]
+        rejected(lambda: mount(image).__enter__(),"requested mount")
+    assert events==["readonly","detached","readonly","detached"]
+print("PASS: stock-only attaches read-only and detaches exactly its own image for both match and mismatch")

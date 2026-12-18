@@ -193,9 +193,8 @@ def collect_pointer_stock_only(work):
         raise ValueError("OS: IPSW image digest differs from the pinned Yoga profile")
 
     inspect=runpy.run_path(str(Path(__file__).resolve().with_name("inspect-yoga-stock-hid.py")))
-    mount=runpy.run_path("scripts/make-macos-data-seed.py")["os_mount"]
     work.mkdir(exist_ok=False,parents=True)
-    with mount(image) as root:
+    with inspect["read_only_os_mount"](image) as root:
         receipt=inspect["receipt_for_root"](root.resolve(),system_pin,legacy_pointer=True)
         (work/"yoga-stock-legacy-pointer.json").write_text(json.dumps(receipt,indent=2,default=lambda _: "<data>")+"\n")
         if inspect_hid:
