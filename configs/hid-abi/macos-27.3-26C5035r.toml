@@ -1,0 +1,13 @@
+# Per-upstream-build adapter evidence, not a board or transport property.
+name = "macos-27.3-26C5035r"
+architecture = "arm64e"
+scope = "retained-fileset-compile-only"
+sealed_sha256 = "ee4a091328927c83bfd6a5610980056b64e08e429ba72d35ccaab715887c1e72"
+slot_evidence_sha256 = "b6cc6986d8b4fde2a6f9be3784824c611f1a22e626fbdf6d21ad4db3d4b43dc5"
+original_event_service_instance_size = 200
+authenticated_slots = 326
+control_slots = 334
+
+[dispatch_slots]
+relative = 288
+wheel = 290

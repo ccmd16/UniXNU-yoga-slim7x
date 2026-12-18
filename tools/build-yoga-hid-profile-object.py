@@ -279,7 +279,8 @@ def main():
                     core_commit=CORE,selected_compiler=version,header_sha256=inputs,
                     generated_event_header_sha256=sha(generated),publisher_sha256=sha(src),
                     object_sha256=sha(obj),kernel_recipe_sha256=sha(recorded),hardware_active=False)
-        report["event_class"]=verifier["verify"](obj.read_bytes(),witness.read_bytes(),args.retained_event_slots.read_bytes())
+        report["event_class"]=verifier["verify"](obj.read_bytes(),witness.read_bytes(),
+                                                args.retained_event_slots.read_bytes(),profile["os"]["name"])
         save_report(out/"report.json",report)
         compile_owned_yoga(core,tree,donor,out,target,helpers,upstream,workdir,includes,
                            donorheaders,kernel_sdk,roots,report,relative_event=True)

@@ -27,11 +27,11 @@ struct IrqDomain {
 enum class Acquire { ReadyReadOnly, Disabled, WrongNub, OpenBusy, IrqUnavailable,
                      MapUnavailable, ClockUnverified };
 struct ResourceClaim {
-    static constexpr uint64_t QupAddress=0x00b80000, QupSize=0x4000;
-    static constexpr uint64_t AttentionAddress=0x0f143000, AttentionSize=0x1000;
-    static constexpr uint64_t PointerAttentionAddress=TlmmBase+0x1000*TpadPin;
-    static constexpr uint64_t ClockPage=GccBase+0x42000, ClockSize=0x1000;
-    static constexpr uint32_t ControllerIntid=405, ResourceVersion=2;
+    static constexpr uint64_t QupAddress=GeniBase, QupSize=YOGA_BOARD_QUP_BYTES;
+    static constexpr uint64_t AttentionAddress=TlmmBase+YOGA_BOARD_PIN_PAGE_BYTES*KbdPin, AttentionSize=YOGA_BOARD_PIN_PAGE_BYTES;
+    static constexpr uint64_t PointerAttentionAddress=TlmmBase+YOGA_BOARD_PIN_PAGE_BYTES*TpadPin;
+    static constexpr uint64_t ClockPage=GccBase+YOGA_BOARD_GCC_PAGE_OFFSET, ClockSize=0x1000;
+    static constexpr uint32_t ControllerIntid=YOGA_BOARD_QUP_SPI+32, ResourceVersion=YOGA_BOARD_RESOURCE_VERSION;
     IOService *provider=nullptr;
     IOService *client=nullptr;
     IrqDomain irq{};
@@ -48,8 +48,8 @@ struct ResourceClaim {
     }
     static bool match(IOService *provider) {
         static const char compat[]="lenovo,yoga-slim7x-qup0-se0";
-        static const uint32_t irqSpec[]={0,373,4};
-        static const uint32_t protocol=3, addr=0x3a, desc=1, pin=67;
+        static const uint32_t irqSpec[]={0,YOGA_BOARD_QUP_SPI,4};
+        static const uint32_t protocol=3, addr=YOGA_BOARD_KBD_ADDRESS, desc=YOGA_BOARD_KBD_HID_DESC, pin=KbdPin;
         static const uint64_t physical[]={QupAddress,QupSize,AttentionAddress,AttentionSize};
         return provider && OSDynamicCast(IOPlatformDevice,provider) && !provider->isInactive() &&
             !provider->getProperty("reg") && !provider->getProperty("ranges") &&
@@ -110,7 +110,7 @@ struct ResourceClaim {
      * a second IOService. No production profile advertises or calls this
      * yet. Partial/malformed metadata and a missing flag do not even map. */
     static bool pointerBinding(IOService *nub) {
-        static constexpr uint32_t identity[]={0x2c,0x20,TpadPin};
+        static constexpr uint32_t identity[]={YOGA_BOARD_PTR_ADDRESS,YOGA_BOARD_PTR_HID_DESC,TpadPin};
         static constexpr uint64_t window[]={PointerAttentionAddress,AttentionSize};
         return match(nub) &&
             property(nub,"yoga-legacy-pointer-hid",identity,sizeof(identity)) &&

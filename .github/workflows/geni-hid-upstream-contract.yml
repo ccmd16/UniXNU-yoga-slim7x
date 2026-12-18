@@ -1,0 +1,50 @@
+name: Reusable GENI HID upstream contract
+
+on:
+  push:
+    branches: [lab/qcom-scoped-hid-components]
+  pull_request:
+    branches: [lab/qcom-scoped-hid-components]
+    paths:
+      - 'configs/hid-abi/**'
+      - 'configs/*_hid_board.def'
+      - 'package/ScopedGeniHid/**'
+      - 'package/yoga-input-lab/**'
+      - 'tests/yoga-hid-abi-selection.py'
+      - 'tests/yoga-snap-donor-proof.c'
+      - 'tools/*hid*.py'
+
+permissions:
+  contents: read
+
+jobs:
+  portable-host:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: device
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ccmd16/Snapintosh-X1E
+          ref: a33e9de7dcdf7f6b5615c5b37a60a2cfacfb90a8
+          path: donor
+          persist-credentials: false
+      - name: Fail closed on changed upstream ABI or mismatched board properties
+        run: |
+          set -euo pipefail
+          python3 device/tests/yoga-hid-abi-selection.py
+          python3 device/tests/yoga-qup0-adt.py
+      - name: Compile the shared C unit with donor headers only
+        run: |
+          set -euo pipefail
+          cc -std=c11 -Wall -Wextra -Werror -ffreestanding -Idonor/Snapintosh/drivers/snap-i2c-hid/src             -c device/package/ScopedGeniHid/ScopedGeniHidTransport.c -o "$RUNNER_TEMP/scoped-geni-hid.o"
+      - name: Exercise the same guarded transport with two board wirings
+        run: |
+          set -euo pipefail
+          printf '#!/bin/sh\nexec cc -no-pie "$@"\n' > "$RUNNER_TEMP/cc"
+          printf '#!/bin/sh\nexec c++ -no-pie "$@"\n' > "$RUNNER_TEMP/cxx"
+          chmod +x "$RUNNER_TEMP/cc" "$RUNNER_TEMP/cxx"
+          CC="$RUNNER_TEMP/cc" CXX="$RUNNER_TEMP/cxx" ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1             python3 device/tools/test-yoga-snap-donor.py donor

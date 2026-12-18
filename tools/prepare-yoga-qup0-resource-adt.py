@@ -10,17 +10,23 @@ from argparse import ArgumentParser
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
+import re
 from struct import pack, unpack_from
 
 COMPAT = b"lenovo,yoga-slim7x-qup0-se0\0"
 NAME = b"yoga-kbd-qup0\0"
-GENI = 0x00b80000, 0x4000
-ATTN_GPIO67 = 0x0f143000, 0x1000
-ATTN_GPIO3 = 0x0f103000, 0x1000
-SPI = 373
+BOARD_DEFS=Path(__file__).resolve().parents[1]/"configs/yoga_qup0_hid_board.def"
+entries=re.findall(r"^YOGA_QUP_FIELD\(([A-Z0-9_]+), (0x[0-9a-fA-F]+|\d+)\)$",BOARD_DEFS.read_text(),re.M)
+BOARD={key:int(value,0) for key,value in entries}
+if len(BOARD)!=len(entries):
+    raise ValueError("ambiguous Yoga QUP0 board definition")
+GENI=BOARD["QUP_MMIO"],BOARD["QUP_BYTES"]
+ATTN_GPIO67=BOARD["TLMM_MMIO"]+BOARD["KBD_GPIO"]*BOARD["PIN_PAGE_BYTES"],BOARD["PIN_PAGE_BYTES"]
+ATTN_GPIO3=BOARD["TLMM_MMIO"]+BOARD["PTR_GPIO"]*BOARD["PIN_PAGE_BYTES"],BOARD["PIN_PAGE_BYTES"]
+SPI=BOARD["QUP_SPI"]
 ENDIAN32 = b"\x02\0\0\0"
 ORIGINAL_SOC_MAP = (0, 0x17000000, 0x1000000)
-LAYOUT_CONTRACT = 2
+LAYOUT_CONTRACT = BOARD["RESOURCE_VERSION"]
 
 def need(ok, msg):
     if not ok:
@@ -144,14 +150,14 @@ def plan(data, *, relative_pointer=False):
         # and no mutable address supplied to IOService.
         ("yoga-kbd-mmio", pack("<4Q",*GENI,*ATTN_GPIO67)),
         ("interrupt-parent", handle), ("interrupts", pack("<3I",0,SPI,4)),
-        ("qup-protocol", pack("<I",3)), ("hid-keyboard-address", pack("<I",0x3a)),
-        ("hid-descriptor-register", pack("<I",1)), ("hid-attention-gpio", pack("<I",67)),
+        ("qup-protocol", pack("<I",3)), ("hid-keyboard-address", pack("<I",BOARD["KBD_ADDRESS"])),
+        ("hid-descriptor-register", pack("<I",BOARD["KBD_HID_DESC"])), ("hid-attention-gpio", pack("<I",BOARD["KBD_GPIO"])),
         ("ownership-policy-version", pack("<I",LAYOUT_CONTRACT)),
     ]
     if relative_pointer:
         # Append only private metadata to the SAME owner: Linux Yoga I2C0,
         # QTEC touchpad 0x2c/0x20, GPIO3. No secondary IRQ claim or reg range.
-        properties.extend((("yoga-legacy-pointer-hid",pack("<3I",0x2c,0x20,3)),
+        properties.extend((("yoga-legacy-pointer-hid",pack("<3I",BOARD["PTR_ADDRESS"],BOARD["PTR_HID_DESC"],BOARD["PTR_GPIO"])),
                            ("yoga-legacy-pointer-gpio-ro",pack("<2Q",*ATTN_GPIO3))))
     blob = plist(properties)
     out = (data[:arm.start+4] + pack("<I",len(arm.children)+1) +

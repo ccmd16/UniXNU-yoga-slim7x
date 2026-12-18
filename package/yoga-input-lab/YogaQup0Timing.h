@@ -1,14 +1,15 @@
 /* SPDX-License-Identifier: MIT */
 #pragma once
 #include <stdint.h>
+#include "YogaQupBoardConfig.h"
 
 namespace yoga::keylease {
-constexpr uint64_t GccBase = 0x00100000;
-constexpr uint64_t GeniBase = 0x00b80000;
-constexpr uint64_t TlmmBase = 0x0f100000;
-constexpr uint32_t GccBranch = 0x42004, GccRcgr = 0x42010, GccDfs = 0x42024;
+constexpr uint64_t GccBase = YOGA_BOARD_GCC_MMIO;
+constexpr uint64_t GeniBase = YOGA_BOARD_QUP_MMIO;
+constexpr uint64_t TlmmBase = YOGA_BOARD_TLMM_MMIO;
+constexpr uint32_t GccBranch = YOGA_BOARD_GCC_BRANCH, GccRcgr = YOGA_BOARD_GCC_RCGR, GccDfs = YOGA_BOARD_GCC_DFS;
 constexpr uint32_t GeniSelect = 0x7c, GeniDivider = 0x48, GeniScl = 0x278;
-constexpr uint32_t KbdPin = 67, TpadPin = 3;
+constexpr uint32_t KbdPin = YOGA_BOARD_KBD_GPIO, TpadPin = YOGA_BOARD_PTR_GPIO;
 
 /* Linux hamoa.dtsi and GCC X1E/Pinctrl specifications define the offsets.
  * This predicate is deliberately only valid for the exact firmware-preserved
@@ -51,7 +52,7 @@ template <class Read> constexpr Timing timing(Read &read, bool provenSelect, uin
     if(first.selected!=selection) return Timing::ClockSelectionUnproven;
     // Firmware-preserved #94 tuple. For XO, 19.2 MHz/(2*24) is nominal 400 kHz;
     // does not claim measured pulse widths or substitute the Linux timing tuple.
-    if(first.divider!=0x21 || first.scl!=0x00702818) return Timing::TimingNotQualified;
+    if(first.divider!=YOGA_BOARD_GENI_DIVIDER || first.scl!=YOGA_BOARD_COMMON_IRQ_SCL) return Timing::TimingNotQualified;
     return Timing::Good;
 }
 
@@ -60,7 +61,7 @@ template <class Read> constexpr Timing timing(Read &read, bool provenSelect, uin
 template <class Read> constexpr int attention(Read &read, uint32_t pin) {
     if(pin!=KbdPin && pin!=TpadPin) return -1;
     uint32_t before=0, io=0, after=0;
-    const uint64_t addr=TlmmBase + 0x1000*pin;
+    const uint64_t addr=TlmmBase + YOGA_BOARD_PIN_PAGE_BYTES*pin;
     if(!read(addr,before) || !read(addr+4,io) || !read(addr,after) || before!=after) return -1;
     if((before & (15u<<2)) || (before & (1u<<9)) ||
        ((before & (1u<<11)) && !(before & (1u<<12)))) return -1; // not GPIO input under APSS

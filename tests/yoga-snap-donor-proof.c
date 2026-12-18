@@ -379,6 +379,31 @@ int main(void) {
     yoga_keyboard_worker_stop(&shared_keyboard); /* serialized owner retires both on lease loss */
     CHECK(mk.stops==1 && model.writes==writes && !M.cancels && !M.aborts &&
           !M.illegal_writes && !TPAD.power_on && !TPAD.resets);
+    // An intentionally non-Yoga board wiring. Neither generic transport
+    // function may sneak back to the Yoga I2C address/descriptor constants.
+    setup();model.owner=true;model.irq_held=true;
+    struct scoped_geni_hid_config alternate={0x12345000,400000,0x303,0x21,0,0,{0x31,0x05},{0x35,0x22}};
+    M.devs[0x3a]=M.devs[0x2c]=NULL;
+    KBD.addr=0x31;TPAD.addr=0x35;
+    KBD.reg_desc=0x05;TPAD.reg_desc=0x22;
+    M.devs[0x31]=&KBD;M.devs[0x35]=&TPAD;
+    struct yoga_snap_lease alternate_lease=permission;
+    struct yoga_snap_report alternate_key={0},alternate_ptr={0};
+    const unsigned before_wrong=model.commands;
+    CHECK(scoped_geni_hid_probe(&alternate,&alternate_lease,YOGA_SNAP_KEYBOARD,descriptor,sizeof(descriptor),&alternate_key)==YOGA_SNAP_UNOWNED);
+    CHECK(model.commands==before_wrong);
+    alternate_lease.controller_phys=alternate.controller_phys;
+    struct scoped_geni_hid_config duplicated=alternate;duplicated.relative.address=duplicated.key.address;
+    CHECK(scoped_geni_hid_probe(&duplicated,&alternate_lease,YOGA_SNAP_TOUCHPAD,descriptor,sizeof(descriptor),&alternate_ptr)==YOGA_SNAP_UNOWNED);
+    CHECK(model.commands==before_wrong);
+    CHECK(scoped_geni_hid_probe(&alternate,&alternate_lease,YOGA_SNAP_KEYBOARD,descriptor,sizeof(descriptor),&alternate_key)==YOGA_SNAP_OK);
+    CHECK(scoped_geni_hid_probe(&alternate,&alternate_lease,YOGA_SNAP_TOUCHPAD,descriptor,sizeof(descriptor),&alternate_ptr)==YOGA_SNAP_OK);
+    CHECK(model.commands==before_wrong+8);
+    dev_push(&KBD,tab,sizeof(tab));dev_push(&TPAD,move,sizeof(move));
+    CHECK(scoped_geni_hid_read(&alternate,&alternate_lease,YOGA_SNAP_KEYBOARD,&alternate_key,frame,sizeof(frame),NULL)==YOGA_SNAP_OK);
+    CHECK(scoped_geni_hid_read(&alternate,&alternate_lease,YOGA_SNAP_TOUCHPAD,&alternate_ptr,frame,sizeof(frame),NULL)==YOGA_SNAP_OK);
+    CHECK(model.commands==before_wrong+10 && !M.illegal_writes && !M.cancels && !M.aborts);
+    puts("PASS: same shared GENI transport on second synthetic controller/addresses/descriptor registers");
     puts("PASS: one modeled lease, separate guarded workers; legacy pointer buttons, relative deltas, wheel, release and no duplicated movement");
     puts("PASS: production keyboard worker continues over 64 deassertions and publishes all 64 reports; publisher rejection retires once");
     puts("PASS: 32 disappearing-attention polls cause zero writes and accept the next real report; GPIO errors and unsafe states retire");

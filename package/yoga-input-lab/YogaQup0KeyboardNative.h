@@ -79,9 +79,9 @@ struct NativeKeyboardTransport {
         // checks lengths, descriptor pointer and command phase before it
         // calls here, and virtualizes its IRQ mask requests.
 #if defined(YOGA_RELATIVE_EVENT_TRIAL)
-        const uint32_t dev=(x->usePointer ? 0x2cu : 0x3au)<<GENI_I2C_ADDR_SHIFT;
+        const uint32_t dev=(x->usePointer ? YOGA_BOARD_PTR_ADDRESS : YOGA_BOARD_KBD_ADDRESS)<<GENI_I2C_ADDR_SHIFT;
 #else
-        constexpr uint32_t dev=0x3au<<GENI_I2C_ADDR_SHIFT;
+        constexpr uint32_t dev=YOGA_BOARD_KBD_ADDRESS<<GENI_I2C_ADDR_SHIFT;
 #endif
         switch(off) {
         case GENI_M_CMD0:
@@ -124,7 +124,7 @@ struct NativeKeyboardTransport {
     bool originals() {
         return read(this,GENI_I2C_TX_TRANS_LEN,&origTx) && origTx<=I2C_HID_MAX_INPUT &&
                read(this,GENI_I2C_RX_TRANS_LEN,&origRx) && origRx<=I2C_HID_MAX_RDESC &&
-               read(this,GENI_M_IRQ_EN,&initialIrq) && (initialIrq==0 || initialIrq==0x33c0007eu);
+               read(this,GENI_M_IRQ_EN,&initialIrq) && (initialIrq==0 || initialIrq==YOGA_BOARD_COMMON_IRQ_MASK);
     }
     bool safelyIdle() {
         uint32_t activity=0, tx=0, rx=0, mask=0, ms=0, ios=0, savedTx=0,savedRx=0;
