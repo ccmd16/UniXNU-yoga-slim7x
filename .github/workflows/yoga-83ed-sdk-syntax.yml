@@ -1,0 +1,38 @@
+name: Yoga 83ED Apple SDK syntax only
+
+on:
+  push:
+    branches: [lab/yoga-83ed-sdk-syntax]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: yoga-83ed-sdk-syntax
+  cancel-in-progress: true
+
+jobs:
+  apple-sdk-syntax:
+    runs-on: xcode-27
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          path: device
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: apple-oss-distributions/IOHIDFamily
+          ref: e31e90a24c27ad6cbe981650d12a1a4124065b03
+          path: apple-hid
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: ccmd16/Snapintosh-X1E
+          ref: a33e9de7dcdf7f6b5615c5b37a60a2cfacfb90a8
+          path: donor
+          persist-credentials: false
+          sparse-checkout: Snapintosh/drivers/snap-i2c-hid/src
+      - name: Check driver types against the installed Apple SDK, without linking
+        working-directory: device
+        run: python3 -B tools/check-yoga-apple-sdk-syntax.py --apple-hid ../apple-hid --donor ../donor
