@@ -62,6 +62,7 @@ extern "C" uint64_t yoga_input_pair_snapshot() {
     return getenv("YOGA_TEST_RETIRED") ? (2ull << 32) | 17u : 0;
 }
 extern "C" uint32_t yoga_input_first_denial() { return 13; }
+extern "C" uint64_t yoga_keyboard_handshake() {return (2ull<<32)|0x104u;}
 extern "C" uint64_t yoga_key_edges() { return (2ull << 32) | 3; }
 extern "C" uint32_t yoga_isc_errors() { return 7; }
 extern "C" uint64_t yoga_key_poll_snapshot() {return 0x4000300020001ull;}
@@ -79,6 +80,7 @@ extern "C" unsigned test_yoga_bootstrap_count() { return calls; }
     _, _, strong = read_log(strong_log.read_bytes())
     assert b" ykb_state=32 ykb_frames=3" in strong and b" ykb_why=" not in strong
     assert b" ykb_down=3 ykb_up=2" in strong
+    assert b"ykb_init=4 ykb_ack=1 ykb_init_rc=0 ykb_open=2" in strong
     assert b"ykb_cancel=1 ykb_empty=2 ykb_invalid=3 ykb_filtered=4 ykb_cancel_stage=0/0/1" in strong
     assert b"root_err=0 ram_err=0 isc_err=7" in strong
     assert b" data_pages=42 data_reason=3 data_short=1" in strong

@@ -50,6 +50,10 @@ struct scoped_geni_hid_report {
     struct hid_rdesc_info layout;
     uint32_t donor_failure;
 };
+/* A separate one-command transaction; no arbitrary bytes or target. */
+enum scoped_geni_hid_result
+scoped_geni_keyboard_control(const struct scoped_geni_hid_config *,const struct scoped_geni_hid_lease *,
+                             const struct i2c_hid_desc *, bool reset, uint32_t *first_denial);
 /* Same operation with a caller-owned first-failure code. No report ABI change. */
 enum scoped_geni_hid_result
 scoped_geni_hid_probe_diagnostic(const struct scoped_geni_hid_config *,const struct scoped_geni_hid_lease *,

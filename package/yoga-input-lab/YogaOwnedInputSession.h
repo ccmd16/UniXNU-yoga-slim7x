@@ -45,4 +45,9 @@ enum yoga_snap_result yoga_input_bind(struct yoga_input_session *,
      const struct yoga_snap_lease *, enum yoga_snap_hid_target,
      const struct yoga_input_sink *, uint8_t *work, uint32_t capacity);
 enum yoga_input_poll yoga_input_poll_one(struct yoga_input_session *, uint8_t *wire, uint32_t capacity);
+/* RESET and empty markers carry no input data. Expose only their class;
+ * the usual validated publisher consumes any actual report from this read. */
+enum yoga_input_marker { YOGA_MARK_NONE=0, YOGA_MARK_RESET, YOGA_MARK_EMPTY };
+enum yoga_input_poll yoga_input_poll_marker(struct yoga_input_session *, uint8_t *, uint32_t,
+                                            enum yoga_input_marker *);
 void yoga_input_stop(struct yoga_input_session *);

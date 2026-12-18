@@ -37,10 +37,32 @@ slow=inspect(make(late=True),90,1)
 assert not slow["steady_90hz_pass"] and slow["render_begin_to_gpu_done"]["p99_ms"]==12
 assert not inspect(make(),60,1)["steady_90hz_pass"]
 assert not inspect(make(hz=60),90,1)["steady_90hz_pass"]
-for bad in ("gap","copy","timer"):
+# An unmatched GPU completion from the middle must not disappear from proof.
+orphan=make()
+where=next(i for i,r in enumerate(orphan) if int(r["time_ns"])>=400000000)
+orphan.insert(where,dict(orphan[where],phase="gpu_done",origin="gpu",frame="orphan"))
+for i,r in enumerate(orphan): r["sequence"]=i
+broken=inspect(orphan,90,1)
+assert not broken["steady_90hz_pass"] and broken["incomplete_frames"]==1
+# The single warmup latch is allowed, not an impossible extra completion for it.
+bad_warm=make()
+i=next(i for i,r in enumerate(bad_warm) if int(r["time_ns"])>=300000000)
+bad_warm.insert(i,dict(bad_warm[i],phase="gpu_done",origin="gpu",frame="0"))
+for i,r in enumerate(bad_warm): r["sequence"]=i
+assert not inspect(bad_warm,90,1)["steady_90hz_pass"]
+# A queued render beginning inside the drain tail is not an unmatched completion.
+tail=make()
+tail.insert(-1,dict(tail[-1],time_ns=tail[-1]["time_ns"]-1,
+                    phase="render_begin",origin="compositor",frame="next"))
+for i,r in enumerate(tail): r["sequence"]=i
+assert inspect(tail,90,1)["steady_90hz_pass"]
+for bad in ("gap","copy","timer","after-closing"):
     trace=make()
     if bad=="gap":
         del trace[25]
+    elif bad=="after-closing":
+        trace.append(dict(trace[-1],sequence=trace[-1]["sequence"]+1,phase="render_begin",
+                          origin="compositor",frame="after-close"))
     elif bad=="copy":
         trace[1]["origin"]="cpu_copy"
     else:

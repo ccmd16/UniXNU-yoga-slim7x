@@ -59,6 +59,11 @@ enum yoga_snap_result yoga_input_bind(struct yoga_input_session *s,
 }
 
 enum yoga_input_poll yoga_input_poll_one(struct yoga_input_session *s,uint8_t *wire,uint32_t cap) {
+    return yoga_input_poll_marker(s,wire,cap,0);
+}
+enum yoga_input_poll yoga_input_poll_marker(struct yoga_input_session *s,uint8_t *wire,uint32_t cap,
+                                           enum yoga_input_marker *marker) {
+    if(marker) *marker=YOGA_MARK_NONE;
     if(!s || !s->online) return YOGA_INPUT_RETIRED;
     if(!wire || cap<s->report.descriptor.max_input || !s->sink.online(s->sink.context)) {
         s->retire_reason=(!wire || cap<s->report.descriptor.max_input) ? YOGA_IR_BUFFER : YOGA_IR_SINK;
@@ -80,6 +85,11 @@ enum yoga_input_poll yoga_input_poll_one(struct yoga_input_session *s,uint8_t *w
         s->retire_reason=(uint32_t)YOGA_IR_TRANSPORT+(uint32_t)status;
         yoga_input_stop(s);
         return YOGA_INPUT_RETIRED;
+    }
+    if(marker && n>=2) {
+        const uint32_t length=(uint32_t)wire[0]|((uint32_t)wire[1]<<8);
+        if(!length) *marker=YOGA_MARK_RESET;
+        else if(length==2 || length==65535) *marker=YOGA_MARK_EMPTY;
     }
     enum yoga_input_poll verdict=YOGA_INPUT_FILTERED;
     struct i2c_hid_input frame;

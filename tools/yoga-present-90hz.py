@@ -28,6 +28,7 @@ def percentiles(values):
 def inspect(rows, mode_hz, minimum_s=60):
     frames, blanks = {}, []
     start, active, seq, latest = None, None, None, -1
+    last_phase=None
     for row in rows:
         try:
             index, t = int(row["sequence"]), int(row["time_ns"])
@@ -36,7 +37,7 @@ def inspect(rows, mode_hz, minimum_s=60):
             raise ValueError("bad event row") from e
         if t < 0 or t < latest or index < 0 or (seq is not None and index != seq+1):
             raise ValueError("trace gap or out-of-order event")
-        latest, seq = t, index
+        latest, seq, last_phase = t, index, phase
         if phase not in PHASE or PHASE[phase] != origin:
             raise ValueError(f"unverified phase source: {phase}={origin}")
         if phase == "vblank":
@@ -57,7 +58,7 @@ def inspect(rows, mode_hz, minimum_s=60):
                 raise ValueError("latch not correlated with a unique hardware vblank")
             blanks[-1][1] = frame
         times[phase] = t
-    if len(blanks)<2 or blanks[-1][0] != latest or blanks[-1][1] is not None:
+    if len(blanks)<2 or last_phase!="vblank" or blanks[-1][0] != latest or blanks[-1][1] is not None:
         raise ValueError("finish capture at a closing hardware vblank, before its latch")
     span = blanks[-1][0]-start
     intervals = [b[0]-a[0] for a,b in zip(blanks,blanks[1:])]
@@ -67,7 +68,7 @@ def inspect(rows, mode_hz, minimum_s=60):
     for f in frames.values():
         keys = ("render_begin","gpu_done","present_submit","latched")
         # Permit one warm-up latch whose start was outside this capture.
-        warmup = f.get("latched") == start
+        warmup = set(f)=={"latched"} and f["latched"]==start
         if all(k in f for k in keys):
             render_from, gpu, submit, visible = (f[k] for k in keys)
             if not (render_from <= gpu <= visible and render_from <= submit <= visible):
@@ -76,8 +77,13 @@ def inspect(rows, mode_hz, minimum_s=60):
             gpu_to_latch.append(visible-gpu)
             submit_to_latch.append(visible-submit)
             latched_times.append(visible)
-        elif not warmup and ("latched" in f or f.get("render_begin", latest) < latest-2*PERIOD_NS):
-            incomplete += 1
+        elif not warmup:
+            # The only expected incomplete lifecycle is work started in the
+            # trailing pipeline. Never silently accept a dangling completion.
+            drain_tail=("latched" not in f and "render_begin" in f
+                        and f["render_begin"]>=latest-2*PERIOD_NS
+                        and all(t>=f["render_begin"] for t in f.values()))
+            if not drain_tail: incomplete += 1
     latched_times.sort()
     steps = [b-a for a,b in zip(latched_times,latched_times[1:])]
     missed_slots = sum(s[1] is None for s in blanks[:-1])

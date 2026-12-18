@@ -123,6 +123,10 @@ def main():
                             str(ROOT/'tests/yoga-qup0-resource-claim.cpp'), *units, '-o', str(probe)],
                            check=True, timeout=60)
             subprocess.run([str(probe)], check=True, timeout=120)
+            if flags:
+                for name in ('foreign','alias','denied','timeout','early','empty'):
+                    subprocess.run([str(probe),'init-'+name],check=True,timeout=20)
+                print("PASS keyboard control identity, command alias, denial quarantine and ack timeout")
             for command in range(1,9 if flags else 5):
                 subprocess.run([str(probe),'probe',str(command)],check=True,timeout=20)
             for fault in ('drop','gpio','read','lease','command','clock','wait-lease','wait-overrun'):

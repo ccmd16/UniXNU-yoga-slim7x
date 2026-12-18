@@ -11,6 +11,9 @@ void fixture_reset(void) {
     M.irq_en=0x33c0007e;
     M.regs[GENI_I2C_SCL_COUNTERS/4]=0x702818;
     setup_qtec();
+    kd[20]=0x8d;kd[21]=0x04;
+    dev_init(&KBD,0x3a,kd,qtec_kbd,sizeof(qtec_kbd));
+    KBD.powered=1;KBD.reg_desc=1;
 }
 void fixture_queue(int down,int paired) {
     const uint8_t key[]={0x32,0,0,down?0x2b:0,0,0,0,0,0};
@@ -18,7 +21,23 @@ void fixture_queue(int down,int paired) {
     if(paired!=2) dev_push(&KBD,key,sizeof(key));
     if(paired) dev_push(&TPAD,mouse,sizeof(mouse));
 }
-uint32_t fixture_line(int pointer) {return !(pointer?TPAD.qcount:KBD.qcount);}
+/* Only alter the simulated device's queue/ordering, never the donor driver. */
+void fixture_reset_marker(int active) {KBD.sentinel=active;}
+void fixture_enqueue_empty(int bogus) {
+    const uint8_t dummy=0;
+    CHECK(KBD.qcount==0);
+    dev_push(&KBD,&dummy,0);
+    CHECK(KBD.qcount==1);
+    if(bogus) KBD.q[KBD.qhead][0]=KBD.q[KBD.qhead][1]=0xff;
+}
+uint32_t fixture_line(int pointer) {
+    if(!pointer && KBD.sentinel && M.now_ns>=KBD.reset_done_ns) return 0;
+    return !(pointer?TPAD.qcount:KBD.qcount);
+}
+void fixture_controls(void) {
+    CHECK(KBD.power_on==2 && KBD.resets==1 && !KBD.power_sleep);
+    CHECK(!TPAD.power_on && !TPAD.resets && !TPAD.power_sleep);
+}
 uint32_t fixture_read(uint32_t off) {return io_read32(&M,off);}
 void fixture_write(uint32_t off,uint32_t v) {
     CHECK(off!=GENI_M_IRQ_EN && off!=GENI_M_CMD_CTRL);

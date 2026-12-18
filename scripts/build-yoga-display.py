@@ -65,6 +65,15 @@ body = once(source_text, 'IOService *display=OSDynamicCast(IOService,object);', 
         }
         IOService *display=OSDynamicCast(IOService,object);
         if(display && !display->metaCast("IODisplay")) display=nullptr;""")
+# X1E firmware scanout is a pixel buffer. Keep the original map on a
+# different layout or an unavailable WC mapping. The existing code checks
+# the resulting physical address and extent before it can be used.
+body = once(body, 'IOMemoryMap *mapping=provider->mapDeviceMemoryWithIndex(0,kIOMapInhibitCache);',
+            """IOMemoryMap *mapping=nullptr;
+        if(yoga::yogaGopRaster(video.v_baseAddr,video.v_rowBytes,video.v_width,video.v_height))
+            mapping=provider->mapDeviceMemoryWithIndex(0,kIOMapWriteCombineCache);
+        const bool yogaWc=(mapping!=nullptr);
+        if(!mapping)mapping=provider->mapDeviceMemoryWithIndex(0,kIOMapInhibitCache);""")
 body = once(body, 'if(display && edid && display->init()) {', r"""
         const bool initialized=display && edid && edid->getLength()==256 && display->init();
         IOLog("Yoga panel: fallback=%u allocated=%u display=%u edid=%u init=%u\n",
@@ -254,13 +263,14 @@ body = once(body,
 body = once(body,
             'OSSafeReleaseNULL(bootMapping);bootMapping=mapping;mapping=nullptr;primary=video.v_display==1;',
             'OSSafeReleaseNULL(bootMapping);bootMapping=mapping;mapping=nullptr;primary=video.v_display==1;\n'
-            '                shadowValid=false;')
+            '                yoga_gop_mapped(yogaWc);shadowValid=false;')
 body = r'''#include "YogaXr10Scanout.h"
 #include "YogaColourPlane.h"
 extern "C" void yoga_colour_observed(uint64_t,uint64_t,uint64_t,uint64_t,bool);
 extern "C" bool yoga_flush_stripes(uintptr_t,uint64_t,void (*)(uintptr_t,unsigned));
 extern "C" bool yoga_copy_stripes(uintptr_t,uint64_t,void (*)(void *,unsigned),void *);
 extern "C" unsigned yoga_scanout_generation();
+extern "C" void yoga_gop_mapped(bool);
 extern "C" void yoga_xr10_unstable();
 extern "C" void yoga_xr10_fence(unsigned);
 extern "C" void yoga_xr10_copy_observed(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, bool);

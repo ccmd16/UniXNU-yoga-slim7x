@@ -13,6 +13,7 @@ extern "C" unsigned yoga_paced_opens(void);
 // kernel without the optional owner; the owned archive supplies the strong one.
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_kbd_snapshot() { return 0; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_input_pair_snapshot() { return 0; }
+extern "C" __attribute__((weak,noinline)) uint64_t yoga_keyboard_handshake() { return 0; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_key_edges() { return UINT64_MAX; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_key_poll_snapshot() { return 0; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_key_attention_snapshot() { return 0; }
@@ -208,6 +209,10 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
         literal(" xr10_path_slow="); decimal(display.pathSlow);
         literal(" xr10_spared="); decimal(display.sparedBytes);
         literal(" xr10_raw="); decimal(display.rawCopies);
+        literal(" gop_wc_req="); decimal(display.gopWcRequested);
+        literal(" xr10_large="); decimal(display.largeCopies);
+        literal(" xr10_large_ticks="); decimal(display.largeTicks);
+        literal(" xr10_large_bytes="); decimal(display.largeBytes);
         literal(" fb_valid="); decimal(display.validated);
         literal(" fb_retired="); decimal(display.retired);
         literal(" fb_rejected="); decimal(display.rejected);
@@ -274,6 +279,11 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
             const uint32_t first=yoga_input_first_denial();
             if(first) {literal(" yinput_denial="); decimal(first);}
         }
+        const auto init=yoga_keyboard_handshake();
+        literal(" ykb_init="); decimal(init&255);
+        literal(" ykb_ack="); decimal((init>>8)&255);
+        literal(" ykb_init_rc="); decimal((init>>16)&65535);
+        literal(" ykb_open="); decimal(init>>32);
         const auto edges=yoga_key_edges();
         const auto drops=yoga_key_poll_snapshot();
         literal(" ykb_cancel="); decimal(drops&65535);

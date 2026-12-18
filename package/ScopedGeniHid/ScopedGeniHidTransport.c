@@ -16,6 +16,8 @@ struct guarded_bus {
     uint32_t ticks;
     enum scoped_geni_hid_role target;
     bool reading, input_only;
+    uint32_t control_word;
+    bool control_sent;
     uint64_t start, last;
     bool denied;
     uint32_t *first_denial;
@@ -65,6 +67,8 @@ static bool whitelist_write(const struct guarded_bus *b, uint32_t reg, uint32_t 
         case GENI_M_CMD0: {
             const uint32_t kind=value >> GENI_OPCODE_SHIFT;
             const uint32_t device=(uint32_t)b->address << GENI_I2C_ADDR_SHIFT;
+            if (b->control_word)
+                return !b->commands && value==((GENI_I2C_OP_WRITE<<GENI_OPCODE_SHIFT)|device);
             if (b->input_only)
                 return !b->commands && kind==GENI_I2C_OP_READ &&
                        value==((kind<<GENI_OPCODE_SHIFT)|device);
@@ -74,9 +78,13 @@ static bool whitelist_write(const struct guarded_bus *b, uint32_t reg, uint32_t 
             return !(b->commands & 1u) && kind==GENI_I2C_OP_WRITE &&
                    value==((kind<<GENI_OPCODE_SHIFT)|device|GENI_I2C_STOP_STRETCH);
         }
-        case GENI_I2C_TX_TRANS_LEN: return (!b->input_only && value==2) || value==b->saved_tx;
-        case GENI_I2C_RX_TRANS_LEN: return value==b->expected_rx || value==b->saved_rx;
-        case GENI_TX_FIFO: return !b->input_only && (b->commands & 1u) && value==b->pointer;
+        case GENI_I2C_TX_TRANS_LEN:
+            return b->control_word ? (b->commands ? value==b->saved_tx : value==4) :
+                                      ((!b->input_only && value==2) || value==b->saved_tx);
+        case GENI_I2C_RX_TRANS_LEN: return (!b->control_word && value==b->expected_rx) || value==b->saved_rx;
+        case GENI_TX_FIFO:
+            if (b->control_word) return b->commands==1 && !b->control_sent && value==b->control_word;
+            return !b->input_only && (b->commands & 1u) && value==b->pointer;
         default: return false;
     }
 }
@@ -94,6 +102,7 @@ static void donor_write(void *ctx,uint32_t reg,uint32_t value) {
         return;
     }
     if (reg==GENI_M_IRQ_EN) return;
+    if (b->control_word && reg==GENI_TX_FIFO) b->control_sent=true;
     if (b->input_only && !b->commands && reg==GENI_I2C_RX_TRANS_LEN &&
         !b->pending_rx && value==b->expected_rx) {
         b->pending_rx=true;
@@ -275,6 +284,38 @@ static enum scoped_geni_hid_result end_transfer(struct guarded_bus *guard,struct
         guard->saved_tx!=restore_tx || guard->saved_rx!=restore_rx)
         return SCOPED_GENI_NOT_QUIESCENT;
     return SCOPED_GENI_OK;
+}
+
+// HID-over-I2C, SET_POWER(ON) or logical RESET only. Both use a
+// four-byte, little-endian command sent with STOP. Never a GENI reset.
+enum scoped_geni_hid_result
+scoped_geni_keyboard_control(const struct scoped_geni_hid_config *config,
+        const struct scoped_geni_hid_lease *lease,const struct i2c_hid_desc *d,
+        bool reset,uint32_t *first_denial)
+{
+    if(first_denial) *first_denial=0;
+    if(!config || !d || !d->command_register || d->command_register==UINT16_MAX ||
+       d->command_register==config->key.hid_descriptor || d->command_register==d->rdesc_register ||
+       d->command_register==d->input_register || d->command_register==d->data_register ||
+       d->command_register==d->output_register) return SCOPED_GENI_INVALID_DESC;
+    uint8_t cmd[4];
+    const uint32_t n=reset ? i2c_hid_encode_reset(d,cmd,sizeof(cmd)) :
+        i2c_hid_encode_set_power(d,I2C_HID_POWER_ON,cmd,sizeof(cmd));
+    const uint32_t opcode=reset ? I2C_HID_OP_RESET : I2C_HID_OP_SET_POWER;
+    if(n!=4 || cmd[2] || cmd[3]!=opcode || (cmd[0]|(cmd[1]<<8))!=d->command_register)
+        return SCOPED_GENI_INVALID_DESC;
+    struct guarded_bus guard;
+    struct geni_i2c engine;
+    uint32_t failure=0;
+    enum scoped_geni_hid_result result=start_transfer(config,lease,SCOPED_GENI_KEYBOARD,
+        &guard,&engine,false,0,&failure,first_denial);
+    if(result!=SCOPED_GENI_OK) return result;
+    guard.control_word=(opcode<<24)|d->command_register;
+    failure=geni_i2c_write(&engine,guard.address,cmd,n,0);
+    result=end_transfer(&guard,&engine);
+    if(result!=SCOPED_GENI_OK) return result;
+    return failure==GENI_I2C_OK && guard.commands==1 && guard.control_sent ?
+           SCOPED_GENI_OK : SCOPED_GENI_FAILED_TRANSFER;
 }
 
 enum scoped_geni_hid_result
