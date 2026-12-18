@@ -289,6 +289,7 @@ jobs:
           cmp "$shadow/ArmCpu.cpp" "$arm/ArmCpu.cpp"
           YOGA_OWNED_QUP0_BUILD=1 YOGA_INERT_KEYBOARD_AUDIT="$audit" ./unixnu build kernel --skip-prelink
           ./unixnu build prelink
+          python3 ../UniXNU-yoga-slim7x/tools/check-yoga-root-alignment.py "$fileset"
           python3 "$tool" verify --owned --audit "$audit" --fixture "$fixture" --fileset "$fileset"
 
       - name: Retain keyboard compile receipt and sanitized diagnostics
