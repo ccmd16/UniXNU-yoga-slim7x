@@ -100,6 +100,9 @@ def main():
         cli.error("selected macOS SDK is " + sdk_version + "; expected 27.x")
     cc = capture(["xcrun", "--sdk", "macosx", "--find", "clang"])
     compiler = capture([cc, "--version"]).splitlines()[0]
+    builtin = Path(capture([cc, "-print-resource-dir"])) / "include"
+    if not (builtin / "stdint.h").is_file():
+        cli.error("selected AppleClang resource headers are missing")
     if not Path(cc).is_absolute() or not compiler.startswith("Apple clang"):
         cli.error("expected Apple's Clang from the selected Xcode")
     print(f"Source {capture(['git','rev-parse','HEAD'])}; SDK {sdk_version}; {compiler}", flush=True)
@@ -118,8 +121,13 @@ def main():
               "-I", str(inc), "-isystem", str(k)]
         targets = [(dc, LAB / s, None) for s in
                    ("YogaOwnedInputSession.c", "YogaKeyboardWorker.c", "YogaPointerWorker.c")]
+        # Public IOHIDDescriptorParser.h opportunistically imports MacTypes.h
+        # when a *userspace* SDK header path is visible. The kernel publisher
+        # instead gets the unmodified Kernel SDK and AppleClang resource headers.
+        # Keep the rejected diagnostic visible if this real header set is incomplete.
+        kext_headers = [*kc, "-nostdinc", "-isystem", str(builtin), "-ffreestanding"]
         targets += [(cpp, ROOT / "tests/yoga-xr10.cpp", None),
-                    (kc, LAB / "YogaNativeKeyboard.cpp", k),
+                    (kext_headers, LAB / "YogaNativeKeyboard.cpp", k),
                     (kc, LAB / "YogaNativeEventPointer.cpp", k),
                     ([*kc, "-DYOGA_RELATIVE_EVENT_TRIAL=1"], LAB / "YogaQup0KeyboardOwner.cpp", k),
                     (kc, USB / "YogaDisplay.cpp", k)]
