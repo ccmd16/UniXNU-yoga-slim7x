@@ -182,7 +182,13 @@ def main():
     ap.add_argument("--relative-event-pointer",action="store_true",
                     help="compile direct IOHIDEventService and the same serialized owner, no linkage")
     ap.add_argument("--retained-event-slots",type=Path,help="exact #104 pointer ABI receipt for compile comparison")
+    ap.add_argument("--event-sdk-comparison", choices=("26.1-after","26.1-system"),
+                    help="isolated real Apple header-only A/B using Xcode 26.1.1, no provider link")
     args = ap.parse_args()
+    if args.event_sdk_comparison:
+        need(args.relative_event_pointer and os.environ.get("GITHUB_ACTIONS") == "true" and
+             os.environ.get("GITHUB_REF") == "refs/heads/lab/yoga-relative-event-ci",
+             "comparison restricted to the existing compile-only CI branch")
     if args.relative_event_pointer:
         need(args.retained_event_slots and not any((args.legacy_pointer,args.hid_slot_fixture,
              args.registrar_source_audit,args.owned_provider,args.sealed_kernel)),
@@ -203,6 +209,22 @@ def main():
     header_source=tree/"refer/IOHIDFamily"
     need(rev(header_source)==HID and rev(donor)==DONOR, "wrong prepared HID checkout or donor headers")
     sdk=Path(capture(["xcrun","--sdk","macosx","--show-sdk-path"]))
+    kernel_search="-idirafter"
+    if args.event_sdk_comparison:
+        # Only the selected published Kernel headers vary. The original
+        # recorded compiler executable, target and the rest of its argv
+        # remain those of the control. Do not export DEVELOPER_DIR.
+        dev=Path("/Applications/Xcode_26.1.1.app/Contents/Developer")
+        need(dev.is_dir(),"official Xcode 26.1.1 is not present on this runner")
+        alt=dict(os.environ,DEVELOPER_DIR=str(dev))
+        def query(*argv):
+            return subprocess.check_output(list(argv),env=alt,text=True,timeout=40).strip()
+        need(query("xcrun","xcodebuild","-version").splitlines()[:2] ==
+             ["Xcode 26.1.1","Build version 17B100"],"unrecognized comparison toolchain")
+        sdk=Path(query("xcrun","--sdk","macosx26.1","--show-sdk-path")).resolve()
+        need(sdk.is_relative_to(dev.resolve()) and query("xcrun","--sdk","macosx26.1",
+             "--show-sdk-version")=="26.1","runner lacks the exact official public 26.1 SDK")
+        kernel_search="-isystem" if args.event_sdk_comparison.endswith("-system") else "-idirafter"
     kernel_sdk=sdk/"System/Library/Frameworks/Kernel.framework/Versions/A/Headers"
     sdk_unit="IOHIDEventService.h" if args.relative_event_pointer else "IOHIDDevice.h"
     generated=kernel_sdk/"HIDDriverKit"/sdk_unit
@@ -260,8 +282,9 @@ def main():
           "YogaNativeLegacyPointer" if args.legacy_pointer else "YogaNativeKeyboard")
     src=DEVICE/"package/yoga-input-lab"/(unit+".cpp")
     obj=out/(unit+".o")
+    comparison_trace=["-H"] if args.event_sdk_comparison else []
     cmd=helpers["compile_command"](upstream,src,obj,
-        ["-I",str(includes),"-I",str(donorheaders),"-idirafter",str(kernel_sdk)],
+        ["-I",str(includes),"-I",str(donorheaders),kernel_search,str(kernel_sdk),*comparison_trace],
         ["-I",str(tree/".cache/xnu-work/osfmk")])
     roots=((out,"<audit>"),(tree,"<xnu-tree>"),(core,"<core>"),
            (sdk,"<sdk>"),(DEVICE,"<device>"),(Path.home(),"<runner-home>"))
@@ -278,7 +301,7 @@ def main():
         witness=out/"EventServiceSizeWitness.o"
         check=helpers["compile_command"](upstream,source,witness,
             ["-I",str(includes),"-I",str(DEVICE/"package/yoga-input-lab"),
-             "-idirafter",str(kernel_sdk)],["-I",str(tree/".cache/xnu-work/osfmk")])
+             kernel_search,str(kernel_sdk),*comparison_trace],["-I",str(tree/".cache/xnu-work/osfmk")])
         need(compile_logged(check,workdir,out/"event-size.log",roots)==0,"retained EventService size witness failed")
         target["check_object"](witness.read_bytes(),"exact EventService size witness")
         verifier=run_path(str(DEVICE/"tools/check-yoga-event-pointer-object.py"))
@@ -287,9 +310,18 @@ def main():
                     generated_event_header_sha256=sha(generated),publisher_sha256=sha(src),
                     event_declaration_adapter_sha256=sha(src.with_name("YogaEventServiceDeclarations.h")),
                     declaration_mode="pinned-apple-nonprivate-class-declarations",
-                    object_sha256=sha(obj),kernel_recipe_sha256=sha(recorded),hardware_active=False)
+                    object_sha256=sha(obj),kernel_recipe_sha256=sha(recorded),hardware_active=False,
+                    sdk_comparison=args.event_sdk_comparison or "default-after",
+                    sdk_name=sdk.name,sdk_kernel_search=kernel_search)
+        typed=verifier["ABI"]["slots"](obj.read_bytes(),326,table=verifier["TABLE"])
+        report["compiler_slot_targets"]={str(i):{"symbol":typed[i][0],"discriminator":typed[i][1]}
+                                         for i in (12,16,288,290)}
+        save_report(out/"report.json",report)
         report["event_class"]=verifier["verify"](obj.read_bytes(),witness.read_bytes(),args.retained_event_slots.read_bytes())
         save_report(out/"report.json",report)
+        if args.event_sdk_comparison:
+            print("PASS Apple SDK comparison object shape (not linked or ABI-qualified)")
+            return
         compile_owned_yoga(core,tree,donor,out,target,helpers,upstream,workdir,includes,
                            donorheaders,kernel_sdk,roots,report,relative_event=True)
         print("PASS real exact EventService object, size/slot comparison and owner object; no linkage or boot")

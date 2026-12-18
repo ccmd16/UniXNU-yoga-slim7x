@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   compile-relative-event:
-    if: ${{ github.ref == 'refs/heads/lab/yoga-relative-event-ci' && !github.event.created && !github.event.deleted && !github.event.forced && github.event.before == 'd511d190b71ce8dd11529ff541eb4fa80bb8edda' }}
+    if: ${{ github.ref == 'refs/heads/lab/yoga-relative-event-ci' && !github.event.created && !github.event.deleted && !github.event.forced && github.event.before == '6fb6565bdc433eddf6039c1bbff83274e991aa04' }}
     runs-on: macos-26
     timeout-minutes: 140
     env:
@@ -126,6 +126,39 @@ jobs:
           xcrun nm -j -u YogaNativeEventPointer.o | LC_ALL=C sort -u > publisher-undefined-nm.txt
           test -s publisher-undefined-nm.txt
           shasum -a 256 YogaNativeEventPointer.o EventServiceSizeWitness.o publisher-undefined-nm.txt report.json > SHA256SUMS
+      - name: Compare only the official Apple 26.1 Kernel SDK and its include category
+        shell: bash
+        run: |
+          set -euo pipefail
+          failures=0
+          for mode in 26.1-after 26.1-system; do
+            out="$RUNNER_TEMP/yoga-event-sdk-comparison/$mode"
+            mkdir -p "$(dirname "$out")"
+            rc=0
+            python3 UniXNU-yoga-slim7x/tools/build-yoga-hid-profile-object.py \
+              --unixnu-root UniXNU --tree "$UNIXNU_OUT_DIR/tree" --donor yoga-donor \
+              --out "$out" --relative-event-pointer --event-sdk-comparison "$mode" \
+              --retained-event-slots UniXNU-yoga-slim7x/tests/fixtures/yoga-eventservice-104-slots.json \
+              > "$out.stdout.log" 2>&1 || rc=$?
+            if [ -s "$out/YogaNativeEventPointer.o" ]; then
+              xcrun nm -j -u "$out/YogaNativeEventPointer.o" | LC_ALL=C sort -u > "$out/publisher-undefined-nm.txt"
+            fi
+            if [ -s "$out/report.json" ]; then
+              python3 - "$out/report.json" <<'PYSDK'
+          import json,sys
+          receipt=json.load(open(sys.argv[1]))
+          fields=("sdk_comparison","selected_compiler","kernel_recipe_sha256","sdk_name",
+                  "generated_event_header_sha256","object_sha256","compiler_slot_targets")
+          print(json.dumps({key:receipt[key] for key in fields},sort_keys=True))
+          PYSDK
+            fi
+            echo "compile-only SDK variant $mode: exit $rc"
+            if [ "$rc" != 0 ]; then
+              tail -n 25 "$out.stdout.log"
+              failures=1
+            fi
+          done
+          exit "$failures"
       - name: Retain relocatable publisher, compile receipts and errors only
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
@@ -138,6 +171,11 @@ jobs:
             ${{ runner.temp }}/yoga-relative-event-audit/EventServiceSizeWitness.o
             ${{ runner.temp }}/yoga-relative-event-audit/publisher-undefined-nm.txt
             ${{ runner.temp }}/yoga-relative-event-audit/SHA256SUMS
+            ${{ runner.temp }}/yoga-event-sdk-comparison/**/*.log
+            ${{ runner.temp }}/yoga-event-sdk-comparison/**/report.json
+            ${{ runner.temp }}/yoga-event-sdk-comparison/**/YogaNativeEventPointer.o
+            ${{ runner.temp }}/yoga-event-sdk-comparison/**/EventServiceSizeWitness.o
+            ${{ runner.temp }}/yoga-event-sdk-comparison/**/publisher-undefined-nm.txt
             ${{ runner.temp }}/yoga-pointer-base-prepare.log
           if-no-files-found: warn
           retention-days: 7
