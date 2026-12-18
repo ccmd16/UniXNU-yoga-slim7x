@@ -199,8 +199,11 @@ def main():
     p.add_argument("--owned", action="store_true", help="require actual native provider and IRQ symbols")
     a = p.parse_args()
     REQUIRE(os.environ.get("GITHUB_ACTIONS") == "true" and
-            os.environ.get("GITHUB_REF") == "refs/heads/lab/yoga-native-keyboard-source",
+            os.environ.get("GITHUB_REF") in ("refs/heads/lab/yoga-native-keyboard-source", "refs/heads/codex/yoga-paired-abi1"),
             "inert prelink allowed only in isolated CI")
+    paired = os.environ.get("GITHUB_REF") == "'+lab+'"
+    if paired:
+        pair = run_path(str(TERM / "yoga-paired-link.py"))
     audit = a.audit.resolve()
     plan_path = audit / "binding-plan.json"
     report_path = audit / "link-report.json"
@@ -222,6 +225,8 @@ def main():
             handle.write(patch)
         with series.open("a") as handle:
             handle.write("\n" + destination.name + "\n")
+        if paired:
+            pair["prepare"](data, audit, plan)
         json_write(plan_path, plan)
         json_write(report_path, {"stage":"original-targets-qualified","virtual_slots": plan["slots"],
                                  "stock_bindings": len(plan["bindings"]), "hardware_active": False})
@@ -231,7 +236,10 @@ def main():
         REQUIRE(SHA((audit / "YogaNativeKeyboard.o").read_bytes()) == plan["object_sha256"],
                 "the linked-object plan changed")
         REQUIRE(data and record["candidate_sha256"] != plan["baseline_sha256"], "unchanged baseline is not a link")
-        json_write(report_path, result(plan, data, record, a.owned))
+        verified = result(plan, data, record, a.owned)
+        if paired:
+            verified.update(pair["verify"](data, record, audit, plan))
+        json_write(report_path, verified)
         print("PASS dormant Yoga keyboard class and registrar linked into an isolated MH_FILESET (not packaged or run)")
 
 

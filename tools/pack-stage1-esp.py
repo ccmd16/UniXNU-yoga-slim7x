@@ -172,7 +172,7 @@ def compose_kernel_args(payload, usb_root, profile):
               ["-v", "serial=3", "vc-text=1", "timebase-hz=19200000", "debug=0x14e"])]
     tokens = " ".join(values).split()
     keys = [t.lstrip("-").split("=", 1)[0] for t in tokens]
-    if any(t.split("=", 1)[0] in keys for t in (*LAB_PROFILE_FLAGS,KEYBOARD_LAB_FLAG)):
+    if any(t.split("=", 1)[0] in keys for t in (*LAB_PROFILE_FLAGS,KEYBOARD_LAB_FLAG,"ytp=1")):
         raise ValueError("new experimental switches must be selected via the lab profile")
     if profile == "input-display-2424":
         mandatory = {"yoga-hid-probe=1", "fb-xr10-diff=1"}
@@ -227,7 +227,10 @@ def keyboard_lab_receipt(args,usb_root):
        linked["virtual_slots"] != 334 or linked["original_relocated_methods"] != 75 or \
        linked["automatic_initializer"] is not False or linked["hardware_active"] is not False:
         raise ValueError("native keyboard owner is not link-qualified for this kernel")
-    return {"stock_system_image_sha256":exact_os,"matching_candidates":candidates,
+    paired = linked.get("paired_dispatch_verified") is True
+    if paired and (linked.get("event_slots"),linked.get("paired_callbacks"),linked.get("event_branches")) != (326,6,58):
+        raise ValueError("incomplete paired event receipt")
+    return {"paired": paired, "stock_system_image_sha256":exact_os,"matching_candidates":candidates,
             "original_fileset_sha256":actual_sha,"runtime_qualified":False,
             "persistence":"ram-only","no_endpoint_power_or_reset":True}
 
@@ -285,6 +288,9 @@ def main():
     try:
         kernel_args = compose_kernel_args(payload_cfg, usb_root, args.boot_profile)
         keyboard_lab = keyboard_lab_receipt(args, usb_root)
+        if keyboard_lab and keyboard_lab.get("paired"):
+            kernel_args = checked_boot_args(kernel_args + " ytp=1")
+            checked_boot_args(kernel_args, MAX_USB_RAM_SUFFIX)
     except ValueError as exc:
         parser.error(str(exc))
 
@@ -315,7 +321,7 @@ def main():
     if keyboard_lab is not None:
         from runpy import run_path
         overlay = args.device_root / "tools/prepare-yoga-qup0-resource-adt.py"
-        adt_bytes = run_path(str(overlay))["plan"](adt_bytes)
+        adt_bytes = run_path(str(overlay))["plan"](adt_bytes, relative_pointer=keyboard_lab.get("paired", False))
 
     shutil.copy2(args.unixnu_efi, boot_dir / 'BOOTAA64.EFI')
     shutil.copy2(args.darwinboot_efi, payloads_dir / 'DarwinBoot.efi')

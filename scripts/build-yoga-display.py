@@ -376,7 +376,7 @@ print(f'Yoga Ethernet: {len(eth_used)} original bindings, {eth_vt} matches {len(
 keyboard_audit = os.environ.get('YOGA_INERT_KEYBOARD_AUDIT')
 if keyboard_audit:
     require(os.environ.get('GITHUB_ACTIONS') == 'true' and
-            os.environ.get('GITHUB_REF') == 'refs/heads/lab/yoga-native-keyboard-source',
+            os.environ.get('GITHUB_REF') in ('refs/heads/lab/yoga-native-keyboard-source', 'refs/heads/codex/yoga-paired-abi1'),
             'keyboard prelink witness only in isolated CI')
     from runpy import run_path
     auditor = device / 'tools/qualify-yoga-hid-inert-link.py'
@@ -392,19 +392,31 @@ if keyboard_audit:
             'inert keyboard plan provenance and original kernelcache')
     hid_plan['check_no_mod_init'](obj.read_bytes(), True)
     late = folder / 'YogaNativeKeyboard.late.o'
-    run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
-         '--globalize-symbol=' + hid_plan['LATE'], obj, late])
+    paired = os.environ.get('GITHUB_REF') == 'refs/heads/codex/yoga-paired-abi1'
+    if paired:
+        pair_tool = device / 'tools/yoga-paired-link.py'
+        late, pointer, owned_dir, native = run_path(str(pair_tool))['objects'](
+            folder, plan, llvm / 'llvm-objcopy')
+        event = {n: int(v, 16) for n,v in plan['event_bindings'].items()}
+        extra_objects += [pointer, *emit_collection_bindings(folder, 'event', event, event)]
+        extra_sources += [pair_tool, pointer, folder / 'event/report.json']
+    else:
+        run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+             '--globalize-symbol=' + hid_plan['LATE'], obj, late])
     hid_plan['check_no_mod_init'](late.read_bytes(), False)
     bindings = {n: int(v, 16) for n, v in plan['bindings'].items()}
     extra_objects += [late, *emit_collection_bindings(folder, 'keyboard', bindings, bindings)]
     if os.environ.get('YOGA_OWNED_QUP0_BUILD') == '1':
         report = json.loads((folder / 'report.json').read_text())
-        native = report['owned_provider_compile']['objects']
+        if not paired:
+            native = report['owned_provider_compile']['objects']
+            owned_dir = folder / 'owned-input'
         expected = {'YogaQup0KeyboardOwner.o', 'YogaPhysicalInput.o', 'YogaOwnedInputSession.o',
                     'YogaSnapI2CProof.o', 'YogaKeyboardWorker.o', 'geni-i2c.o',
                     'hid-rdesc.o', 'i2c-hid.o', 'hid-keyboard.o', 'hid-pointer.o'}
-        require(set(native) == expected, 'exact source-owned Yoga keyboard units')
-        owned_dir = folder / 'owned-input'
+        if paired:
+            expected.add('YogaPointerWorker.o')
+        require(set(native) == expected, 'exact source-owned Yoga input units')
         for name, expected_sha in sorted(native.items()):
             old = owned_dir / name
             require(digest(old) == expected_sha, 'qualified original ARM64e compiler output ' + name)
