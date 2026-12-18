@@ -77,8 +77,10 @@ uint64_t fixture_now();
 void fixture_delay(unsigned);
 }
 static bool sim=false,refusedProbe=false;
+static unsigned waitedUs=0;
 static unsigned failCommand=0,probeCommands=0;
-enum class Fault { None, PostArm, Read, Clock, Lease, Command };
+enum class Fault { None, PostArm, Read, Clock, Lease, Command, WaitLease, WaitOverrun };
+static unsigned waitFaultReads=0,waitFaultWrites=0,waitFaultUs=0;
 static Fault fault=Fault::None;
 static bool armed=false;
 static IOService *testNub=nullptr;
@@ -144,8 +146,8 @@ extern "C" bool yoga_safe_mmio_wr32(volatile uint32_t *p,uint32_t v,uint64_t*) {
     return false;
   }
   if(off==GENI_M_CMD0 && armed) {
-    assert(fault==Fault::Command);
-    return false;
+    if(fault==Fault::Command) return false;
+    assert(fault==Fault::WaitLease || fault==Fault::WaitOverrun);
   }
   fixture_write(off,v);
   if(off==GENI_I2C_RX_TRANS_LEN && fault!=Fault::None) {
@@ -155,7 +157,17 @@ extern "C" bool yoga_safe_mmio_wr32(volatile uint32_t *p,uint32_t v,uint64_t*) {
   }
   return true;
 }
-void IODelay(unsigned us) {fixture_delay(us);}
+void IODelay(unsigned us) {
+  assert(us && us<=100 && currentlyOwned);
+  waitedUs+=us;
+  fixture_delay(us);
+  if(armed && (fault==Fault::WaitLease || fault==Fault::WaitOverrun)) {
+    assert(!waitFaultUs && us==100);
+    waitFaultReads=mmioReads;waitFaultWrites=writes;waitFaultUs=waitedUs;
+    if(fault==Fault::WaitLease) testNub->inactive=true;
+    else fixture_delay(350000);
+  }
+}
 uint64_t mach_absolute_time() {return fixture_now();}
 void absolutetime_to_nanoseconds(uint64_t t,uint64_t *ns) {*ns=t;}
 static int domain;
@@ -287,13 +299,17 @@ int main() {
            unsigned(status),unsigned(live.lastClaim),writes,live.currentInput().first_denial,
            live.currentInput().retire_reason);
  assert(status==YOGA_SNAP_OK && reserves==prior+1 && currentlyOwned);
+ // Both 30-byte descriptors and report descriptors require real wire
+ // delays. A single 30-byte read includes an address byte at 400 kHz.
+ assert(waitedUs>=698u*(paired?2u:1u));
  const unsigned ticks=argc==1?64:2;
  for(unsigned i=0;i<ticks;++i) {
-    const auto idleWrites=writes;
-    assert(live.pollSerialized()==YOGA_INPUT_IDLE && writes==idleWrites);
+    const auto idleWrites=writes, idleWait=waitedUs;
+    assert(live.pollSerialized()==YOGA_INPUT_IDLE && writes==idleWrites && waitedUs==idleWait);
     fixture_queue(i%2==0,paired);
     assert(live.pollSerialized()==YOGA_INPUT_FRAME);
     assert(keys==i+1 && pointers==(paired?i+1:0));
+    assert(waitedUs-idleWait>100u*(paired?2u:1u));
     assert(fixture_line(0) && fixture_line(1));
  }
 #ifdef YOGA_RELATIVE_EVENT_TRIAL
@@ -330,6 +346,8 @@ int main() {
       {"clock",Fault::Clock,SCOPED_GENI_DENY_CLOCK_SOURCE},
       {"lease",Fault::Lease,SCOPED_GENI_DENY_LEASE},
       {"command",Fault::Command,SCOPED_GENI_DENY_WRITE_CALLBACK},
+      {"wait-lease",Fault::WaitLease,SCOPED_GENI_DENY_LEASE},
+      {"wait-overrun",Fault::WaitOverrun,SCOPED_GENI_DENY_TIMEOUT_GUARD},
     };
     unsigned expected=0;
     for(auto &entry:injections) if(!strcmp(argv[1],entry.name)) {
@@ -345,7 +363,10 @@ int main() {
     const auto &input=live.currentInput();
     assert(input.target==(pointerFault?YOGA_SNAP_TOUCHPAD:YOGA_SNAP_KEYBOARD));
     assert(input.retire_reason==21 && input.first_denial==expected);
-    assert(writes==priorWrites+1+(fault==Fault::Command));
+    if(fault==Fault::WaitLease || fault==Fault::WaitOverrun) {
+        assert(waitFaultUs && waitedUs==waitFaultUs && writes==priorWrites+2);
+        assert(mmioReads==waitFaultReads && writes==waitFaultWrites);
+    } else assert(writes==priorWrites+1+(fault==Fault::Command));
     assert(keys==ticks && pointers==(paired?ticks:0u) && stops==(paired?2u:1u));
     const auto lastRead=mmioReads,lastWrite=writes;
     assert(live.pollSerialized()==YOGA_INPUT_RETIRED);

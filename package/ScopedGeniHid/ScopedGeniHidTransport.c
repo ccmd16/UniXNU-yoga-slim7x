@@ -158,7 +158,23 @@ static uint64_t donor_time(void *ctx) {
 }
 static void donor_delay(void *ctx,uint32_t us) {
     struct guarded_bus *b=ctx;
-    if(tool_owns(b)) b->lease->pause(b->lease->owner, us);
+    // The board only accepts bounded busy waits. The transport requests
+    // wire time (698 us for a 30-byte descriptor at 400 kHz) and poll
+    // intervals (185 us at 400 kHz). Never silently discard either one.
+    while(us) {
+        const uint32_t slice=us>100u ? 100u : us;
+        const uint64_t elapsed=donor_time(b);
+        if(b->denied) return;
+        if(slice>=SCOPED_GENI_TRIAL_MAX_US-elapsed) {
+            deny(b,SCOPED_GENI_DENY_TIMEOUT_GUARD);
+            return;
+        }
+        b->lease->pause(b->lease->owner,slice);
+        us-=slice;
+    }
+    // Detect a revoked lease or an overrun on the last slice as well,
+    // before the next controller callback can sample the FIFO.
+    (void)donor_time(b);
 }
 static bool pristine_before_donor(struct guarded_bus *b) {
     const struct { uint32_t reg, mask, value; } checks[] = {

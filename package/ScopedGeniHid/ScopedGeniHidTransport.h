@@ -20,6 +20,7 @@ struct scoped_geni_hid_lease {
     bool (*read)(void *owner, uint32_t offset, uint32_t *value);
     bool (*write)(void *owner, uint32_t offset, uint32_t value);
     uint64_t (*micros)(void *owner);
+    /* Synchronous waits, each 1..100 us. Revalidate the lease between slices. */
     void (*pause)(void *owner, uint32_t microseconds);
     /* Verify board GCC branch/vote state through protected reads; never enable a clock. */
     bool (*clocks)(void *owner);

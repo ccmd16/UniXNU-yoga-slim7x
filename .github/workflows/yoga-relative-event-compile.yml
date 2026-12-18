@@ -2,14 +2,14 @@ name: Yoga native pointer compile only
 
 on:
   push:
-    branches: [lab/yoga-relative-event-ci, codex/hid-2461-paired]
+    branches: [lab/yoga-relative-event-ci, codex/hid-2461-records]
 
 permissions:
   contents: read
 
 jobs:
   compile-relative-event:
-    if: ${{ (github.ref == 'refs/heads/lab/yoga-relative-event-ci' || github.ref == 'refs/heads/codex/hid-2461-paired') && github.event.created && !github.event.deleted && !github.event.forced && github.event.before == '0000000000000000000000000000000000000000' }}
+    if: ${{ (github.ref == 'refs/heads/lab/yoga-relative-event-ci' || github.ref == 'refs/heads/codex/hid-2461-records') && github.event.created && !github.event.deleted && !github.event.forced && github.event.before == '0000000000000000000000000000000000000000' }}
     runs-on: macos-26
     timeout-minutes: 140
     env:
@@ -90,13 +90,7 @@ jobs:
         working-directory: UniXNU
         run: |
           set -euo pipefail
-          native="$UNIXNU_OUT_DIR/tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837"
-          if test -s "$native/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json" &&
-             test -s "$native/osfmk/DEVELOPMENT/startup.o.json"; then
-            echo 'Reusing recorded native compiler commands.'
-          else
-            ./unixnu build kernel --skip-prelink
-          fi
+          python3 -B ../UniXNU-yoga-slim7x/tools/prepare-yoga-hid-records.py
       - name: Compile the relative event service and its owner, compare exact slot/size evidence
         run: |
           set -euo pipefail
