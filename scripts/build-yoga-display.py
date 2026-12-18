@@ -48,7 +48,7 @@ def once(source, old, new):
 # 33e1ccbdc01a468db634ec8f6241743b627ede19 to a private copy.
 # The pinned ABI and Yoga CPU-copy completion contract remain unchanged.
 source_text = gop.read_text()
-if os.environ.get("GITHUB_REF") == "refs/heads/codex/yoga-118-alignment":
+if os.environ.get("GITHUB_REF") == "refs/heads/codex/yoga-83ed-present":
     import subprocess
     import tempfile
     with tempfile.TemporaryDirectory() as scratch:
@@ -79,17 +79,20 @@ body = once(body, 'attached=display->attach(self);', """
             attached=display->attach(self);""")
 # macOS 27.3 WindowServer selects 2-plane RGB10A8_2P_XR10 ('b3a8', 0x62336138)
 # for the 2944x1840 OLED panel even with BGR10A2/XR10 capabilities withheld.
-# NativeAdrenoMetalV2 renders plane 0 as 32-bit BGR10A2Unorm (stride=11776),
-# while IOSurface::getBytesPerRow() reports plane-1 stride (2944). Accept 'b3a8'
-# and convert plane 0 to 32-bit BGRA8888 for the GOP scanout.
+# Read the packed colour plane via the retained IOSurface interface.
+# This ABI also exposes a global row pitch that may belong to the alpha plane.
 body = once(body,
             'static inline bool nativeHalf(uint32_t format,uint32_t planes) {return format==0x52476841 && !planes;}\n'
             'static inline bool nativeScanoutFormat(uint32_t format,uint32_t planes) {return nativeBgra(format,planes) || nativeHalf(format,planes);}',
             """static inline bool nativeHalf(uint32_t format,uint32_t planes) {return format==0x52476841 && !planes;}
 static inline bool nativeXr10(uint32_t format,uint32_t planes) {return format==0x62336138 && planes==2;}
-static inline uint64_t nativeEffectiveStride(uint32_t format,uint32_t planes,uint64_t surfW,uint64_t rawStride) {
-    if(nativeXr10(format,planes) && rawStride<surfW*4)return (surfW*4+63ull)&~63ull;
-    return rawStride;
+static inline uint64_t nativeSourcePitch(OSObject *s,uint32_t fmt,uint32_t planes,yoga::ColourPlane &p) {
+    if(!nativeXr10(fmt,planes))return native_legacy_surface_stride(s);
+    p=yoga::queryColour(s);
+    const bool ok=p.valid(native_legacy_surface_width(s),native_legacy_surface_height(s),
+                          native_legacy_surface_allocation(s));
+    yoga_colour_observed(p.base,p.offset,p.stride,p.element,ok);
+    return ok?p.stride:0;
 }
 static inline bool nativeScanoutFormat(uint32_t format,uint32_t planes) {return nativeBgra(format,planes) || nativeHalf(format,planes) || nativeXr10(format,planes);}
 """)
@@ -101,7 +104,8 @@ body = once(body,
             '                       native_legacy_surface_bounds(width,height,native_legacy_surface_stride(surface),\n'
             '                           native_legacy_surface_allocation(surface),memory->getLength())) {',
             '                    const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);\n'
-            '                    const uint64_t effStride=nativeEffectiveStride(format,planes,native_legacy_surface_width(surface),native_legacy_surface_stride(surface));\n'
+            '                    yoga::ColourPlane candidatePlane{};\n'
+            '                    const uint64_t effStride=nativeSourcePitch(surface,format,planes,candidatePlane);\n'
             '                    if(native_legacy_surface_width(surface)>=width && native_legacy_surface_height(surface)>=height &&\n'
             '                       nativeScanoutFormat(format,planes) &&\n'
             '                       memory && memory->metaCast("IOMemoryDescriptor") &&\n'
@@ -109,7 +113,8 @@ body = once(body,
             '                           native_legacy_surface_allocation(surface),memory->getLength())) {')
 body = once(body,
             '        uint64_t sourceStride=native_legacy_surface_stride(surface);',
-            '        uint64_t sourceStride=nativeEffectiveStride(native_legacy_surface_format(surface),native_legacy_surface_planes(surface),native_legacy_surface_width(surface),native_legacy_surface_stride(surface));')
+            '        yoga::ColourPlane colour{};\n'
+            '        uint64_t sourceStride=nativeSourcePitch(surface,native_legacy_surface_format(surface),native_legacy_surface_planes(surface),colour);')
 body = once(body,
             '        const bool half=nativeHalf(format,planes);',
             '        const bool half=nativeHalf(format,planes);\n'
@@ -160,20 +165,26 @@ flush = '        flush_dcache64((addr64_t)source->getVirtualAddress(),(unsigned)
 body = once(body, mapping, '        const uint64_t mapStart=xr10?yogaXrTicks():0;\n' + mapping +
             '\n        const uint64_t mapEnd=xr10?yogaXrTicks():0;')
 body = once(body, flush, """        const uint64_t mappedBytes=source->getLength();
+        const uintptr_t mapVA=source->getVirtualAddress();
+        if(xr10 && (!sourceStride || !colour.mapped(mapVA,mappedBytes,allocation))) {
+            shadowValid=false;
+            OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
+        }
+        const uint64_t skip=xr10 ? colour.base+colour.offset : 0;
+        const uintptr_t baseVA=mapVA+skip;
         uint64_t flushBytes=mappedBytes;
         if(xr10) {
             unsigned fullFlush=0;
             PE_parse_boot_argn("fb-xr10-full-flush",&fullFlush,sizeof(fullFlush));
-            if(!fullFlush) flushBytes=yoga::xr10FlushBytes(source->getVirtualAddress(),
+            if(!fullFlush && !skip) flushBytes=yoga::xr10FlushBytes(mapVA,
                 mappedBytes,allocation,sourceStride,width,height);
         }
         const uint64_t flushStart=xr10?yogaXrTicks():0;
-        const uintptr_t baseVA=source->getVirtualAddress();
         // Only the validated, tightly packed colour plane can take this path.
         // Keep the mapping retained through the join and preserve full-flush diagnostics.
         if(flushBytes==mappedBytes || !yoga_flush_stripes(baseVA,flushBytes,
             [](uintptr_t a,unsigned n) {flush_dcache64((addr64_t)a,n,false);}))
-            flush_dcache64((addr64_t)baseVA,(unsigned)flushBytes,false);
+            flush_dcache64((addr64_t)mapVA,(unsigned)flushBytes,false);
         const uint64_t flushEnd=xr10?yogaXrTicks():0;""")
 body = once(body,
             '        if(half) {\n'
@@ -196,8 +207,8 @@ body = once(body,
             const auto applyCopy=[&](auto copy) { return copy(
                 reinterpret_cast<volatile uint32_t *>(bootMapping->getVirtualAddress()),
                 bootMapping->getLength(),video.v_rowBytes,
-                reinterpret_cast<const uint32_t *>(source->getVirtualAddress()),
-                source->getLength(),sourceStride,width,height,
+                reinterpret_cast<const uint32_t *>(baseVA),
+                mappedBytes-skip,sourceStride,width,height,
                 canShadow?static_cast<uint32_t *>(shadow):nullptr,priorValid); };
             const bool parallel=useRaw && flushBytes<mappedBytes &&
                 video.v_rowBytes==2944*4 && sourceStride==2944*4 &&
@@ -212,23 +223,17 @@ body = once(body,
             }
             __asm__ volatile("dsb sy" ::: "memory");
             // Compare visible bits after the join. Never log pixels.
-            if(parallel) {
-                auto *pixels=reinterpret_cast<const volatile uint32_t *>(baseVA);
-                auto *prior=static_cast<const uint32_t *>(shadow);
-                for(unsigned i=0;i<23;++i) {
-                    const auto at=(i*80+40)*2944+1472;
-                    if((pixels[at]^prior[at])&0x3fcff3fcu) {
-                        yoga_xr10_unstable();
-                        break;
-                    }
-                }
-            }
+            const bool stable=!useRaw || yoga::xr10SamplesMatch(
+                reinterpret_cast<const volatile uint32_t *>(baseVA),sourceStride,
+                static_cast<const uint32_t *>(shadow));
+            if(!stable) yoga_xr10_unstable();
             yoga_xr10_copy_observed(yogaXrTicks()-copyStart,stored,mapEnd-mapStart,flushEnd-flushStart,
                                     mappedBytes-flushBytes,useRaw);
             xr10ShadowLayout=useRaw?layout:yoga::Xr10ShadowLayout{};
             xr10Dense=useRaw && stored>2944ull*1840;
             shadowGeneration=generation;
-            shadowValid=canShadow;OSSafeReleaseNULL(source);transferred=true;countFormat(9);
+            shadowValid=canShadow && stable && generation==yoga_scanout_generation();
+            OSSafeReleaseNULL(source);transferred=true;countFormat(9);
             obsPath(5);
             native_legacy_transfer_observed(kIOReturnSuccess,request,length);
             finishTransfer(request,false,mach_absolute_time());
@@ -251,6 +256,8 @@ body = once(body,
             'OSSafeReleaseNULL(bootMapping);bootMapping=mapping;mapping=nullptr;primary=video.v_display==1;\n'
             '                shadowValid=false;')
 body = r'''#include "YogaXr10Scanout.h"
+#include "YogaColourPlane.h"
+extern "C" void yoga_colour_observed(uint64_t,uint64_t,uint64_t,uint64_t,bool);
 extern "C" bool yoga_flush_stripes(uintptr_t,uint64_t,void (*)(uintptr_t,unsigned));
 extern "C" bool yoga_copy_stripes(uintptr_t,uint64_t,void (*)(void *,unsigned),void *);
 extern "C" unsigned yoga_scanout_generation();
@@ -263,6 +270,8 @@ static inline uint64_t yogaXrTicks() {
     return ticks;
 }
 ''' + body
+if os.environ.get('YOGA_OWNED_QUP0_BUILD') == '1' and os.environ.get('GITHUB_REF') == 'refs/heads/codex/yoga-83ed-present':
+    body = '#define YOGA_IOSURFACE_PROVIDER 1\n' + body
 staged.write_text(body)
 script = once(driver.read_text(), 'from kernel_target import',
               f'sys.path.insert(0, {str(driver.parent)!r})\nfrom kernel_target import')
@@ -450,7 +459,7 @@ print(f'Yoga Ethernet: {len(eth_used)} original bindings, {eth_vt} matches {len(
 keyboard_audit = os.environ.get('YOGA_INERT_KEYBOARD_AUDIT')
 if keyboard_audit:
     require(os.environ.get('GITHUB_ACTIONS') == 'true' and
-            os.environ.get('GITHUB_REF') in ('refs/heads/lab/yoga-native-keyboard-source', 'refs/heads/codex/yoga-118-alignment'),
+            os.environ.get('GITHUB_REF') in ('refs/heads/lab/yoga-native-keyboard-source', 'refs/heads/codex/yoga-83ed-present'),
             'keyboard prelink witness only in isolated CI')
     from runpy import run_path
     auditor = device / 'tools/qualify-yoga-hid-inert-link.py'
@@ -466,13 +475,16 @@ if keyboard_audit:
             'inert keyboard plan provenance and original kernelcache')
     hid_plan['check_no_mod_init'](obj.read_bytes(), True)
     late = folder / 'YogaNativeKeyboard.late.o'
-    paired = os.environ.get('GITHUB_REF') == 'refs/heads/codex/yoga-118-alignment'
+    paired = os.environ.get('GITHUB_REF') == 'refs/heads/codex/yoga-83ed-present'
     if paired:
         pair_tool = device / 'tools/yoga-paired-link.py'
         late, pointer, owned_dir, native = run_path(str(pair_tool))['objects'](
             folder, plan, llvm / 'llvm-objcopy')
         event = {n: int(v, 16) for n,v in plan['event_bindings'].items()}
         extra_objects += [pointer, *emit_collection_bindings(folder, 'event', event, event)]
+        plane = {n: int(v, 16) for n,v in plan['plane_bindings'].items()}
+        require(plane.keys() == run_path(str(pair_tool))['PLANE'], 'exact IOSurface provider')
+        extra_objects += emit_collection_bindings(folder, 'plane', plane, plane)
         extra_sources += [pair_tool, pointer, folder / 'event/report.json']
     else:
         run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
@@ -517,7 +529,7 @@ archive.unlink(missing_ok=True)
 ctx['run'](['xcrun', 'ar', 'rcs', archive, ctx['late'], out / 'original-bindings.o',
             out / 'original-addresses.o', out / 'LegacyDisplayProbe.o', out / 'LegacyDisplaySupport27.o',
             *extra_objects])
-sources = [builder, abi_path, probe, probe.with_name('YogaXr10Scanout.h'),
+sources = [builder, abi_path, probe, probe.with_name('YogaXr10Scanout.h'), probe.with_name('YogaColourPlane.h'),
            driver, compiler, staged, Path(__file__).resolve(), *extra_sources,
            *sorted((tree / 'drivers/GopFramebuffer').glob('*.h')),
            tree / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp']

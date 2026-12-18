@@ -65,12 +65,14 @@ class YogaNativeEventPointer final : public IOHIDEventService {
             dispatchKeyboardEvent(now,7,usage,down);
             __atomic_fetch_add(down?&keyDownCount:&keyUpCount,1u,__ATOMIC_RELAXED);
         };
+        // Use the donor's HID edit order: all removed modifiers and keys
+        // are up before the first new down. Never publish a transient chord.
+        const unsigned released=held[0]&~next[0], pressed=next[0]&~held[0];
+        for(unsigned i=0;i<8;++i) if(released&(1u<<i)) send(0xe0+i,false);
         for(unsigned i=2;i<8;++i)
             if(held[i] && !contains(held,i,held[i]) && !contains(next,8,held[i]))
                 send(held[i],false);
-        for(unsigned i=0;i<8;++i)
-            if((held[0]^next[0]) & (1u<<i))
-                send(0xe0+i,(next[0] & (1u<<i))!=0);
+        for(unsigned i=0;i<8;++i) if(pressed&(1u<<i)) send(0xe0+i,true);
         for(unsigned i=2;i<8;++i)
             if(next[i] && !contains(next,i,next[i]) && !contains(held,8,next[i]))
                 send(next[i],true);

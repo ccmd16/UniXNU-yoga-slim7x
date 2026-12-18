@@ -106,24 +106,27 @@ int main()
     }
     assert(yoga_key_edges()==((4ull<<32)|4));
     model.n=0;
-    keys.modifiers=2;
+    keys.modifiers=1u<<5; // Right Shift, higher usage than Left Ctrl.
     keys.keys[0]=4;
     keys.keys[1]=4;
     assert(yoga_event_keyboard_deliver(keyboard,&s) && model.n==2);
-    assert(model.events[0].x==0xe1 && model.events[0].y && model.events[1].x==4);
+    assert(model.events[0].x==0xe5 && model.events[0].y && model.events[1].x==4);
     keys.keys[0]=0;
     assert(yoga_event_keyboard_deliver(keyboard,&s) && model.n==2);
     keys.keys[1]=1;
     assert(!yoga_event_keyboard_deliver(keyboard,&s) && model.n==2);
     keys.keys[1]=5;
-    keys.modifiers=0;
-    assert(yoga_event_keyboard_deliver(keyboard,&s) && model.n==5);
-    assert(model.events[2].x==4 && !model.events[2].y);
-    assert(model.events[3].x==0xe1 && !model.events[3].y);
-    assert(model.events[4].x==5 && model.events[4].y);
+    keys.modifiers=1u;
+    assert(yoga_event_keyboard_deliver(keyboard,&s) && model.n==6);
+    assert(model.events[2].x==0xe5 && !model.events[2].y);
+    assert(model.events[3].x==4 && !model.events[3].y);
+    assert(model.events[4].x==0xe0 && model.events[4].y);
+    assert(model.events[5].x==5 && model.events[5].y);
+    assert(yoga_event_keyboard_deliver(keyboard,&s) && model.n==6);
     yoga_event_keyboard_stop(keyboard);
-    assert(yoga_key_edges()==((7ull<<32)|7));
-    assert(model.n==6 && model.events[5].x==5 && !model.events[5].y && !model.attach);
+    assert(yoga_key_edges()==((8ull<<32)|8));
+    assert(model.n==8 && model.events[6].x==0xe0 && !model.events[6].y &&
+           model.events[7].x==5 && !model.events[7].y && !model.attach);
     std::puts("PASS physical keyboard transitions, role separation and stop");
     std::puts("PASS single base registration (immediate, pending, suppressed), lease loss during start, move/click, scroll-only, rejected frames, release before stop (host model)");
 }

@@ -33,7 +33,9 @@ with tempfile.TemporaryDirectory() as temp:
 namespace display_test {
 unsigned validated, retired, rejected, faults, vsyncs, missed;
 unsigned stripedCopies=1, unstableCopies=1, scanoutGeneration=2;
-unsigned fenceStats[3]={0,1,3};
+unsigned fenceStats[3]={0,1,3}, planeBad;
+uint64_t planeBase,planeOffset,planePitch,planeElement;
+unsigned count(unsigned &v) { return __atomic_add_fetch(&v,1u,__ATOMIC_RELAXED); }
 unsigned sample(const unsigned &v) { return __atomic_load_n(&v, __ATOMIC_RELAXED); }
 """ + counters + """
 extern "C" {
@@ -124,7 +126,7 @@ extern "C" unsigned test_yoga_bootstrap_count() { return calls; }
         assert b"xr10_map_ticks=15 xr10_flush_ticks=39" in early
         assert b"xr10_path_slow=2 xr10_spared=10838016 xr10_raw=1" in early
         assert b"fb_valid=4 fb_retired=3 fb_rejected=1 fb_faults=2 fb_vsync=60 fb_late=5" in early
-        assert b"xr10_striped=1 xr10_unstable=1 fb_gen=2" in early
+        assert b"xr10_striped=1 xr10_unstable=1 p0_base=32 p0_offset=4096 p0_pitch=12288 p0_elem=4 p0_bad=1 fb_gen=2" in early
         assert b"gpu_wait=1 gpu_ready=3 gpu_na=0" in early
     data = bytearray(log.read_bytes())
     seq, panic, text = read_log(data)

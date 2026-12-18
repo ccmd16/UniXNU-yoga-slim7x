@@ -29,7 +29,8 @@ unsigned offered, retired, copied, rejected, faults, clients, stage, lastHz;
 unsigned opens, validated, invalidSurfaces, powerEvents, vsyncs, missed;
 unsigned lastPower = UINT32_MAX;
 unsigned scanoutGeneration, stripedCopies, unstableCopies;
-unsigned fenceStats[3];
+unsigned fenceStats[3], planeBad;
+uint64_t planeBase,planeOffset,planePitch,planeElement;
 uint64_t xr10FirstUs, xr10Copies, xr10Ticks, xr10StoredBytes;
 uint64_t xr10TotalTicks, xr10Changed, xr10Slow, xr10MapTicks, xr10FlushTicks;
 uint64_t xr10PathSlow, xr10SparedBytes, xr10RawCopies;
@@ -239,6 +240,13 @@ void yoga_xr10_unstable() {
 void yoga_xr10_fence(unsigned index) {
     if(index<3) __atomic_add_fetch(&fenceStats[index],1u,__ATOMIC_RELAXED);
 }
+void yoga_colour_observed(uint64_t base,uint64_t offset,uint64_t pitch,uint64_t element,bool ok) {
+    __atomic_store_n(&planeBase,base,__ATOMIC_RELAXED);
+    __atomic_store_n(&planeOffset,offset,__ATOMIC_RELAXED);
+    __atomic_store_n(&planePitch,pitch,__ATOMIC_RELAXED);
+    __atomic_store_n(&planeElement,element,__ATOMIC_RELAXED);
+    if(!ok) count(planeBad);
+}
 void yoga_display_sample(yoga::DisplaySample *out)
 {
     out->copies = __atomic_load_n(&xr10Copies, __ATOMIC_ACQUIRE);
@@ -259,6 +267,11 @@ void yoga_display_sample(yoga::DisplaySample *out)
     out->unavailable=sample(fenceStats[0]);
     out->waits=sample(fenceStats[1]);
     out->ready=sample(fenceStats[2]);
+    out->planeBad=sample(planeBad);
+    out->planeBase=__atomic_load_n(&planeBase,__ATOMIC_RELAXED);
+    out->planeOffset=__atomic_load_n(&planeOffset,__ATOMIC_RELAXED);
+    out->planePitch=__atomic_load_n(&planePitch,__ATOMIC_RELAXED);
+    out->planeElement=__atomic_load_n(&planeElement,__ATOMIC_RELAXED);
     out->validated = sample(validated);
     out->retired = sample(retired);
     out->rejected = sample(rejected);

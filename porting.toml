@@ -15,6 +15,7 @@ inputs = ["Lenovo Yoga Slim 7x (Qualcomm Snapdragon X Elite X1E-78-100, 12x Oryo
 configuration = ["Format 2 board.toml targets macos-27.3-26C5035r with yoga_slim7x_macos_defconfig and the verified source storage runtime."]
 procedure = ["Validate configuration with ./unixnu defconfig yoga_slim7x_macos_defconfig -D ../UniXNU-yoga-slim7x and porting-record.py check."]
 findings = [
+  "Isolate the paired build on a fresh codex/yoga-83ed-present push. Retain native-keyboard-ram and the pinned feed set.",
   "Isolate paired event and stripe testing on codex/yoga-event-stripes with unchanged board pins.",
   "The paired-resume experimental ref retains the prior firmware and ABI pins. No default kernel argument or device tree change.",
   "The retained event profile explicitly identifies inherited controls 12 and 16. A compiler name at either index does not certify its target.",
@@ -84,6 +85,7 @@ inputs = ["Stock Lenovo ARM64 UEFI firmware with GOP 2944x1840 eDP scanout and e
 configuration = ["Boot UniXNU.efi / Payloads/DarwinBoot.efi directly from external USB ESP without modifying internal NVMe."]
 procedure = ["Build DarwinBoot.efi and verify UEFI handoff to EL1 kernel entry."]
 findings = [
+  "No panel programming, firmware replacement or change to the existing external UEFI layout. Panel timing is still unmeasured in macOS.",
   "Keep the existing UEFI handoff, paired boot arguments and pinned GOP retirement transform.",
   "The paired-resume profile reuses the stock bundle, owner trust cache and GPIO3 overlay. Raw shadow affects the CPU scanout routine only.",
   "The source-only keyboard lab packages the same EFI binaries and preserves the original SoC base. Its independently qualified ADT adds only the exact input resource and leaves all firmware code and defaults unchanged.",
@@ -171,11 +173,12 @@ evidence = [
 id = "display"
 status = "planned"
 components = ["GopFramebuffer"]
-paths = ["patches/xnu/yoga-gui-progress.patch", "patches/xnu/yoga-console-scroll.patch", "package/yoga-usb/YogaDisplay.cpp", "package/yoga-usb/YogaXr10Scanout.h", "tests/yoga-xr10.cpp", "tests/yoga-flush-pool.cpp", "package/yoga-usb/YogaFlushPool.h", "tests/yoga-xr10-raw.cpp", "scripts/build-yoga-display.py", "scripts/gop-retire.patch", "dts/yoga_slim7x.dts", "tools/pack-stage1-esp.py", "tools/uefi-font/**", "patches/unixnu/**", "patches/xnu/yoga-arm-init-markers.patch"]
+paths = ["tests/yoga-120-cxx-portable.cpp", "tests/yoga-dpu-evidence.cpp", "tests/yoga-present-90hz.py", "tests/yoga-xr10-upstream-fence.py", "tests/yoga-xr10-dense-latency.cpp", "tools/yoga-present-90hz.py", "package/yoga-usb/YogaDpuEvidence.h", "package/yoga-usb/YogaColourPlane.h", "tests/yoga-colour-plane.cpp", "patches/xnu/yoga-gui-progress.patch", "patches/xnu/yoga-console-scroll.patch", "package/yoga-usb/YogaDisplay.cpp", "package/yoga-usb/YogaXr10Scanout.h", "tests/yoga-xr10.cpp", "tests/yoga-flush-pool.cpp", "package/yoga-usb/YogaFlushPool.h", "tests/yoga-xr10-raw.cpp", "scripts/build-yoga-display.py", "scripts/gop-retire.patch", "dts/yoga_slim7x.dts", "tools/pack-stage1-esp.py", "tools/uefi-font/**", "patches/unixnu/**", "patches/xnu/yoga-arm-init-markers.patch"]
 inputs = ["UEFI GOP framebuffer for 14.5-inch 2944x1840 OLED eDP panel."]
 configuration = ["Stage 1 uses macos-verbose-text-console (vc-text=1) on DarwinBoot GOP PE_state.video; GopFramebuffer is enabled for the IOBSD transition."]
 procedure = ["Confirm vc-text=1 kernel console renders on panel during Stage 1 boot."]
 findings = [
+  "Resolve six IOSurface getters from the selected profile. Validate the packed b3a8 colour plane against geometry, allocation and mapping. Apply both offsets and invalidate the raw shadow after an unstable sample or display generation change. No native DPU flip yet.",
   "Stage1 #118 failed before input/display testing at Root storage start. The photographed memcpy+0x3c in yogaUsbRead4k used gScratch at residue 12 mod 16, shifted four bytes after the ISC counter. Align the three static block buffers explicitly and check gScratch again after prelink. No change to media geometry.",
   "Wait via NativeLegacyDisplay gpuWrote and its work-loop timer before mapping XR10 when Adreno has provided a timeline. Measure gpu_wait, gpu_ready and gpu_na. Sample sparse-to-dense changes before selecting parallel conversion.",
   "After #114 language selection the owner saw black then corrupt output with a moving cursor. Outside CRC coverage, residual tick 74-84 suggests nearly full 21667840-byte writes with some copies around 181 ms. Boot attribution unknown. Use xr10_striped, xr10_unstable (visible source bits differ from the copied shadow at sample points) and fb_gen on a verified run.",
@@ -257,6 +260,7 @@ inputs = ["Yoga right-side USB 1 SS2, the 26C5035r IPSW System and cryptex volum
 configuration = ["Use the right xHCI controller with 512-byte logical USB sectors, the verified System and cryptex windows, and a packed APFS Data seed held in RAM."]
 procedure = ["Build and verify the root windows, confirm the physical external USB sector ranges, and publish the System and Data devices from the native USB transport."]
 findings = [
+  "Keep the existing root image and Data contract. The ESP build alone does not exercise media or persistence.",
   "Stage1 #118 failed before input/display testing at Root storage start. The photographed memcpy+0x3c in yogaUsbRead4k used gScratch at residue 12 mod 16, shifted four bytes after the ISC counter. Align the three static block buffers explicitly and check gScratch again after prelink. No change to media geometry.",
   "Keep disk geometry unchanged. Compare volatile BSD unit masks for whole, sliced, writable and empty Content media. Separate root, RAM and ISC errors. No device identified by the alert yet.",
   "Format alert after language selection has no identified target. Old I/O error text outside valid snapshots matches #112 at the same offset. Keep media policy intact. data_pages counts 4 KiB resident overlay pages. data_short counts short Data operations. First data_reason 1 limit, 2 allocation, 3 short write, 4 short read.",
@@ -359,6 +363,7 @@ inputs = ["Qualcomm Adreno X1-85 (chip_id 0x43050c01, A7xx architecture)."]
 configuration = ["Target UniXNU/Adreno740 + UniXNU/AdrenoMetal (ADRENO_7XX_GEN2 lineage) with live EL1 X1E GMU/SMMU/GX bring-up."]
 procedure = ["Keep X1-85 GPUCC/SMMU-CB1/GMU/HFI/OOB GX live from EL1, hand off to Adreno740 SMMU CB0 + NativeAdrenoRing + NativeAdrenoSubmit + native_adreno_publish + AGXAccelerator (IOAccelerator), and pair with macOS 27.3 AdrenoMetal/Turnip bundle."]
 findings = [
+  "The paired build gates the CPU copy on the existing Adreno completion path. Sampled source changes can invalidate deltas but cannot establish GPU ownership or a panel latch.",
   "Route the CPU scanout consumer through the existing global GPU completion query. A global sequence does not prove a producer submitted the correct surface.",
   "The shared board worker's absent input hook now has a defined neutral fallback. Sampling/display/frequency behavior is otherwise unchanged.",
   "The shared board report worker can start the optional Yoga input owner after phase three without changing GPU, scanout or power policy.",
@@ -480,6 +485,7 @@ inputs = ["Built-in I2C-HID keyboard and precision touchpad on Yoga Slim 7x."]
 configuration = ["Staged for Stage 4 after Stage 2 userland bring-up."]
 procedure = ["Port I2C-HID keyboard and touchpad driver to UniXNU."]
 findings = [
+  "Release old modifier edges before asserting new ones. Preserve the last valid keys on HID POSTFail and ErrorUndefined. Host donor and paired provider tests cannot establish Setup Assistant input.",
   "Stage1 #118 failed before input/display testing at Root storage start. The photographed memcpy+0x3c in yogaUsbRead4k used gScratch at residue 12 mod 16, shifted four bytes after the ISC counter. Align the three static block buffers explicitly and check gScratch again after prelink. No change to media geometry.",
   "Boot #116 reported held arrows. Poll up to two separately authorized keyboard reports before one pointer check. Use a short 2 ms burst, then 8 ms idle. Never turn silence into a release. Check ykb_cancel, empty, invalid and filtered alongside edge counts.",
   "Owner could move the cursor on #114. Keyboard focus and typing remain unconfirmed. Compare ykb_frames with ykb_down and ykb_up on repeated press/release. Dispatch counts include cleanup and do not prove client receipt.",
@@ -546,11 +552,12 @@ evidence = [
 id = "network"
 status = "planned"
 components = []
-paths = ["package/*Wifi*", "package/*Bluetooth*"]
+paths = ["tools/qca-bt/**", "package/*Wifi*", "package/*Bluetooth*"]
 inputs = ["Qualcomm WCN7850 Wi-Fi 7 (17cb:1107) and Bluetooth."]
 configuration = ["Target UniXNU/Ath12kWifi and UniXNU/QcaBluetooth in Stage 4."]
 procedure = ["Bring up X1E PCIe + SMMU, then integrate Ath12kWifi and QcaBluetooth."]
-findings = ["Upstream UniXNU already ships Ath12kWifi and QcaBluetooth for WCN7850."]
+findings = [
+  "The QCA UART clock plan is an offline arithmetic check only. No controller access, power transition or Bluetooth attachment.","Upstream UniXNU already ships Ath12kWifi and QcaBluetooth for WCN7850."]
 completion = ["Native macOS Wi-Fi 7 and Bluetooth working."]
 limits = ["Deferred to Stage 4."]
 next_action = ["Enable after Stage 3 GPU bring-up."]
@@ -579,6 +586,7 @@ inputs = ["Qualcomm PMIC / ADSP GLINK battery and thermal telemetry."]
 configuration = ["CPU observability only. Temporary CX voting does not establish GPU ownership."]
 procedure = ["Integrate battery telemetry and CPU DVFS/thermal limits."]
 findings = [
+  "USB host census only reads port status through the existing controller owner. No new power, reset or clock writes.",
   "Use existing census schedule and power transitions. No clock, voltage or GPIO ownership changes.",
   "The normal post-start worker falls back to a no-op keyboard callback and does not claim clocks, pins or interrupts.",
   "The candidate only accepts the existing qualified active clock state and does not change clocks, pins, regulators or the shared QUP wrapper. Dirty release is quarantined.",
@@ -628,6 +636,7 @@ inputs = ["GOP vc-text=1 framebuffer console and USB CDC serial logging."]
 configuration = ["Add vc-text=1 when on-screen kernel text and serial mirroring are needed."]
 procedure = ["Capture early DarwinBoot and XNU console output on screen and serial."]
 findings = [
+  "The CRC-tested writer records p0_base, p0_offset, p0_pitch, p0_elem and p0_bad without recording pixel values. USB port census remains diagnostic.",
   "Stage1 #118 failed before input/display testing at Root storage start. The photographed memcpy+0x3c in yogaUsbRead4k used gScratch at residue 12 mod 16, shifted four bytes after the ISC counter. Align the three static block buffers explicitly and check gScratch again after prelink. No change to media geometry.",
   "Correlate the stable registry traversal with short reads, first failure class and key drop counts. No volume labels, pixels or keyboard usages recorded.",
   "The returned log SHA256 93ec057796840051317c232dfcce2bf320493ac888b7e25770d8f70183645596 has verified sequences 2551 and 2552 ending before Setup. After an existing verified boot protect the older slot through ticks 1-4. Panic and synchronous critical saves remain immediate. Use --previous to request the older CRC-valid slot.",
@@ -728,6 +737,7 @@ inputs = ["UniXNU Format 2 packaging and macos-26 GitHub Actions CI."]
 configuration = ["stage1-kernel.yml validates the porting record, signs and validates the pinned IPSW windows, prelinks the native EL1 4 KiB kernel, and packages it with the EFI loaders, verified policy bundle and Data seed."]
 procedure = ["Run stage1-kernel.yml and porting-record.yml on every push to main."]
 findings = [
+  "Require all six original IOSurface targets at final paired link in addition to IOHIDDevice and IOHIDEventService dispatch proofs. Hardware: NOT RUN.",
   "Stage1 #118 failed before input/display testing at Root storage start. The photographed memcpy+0x3c in yogaUsbRead4k used gScratch at residue 12 mod 16, shifted four bytes after the ISC counter. Align the three static block buffers explicitly and check gScratch again after prelink. No change to media geometry.",
   "Retain the first-push paired workflow restrictions for the Yoga release and GPU synchronization trial.",
   "Require three event keyboard callbacks in the final linked image in addition to the six existing edges.",

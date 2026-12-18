@@ -83,7 +83,21 @@ def adapt(source, dest, tool, name, count, init):
     return slots
 
 
+SURFACE = b"com.apple.iokit.IOSurface"
+PLANE = {"__ZNK9IOSurface"+str(len(n))+n+("Ev" if n=="getBaseOffset" else "Ej")
+         for n in ("getBaseOffset","getPlaneOffset","getPlaneBytesPerRow",
+                   "getPlaneWidth","getPlaneHeight","getPlaneBytesPerElement")}
+
+
+def plane_targets(data):
+    table = symbols(data, SURFACE, PLANE)
+    need(table.keys()==PLANE and all(row[1]==b"__TEXT_EXEC" for row in table.values()),
+         "missing IOSurface getters in the retained profile")
+    return {n:hex(row[0]) for n,row in table.items()}
+
+
 def prepare(data, audit, plan):
+    plan["plane_bindings"] = plane_targets(data)
     pa = audit / "event"
     report = json.loads((pa / "report.json").read_text())
     for base in (event, device):
@@ -121,6 +135,12 @@ def objects(folder, plan, tool):
 
 
 def verify(data, record, audit, plan):
+    targets = plane_targets(data)
+    plane = [b for b in record["native_original_branches"] if b["symbol"] in PLANE]
+    need(targets==plan["plane_bindings"] and len(plane)==len(PLANE) and
+         {b["symbol"]:b["target"] for b in plane if b["owner"]==SURFACE.decode()}==targets,
+         "unexpected final IOSurface getter branches")
+    print("Verified six retained IOSurface plane getters")
     pa = audit / "event"
     report = json.loads((pa / "report.json").read_text())
     stock = symbols(data, hid, plan["event_bindings"])
@@ -162,4 +182,4 @@ def verify(data, record, audit, plan):
                 need((child ^ inherited) & 0x3fffffff == 0, f"{name} inherited {i}: {n}")
         print(f"Verified {name}: {count} slots, including native Dispatch at 16")
     return dict(paired_dispatch_verified=True, paired_callbacks=6, event_keyboard_callbacks=3, event_slots=326,
-                event_branches=58, runtime_qualified=False)
+                event_branches=58, plane_getters=len(PLANE), runtime_qualified=False)

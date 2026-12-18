@@ -119,6 +119,10 @@ int yoga_physical_keys(struct yoga_physical_input *state, const uint8_t *wire,ui
                       hid_kbd_emit_fn emit,void *ctx) {
     const uint8_t *payload=numbered(wire,got,YOGA_KEY_BYTES,YOGA_KEY_ID);
     if(!state || !state->keyboard_ready || !emit || !payload || payload[2]) return HID_KBD_IGNORED;
+    // HID POSTFail and ErrorUndefined are invalid snapshots, not empty
+    // key slots. Retain held state until an actual valid report replaces it.
+    for(unsigned i=3;i<YOGA_KEY_BYTES;++i)
+        if(payload[i]==2u || payload[i]==3u) return HID_KBD_IGNORED;
     uint8_t donor[YOGA_KEY_BYTES]={HID_KBD_REPORT_KEYS};
     for(unsigned i=1;i<YOGA_KEY_BYTES;++i) donor[i]=payload[i];
     return hid_kbd_translate(&state->keys,donor,sizeof(donor),emit,ctx);

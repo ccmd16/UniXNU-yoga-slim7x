@@ -51,6 +51,18 @@ int main(void) {
     k[4]=0;k[5]=1;
     assert(yoga_physical_keys(&in,k,sizeof(k),key,&s)==HID_KBD_ROLLOVER_REPORT);
     assert(s.keys==2);
+    k[3]=0; k[5]=0;
+    for(unsigned slot=5;slot<sizeof(k);++slot) {
+        for(unsigned error=2;error<=3;++error) {
+            k[slot]=(uint8_t)error;
+            assert(yoga_physical_keys(&in,k,sizeof(k),key,&s)==HID_KBD_IGNORED);
+            assert(s.keys==2 && s.down && s.last_usage==4);
+        }
+        k[slot]=0;
+    }
+    assert(yoga_physical_keys(&in,k,sizeof(k),key,&s)==HID_KBD_EVENTS);
+    assert(s.keys==4 && !s.down && s.last_usage==4);
+    puts("PASS: keyboard error-array slots preserve state until a real release");
 
     assert(yoga_physical_pointer(&in,m,sizeof(m),pointer,scroll,&s)==HID_POINTER_EVENTS);
     assert(s.moves==1 && s.dx==-120 && s.dy==127 && s.buttons==1 && s.scrolls==1 && s.wheel==-1);

@@ -164,7 +164,7 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
 {
     // Single reservation. A console producer can interrupt this writer
     // without splitting a heartbeat or disturbing the console timestamp.
-    char line[1664];
+    char line[2048];
     unsigned used = 0;
     // Retain a line ending even when every optional diagnostic is present.
     auto literal = [&](const char *s) { while (*s && used + 1 < sizeof(line)) line[used++] = *s++; };
@@ -216,6 +216,11 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
         literal(" fb_late="); decimal(display.late);
         literal(" xr10_striped="); decimal(display.striped);
         literal(" xr10_unstable="); decimal(display.unstable);
+        literal(" p0_base="); decimal(display.planeBase);
+        literal(" p0_offset="); decimal(display.planeOffset);
+        literal(" p0_pitch="); decimal(display.planePitch);
+        literal(" p0_elem="); decimal(display.planeElement);
+        literal(" p0_bad="); decimal(display.planeBad);
         literal(" fb_gen="); decimal(display.generations);
         literal(" gpu_wait="); decimal(display.waits);
         literal(" gpu_ready="); decimal(display.ready);

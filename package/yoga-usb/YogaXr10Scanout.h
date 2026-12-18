@@ -13,6 +13,8 @@ struct DisplaySample {
     unsigned validated, retired, rejected, faults, vsyncs, late;
     unsigned striped, unstable, generations;
     unsigned waits, ready, unavailable;
+    uint64_t planeBase,planeOffset,planePitch,planeElement;
+    unsigned planeBad;
 };
 
 enum class Xr10FenceDecision : uint8_t { CpuOnly, Ready, Waiting, NoRetry };
@@ -36,7 +38,7 @@ inline bool xr10RowLayout(uint64_t stride, uint64_t bytes, uint32_t width, uint3
            bytes >= rowBytes && uint64_t(height - 1) <= (bytes - rowBytes) / stride;
 }
 
-// The b3a8 path only consumes the packed colour plane at offset zero.
+// Only narrow the flush when the validated colour plane starts at byte zero.
 // Narrow cache maintenance only for this panel's page-aligned, tightly packed
 // view. Retain the original full flush on all unrecognised layouts.
 inline uint64_t xr10FlushBytes(uintptr_t address, uint64_t mapped, uint64_t allocation,
