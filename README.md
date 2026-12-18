@@ -1,10 +1,10 @@
 # UniXNU on Lenovo Yoga Slim 7x
 
-> 实验项目：在骁龙 Yoga 上从外置 USB 原生启动 macOS，保留 Windows 和内置盘布局。已记录内核及显示输出；内置键盘、触控板和 Metal 加速尚未通过本项目的新版本真机验收。
+> 实验项目：在骁龙 Yoga 上从外置存储原生启动 macOS，保留 Windows 和内置盘布局。实测用的是 USB 外接硬盘，不限于 U 盘。已记录内核及显示输出；内置键盘、触控板和 Metal 加速尚未通过本项目的新版本真机验收。
 
 A native ARM64 macOS bring-up for the Lenovo Yoga Slim 7x (83ED, Snapdragon X Elite X1E-78-100, Adreno X1-85, 2944×1840 OLED). The board profile targets macOS 27.3 build `26C5035r`, EL1, and a 4 KiB XNU kernel. The boot path is stock UEFI → UniXNU → DarwinBoot → XNU, without a Windows or Linux host at runtime.
 
-The goal is a reproducible external-USB test path on top of shared UniXNU components. The current keyboard test profile reads the system from USB and keeps Data writes in RAM; this is not an all-RAM boot. This is an experimental device port, not a daily-driver install guide.
+The goal is a reproducible external-storage boot path on top of shared UniXNU components. The hardware trial used an external hard drive connected over USB, not a USB thumb drive. The current keyboard test profile reads the system from external storage and keeps Data writes in RAM; this is not an all-RAM boot. This is an experimental device port, not a daily-driver install guide.
 
 ## What actually works
 
