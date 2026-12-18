@@ -15,6 +15,7 @@ inputs = ["Lenovo Yoga Slim 7x (Qualcomm Snapdragon X Elite X1E-78-100, 12x Oryo
 configuration = ["Format 2 board.toml targets macos-27.3-26C5035r with yoga_slim7x_macos_defconfig and the verified source storage runtime."]
 procedure = ["Validate configuration with ./unixnu defconfig yoga_slim7x_macos_defconfig -D ../UniXNU-yoga-slim7x and porting-record.py check."]
 findings = [
+  "The paired-resume experimental ref retains the prior firmware and ABI pins. No default kernel argument or device tree change.",
   "The retained event profile explicitly identifies inherited controls 12 and 16. A compiler name at either index does not certify its target.",
   "Board resource values are shared by C/C++ and the reversible ADT transform; upstream HID ABI profiles are explicit and unknown versions fail closed.",
   "A unique branch creation gates the EventService compiler and receipt only; its job does not build a bootable output or run on main.",
@@ -82,6 +83,7 @@ inputs = ["Stock Lenovo ARM64 UEFI firmware with GOP 2944x1840 eDP scanout and e
 configuration = ["Boot UniXNU.efi / Payloads/DarwinBoot.efi directly from external USB ESP without modifying internal NVMe."]
 procedure = ["Build DarwinBoot.efi and verify UEFI handoff to EL1 kernel entry."]
 findings = [
+  "The paired-resume profile reuses the stock bundle, owner trust cache and GPIO3 overlay. Raw shadow affects the CPU scanout routine only.",
   "The source-only keyboard lab packages the same EFI binaries and preserves the original SoC base. Its independently qualified ADT adds only the exact input resource and leaves all firmware code and defaults unchanged.",
   "DarwinBoot at 59fcf5d has CommandLine[1024] with space for NUL, returning EFI_BAD_BUFFER_SIZE before loading the kernel at 1024 bytes or more. The installer checks this before media writes and again on the final concrete arguments.",
   "The dedicated input-display-2424 seal passes two fixed opt-in flags through the unchanged EFI loader. No EFI or ACPI ownership grant, reset, trust configuration, or boot-device behavior is introduced.",
@@ -167,11 +169,12 @@ evidence = [
 id = "display"
 status = "planned"
 components = ["GopFramebuffer"]
-paths = ["patches/xnu/yoga-gui-progress.patch", "patches/xnu/yoga-console-scroll.patch", "package/yoga-usb/YogaDisplay.cpp", "package/yoga-usb/YogaXr10Scanout.h", "tests/yoga-xr10.cpp", "tests/yoga-xr10-raw.cpp", "scripts/build-yoga-display.py", "dts/yoga_slim7x.dts", "tools/pack-stage1-esp.py", "tools/uefi-font/**", "patches/unixnu/**", "patches/xnu/yoga-arm-init-markers.patch"]
+paths = ["patches/xnu/yoga-gui-progress.patch", "patches/xnu/yoga-console-scroll.patch", "package/yoga-usb/YogaDisplay.cpp", "package/yoga-usb/YogaXr10Scanout.h", "tests/yoga-xr10.cpp", "tests/yoga-xr10-raw.cpp", "scripts/build-yoga-display.py", "scripts/gop-retire.patch", "dts/yoga_slim7x.dts", "tools/pack-stage1-esp.py", "tools/uefi-font/**", "patches/unixnu/**", "patches/xnu/yoga-arm-init-markers.patch"]
 inputs = ["UEFI GOP framebuffer for 14.5-inch 2944x1840 OLED eDP panel."]
 configuration = ["Stage 1 uses macos-verbose-text-console (vc-text=1) on DarwinBoot GOP PE_state.video; GopFramebuffer is enabled for the IOBSD transition."]
 procedure = ["Confirm vc-text=1 kernel console renders on panel during Stage 1 boot."]
 findings = [
+  "Backport only the four swap retirement hunks from UniXNU/GopFramebuffer 33e1ccbdc01a468db634ec8f6241743b627ede19 onto 2bb3503f. Preserve disabled retirement, never signal a false completion, and retry only a different pending head. Host XR10 parity passed 7100 frames. Hardware: NOT RUN for this change.",
   "The keyboard archive addition is limited to the isolated build and keeps the default display/Metal/XR10 profile and original first arm-io range unchanged.",
   "The compact XR10 diff and raw-shadow spellings are numerically equivalent in the pinned XNU parser; display behavior is unchanged from the intended #94 diagnostics.",
   "The input-display-2424 profile adds fb-xr10-raw-shadow=1 and the independent xr10_raw counter over #93. Validate pixel parity and separate boot-log map/flush/copy ticks from visual responsiveness.",
@@ -216,6 +219,7 @@ completion = ["Kernel console and macOS WindowServer scanout present cleanly."]
 limits = ["Snapshot 2498 reached language selection with visual artifacts. No proof of a display deadlock or panel rate. Trial backports GopFramebuffer 33e1ccbd and selects raw XR10 shadow only in the paired package."]
 next_action = ["Compare active intervals and inspect xr10_raw, validated versus retired, artifacts and visible motion after 110 s."]
 evidence = [
+  { kind = "host", revision = "6da19c556bbf4f2fdeba8cdd053a4df5d0d635b6", command = "gh run view 50271276757", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/50271276757", result = "Yoga GOP driver and NativeMetal built. XR10 parity 7100 mixed layout cases. WSL repeat median 2688 to 1201 us, all-change median 3534 to 3818 us. No claim of panel FPS. Hardware: NOT RUN." },
   { kind = "device", revision = "dc3918a2b46093f15e37a17b6fec126f2e14c713", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/50262812991", result = "Snapshot 2498 panic=0. All 940 validated swaps retired. 64 paths over 16.67 ms. Active intervals averaged 9.2 to 10.0 ms of flush per copy. UI appeared frozen while the writer continued to 166.94 s." },
   { kind = "device", revision = "34833221fa7bec4623e94f5bea0670a347f30110", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/49789901823", result = "CRC-valid snapshot 2403 (panic=0): 658 XR10 copies, 334 changed, 0 FB faults. 954896 map, 143371668 flush and 84050807 copy ticks at 19.2 MHz. The old six over-budget copies exclude mapping and cache maintenance." },
   { kind = "device", revision = "4a2d0fb9e35ce60ee40944a49d3613689e1e491c", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/49774457307", result = "CRC-valid snapshot 2334 (panic=0): stage 07 at 233683 us; first XR10 completion at 83641615 us relative to boot log origin. 118 copies by 120805600 us; 362 by 187397228 us. At 19.2 MHz the last copy took 91927 ticks and wrote zero bytes. No panel FPS inference." },
@@ -239,6 +243,7 @@ inputs = ["Yoga right-side USB 1 SS2, the 26C5035r IPSW System and cryptex volum
 configuration = ["Use the right xHCI controller with 512-byte logical USB sectors, the verified System and cryptex windows, and a packed APFS Data seed held in RAM."]
 procedure = ["Build and verify the root windows, confirm the physical external USB sector ranges, and publish the System and Data devices from the native USB transport."]
 findings = [
+  "The input rollback applies to the GENI receive length only. The paired-resume branch retains USB System and RAM COW, without persistent Data writes.",
   "The existing snapshot writer includes the first HID denial on descriptor failure without re-reading devices or changing the snapshot container.",
   "The pointer declaration adapter is limited to compile-only input sources. No storage objects, mappings or boot media changed.",
   "The paired owner refinement only changes input denial classification. It adds no storage I/O or log format changes.",
@@ -450,6 +455,7 @@ inputs = ["Built-in I2C-HID keyboard and precision touchpad on Yoga Slim 7x."]
 configuration = ["Staged for Stage 4 after Stage 2 userland bring-up."]
 procedure = ["Port I2C-HID keyboard and touchpad driver to UniXNU."]
 findings = [
+  "A zero attention sample after RX length staging can now cancel before CMD0 only if exclusive idle state and length rollback verify. Unreadable GPIO remains terminal. Native owner model tested next-tick recovery separately for both roles. Hardware: NOT RUN for this change.",
   "SQLsec b7eb8dd7 serializes Yoga GENI with a recursive lock in tools/stage1-kc/native-input/SnapI2CHID.cpp. Its extra reads in SnapI2CHID/bus.cpp depend on IRQ mode. Keep one serialized owner and one read per ready endpoint per polling tick. Pointer-only progress is counted separately from keyboard status.",
   "The paired owner requests one late pointer constructor before scheduling any input work. The compile audit verifies constructor export and unchanged authenticated targets. No boot inclusion or hardware validation. The pinned IOHIDEventService base normally requests asynchronous registration. Removed the competing request during deferred matching. SQLsec's I2C manifest has no vtable check and DroidVMInput skips 16, so neither qualifies the inherited Yoga slot.",
   "Restored the exact EventService declarations and publisher from 6fb6565. The historical object has a single automatic constructor relocation. Its reserved3 at slot 16 remains unqualified and no combined owner has been built on macOS.",
@@ -485,6 +491,7 @@ completion = ["Built-in keyboard and trackpad input work in macOS."]
 limits = ["Owner confirmed cursor motion only. Click, keyboard and multitouch unverified. Relative reports do not provide contact data. Trial rolls back only a verified pre-command GPIO drop."]
 next_action = ["Verify repeated Tab, movement and click release past 110 s. Check for any new endpoint denial and verify no stale key state."]
 evidence = [
+  { kind = "host", revision = "6da19c556bbf4f2fdeba8cdd053a4df5d0d635b6", command = "gh run view 50271276757", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/50271276757", result = "Host model 58 PASS lines including paired GPIO cancellation and subsequent deliveries. ARM64e link verified 334 and 326 slots and six callbacks. No PTP mode switch. Hardware: NOT RUN." },
   { kind = "device", revision = "dc3918a2b46093f15e37a17b6fec126f2e14c713", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/50262812991", result = "Snapshot 2498 after paired USB boot. 603 pointer deliveries and zero keyboard deliveries before endpoint 1 reason 21 denial 8. This code covers both GPIO deassertion and unreadable GPIO. No proof of a keyboard press." },
   { kind = "host", revision = "dc3918a2b46093f15e37a17b6fec126f2e14c713", command = "gh run view 50262812991", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/50262812991", result = "Owned arm64e fileset linked. Only instance slot 16 relocations retargeted to native Dispatch, discriminator 0x8ee2 preserved and metaclass untouched. Verified 334 keyboard and 326 event slots, 75 and 58 retained branches and six callbacks. Hardware: NOT RUN." },
   { kind = "host", revision = "2a07cef015a4d86bd3e65c1f92f3b87ce64bd99d", command = "gh run view 50255603532", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/50255603532", result = "macOS arm64e compile-only audit passed. Six paired owner callbacks, 326 authenticated event slots, zero automatic pointer registration entries. Inherited slot 16 still names OSMetaClassBase reserved3. Final targets, link and runtime unverified. Hardware: NOT RUN." },
@@ -583,6 +590,7 @@ inputs = ["GOP vc-text=1 framebuffer console and USB CDC serial logging."]
 configuration = ["Add vc-text=1 when on-screen kernel text and serial mirroring are needed."]
 procedure = ["Capture early DarwinBoot and XNU console output on screen and serial."]
 findings = [
+  "Snapshot 2498 distinguishes endpoint 1 transport refusal from a kernel panic. Reason 21 with denial 8 alone cannot identify the sampled GPIO value.",
   "Attach failures now preserve the attempted endpoint and first guard failure. The worker regression distinguishes state 261 from a polling retirement with reason 21.",
   "Boot-writer input logs optionally show a first refusal phase number next to the original terminal reason; zero means not captured, and no raw input is recorded.",
   "The keyboard CRC stub now has a genuine weak definition and the host test checks no output with it, plus the independent strong aggregate diagnostics override.",
@@ -672,6 +680,7 @@ inputs = ["UniXNU Format 2 packaging and macos-26 GitHub Actions CI."]
 configuration = ["stage1-kernel.yml validates the porting record, signs and validates the pinned IPSW windows, prelinks the native EL1 4 KiB kernel, and packages it with the EFI loaders, verified policy bundle and Data seed."]
 procedure = ["Run stage1-kernel.yml and porting-record.yml on every push to main."]
 findings = [
+  "The paired-resume build reserves the maximum USB suffix and enables raw XR10 plus relative input only in the sealed paired profile. Measured maximum argument budget 1006/1023 bytes on the prior manifest.",
   "Historical receipt replay explicitly binds to 8749222. Current-source replay rejects the stale publisher. A fresh combined compile, full inherited comparison and class initialization evidence are required.",
   "The event audit now checks the automatic initializer relocation, reports inherited control names and records the declaration adapter digest. No prelink or deployment entry points changed.",
   "The compile-only event audit now also compiles the keyboard publisher and checks six project-local callbacks against the owner imports. It does not certify stock inherited targets, register classes, link or package.",
@@ -743,6 +752,7 @@ completion = ["CI produces verified DTB, DarwinBoot.efi, and macOS 27.3 kernelca
 limits = ["Cache loading does not establish all later service or entitlement requirements."]
 next_action = ["Verify the fresh seed contains no watchdogd override and the watchdog service is registered separately."]
 evidence = [
+  { kind = "host", revision = "6da19c556bbf4f2fdeba8cdd053a4df5d0d635b6", command = "gh run view 50271276757", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/50271276757", result = "Paired RAM package built and sealed. Actions ZIP SHA256 63ce4edcfcf6d0a929b580e722579e4b1d613930fafaa97bccbf37df764e1a16. Hardware: NOT RUN." },
   { kind = "device", revision = "4c105a9b8f7a63d80262137566d5c41d5ce2d635", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48986192306", result = "Both disabled.plist and disabled.migrated were visible before PID 1. Watchdogd still executed and exited three times with signal 5. No critical-service panic was recorded by 186.23 s." },
   { kind = "device", revision = "d13b847b5bff2aae38977030d8ab44ced0c871fd", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48981244750", result = "The d13b847 seed contained the watchdogd override without disabled.migrated. The kernel recorded three watchdogd launches despite that override." },
   { kind = "device", revision = "9b49c6c1bedfb1e7a3dbeaf8654850f666b4bf84", command = "python3 tools/read-yoga-boot-log.py kernel-boot-log.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/48969832531", result = "Three watchdogd traps preceded the critical-process panic near 238 s. The precise trap cause remains unknown." },
