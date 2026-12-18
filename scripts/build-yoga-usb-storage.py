@@ -85,6 +85,18 @@ def adapt_diagnostics(native):
     return native
 
 
+def align_root_buffers(native, layout):
+    # These byte arrays receive full blocks from the USB cache. On Yoga the
+    # kernel copy path can fault if an unrelated BSS counter shifts the array.
+    decl = 'static uint8_t gScratch[kDataMax];'
+    layout = replace(layout, decl, 'alignas(64) ' + decl +
+                     '\nstatic_assert(__alignof__(gScratch) >= 64, "USB root scratch alignment");')
+    for array in ('block[4096]', 'entries[4096 * 4]'):
+        decl = 'static uint8_t ' + array + ';'
+        native = replace(native, decl, 'alignas(64) ' + decl)
+    return native, layout
+
+
 def adapt_isc(native):
     # Keep auxiliary media outside the signed root publication plan. It has
     # no vr_view and cannot satisfy a verified System/App/OS UUID query.
@@ -179,6 +191,7 @@ def adapt_transport():
   return startRoot (provider);''')
     shutil.copyfile(os.environ['YOGA_ISC_HEADER'], OUTPUT / 'YogaIscSeed.h')
     shutil.copyfile(os.environ['YOGA_GPU_FW_HEADER'], OUTPUT / 'YogaGen70500Fw.h')
+    native, layout = align_root_buffers(native, (upstream / 'RootLayout.h').read_text())
     native = adapt_isc(adapt_diagnostics(native))
     (OUTPUT / 'NativeUfs.cpp').write_text(native + '\n#include "YogaPlatform.h"\n')
 
@@ -187,7 +200,6 @@ def adapt_transport():
     commands = body(commands, 'static IOReturn hostWrite4k (', '  return kIOReturnNotWritable;')
     (OUTPUT / 'RootCommands.h').write_text(commands)
 
-    layout = (upstream / 'RootLayout.h').read_text()
     start = layout.index('  gRootDiagnostic.stage = "GPT header";')
     end = layout.index('  gRootDiagnostic.first = layout->userdataFirst;', start)
     layout = layout[:start] + '''  bzero (layout, sizeof (*layout));

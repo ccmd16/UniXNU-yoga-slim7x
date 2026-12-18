@@ -176,6 +176,7 @@ inputs = ["UEFI GOP framebuffer for 14.5-inch 2944x1840 OLED eDP panel."]
 configuration = ["Stage 1 uses macos-verbose-text-console (vc-text=1) on DarwinBoot GOP PE_state.video; GopFramebuffer is enabled for the IOBSD transition."]
 procedure = ["Confirm vc-text=1 kernel console renders on panel during Stage 1 boot."]
 findings = [
+  "Stage1 #118 failed before input/display testing at Root storage start. The photographed memcpy+0x3c in yogaUsbRead4k used gScratch at residue 12 mod 16, shifted four bytes after the ISC counter. Align the three static block buffers explicitly and check gScratch again after prelink. No change to media geometry.",
   "Wait via NativeLegacyDisplay gpuWrote and its work-loop timer before mapping XR10 when Adreno has provided a timeline. Measure gpu_wait, gpu_ready and gpu_na. Sample sparse-to-dense changes before selecting parallel conversion.",
   "After #114 language selection the owner saw black then corrupt output with a moving cursor. Outside CRC coverage, residual tick 74-84 suggests nearly full 21667840-byte writes with some copies around 181 ms. Boot attribution unknown. Use xr10_striped, xr10_unstable (visible source bits differ from the copied shadow at sample points) and fb_gen on a verified run.",
   "Split only the validated 2944x1840 colour plane cache sync into 23 aligned stripes. Caller participates and joins before conversion. Preserve serial full flush. Compare flush and copy ticks separately. No direct SM8550 DPU programming.",
@@ -254,6 +255,7 @@ inputs = ["Yoga right-side USB 1 SS2, the 26C5035r IPSW System and cryptex volum
 configuration = ["Use the right xHCI controller with 512-byte logical USB sectors, the verified System and cryptex windows, and a packed APFS Data seed held in RAM."]
 procedure = ["Build and verify the root windows, confirm the physical external USB sector ranges, and publish the System and Data devices from the native USB transport."]
 findings = [
+  "Stage1 #118 failed before input/display testing at Root storage start. The photographed memcpy+0x3c in yogaUsbRead4k used gScratch at residue 12 mod 16, shifted four bytes after the ISC counter. Align the three static block buffers explicitly and check gScratch again after prelink. No change to media geometry.",
   "Keep disk geometry unchanged. Compare volatile BSD unit masks for whole, sliced, writable and empty Content media. Separate root, RAM and ISC errors. No device identified by the alert yet.",
   "Format alert after language selection has no identified target. Old I/O error text outside valid snapshots matches #112 at the same offset. Keep media policy intact. data_pages counts 4 KiB resident overlay pages. data_short counts short Data operations. First data_reason 1 limit, 2 allocation, 3 short write, 4 short read.",
   "Board-only display and input changes retain the USB RAM root transport and partition policy.",
@@ -474,6 +476,7 @@ inputs = ["Built-in I2C-HID keyboard and precision touchpad on Yoga Slim 7x."]
 configuration = ["Staged for Stage 4 after Stage 2 userland bring-up."]
 procedure = ["Port I2C-HID keyboard and touchpad driver to UniXNU."]
 findings = [
+  "Stage1 #118 failed before input/display testing at Root storage start. The photographed memcpy+0x3c in yogaUsbRead4k used gScratch at residue 12 mod 16, shifted four bytes after the ISC counter. Align the three static block buffers explicitly and check gScratch again after prelink. No change to media geometry.",
   "Boot #116 reported held arrows. Poll up to two separately authorized keyboard reports before one pointer check. Use a short 2 ms burst, then 8 ms idle. Never turn silence into a release. Check ykb_cancel, empty, invalid and filtered alongside edge counts.",
   "Owner could move the cursor on #114. Keyboard focus and typing remain unconfirmed. Compare ykb_frames with ykb_down and ykb_up on repeated press/release. Dispatch counts include cleanup and do not prove client receipt.",
   "Paired boot selects separate IOHIDEventService instances for keyboard and pointer on the single QUP lease. Compare sqlsec/Snapdragon-Hackintosh b7eb8dd7 SnapI2CHID keyboard.cpp. Check Setup recognition, Tab, typing and modifier release on hardware.",
@@ -619,6 +622,7 @@ inputs = ["GOP vc-text=1 framebuffer console and USB CDC serial logging."]
 configuration = ["Add vc-text=1 when on-screen kernel text and serial mirroring are needed."]
 procedure = ["Capture early DarwinBoot and XNU console output on screen and serial."]
 findings = [
+  "Stage1 #118 failed before input/display testing at Root storage start. The photographed memcpy+0x3c in yogaUsbRead4k used gScratch at residue 12 mod 16, shifted four bytes after the ISC counter. Align the three static block buffers explicitly and check gScratch again after prelink. No change to media geometry.",
   "Correlate the stable registry traversal with short reads, first failure class and key drop counts. No volume labels, pixels or keyboard usages recorded.",
   "The returned log SHA256 93ec057796840051317c232dfcce2bf320493ac888b7e25770d8f70183645596 has verified sequences 2551 and 2552 ending before Setup. After an existing verified boot protect the older slot through ticks 1-4. Panic and synchronous critical saves remain immediate. Use --previous to request the older CRC-valid slot.",
   "Use the same XR10 timing counters and physical input frame counts. No key payload logging.",
@@ -716,6 +720,7 @@ inputs = ["UniXNU Format 2 packaging and macos-26 GitHub Actions CI."]
 configuration = ["stage1-kernel.yml validates the porting record, signs and validates the pinned IPSW windows, prelinks the native EL1 4 KiB kernel, and packages it with the EFI loaders, verified policy bundle and Data seed."]
 procedure = ["Run stage1-kernel.yml and porting-record.yml on every push to main."]
 findings = [
+  "Stage1 #118 failed before input/display testing at Root storage start. The photographed memcpy+0x3c in yogaUsbRead4k used gScratch at residue 12 mod 16, shifted four bytes after the ISC counter. Align the three static block buffers explicitly and check gScratch again after prelink. No change to media geometry.",
   "Retain the first-push paired workflow restrictions for the Yoga release and GPU synchronization trial.",
   "Require three event keyboard callbacks in the final linked image in addition to the six existing edges.",
   "The paired-resume build reserves the maximum USB suffix and enables raw XR10 plus relative input only in the sealed paired profile. Measured maximum argument budget 1006/1023 bytes on the prior manifest.",

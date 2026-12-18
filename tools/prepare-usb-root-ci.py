@@ -169,7 +169,7 @@ def stock_hid_scan_scope(env):
     pointer_lane = ref == "refs/heads/lab/yoga-shared-legacy-pointer"
     if inspect_pointer and not pointer_lane:
         raise ValueError("stock pointer evidence is only generated in the isolated pointer CI branch")
-    if inspect_hid and ref not in ("refs/heads/lab/yoga-native-keyboard-source", "refs/heads/codex/yoga-116-release") and not (pointer_lane and inspect_pointer):
+    if inspect_hid and ref not in ("refs/heads/lab/yoga-native-keyboard-source", "refs/heads/codex/yoga-118-alignment") and not (pointer_lane and inspect_pointer):
         raise ValueError("stock HID evidence is only generated in an isolated HID CI branch")
     return inspect_hid, inspect_pointer
 
