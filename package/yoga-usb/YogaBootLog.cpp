@@ -14,6 +14,7 @@ extern "C" unsigned yoga_paced_opens(void);
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_kbd_snapshot() { return 0; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_input_pair_snapshot() { return 0; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_keyboard_handshake() { return 0; }
+extern "C" __attribute__((weak,noinline)) uint64_t yoga_input_stage_snapshot(unsigned) { return 0; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_key_edges() { return UINT64_MAX; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_key_poll_snapshot() { return 0; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_key_attention_snapshot() { return 0; }
@@ -299,6 +300,18 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
             literal(" ykb_down="); decimal(uint32_t(edges));
             literal(" ykb_up="); decimal(edges>>32);
         }
+    }
+    // Aggregates only, never individual keys, HID bytes, or user text.
+    for(unsigned endpoint=0;endpoint<2;++endpoint) {
+        const uint64_t state=yoga_input_stage_snapshot(endpoint);
+        if(!state) continue;
+        literal(endpoint ? " ytp_obs=" : " ykb_obs=");
+        decimal(state&16383u);literal("/");
+        decimal((state>>14)&16383u);literal("/");
+        decimal((state>>28)&16383u);literal("/");
+        decimal((state>>42)&16383u);literal("/");
+        decimal((state>>56)&3u);literal("/");
+        decimal(state>>58);
     }
     uint64_t census = 0;
     const uint64_t masks=yogaMediaCensus();

@@ -127,6 +127,7 @@ def main():
                 for name in ('foreign','alias','denied','timeout','early','empty'):
                     subprocess.run([str(probe),'init-'+name],check=True,timeout=20)
                 print("PASS keyboard control identity, command alias, denial quarantine and ack timeout")
+            subprocess.run([str(probe),'publisher-count'],check=True,timeout=20)
             for command in range(1,9 if flags else 5):
                 subprocess.run([str(probe),'probe',str(command)],check=True,timeout=20)
             for fault in ('drop','gpio','read','lease','command','clock','wait-lease','wait-overrun'):

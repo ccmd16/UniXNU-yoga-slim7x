@@ -66,6 +66,7 @@ enum yoga_input_poll yoga_keyboard_worker_poll_marker(
             w->input.retire_reason=YOGA_IR_LEASE;
         else if(!w->publisher.send(w->device,&w->input))
             w->input.retire_reason=YOGA_IR_PUBLISH;
+        yoga_input_bump(w->input.retire_reason?&w->input.counters.dropped:&w->input.counters.emitted);
     }
     if(status==YOGA_INPUT_RETIRED || w->input.retire_reason) {
         yoga_keyboard_worker_stop(w);

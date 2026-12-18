@@ -183,7 +183,9 @@ void armcpu_yoga_kbd_irq_release(void*d,IOService*c,uint32_t n){release(d,c,n);}
 IOService *yoga_native_keyboard_start(IOService *p,const yoga_input_session *s) {
   assert(s->prepared && s->route.keyboard_ready);return p;
 }
+static bool rejectKeyReport;
 bool yoga_native_keyboard_deliver(IOService*,const yoga_input_session *s) {
+  if(rejectKeyReport) return false;
   uint8_t snapshot[8];
   assert(yoga_native_keyboard_report(s,snapshot));
   for(unsigned i=0;i<8;++i) assert(snapshot[i]==(i==2 && keys%2==0?0x2b:0));
@@ -348,6 +350,8 @@ int main() {
         fixture_delay(60000);
         assert(live.initializeKeys(startupWait)==YOGA_SNAP_OK && !startupWait);
         assert(keys==(early?2u:0u) && !pointers);
+        const auto &c=live.worker.input.counters;
+        assert(c.accepted==keys && c.decoded==keys && c.emitted==keys && !c.dropped);
         fixture_controls();
         puts(early?"PASS early press and release, exactly once before true RESET ack":
                    "PASS length 2 and 0xffff are not RESET acknowledgements");
@@ -383,6 +387,27 @@ int main() {
     assert(!live.write(&live,GENI_TX_FIFO,0x08000005));
     puts("PASS keyboard SET_POWER / RESET / zero ACK / SET_POWER, no touch controls");
  } else assert(!startupWait);
+ if(argc==2 && !strcmp(argv[1],"publisher-count")) {
+    // Valid decoded Tab reaches the owner, but the native publisher rejects it.
+    // A drop must not be reported as a successful UI delivery or retry the bus.
+    rejectKeyReport=true;
+    fixture_queue(1,0);
+    assert(live.pollSerialized()==YOGA_INPUT_RETIRED);
+    const auto &in=live.worker.input;
+    assert(in.counters.accepted==1 && in.counters.decoded==1 &&
+           in.counters.dropped==1 && !in.counters.emitted && !keys && !pointers);
+    assert(in.retire_reason==YOGA_IR_PUBLISH && !in.online);
+    const auto packed=yoga_input_counts_snapshot(&in);
+    const uint64_t expected=1ull|(1ull<<14)|(1ull<<42)|(3ull<<56)|(uint64_t(YOGA_IR_PUBLISH)<<58);
+    assert(packed==expected && !liveMaps && live.resource.quarantined);
+    uint16_t saturated=YOGA_INPUT_COUNT_MAX-1;
+    yoga_input_bump(&saturated);yoga_input_bump(&saturated);
+    assert(saturated==YOGA_INPUT_COUNT_MAX);
+    const auto observedWrites=writes, observedReads=mmioReads;
+    assert(live.pollSerialized()==YOGA_INPUT_RETIRED && observedWrites==writes && observedReads==mmioReads);
+    puts("PASS keyboard publisher rejection: accepted=1 decoded=1 emitted=0 dropped=1, no retry");
+    return 0;
+ }
  const unsigned ticks=argc==1?64:2;
  for(unsigned i=0;i<ticks;++i) {
     const auto idleWrites=writes, idleWait=waitedUs;
@@ -476,6 +501,12 @@ int main() {
  }
  live.stopSerialized();
  assert(stops==(paired?2u:1u) && releases==4 && !currentlyOwned && !liveMaps);
+ assert(live.worker.input.counters.accepted>=keys && live.worker.input.counters.decoded==keys &&
+        live.worker.input.counters.emitted==keys && !live.worker.input.counters.dropped);
+#if defined(YOGA_RELATIVE_EVENT_TRIAL)
+ if(paired) assert(live.pointer.input.counters.accepted>=pointers &&
+                   live.pointer.input.counters.emitted==pointers && !live.pointer.input.counters.dropped);
+#endif
  printf("PASS native owner: one reservation, %u keyboard, %u pointer callbacks, clean stop\n",keys,pointers);
  sim=false;
  // A failed transaction with earlier writes must quarantine the reservation

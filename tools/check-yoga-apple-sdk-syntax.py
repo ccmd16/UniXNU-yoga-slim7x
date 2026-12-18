@@ -26,6 +26,7 @@ SDK_REQUIRED = {
     "YogaNativeEventPointer": ("HIDDriverKit/IOHIDEventService.h", "IOKit/IOService.h"),
     "YogaQup0KeyboardOwner": ("IOKit/IOCommandGate.h", "IOKit/IOPlatformExpert.h", "pexpert/pexpert.h"),
     "YogaDisplay": ("IOKit/IOPlatformExpert.h", "kern/thread.h", "machine/machine_routines.h"),
+    "YogaBootLog": ("IOKit/IOLib.h", "kern/thread.h", "pexpert/pexpert.h"),
 }
 
 
@@ -204,7 +205,8 @@ def main():
                     (kext_headers, LAB / "YogaNativeKeyboard.cpp", k),
                     (kc, LAB / "YogaNativeEventPointer.cpp", k),
                     ([*kc, "-DYOGA_RELATIVE_EVENT_TRIAL=1"], LAB / "YogaQup0KeyboardOwner.cpp", k),
-                    (kc, USB / "YogaDisplay.cpp", k)]
+                    (kc, USB / "YogaDisplay.cpp", k),
+                    (kc, USB / "YogaBootLog.cpp", k)]
         results = [syntax(command, source, kernel) for command, source, kernel in targets]
         print(f"Apple SDK syntax: {sum(results)}/{len(results)}", flush=True)
         if not all(results):

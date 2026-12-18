@@ -489,6 +489,7 @@ inputs = ["Built-in I2C-HID keyboard and precision touchpad on Yoga Slim 7x."]
 configuration = ["Staged for Stage 4 after Stage 2 userland bring-up."]
 procedure = ["Port I2C-HID keyboard and touchpad driver to UniXNU."]
 findings = [
+  "The 83ED input path writes one aggregate snapshot per endpoint. ykb_obs and ytp_obs carry accepted HID reports / canonical decoded frames / publisher accepted / decoded but dropped / phase / reason; counts saturate at 16383 and never include HID payload, usages or text. A successful native publisher call is not WindowServer or Setup Assistant delivery.",
   "Host-only continuation from #122: Linux HID over I2C completes RESET on wire length zero. An owned read now forwards ordinary input to the existing canonical publisher exactly once during that wait; length 2 and 0xffff remain empty, not positive RESET acknowledgements. Unknown vendor, aliased command, lease loss and rejected commands remain fail-closed.",
   "Exact donor a33e9de7dcdf7f6b5615c5b37a60a2cfacfb90a8 with ASan/UBSan: early press/release reproduced the old loss, and both early reports and empty-before-reset now pass. Fresh freestanding ARM64e input archive: abd05d6363eb7683526d80383f981dd992e47d211860842dbd3c86d99ced4267. This is not an SDK/IOKit-linked kernel, USB image or physical keyboard retest.",
   "Release old modifier edges before asserting new ones. Preserve the last valid keys on HID POSTFail and ErrorUndefined. Host donor and paired provider tests cannot establish Setup Assistant input.",
@@ -642,6 +643,7 @@ inputs = ["GOP vc-text=1 framebuffer console and USB CDC serial logging."]
 configuration = ["Add vc-text=1 when on-screen kernel text and serial mirroring are needed."]
 procedure = ["Capture early DarwinBoot and XNU console output on screen and serial."]
 findings = [
+  "Input aggregates use the existing boot-log frame; off by absence when no native publisher defines the snapshot. Existing root, input and graphics counters remain compatible. Host tests cover RESET-before-report, report-before-RESET, publisher rejection and stops.",
   "tools/read-yoga-boot-log.py --boot-evidence accepts CRC-checked snapshots and prints bounded role/status observations. It intentionally reports Data mount, launchd and Setup Assistant as unknown without an authoritative source. No policy, wire format, window identity or storage behavior changes.",
   "The CRC-tested writer records p0_base, p0_offset, p0_pitch, p0_elem and p0_bad without recording pixel values. USB port census remains diagnostic.",
   "Stage1 #118 failed before input/display testing at Root storage start. The photographed memcpy+0x3c in yogaUsbRead4k used gScratch at residue 12 mod 16, shifted four bytes after the ISC counter. Align the three static block buffers explicitly and check gScratch again after prelink. No change to media geometry.",
