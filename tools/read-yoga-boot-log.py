@@ -101,7 +101,8 @@ def boot_evidence(payload):
     The writer's CRC checks integrity, not attestation or build identity.
     """
     def empty():
-        return {name: {"media_published": None, "window_association": None, "first_read": None}
+        return {name: {"block_published": None, "media_published": None,
+                       "window_association": None, "first_read": None}
                 for name in ("OS", "SystemOS", "App")}
 
     roles, timestamp, mount = empty(), None, None
@@ -122,7 +123,7 @@ def boot_evidence(payload):
             timestamp = tick
         m = _PUBLISHED.fullmatch(line)
         if m:
-            roles[m[1].decode("ascii")]["media_published"] = True
+            roles[m[1].decode("ascii")]["block_published"] = True
             continue
         m = _MATCH.fullmatch(line)
         if m:
@@ -130,6 +131,9 @@ def boot_evidence(payload):
             seen, owner, bad = map(int,m.groups()[1:])
             if seen > 64:
                 continue
+            # A block service's start and matched IOMedia are different stages.
+            if owner and seen:
+                role["media_published"] = True
             if bad or seen > 1 or (owner and not seen):
                 role["window_association"] = "conflict"
             elif seen and owner and role["window_association"] is None:

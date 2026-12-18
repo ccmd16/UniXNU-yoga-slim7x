@@ -14,7 +14,7 @@ base=b"""[1us] NativeUfs: published SystemOS
 [7us] bsd_init: calling VFS_ROOT
 """
 s=evidence(base)
-assert s["roles"]["SystemOS"]==dict(media_published=True,
+assert s["roles"]["SystemOS"]==dict(block_published=True,media_published=True,
         window_association="reported_matching_ancestor",first_read="complete")
 assert s["roles"]["App"]["first_read"]=="failed_or_short"
 assert s["roles"]["App"]["media_published"] is None
@@ -33,5 +33,9 @@ for boundary in (b"[0us] Yoga writer: new tick\n", b"[99 bytes omitted]\n",
     assert evidence(base+boundary)["roles"]["SystemOS"]["first_read"] is None
 assert evidence(b"launchd user private-message\nsetup assistant appeared\n")["launchd_started"] is None
 assert evidence(b"[2us] NativeUfs: published OS")["roles"]["OS"]["media_published"] is None
-assert evidence(b"[2us] NativeUfs: published OS xxx\n")["roles"]["OS"]["media_published"] is None
+assert evidence(b"[2us] NativeUfs: published OS xxx\n")["roles"]["OS"]["block_published"] is None
+bare=evidence(b"[2us] NativeUfs: published OS\n")["roles"]["OS"]
+assert bare["block_published"] is True and bare["media_published"] is None
+matched=evidence(b"[3us] Yoga storage proof: match role=OS seen=1 ancestor=1 integrity=0\n")["roles"]["OS"]
+assert matched["block_published"] is None and matched["media_published"] is True
 print("PASS storage publication, first read, bounded matching, stock mount and unknown userspace")

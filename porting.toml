@@ -262,7 +262,7 @@ inputs = ["Yoga right-side USB 1 SS2, the 26C5035r IPSW System and cryptex volum
 configuration = ["Use the right xHCI controller with 512-byte logical USB sectors, the verified System and cryptex windows, and a packed APFS Data seed held in RAM."]
 procedure = ["Build and verify the root windows, confirm the physical external USB sector ranges, and publish the System and Data devices from the native USB transport."]
 findings = [
-  "The read-only boot-evidence summary keeps native window publication, the bounded matching ancestor and first I/O separate from stock root-mount milestones. The existing lookup exits early, so one observed candidate is never proof of global uniqueness. The known-good external window digest comparison is offline evidence, not confirmation of the mounted Data.",
+  "The read-only boot-evidence summary keeps native block publication, descendant IOMedia discovery, the bounded matching ancestor and first I/O separate from stock root-mount milestones. The existing lookup exits early, so one observed candidate is never proof of global uniqueness. The known-good external window digest comparison is offline evidence, not confirmation of the mounted Data.",
   "Keep the existing root image and Data contract. The ESP build alone does not exercise media or persistence.",
   "Stage1 #118 failed before input/display testing at Root storage start. The photographed memcpy+0x3c in yogaUsbRead4k used gScratch at residue 12 mod 16, shifted four bytes after the ISC counter. Align the three static block buffers explicitly and check gScratch again after prelink. No change to media geometry.",
   "Keep disk geometry unchanged. Compare volatile BSD unit masks for whole, sliced, writable and empty Content media. Separate root, RAM and ISC errors. No device identified by the alert yet.",
@@ -638,11 +638,12 @@ evidence = [
 id = "diagnostics"
 status = "planned"
 components = []
-paths = ["tests/yoga-114-host.sh", "package/yoga-usb/YogaWatchdog*", "tests/yoga-worker*", "tests/yoga-xr10-intervals.py", "package/yoga-usb/YogaKeySession.h", "patches/xnu/yoga-console-scroll.patch", "patches/xnu/yoga-macos-startup.patch", "package/yoga-usb/YogaKeyEvents.cpp", "patches/xnu/yoga-launch-progress.patch", "package/yoga-usb/YogaBootLog.cpp", "scripts/*diag*", "tools/patch-darwinboot-el2.py", "tools/pack-stage1-esp.py", "tools/read-yoga-boot-log.py", "tools/capture-yoga-cdc.ps1", "package/yoga-cdc/*", "patches/unixnu/**", "patches/xnu/series", "patches/xnu/yoga-arm-init-markers.patch", "patches/xnu/yoga-early-boot-log.patch", "patches/xnu/yoga-boot-diagnostics.patch"]
+paths = ["tests/yoga-114-host.sh", "tests/yoga-boot-evidence.py", "package/yoga-usb/YogaWatchdog*", "tests/yoga-worker*", "tests/yoga-xr10-intervals.py", "package/yoga-usb/YogaKeySession.h", "patches/xnu/yoga-console-scroll.patch", "patches/xnu/yoga-macos-startup.patch", "package/yoga-usb/YogaKeyEvents.cpp", "patches/xnu/yoga-launch-progress.patch", "package/yoga-usb/YogaBootLog.cpp", "scripts/*diag*", "tools/patch-darwinboot-el2.py", "tools/pack-stage1-esp.py", "tools/read-yoga-boot-log.py", "tools/capture-yoga-cdc.ps1", "package/yoga-cdc/*", "patches/unixnu/**", "patches/xnu/series", "patches/xnu/yoga-arm-init-markers.patch", "patches/xnu/yoga-early-boot-log.patch", "patches/xnu/yoga-boot-diagnostics.patch"]
 inputs = ["GOP vc-text=1 framebuffer console and USB CDC serial logging."]
 configuration = ["Add vc-text=1 when on-screen kernel text and serial mirroring are needed."]
 procedure = ["Capture early DarwinBoot and XNU console output on screen and serial."]
 findings = [
+  "A block provider start is separately reported from matched descendant IOMedia; the former is never accepted as proof of media discovery.",
   "Input aggregates use the existing boot-log frame; off by absence when no native publisher defines the snapshot. Existing root, input and graphics counters remain compatible. Host tests cover RESET-before-report, report-before-RESET, publisher rejection and stops.",
   "tools/read-yoga-boot-log.py --boot-evidence accepts CRC-checked snapshots and prints bounded role/status observations. It intentionally reports Data mount, launchd and Setup Assistant as unknown without an authoritative source. No policy, wire format, window identity or storage behavior changes.",
   "The CRC-tested writer records p0_base, p0_offset, p0_pitch, p0_elem and p0_bad without recording pixel values. USB port census remains diagnostic.",
@@ -746,6 +747,7 @@ inputs = ["UniXNU Format 2 packaging and macos-26 GitHub Actions CI."]
 configuration = ["stage1-kernel.yml validates the porting record, signs and validates the pinned IPSW windows, prelinks the native EL1 4 KiB kernel, and packages it with the EFI loaders, verified policy bundle and Data seed."]
 procedure = ["Run stage1-kernel.yml and porting-record.yml on every push to main."]
 findings = [
+  "The public ShengUfs source adapter adds observation-only first-read and matching breadcrumbs. They do not select or rewrite windows, alter the image manifest, or change the official production and deployment gates.",
   "Require all six original IOSurface targets at final paired link in addition to IOHIDDevice and IOHIDEventService dispatch proofs. Hardware: NOT RUN.",
   "Stage1 #118 failed before input/display testing at Root storage start. The photographed memcpy+0x3c in yogaUsbRead4k used gScratch at residue 12 mod 16, shifted four bytes after the ISC counter. Align the three static block buffers explicitly and check gScratch again after prelink. No change to media geometry.",
   "Retain the first-push paired workflow restrictions for the Yoga release and GPU synchronization trial.",
