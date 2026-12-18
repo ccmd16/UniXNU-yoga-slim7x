@@ -6,7 +6,7 @@
 #include "../package/yoga-input-lab/YogaOwnedInputSession.h"
 #include "yoga-qtec-fixtures.h"
 #include "../package/yoga-input-lab/YogaKeyboardWorker.h"
-#include "../package/yoga-input-lab/YogaPointerWorker.h"
+#include "../package/yoga-input-lab/YogaSharedPoll.h"
 struct mock_pointer { unsigned sends,stops; uint8_t bytes[4]; };
 static void *pointer_start(void *p,const struct yoga_input_session *s) {
     CHECK(s->prepared && !s->online && s->target==YOGA_SNAP_TOUCHPAD && s->route.pointer_ready);
@@ -44,13 +44,16 @@ struct lease_mock {
     unsigned commands;
     unsigned attention_calls,inject_at;
     int injected_level;
-    bool flip_lease_on_sample;
+    bool flip_lease_on_sample, fail_read;
 };
 static bool owns(void *v) { return ((const struct lease_mock *)v)->owner; }
 static bool yoga_lab_read(void *v,uint32_t off,uint32_t *value) {
     struct lease_mock *o=v;
     CHECK(o->owner && off<GENI_WINDOW_BYTES);
-    ++o->reads;*value=model_read(&M,off);return true;
+    ++o->reads;
+    if (o->fail_read) return false;
+    *value=model_read(&M,off);
+    return true;
 }
 static bool yoga_lab_write(void *v,uint32_t off,uint32_t value) {
     struct lease_mock *o=v;
@@ -98,18 +101,7 @@ static void stream_scroll(void *v,int32_t wheel,int32_t horizontal) {
 }
 static uint64_t mono(void *v) {(void)v;return M.now_ns/1000u;}
 static void pause_fn(void *v,uint32_t us) {(void)v;advance_us(us);}
-static void setup(void) {
-    model_reset();
-    M.irq_en=0;M.irq_status=0;
-    M.regs[GENI_FW_REVISION_RO/4]=0x303; M.regs[GENI_SER_M_CLK_CFG/4]=0x21;
-    /* The descriptor bytes are the original A16 captured keyboard fixture;
-     * only the simulated transport address is changed to the Yoga value. */
-    M.devs[0x15]=NULL;
-    KBD.addr=0x3a;KBD.powered=1;KBD.reg_desc=1;
-    M.devs[0x3a]=&KBD;
-    add_touchpad(0x2c);
-    TPAD.powered=1;TPAD.reg_desc=0x20;
-}
+#include "yoga-geni-fixture.h"
 int main(void) {
     CHECK(existing_snapintosh_donor_test()==0);
     uint8_t descriptor[4096];
@@ -221,14 +213,7 @@ int main(void) {
     M.irq_en=0x33c0007e;
     M.regs[GENI_I2C_SCL_COUNTERS/4]=0x702818;
     model.owner=true;model.fail_on_tx=false;model.irq_held=true;
-    uint8_t kd[30], md[30];
-    memcpy(kd,a16_eckb_hid_desc,sizeof(kd));
-    memcpy(md,tpad_desc,sizeof(md));
-    kd[4]=sizeof(qtec_kbd); kd[5]=0;
-    md[4]=sizeof(qtec_mouse); md[5]=0;
-    dev_init(&KBD,0x3a,kd,qtec_kbd,sizeof(qtec_kbd));
-    dev_init(&TPAD,0x2c,md,qtec_mouse,sizeof(qtec_mouse));
-    KBD.powered=TPAD.powered=1; TPAD.reg_desc=0x20;
+    setup_qtec();
     struct yoga_input_session keys={0}, touch={0};
     struct stream_sink report_sink={0};
     struct yoga_input_sink sink={&report_sink,stream_online,stream_key,stream_move,stream_scroll};
@@ -305,10 +290,40 @@ int main(void) {
         const unsigned w=model.writes,c=model.commands;
         uint32_t denial=0;
         CHECK(yoga_snap_read_one_diagnostic(&permission,YOGA_SNAP_KEYBOARD,&fixture,data,sizeof(data),&denial)==YOGA_SNAP_REFUSED_IO);
-        CHECK(denial==(test==0?YOGA_DENY_INITIAL_GPIO:test==3?YOGA_DENY_POST_ARM_GPIO:YOGA_DENY_PREFLIGHT_GPIO));
+        CHECK(denial==(test==0?YOGA_DENY_INITIAL_GPIO:test==3?YOGA_DENY_POST_ARM_GPIO:test==2?SCOPED_GENI_DENY_LEASE:YOGA_DENY_PREFLIGHT_GPIO));
         CHECK(model.commands==c && model.writes==w+(test==3) && !M.cancels && !M.aborts);
         model.flip_lease_on_sample=false;model.inject_at=0;
     }
+    setup();
+    model.owner=true;
+    struct yoga_snap_report fault_report={0};
+    CHECK(yoga_snap_probe_one(&permission,YOGA_SNAP_KEYBOARD,descriptor,sizeof(descriptor),&fault_report)==YOGA_SNAP_OK);
+    uint32_t first=0;
+    model.owner=false;
+    CHECK(yoga_snap_read_one_diagnostic(&permission,YOGA_SNAP_KEYBOARD,&fault_report,frame,sizeof(frame),&first)==YOGA_SNAP_UNOWNED);
+    CHECK(first==SCOPED_GENI_DENY_LEASE);
+    model.owner=true;
+    const uint32_t saved_mask=M.irq_en;
+    M.irq_en=0x33c0007e;
+    model.irq_held=false;
+    CHECK(yoga_snap_read_one_diagnostic(&permission,YOGA_SNAP_KEYBOARD,&fault_report,frame,sizeof(frame),&first)==YOGA_SNAP_UNREADY);
+    CHECK(first==SCOPED_GENI_DENY_IRQ_LEASE);
+    M.irq_en=saved_mask;
+    model.irq_held=true;
+    model.fail_read=true;
+    const unsigned reads_before=model.reads, writes_before=model.writes;
+    CHECK(yoga_snap_read_one_diagnostic(&permission,YOGA_SNAP_KEYBOARD,&fault_report,frame,sizeof(frame),&first)==YOGA_SNAP_REFUSED_IO);
+    CHECK(first==SCOPED_GENI_DENY_READ_CALLBACK && model.reads==reads_before+1 && model.writes==writes_before);
+    model.fail_read=false;
+    model.deny_clocks=true;
+    CHECK(yoga_snap_read_one_diagnostic(&permission,YOGA_SNAP_KEYBOARD,&fault_report,frame,sizeof(frame),&first)==YOGA_SNAP_UNREADY);
+    CHECK(first==SCOPED_GENI_DENY_CLOCK_SOURCE && model.writes==writes_before);
+    model.deny_clocks=false;
+    dev_push(&KBD,tab,sizeof(tab));
+    M.stall_forever=1;
+    CHECK(yoga_snap_read_one_diagnostic(&permission,YOGA_SNAP_KEYBOARD,&fault_report,frame,sizeof(frame),&first)==YOGA_SNAP_REFUSED_IO);
+    CHECK(first==SCOPED_GENI_DENY_RECOVERY && !M.cancels && !M.aborts);
+
     /* Exercise the same owner-facing keyboard worker used by the real
      * timer, not just the lower FIFO/session model. Clean no-I/O polls
      * preserve the published endpoint. Publisher failure is still terminal. */
@@ -354,31 +369,68 @@ int main(void) {
     CHECK(yoga_pointer_worker_start(&shared_pointer,&permission,&pm,descriptor,sizeof(descriptor))==YOGA_SNAP_OK);
     CHECK(shared_keyboard.input.owner==shared_pointer.input.owner);
     dev_push(&KBD,tab,sizeof(tab)); dev_push(&TPAD,move,sizeof(move));
-    CHECK(yoga_keyboard_worker_poll(&shared_keyboard,frame,sizeof(frame))==YOGA_INPUT_FRAME);
-    CHECK(mp.sends==0 && mk.sends==1);
-    CHECK(yoga_pointer_worker_poll(&shared_pointer,frame,sizeof(frame))==YOGA_INPUT_FRAME);
+    struct yoga_shared_poll pair={0};
+    CHECK(yoga_poll_pair(&pair,&shared_keyboard,&shared_pointer,frame,sizeof(frame))==YOGA_INPUT_FRAME);
+    CHECK(pair.pointer_frames==1 && mk.sends==1);
     CHECK(mp.sends==1 && !memcmp(mp.bytes,(const uint8_t[]){1,5,0xf9,1},4));
     const uint8_t wheel[]={6,1,0,0,0xff}, still[]={6,1,0,0,0}, clear[]={6,0,0,0,0};
     const uint8_t ptp[]={1,9,2,3,4,5,6,7};
     dev_push(&TPAD,wheel,sizeof(wheel));
-    CHECK(yoga_pointer_worker_poll(&shared_pointer,frame,sizeof(frame))==YOGA_INPUT_FRAME);
+    CHECK(yoga_poll_pair(&pair,&shared_keyboard,&shared_pointer,frame,sizeof(frame))==YOGA_INPUT_IDLE);
     CHECK(mp.sends==2 && !memcmp(mp.bytes,(const uint8_t[]){1,0,0,0xff},4));
     dev_push(&TPAD,still,sizeof(still));
-    CHECK(yoga_pointer_worker_poll(&shared_pointer,frame,sizeof(frame))==YOGA_INPUT_FILTERED);
+    CHECK(yoga_poll_pair(&pair,&shared_keyboard,&shared_pointer,frame,sizeof(frame))==YOGA_INPUT_IDLE);
     dev_push(&TPAD,ptp,sizeof(ptp));
-    CHECK(yoga_pointer_worker_poll(&shared_pointer,frame,sizeof(frame))==YOGA_INPUT_FILTERED);
+    CHECK(yoga_poll_pair(&pair,&shared_keyboard,&shared_pointer,frame,sizeof(frame))==YOGA_INPUT_IDLE);
     CHECK(mp.sends==2 && mk.sends==1);
     dev_push(&TPAD,clear,sizeof(clear));
-    CHECK(yoga_pointer_worker_poll(&shared_pointer,frame,sizeof(frame))==YOGA_INPUT_FRAME);
+    CHECK(yoga_poll_pair(&pair,&shared_keyboard,&shared_pointer,frame,sizeof(frame))==YOGA_INPUT_IDLE);
     CHECK(mp.sends==3 && !memcmp(mp.bytes,(const uint8_t[]){0,0,0,0},4));
-    dev_push(&TPAD,move,sizeof(move));model.owner=false;
+    CHECK(pair.pointer_frames==3);
+    for (unsigned i=0; i<64; ++i) {
+        dev_push(&KBD,(i&1)?tab:cancel,sizeof(tab));
+        dev_push(&TPAD,(i&1)?clear:move,sizeof(move));
+        CHECK(yoga_poll_pair(&pair,&shared_keyboard,&shared_pointer,frame,sizeof(frame))==YOGA_INPUT_FRAME);
+        CHECK(mk.sends==i+2 && mp.sends==i+4 && pair.pointer_frames==mp.sends);
+        CHECK(mp.bytes[0]==((i&1)?0:1) && !mk.stops && !mp.stops);
+    }
+    const unsigned idle_reads=model.reads, idle_writes=model.writes;
+    CHECK(yoga_poll_pair(&pair,&shared_keyboard,&shared_pointer,frame,sizeof(frame))==YOGA_INPUT_IDLE);
+    CHECK(model.reads==idle_reads && model.writes==idle_writes);
+    puts("PASS: 64 paired polls, Tab transitions with pointer movement and release, idle skips controller I/O");
+    dev_push(&KBD,tab,sizeof(tab));
+    dev_push(&TPAD,move,sizeof(move));
+    model.fail_read=true;
+    const unsigned reads=model.reads, samples=model.attention_calls;
     const unsigned writes=model.writes;
-    CHECK(yoga_pointer_worker_poll(&shared_pointer,frame,sizeof(frame))==YOGA_INPUT_RETIRED);
-    CHECK(mp.sends==3 && mp.stops==1 && model.writes==writes &&
-          shared_pointer.input.retire_reason==(uint32_t)YOGA_IR_TRANSPORT+YOGA_SNAP_UNOWNED);
-    yoga_keyboard_worker_stop(&shared_keyboard); /* serialized owner retires both on lease loss */
+    CHECK(yoga_poll_pair(&pair,&shared_keyboard,&shared_pointer,frame,sizeof(frame))==YOGA_INPUT_RETIRED);
+    CHECK(yoga_poll_pair(&pair,&shared_keyboard,&shared_pointer,frame,sizeof(frame))==YOGA_INPUT_RETIRED);
+    CHECK(model.reads==reads+1 && model.attention_calls==samples+1 && pair.selected==YOGA_SNAP_KEYBOARD);
+    model.fail_read=false;
+    CHECK(mp.sends==67 && mp.stops==1 && model.writes==writes &&
+          shared_keyboard.input.first_denial==SCOPED_GENI_DENY_READ_CALLBACK);
+
     CHECK(mk.stops==1 && model.writes==writes && !M.cancels && !M.aborts &&
           !M.illegal_writes && !TPAD.power_on && !TPAD.resets);
+    // A pointer fault following a published Tab must not erase that delivery.
+    setup();
+    dev_init(&KBD,0x3a,kd,qtec_kbd,sizeof(qtec_kbd));
+    dev_init(&TPAD,0x2c,md,qtec_mouse,sizeof(qtec_mouse));
+    KBD.powered=TPAD.powered=1;
+    TPAD.reg_desc=0x20;
+    struct yoga_keyboard_worker late_keyboard={0};
+    struct yoga_pointer_worker late_pointer={0};
+    struct yoga_shared_poll late={0};
+    CHECK(yoga_keyboard_worker_start(&late_keyboard,&permission,&pk,descriptor,sizeof(descriptor))==YOGA_SNAP_OK);
+    CHECK(yoga_pointer_worker_start(&late_pointer,&permission,&pm,descriptor,sizeof(descriptor))==YOGA_SNAP_OK);
+    dev_push(&KBD,tab,sizeof(tab));
+    model.inject_at=model.attention_calls+5; /* keyboard gate + three checks, pointer gate */
+    model.injected_level=-1;
+    CHECK(yoga_poll_pair(&late,&late_keyboard,&late_pointer,frame,sizeof(frame))==YOGA_INPUT_RETIRED);
+    CHECK(late.retired && late.key_published && late.selected==YOGA_SNAP_TOUCHPAD);
+    CHECK(late_pointer.input.first_denial==SCOPED_GENI_DENY_INITIAL_GPIO);
+    CHECK(mk.sends==66 && mk.stops==2 && mp.stops==2);
+    model.inject_at=0;
     // An intentionally non-Yoga board wiring. Neither generic transport
     // function may sneak back to the Yoga I2C address/descriptor constants.
     setup();model.owner=true;model.irq_held=true;
@@ -403,6 +455,19 @@ int main(void) {
     CHECK(scoped_geni_hid_read(&alternate,&alternate_lease,YOGA_SNAP_KEYBOARD,&alternate_key,frame,sizeof(frame),NULL)==YOGA_SNAP_OK);
     CHECK(scoped_geni_hid_read(&alternate,&alternate_lease,YOGA_SNAP_TOUCHPAD,&alternate_ptr,frame,sizeof(frame),NULL)==YOGA_SNAP_OK);
     CHECK(model.commands==before_wrong+10 && !M.illegal_writes && !M.cancels && !M.aborts);
+    struct scoped_geni_hid_config single=alternate;
+    single.relative=(struct scoped_geni_endpoint){0};
+    const unsigned missing_reads=model.reads, missing_writes=model.writes;
+    CHECK(scoped_geni_hid_probe(&single,&alternate_lease,YOGA_SNAP_TOUCHPAD,descriptor,sizeof(descriptor),&alternate_ptr)==YOGA_SNAP_UNOWNED);
+    CHECK(scoped_geni_hid_read(&single,&alternate_lease,YOGA_SNAP_TOUCHPAD,&alternate_ptr,frame,sizeof(frame),NULL)==YOGA_SNAP_UNOWNED);
+    CHECK(model.reads==missing_reads && model.writes==missing_writes);
+    CHECK(scoped_geni_hid_probe(&single,&alternate_lease,YOGA_SNAP_KEYBOARD,descriptor,sizeof(descriptor),&alternate_key)==YOGA_SNAP_OK);
+    single=alternate;
+    single.key=(struct scoped_geni_endpoint){0};
+    CHECK(scoped_geni_hid_probe(&single,&alternate_lease,YOGA_SNAP_TOUCHPAD,descriptor,sizeof(descriptor),&alternate_ptr)==YOGA_SNAP_OK);
+    single.key.address=0x31;
+    CHECK(!scoped_geni_hid_config_valid(&single));
+    puts("PASS: single endpoint, absent target zero I/O, shared poll retirement, first refusal diagnostics");
     puts("PASS: same shared GENI transport on second synthetic controller/addresses/descriptor registers");
     puts("PASS: one modeled lease, separate guarded workers; legacy pointer buttons, relative deltas, wheel, release and no duplicated movement");
     puts("PASS: production keyboard worker continues over 64 deassertions and publishes all 64 reports; publisher rejection retires once");

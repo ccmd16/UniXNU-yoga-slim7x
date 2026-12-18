@@ -2,14 +2,14 @@ name: Yoga native pointer compile only
 
 on:
   push:
-    branches: [lab/yoga-relative-event-ci]
+    branches: [lab/yoga-relative-event-ci, codex/hid-2461-paired]
 
 permissions:
   contents: read
 
 jobs:
   compile-relative-event:
-    if: ${{ github.ref == 'refs/heads/lab/yoga-relative-event-ci' && github.event.created && !github.event.deleted && !github.event.forced && github.event.before == '0000000000000000000000000000000000000000' }}
+    if: ${{ (github.ref == 'refs/heads/lab/yoga-relative-event-ci' || github.ref == 'refs/heads/codex/hid-2461-paired') && github.event.created && !github.event.deleted && !github.event.forced && github.event.before == '0000000000000000000000000000000000000000' }}
     runs-on: macos-26
     timeout-minutes: 140
     env:
@@ -100,7 +100,10 @@ jobs:
       - name: Compile the relative event service and its owner, compare exact slot/size evidence
         run: |
           set -euo pipefail
-          python3 UniXNU-yoga-slim7x/tools/build-yoga-hid-profile-object.py             --unixnu-root UniXNU --tree "$UNIXNU_OUT_DIR/tree" --donor yoga-donor             --out "$RUNNER_TEMP/yoga-relative-event-audit" --relative-event-pointer             --retained-event-slots UniXNU-yoga-slim7x/tests/fixtures/yoga-eventservice-104-slots.json
+          python3 UniXNU-yoga-slim7x/tools/build-yoga-hid-profile-object.py \
+            --unixnu-root UniXNU --tree "$UNIXNU_OUT_DIR/tree" --donor yoga-donor \
+            --out "$RUNNER_TEMP/yoga-relative-event-audit" --relative-event-pointer \
+            --retained-event-slots UniXNU-yoga-slim7x/tests/fixtures/yoga-eventservice-104-slots.json
       - name: Retain compile receipts and errors only
         if: ${{ always() }}
         uses: actions/upload-artifact@v4

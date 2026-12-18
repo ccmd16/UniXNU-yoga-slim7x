@@ -12,7 +12,8 @@ struct ModelEvent {unsigned kind;uint64_t time;int x,y;unsigned buttons;};
 struct Model {
     unsigned attach=0, starts=0, stops=0, reg=0, n=0;
     uint64_t clock=0;
-    bool allowStart=true;
+    bool allowStart=true, delayed=true, suppress=false;
+    bool *revokeOnStart=nullptr;
     ModelEvent events[16]{};
 };
 extern Model model;
@@ -29,7 +30,7 @@ class IOWorkLoop {};
 class IOService {
     IOService *provider=nullptr;
     unsigned state=0;
-    bool inactive=false;
+    bool inactive=false,pending=false;
 public:
     IOWorkLoop *loop=nullptr;
     virtual ~IOService()=default;
@@ -44,7 +45,17 @@ public:
         stop(provider);detach(provider);return true;
     }
     unsigned getState() const {return state;}
-    void registerService() {assert(!(state&kIOServiceRegisteredState));state|=kIOServiceRegisteredState;++model.reg;}
+    void registerService() {
+        assert(!pending && !(state&kIOServiceRegisteredState));
+        ++model.reg;
+        if(model.delayed) pending=true;
+        else state|=kIOServiceRegisteredState;
+    }
+    void finishMatching() {
+        assert(pending && !inactive);
+        pending=false;
+        state|=kIOServiceRegisteredState;
+    }
     void release() {delete this;}
 };
 class IOHIDEventService : public IOService {
@@ -70,6 +81,10 @@ public:
         assert(getWorkLoop() && getPrimaryUsage()==2 && getPrimaryUsagePage()==1 &&
                getReportInterval()==8000 && getTransport() && getProduct());
         if(!handleStart(p)) return false;
+        // The pinned EventService base requests asynchronous registration.
+        // The registered state may be observable only after start returns.
+        if(!model.suppress) registerService();
+        if(model.revokeOnStart) *model.revokeOnStart=false;
         ++model.starts;return true;
     }
     void stop(IOService *) override {++model.stops;}

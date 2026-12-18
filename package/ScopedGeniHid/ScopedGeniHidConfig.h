@@ -22,6 +22,10 @@ static inline bool scoped_geni_hid_config_valid(const struct scoped_geni_hid_con
        !(c->bus_hz==100000u || c->bus_hz==400000u) || !c->fw_revision || !c->serial_timebase ||
        !!c->retained_irq_mask!=!!c->retained_scl)
         return false;
-    return scoped_geni_endpoint_valid(c->key) && scoped_geni_endpoint_valid(c->relative) &&
-           c->key.address!=c->relative.address;
+    /* Only an entirely empty pair denotes an absent endpoint. */
+    const bool key = c->key.address || c->key.hid_descriptor;
+    const bool relative = c->relative.address || c->relative.hid_descriptor;
+    return (key || relative) && (!key || scoped_geni_endpoint_valid(c->key)) &&
+           (!relative || scoped_geni_endpoint_valid(c->relative)) &&
+           c->key.address != c->relative.address;
 }

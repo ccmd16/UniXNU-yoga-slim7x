@@ -28,6 +28,11 @@ def select(name,architecture,receipt):
     event=report["event_service"]
     n=profile["authenticated_slots"]
     slots=profile["dispatch_slots"]
+    controls=profile.get("inheritance_controls")
+    if (not isinstance(controls,list) or not controls or
+        not all(type(i) is int and 0<=i<n for i in controls) or
+        len(set(controls))!=len(controls)):
+        raise ValueError("invalid inheritance controls")
     rows=event["slot_metadata"]
     if (report["sealed_kernel_sha256"]!=profile["sealed_sha256"] or
         report["runtime_qualified"] is not False or report["link_qualified"] is not False or

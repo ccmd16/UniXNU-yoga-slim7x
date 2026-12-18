@@ -43,6 +43,37 @@
   separate macOS compiler lane remains independently reviewable. No
   package/deploy job is triggered by the portability workflow.
 
+## Paired polling and failure evidence
+
+A missing endpoint uses a zero address and zero descriptor together. The
+transport rejects both an incomplete pair and access to an absent role
+before any bus callback. The Yoga event trial requires both real endpoints.
+One gated timer selects the keyboard then the pointer. Each gets at most
+one read per tick. A terminal result retires both before further bus I/O.
+
+Snapshot 2461 predates the detailed diagnostics. For later paired builds,
+`ykb_frames` and `ytp_frames` count successful publisher deliveries. A
+retired pair records `yinput_endpoint` (1 keyboard, 2 pointer). The legacy
+`ykb_why` encodes 16 plus the transport result for transport failures.
+`yinput_denial` records the first observed guard failure only.
+
+| Value | Observation |
+| --- | --- |
+| 1 / 2 | Read boundary / write policy |
+| 3 / 4 | IRQ mask / serial divider mismatch |
+| 5 / 6 / 8 | GPIO unavailable at entry / before length / after length |
+| 7 / 9 | Length write / other write callback rejected |
+| 10 | Time budget or clock monotonicity |
+| 11 / 12 | Exclusive claim / independent IRQ check failed |
+| 13 / 14 | Read callback failed / recovery request blocked |
+| 15 / 16 | Idle recheck / clock source check failed |
+
+Yoga's exclusive callback includes the masked IRQ reservation. Code 11 can
+therefore include a lost IRQ. Code 14 identifies a blocked recovery request,
+not the reason the original command stalled. Zero is inconclusive. A GPIO
+deassertion before writes can return idle only after the original bus state
+has been revalidated. No diagnostic includes report contents.
+
 Attribution: MIT Snapintosh contributors (2026), also credited in the
 [sqlsec/Snapdragon-Hackintosh donor][donor]; the contained controller
 pipeline keeps the same upstream Snapintosh source pin. The transport

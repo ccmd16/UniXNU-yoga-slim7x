@@ -44,6 +44,10 @@ struct scoped_geni_hid_report {
     struct hid_rdesc_info layout;
     uint32_t donor_failure;
 };
+/* Same operation with a caller-owned first-failure code. No report ABI change. */
+enum scoped_geni_hid_result
+scoped_geni_hid_probe_diagnostic(const struct scoped_geni_hid_config *,const struct scoped_geni_hid_lease *,
+                      enum scoped_geni_hid_role,uint8_t *,uint32_t,struct scoped_geni_hid_report *,uint32_t *);
 enum scoped_geni_hid_result
 scoped_geni_hid_probe(const struct scoped_geni_hid_config *,const struct scoped_geni_hid_lease *,
                       enum scoped_geni_hid_role,uint8_t *,uint32_t,struct scoped_geni_hid_report *);
@@ -64,7 +68,10 @@ enum scoped_geni_hid_denial {
     SCOPED_GENI_DENY_NONE=0,SCOPED_GENI_DENY_GUARD_READ,SCOPED_GENI_DENY_WRITE_POLICY,SCOPED_GENI_DENY_IRQ_CHANGED,
     SCOPED_GENI_DENY_CLOCK,SCOPED_GENI_DENY_INITIAL_GPIO,SCOPED_GENI_DENY_PREFLIGHT_GPIO,
     SCOPED_GENI_DENY_ARM_READ_LENGTH,SCOPED_GENI_DENY_POST_ARM_GPIO,SCOPED_GENI_DENY_WRITE_CALLBACK,
-    SCOPED_GENI_DENY_TIMEOUT_GUARD
+    SCOPED_GENI_DENY_TIMEOUT_GUARD,
+    SCOPED_GENI_DENY_LEASE, SCOPED_GENI_DENY_IRQ_LEASE,
+    SCOPED_GENI_DENY_READ_CALLBACK, SCOPED_GENI_DENY_RECOVERY,
+    SCOPED_GENI_DENY_REVALIDATION, SCOPED_GENI_DENY_CLOCK_SOURCE
 };
 
 

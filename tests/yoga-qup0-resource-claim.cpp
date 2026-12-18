@@ -18,7 +18,8 @@ struct OSData: OSObject {
   const void *getBytesNoCopy() const{return bytes.data();}
 };
 #define OSDynamicCast(T,p) dynamic_cast<T*>(p)
-struct IOService: OSObject {
+class IOService: public OSObject {
+public:
   bool inactive=false, allowOpen=true, ordinary=false;
   IOService *forClient=nullptr,*parent=nullptr;
   std::map<std::string,OSData> props;
@@ -35,6 +36,7 @@ struct IOService: OSObject {
 };
 struct IOPlatformDevice: IOService {};
 static bool allow=true, pointerOpt=false, allowIrq=true, currentlyOwned=false;
+static unsigned mmioReads=0;
 static int maps=0, mapsRO=0, mapsRW=0, liveMaps=0, reserves=0,releases=0;
 static uint64_t failMap=0, slowGcc=0;
 static uint32_t pointerCfg=0,pointerInput=1;
@@ -64,8 +66,41 @@ static bool PE_parse_boot_argn(const char*k,void *v,unsigned s) {
   *(unsigned*)v=selected?1:0;
   return selected;
 }
+#ifdef YOGA_NATIVE_TRANSPORT_TEST
+extern "C" {
+void fixture_reset();
+void fixture_queue(int,int);
+uint32_t fixture_line(int);
+uint32_t fixture_read(uint32_t);
+void fixture_write(uint32_t,uint32_t);
+uint64_t fixture_now();
+void fixture_delay(unsigned);
+}
+static bool sim=false,refusedProbe=false;
+static unsigned failCommand=0,probeCommands=0;
+enum class Fault { None, PostArm, Read, Clock, Lease, Command };
+static Fault fault=Fault::None;
+static bool armed=false;
+static IOService *testNub=nullptr;
+static unsigned writes=0, keys=0, pointers=0, stops=0;
+#endif
 extern "C" bool yoga_safe_mmio_rd32(const volatile uint32_t *v,uint32_t *out,uint64_t*){
   assert(currentlyOwned);
+  ++mmioReads;assert(mmioReads<2000000);
+#ifdef YOGA_NATIVE_TRANSPORT_TEST
+  if(sim) {
+    assert(!refusedProbe);
+    const auto addr=reinterpret_cast<uint64_t>(v);
+    if(addr==0xf103004 || addr==0xf143004) {
+      if(armed && fault==Fault::PostArm) {*out=1;return true;}
+      *out=fixture_line(addr==0xf103004);return true;
+    }
+    if(addr>=0xb80000 && addr<0xb84000 && addr!=0xb8007c) {
+      if(armed && fault==Fault::Read) return false;
+      *out=fixture_read(addr-0xb80000);return true;
+    }
+  }
+#endif
   switch(reinterpret_cast<uint64_t>(v)){
    case 0xf103000: *out=pointerCfg;return true;
    case 0xf103004: *out=pointerInput;return true;
@@ -81,6 +116,10 @@ extern "C" bool yoga_safe_mmio_rd32(const volatile uint32_t *v,uint32_t *out,uin
 
 
 #include "YogaQup0ResourceClaim.h"
+#ifdef YOGA_NATIVE_TRANSPORT_TEST
+#include "YogaQup0KeyboardNative.h"
+#include "YogaKeyboardReport.h"
+#endif
 using yoga::keylease::ResourceClaim;
 using yoga::keylease::Acquire;
 static bool reserve(void*, IOService*c,uint32_t n) { 
@@ -93,7 +132,68 @@ static void release(void*,IOService*c,uint32_t n) {
   assert(n==405 && currentlyOwned && !liveMaps && c->getProvider()->isOpen(c));
   currentlyOwned=false;++releases;
 }
+#ifdef YOGA_NATIVE_TRANSPORT_TEST
+extern "C" bool yoga_safe_mmio_wr32(volatile uint32_t *p,uint32_t v,uint64_t*) {
+  const auto addr=reinterpret_cast<uint64_t>(p);
+  assert(sim && currentlyOwned && addr>=0xb80000 && addr<0xb84000);
+  assert(!refusedProbe);
+  ++writes;
+  const auto off=addr-0xb80000;
+  if(off==GENI_M_CMD0 && failCommand && ++probeCommands==failCommand) {
+    refusedProbe=true;
+    return false;
+  }
+  if(off==GENI_M_CMD0 && armed) {
+    assert(fault==Fault::Command);
+    return false;
+  }
+  fixture_write(off,v);
+  if(off==GENI_I2C_RX_TRANS_LEN && fault!=Fault::None) {
+    armed=true;
+    if(fault==Fault::Clock) slowGcc=0x80000000;
+    if(fault==Fault::Lease) testNub->inactive=true;
+  }
+  return true;
+}
+void IODelay(unsigned us) {fixture_delay(us);}
+uint64_t mach_absolute_time() {return fixture_now();}
+void absolutetime_to_nanoseconds(uint64_t t,uint64_t *ns) {*ns=t;}
+static int domain;
+void *armcpu_yoga_kbd_irq_domain() {return &domain;}
+bool armcpu_yoga_kbd_irq_reserve(void*d,IOService*c,uint32_t n){return reserve(d,c,n);}
+bool armcpu_yoga_kbd_irq_owned(void*d,IOService*c,uint32_t n){return owns(d,c,n);}
+void armcpu_yoga_kbd_irq_release(void*d,IOService*c,uint32_t n){release(d,c,n);}
+IOService *yoga_native_keyboard_start(IOService *p,const yoga_input_session *s) {
+  assert(s->prepared && s->route.keyboard_ready);return p;
+}
+bool yoga_native_keyboard_deliver(IOService*,const yoga_input_session *s) {
+  uint8_t snapshot[8];
+  assert(yoga_native_keyboard_report(s,snapshot));
+  for(unsigned i=0;i<8;++i) assert(snapshot[i]==(i==2 && keys%2==0?0x2b:0));
+  ++keys;return true;
+}
+void yoga_native_keyboard_stop(IOService*) {++stops;}
+#ifdef YOGA_RELATIVE_EVENT_TRIAL
+constexpr bool paired=true;
+void *yoga_event_pointer_start(void *p,const yoga_input_session *s) {
+  assert(s->prepared && s->route.pointer_ready);return p;
+}
+bool yoga_event_pointer_deliver(void*,const yoga_legacy_pointer_report *r) {
+  const bool down=(pointers%2)==0;
+  assert(r->bytes[0]==down && r->bytes[1]==(down?5:0) &&
+         r->bytes[2]==(down?0xf9:0) && !r->bytes[3]);
+  ++pointers;return true;
+}
+void yoga_event_pointer_stop(void*) {++stops;}
+#else
+constexpr bool paired=false;
+#endif
+#endif
+#ifdef YOGA_NATIVE_TRANSPORT_TEST
+int main(int argc,char **argv) {
+#else
 int main() {
+#endif
  IOPlatformDevice nub;
  IOService client;client.parent=&nub;
  auto bind=[&]{
@@ -156,6 +256,123 @@ int main() {
  view->release();claim.releaseReadOnly();assert(!liveMaps&&releases==3&&!nub.isOpen(&client)&&!currentlyOwned);
  assert(!claim.mapEngineForWrite()&&mapsRW==1);
  assert(claim.pointerAttentionLevel()==-1);
+#ifdef YOGA_NATIVE_TRANSPORT_TEST
+ sim=true;
+ fixture_reset();
+ pointerOpt=paired;
+ yoga::keylease::NativeKeyboardTransport live;
+ const auto prior=reserves;
+ if(argc==3 && !strcmp(argv[1],"probe")) {
+    failCommand=unsigned(argv[2][0]-'0');
+    assert(failCommand && failCommand<=(paired?8u:4u));
+ }
+ const auto status=live.startSerialized(&nub,&client);
+ if(failCommand) {
+    assert(status==YOGA_SNAP_REFUSED_IO && refusedProbe && probeCommands==failCommand);
+    const auto &input=live.currentInput();
+    const bool touch=failCommand>4;
+    assert(input.attempted && !input.online && input.first_denial==SCOPED_GENI_DENY_WRITE_CALLBACK);
+    assert(input.target==(touch?YOGA_SNAP_TOUCHPAD:YOGA_SNAP_KEYBOARD));
+    assert(!keys && !pointers && stops==(touch?1u:0u));
+    assert(live.retired && live.resource.quarantined && currentlyOwned && !liveMaps);
+    assert(live.pollSerialized()==YOGA_INPUT_RETIRED);
+    live.stopSerialized();
+    for(auto byte:live.descriptor) assert(!byte);
+    printf("PASS descriptor command %u endpoint=%u no access after refusal\n",
+           failCommand,unsigned(input.target));
+    return 0;
+ }
+ if(status!=YOGA_SNAP_OK)
+   fprintf(stderr,"FAIL attach status=%u claim=%u writes=%u denial=%u reason=%u\n",
+           unsigned(status),unsigned(live.lastClaim),writes,live.currentInput().first_denial,
+           live.currentInput().retire_reason);
+ assert(status==YOGA_SNAP_OK && reserves==prior+1 && currentlyOwned);
+ const unsigned ticks=argc==1?64:2;
+ for(unsigned i=0;i<ticks;++i) {
+    const auto idleWrites=writes;
+    assert(live.pollSerialized()==YOGA_INPUT_IDLE && writes==idleWrites);
+    fixture_queue(i%2==0,paired);
+    assert(live.pollSerialized()==YOGA_INPUT_FRAME);
+    assert(keys==i+1 && pointers==(paired?i+1:0));
+    assert(fixture_line(0) && fixture_line(1));
+ }
+#ifdef YOGA_RELATIVE_EVENT_TRIAL
+ if(argc==1) {
+    // Independent GPIOs on one controller. Queue a full click before a tick,
+    // then press Tab while the pointer release is still waiting. One bounded
+    // read per ready endpoint must not lose the release or starve the key.
+    // Keep the complete history within the donor's fixed transfer log.
+    for(unsigned i=0;i<24;++i) {
+        const auto k=keys,p=pointers;
+        fixture_queue(1,2);
+        fixture_queue(0,2);
+        assert(live.pollSerialized()==YOGA_INPUT_IDLE); // keyboard status only
+        assert(keys==k && pointers==p+1 && !fixture_line(1));
+        assert(live.pair.pointer_frames==p+1 && !live.pair.key_published);
+        fixture_queue(1,0);
+        assert(live.pollSerialized()==YOGA_INPUT_FRAME);
+        assert(keys==k+1 && pointers==p+2 && fixture_line(1));
+        fixture_queue(0,0);
+        assert(live.pollSerialized()==YOGA_INPUT_FRAME);
+        assert(keys==k+2 && pointers==p+2 && fixture_line(0));
+        const auto beforeIdle=writes;
+        assert(live.pollSerialized()==YOGA_INPUT_IDLE && writes==beforeIdle);
+        assert(live.pair.pointer_frames==p+2 && !live.pair.key_published);
+        assert(reserves==prior+1 && currentlyOwned && !stops);
+    }
+    puts("PASS shared QUP: 24 staggered clicks and Tab cycles, idle writes zero");
+ }
+#endif
+ if(argc>=2) {
+    const struct {const char *name;Fault kind;unsigned expected;} injections[]={
+      {"gpio",Fault::PostArm,SCOPED_GENI_DENY_POST_ARM_GPIO},
+      {"read",Fault::Read,SCOPED_GENI_DENY_READ_CALLBACK},
+      {"clock",Fault::Clock,SCOPED_GENI_DENY_CLOCK_SOURCE},
+      {"lease",Fault::Lease,SCOPED_GENI_DENY_LEASE},
+      {"command",Fault::Command,SCOPED_GENI_DENY_WRITE_CALLBACK},
+    };
+    unsigned expected=0;
+    for(auto &entry:injections) if(!strcmp(argv[1],entry.name)) {
+      fault=entry.kind;expected=entry.expected;
+    }
+    assert(expected);
+    testNub=&nub;
+    const bool pointerFault=argc==3;
+    assert(!pointerFault || (paired && !strcmp(argv[2],"pointer")));
+    fixture_queue(1,pointerFault?2:paired);
+    const auto priorWrites=writes;
+    assert(live.pollSerialized()==YOGA_INPUT_RETIRED && armed);
+    const auto &input=live.currentInput();
+    assert(input.target==(pointerFault?YOGA_SNAP_TOUCHPAD:YOGA_SNAP_KEYBOARD));
+    assert(input.retire_reason==21 && input.first_denial==expected);
+    assert(writes==priorWrites+1+(fault==Fault::Command));
+    assert(keys==ticks && pointers==(paired?ticks:0u) && stops==(paired?2u:1u));
+    const auto lastRead=mmioReads,lastWrite=writes;
+    assert(live.pollSerialized()==YOGA_INPUT_RETIRED);
+    live.stopSerialized();
+    assert(mmioReads==lastRead && writes==lastWrite && !liveMaps && live.resource.quarantined);
+    printf("PASS fault=%s paired=%d endpoint=%u reason=21 denial=%u no retry\n",argv[1],paired,unsigned(input.target),expected);
+    return 0;
+ }
+ live.stopSerialized();
+ assert(stops==(paired?2u:1u) && releases==4 && !currentlyOwned && !liveMaps);
+ printf("PASS native owner: one reservation, %u keyboard, %u pointer callbacks, clean stop\n",keys,pointers);
+ sim=false;
+ // A failed transaction with earlier writes must quarantine the reservation
+ // without reading the engine again, even on a subsequent shutdown.
+ yoga::keylease::NativeKeyboardTransport transport;
+ auto &owned=transport.resource;
+ assert(owned.acquireReadOnly(&nub,&client,d)==Acquire::ReadyReadOnly);
+ transport.writeView=owned.mapEngineForWrite();
+ assert(transport.writeView);
+ transport.everWrote=true;
+ const auto before=mmioReads;
+ assert(transport.pollSerialized()==YOGA_INPUT_RETIRED);
+ transport.stopSerialized();
+ assert(mmioReads==before && !liveMaps && owned.quarantined && currentlyOwned);
+ assert(nub.isOpen(&client) && releases==4);
+ puts("PASS native teardown: lost lease, zero subsequent reads, maps detached, claim quarantined");
+#endif
  puts("PASS: exact pointer GPIO3 needs opt-in metadata, is read-only and shares one existing reservation");
  puts("PASS real ResourceClaim host simulation: flags, exact native private metadata, no maps before open + IRQ, fail-closed clean release, RO only before clock/pin gate and bounded write mapping.");
 }

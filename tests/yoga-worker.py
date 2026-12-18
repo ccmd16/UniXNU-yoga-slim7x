@@ -52,7 +52,12 @@ using display_test::yoga_xr10_copy_observed;
 #include <stdint.h>
 #include <stdlib.h>
 static unsigned calls;
-extern "C" uint64_t yoga_kbd_snapshot() { return (3ull << 32) | (getenv("YOGA_TEST_RETIRED") ? (33u | (21u << 16)) : 32u); }
+extern "C" uint64_t yoga_kbd_snapshot() { if(getenv("YOGA_TEST_ATTACH")) return 0x105u; return (3ull << 32) | (getenv("YOGA_TEST_RETIRED") ? (33u | (21u << 16)) : 32u); }
+extern "C" uint64_t yoga_input_pair_snapshot() {
+    if(getenv("YOGA_TEST_ATTACH")) return 2ull << 32;
+    return getenv("YOGA_TEST_RETIRED") ? (2ull << 32) | 17u : 0;
+}
+extern "C" uint32_t yoga_input_first_denial() { return 13; }
 extern "C" void yoga_qup0_bootstrap() { ++calls; }
 extern "C" unsigned test_yoga_bootstrap_count() { return calls; }
 """)
@@ -64,11 +69,18 @@ extern "C" unsigned test_yoga_bootstrap_count() { return calls; }
                    capture_output=True)
     _, _, strong = read_log(strong_log.read_bytes())
     assert b" ykb_state=32 ykb_frames=3" in strong and b" ykb_why=" not in strong
+    failed = work / "pointer-probe.bin"
+    subprocess.run([str(with_keyboard),str(failed),"0"],timeout=15,check=True,
+                   capture_output=True,env={**os.environ,"YOGA_TEST_ATTACH":"1"})
+    _, _, failed_payload = read_log(failed.read_bytes())
+    assert b" ykb_state=261 ykb_frames=0 ytp_frames=0 yinput_endpoint=2 yinput_denial=13" in failed_payload
+    assert b" ykb_why=" not in failed_payload
     stopped = work / "kbd-retired.bin"
     subprocess.run([str(with_keyboard), str(stopped), "0"], timeout=15, check=True,
                    capture_output=True, env={**os.environ, "YOGA_TEST_RETIRED": "1"})
     _, _, history = read_log(stopped.read_bytes())
-    assert b" ykb_state=33 ykb_frames=3 ykb_why=21" in history
+    assert b" ytp_frames=" not in strong and b" yinput_denial=" not in strong
+    assert b" ykb_state=33 ykb_frames=3 ytp_frames=17 yinput_endpoint=2 ykb_why=21 yinput_denial=13" in history
     for mode, expected in enumerate((None, b"hid=map_failed", b"hid=read_failed hid_esr=101",
                                      b"hid_fifo_disable=5 hid_check=fifo_disabled hid_reg=100 hid_raw=5",
                                      b"hid_fifo_disable=0 hid_check=idle",

@@ -28,16 +28,27 @@ static void deny(struct guarded_bus *b,enum scoped_geni_hid_denial stage) {
     b->denied=true;
     if(b->first_denial && !*b->first_denial) *b->first_denial=(uint32_t)stage;
 }
-static bool tool_owns(const struct guarded_bus *b) {
-    return !b->denied && b->lease->exclusive(b->lease->owner) &&
-           (!b->expected_irq || (b->lease->irq_quiesced &&
-                                 b->lease->irq_quiesced(b->lease->owner)));
+static bool tool_owns(struct guarded_bus *b) {
+    if (b->denied) return false;
+    if (!b->lease->exclusive(b->lease->owner)) {
+        deny(b, SCOPED_GENI_DENY_LEASE);
+        return false;
+    }
+    if (b->expected_irq && (!b->lease->irq_quiesced ||
+                            !b->lease->irq_quiesced(b->lease->owner))) {
+        deny(b, SCOPED_GENI_DENY_IRQ_LEASE);
+        return false;
+    }
+    return true;
 }
 static bool checked_read(struct guarded_bus *b, uint32_t reg, uint32_t *value) {
     if (!tool_owns(b) || reg >= GENI_WINDOW_BYTES || (reg & 3u) ||
-        (reg == GENI_RX_FIFO && !b->reading) ||
-        !b->lease->read(b->lease->owner, reg, value)) {
+        (reg == GENI_RX_FIFO && !b->reading)) {
         deny(b,SCOPED_GENI_DENY_GUARD_READ);
+        return false;
+    }
+    if (!b->lease->read(b->lease->owner, reg, value)) {
+        deny(b, SCOPED_GENI_DENY_READ_CALLBACK);
         return false;
     }
     return true;
@@ -72,7 +83,7 @@ static bool whitelist_write(const struct guarded_bus *b, uint32_t reg, uint32_t 
 static void donor_write(void *ctx,uint32_t reg,uint32_t value) {
     struct guarded_bus *b=ctx;
     if (!tool_owns(b) || !whitelist_write(b,reg,value)) {
-        deny(b,SCOPED_GENI_DENY_WRITE_POLICY);
+        deny(b, reg == GENI_M_CMD_CTRL ? SCOPED_GENI_DENY_RECOVERY : SCOPED_GENI_DENY_WRITE_POLICY);
         return;
     }
     /* The donor's MASKED start requests zero and its stop restores the
@@ -91,9 +102,12 @@ static void donor_write(void *ctx,uint32_t reg,uint32_t value) {
     if(reg==GENI_M_CMD0) {
         uint32_t clock;
         /* Own the controller first; hardware checks do not create a lease. */
-        if(!checked_read(b,GENI_SER_M_CLK_CFG,&clock) || clock!=b->config->serial_timebase ||
-           !b->lease->clocks(b->lease->owner)) {
+        if(!checked_read(b,GENI_SER_M_CLK_CFG,&clock) || clock!=b->config->serial_timebase) {
             deny(b,SCOPED_GENI_DENY_CLOCK);
+            return;
+        }
+        if (!b->lease->clocks(b->lease->owner)) {
+            deny(b, SCOPED_GENI_DENY_CLOCK_SOURCE);
             return;
         }
         if (b->input_only) {
@@ -105,6 +119,7 @@ static void donor_write(void *ctx,uint32_t reg,uint32_t value) {
             }
             /* Both operations use the original board whitelist. Never
              * launch if ownership, mask or address preconditions changed. */
+            if (!tool_owns(b)) return;
             b->attempted_write=true;
             if (!b->lease->write(b->lease->owner,GENI_I2C_RX_TRANS_LEN,b->expected_rx)) {
                 deny(b,SCOPED_GENI_DENY_ARM_READ_LENGTH);
@@ -120,6 +135,7 @@ static void donor_write(void *ctx,uint32_t reg,uint32_t value) {
             }
             b->pending_rx=false;
         }
+        if (!tool_owns(b)) return;
         ++b->commands;
         b->reading=(value>>GENI_OPCODE_SHIFT)==GENI_I2C_OP_READ;
     }
@@ -128,8 +144,12 @@ static void donor_write(void *ctx,uint32_t reg,uint32_t value) {
 }
 static uint64_t donor_time(void *ctx) {
     struct guarded_bus *b=ctx;
+    if (!tool_owns(b)) {
+        b->last += 500000u;
+        return b->last;
+    }
     uint64_t t=b->lease->micros(b->lease->owner);
-    if (!tool_owns(b) || ++b->ticks>100000u || t<b->start || t-b->start<b->last || t-b->start>=SCOPED_GENI_TRIAL_MAX_US) {
+    if (++b->ticks>100000u || t<b->start || t-b->start<b->last || t-b->start>=SCOPED_GENI_TRIAL_MAX_US) {
         deny(b,SCOPED_GENI_DENY_TIMEOUT_GUARD);
         /* Expedite bounded donor poll exit even after ownership was lost. */
         b->last+=500000u;
@@ -137,7 +157,7 @@ static uint64_t donor_time(void *ctx) {
     return b->last;
 }
 static void donor_delay(void *ctx,uint32_t us) {
-    const struct guarded_bus *b=ctx;
+    struct guarded_bus *b=ctx;
     if(tool_owns(b)) b->lease->pause(b->lease->owner, us);
 }
 static bool pristine_before_donor(struct guarded_bus *b) {
@@ -157,8 +177,11 @@ static bool pristine_before_donor(struct guarded_bus *b) {
             return false;
     }
     uint32_t scl;
-    return b->lease->clocks(b->lease->owner) &&
-           checked_read(b,GENI_I2C_TX_TRANS_LEN,&b->saved_tx) && b->saved_tx<=I2C_HID_MAX_INPUT &&
+    if (!b->lease->clocks(b->lease->owner)) {
+        if (b->first_denial && !*b->first_denial) *b->first_denial=SCOPED_GENI_DENY_CLOCK_SOURCE;
+        return false;
+    }
+    return checked_read(b,GENI_I2C_TX_TRANS_LEN,&b->saved_tx) && b->saved_tx<=I2C_HID_MAX_INPUT &&
            checked_read(b,GENI_I2C_RX_TRANS_LEN,&b->saved_rx) && b->saved_rx<=I2C_HID_MAX_RDESC &&
            checked_read(b,GENI_I2C_SCL_COUNTERS,&scl) &&
            (b->expected_irq ? scl==b->config->retained_scl :
@@ -179,17 +202,29 @@ static enum scoped_geni_hid_result start_transfer(const struct scoped_geni_hid_c
       const struct scoped_geni_hid_lease *lease,
       enum scoped_geni_hid_role target, struct guarded_bus *guard,
       struct geni_i2c *engine, bool input, uint32_t expected_rx, uint32_t *failure, uint32_t *first_denial) {
-    if (!scoped_geni_hid_config_valid(config) || !lease || !lease->owner ||
+    if (!scoped_geni_hid_config_valid(config) ||
+        (target==SCOPED_GENI_KEYBOARD && !config->key.address) ||
+        (target==SCOPED_GENI_TOUCHPAD && !config->relative.address) || !lease || !lease->owner ||
         lease->controller_phys!=config->controller_phys || !lease->exclusive ||
         !lease->read || !lease->write || !lease->micros || !lease->pause || !lease->clocks ||
-        (target!=SCOPED_GENI_KEYBOARD && target!=SCOPED_GENI_TOUCHPAD) || !lease->exclusive(lease->owner))
+        (target!=SCOPED_GENI_KEYBOARD && target!=SCOPED_GENI_TOUCHPAD))
         return SCOPED_GENI_UNOWNED;
+    if (!lease->exclusive(lease->owner)) {
+        if (first_denial) *first_denial=SCOPED_GENI_DENY_LEASE;
+        return SCOPED_GENI_UNOWNED;
+    }
     *guard=(struct guarded_bus){ .lease=lease, .config=config, .target=target, .input_only=input, .expected_rx=expected_rx,
         .address=target==SCOPED_GENI_KEYBOARD?config->key.address:config->relative.address, .first_denial=first_denial, .start=lease->micros(lease->owner) };
     uint32_t irq;
     if (!checked_read(guard,GENI_M_IRQ_EN,&irq)) return SCOPED_GENI_REFUSED_IO;
-    if (irq && (irq!=config->retained_irq_mask || !lease->irq_quiesced ||
-                !lease->irq_quiesced(lease->owner))) return SCOPED_GENI_UNREADY;
+    if (irq && irq!=config->retained_irq_mask) {
+        if (first_denial) *first_denial=SCOPED_GENI_DENY_IRQ_CHANGED;
+        return SCOPED_GENI_UNREADY;
+    }
+    if (irq && (!lease->irq_quiesced || !lease->irq_quiesced(lease->owner))) {
+        if (first_denial) *first_denial=SCOPED_GENI_DENY_IRQ_LEASE;
+        return SCOPED_GENI_UNREADY;
+    }
     guard->expected_irq=irq;
     if(!pristine_before_donor(guard))return guard->denied?SCOPED_GENI_REFUSED_IO:SCOPED_GENI_UNREADY;
     if (input) {
@@ -227,10 +262,20 @@ scoped_geni_hid_probe(const struct scoped_geni_hid_config *config,
                     const struct scoped_geni_hid_lease *lease, enum scoped_geni_hid_role target,
                     uint8_t *desc_buffer, uint32_t capacity, struct scoped_geni_hid_report *out)
 {
+    return scoped_geni_hid_probe_diagnostic(config,lease,target,desc_buffer,capacity,out,NULL);
+}
+
+enum scoped_geni_hid_result
+scoped_geni_hid_probe_diagnostic(const struct scoped_geni_hid_config *config,
+                    const struct scoped_geni_hid_lease *lease, enum scoped_geni_hid_role target,
+                    uint8_t *desc_buffer, uint32_t capacity, struct scoped_geni_hid_report *out,
+                    uint32_t *first_denial)
+{
+    if(first_denial) *first_denial=0;
     if(!desc_buffer || !capacity || !out) return SCOPED_GENI_UNOWNED;
     struct guarded_bus guard;
     struct geni_i2c engine;
-    enum scoped_geni_hid_result result=start_transfer(config,lease,target,&guard,&engine,false,0,&out->donor_failure,NULL);
+    enum scoped_geni_hid_result result=start_transfer(config,lease,target,&guard,&engine,false,0,&out->donor_failure,first_denial);
     if (result!=SCOPED_GENI_OK) return result;
     result=SCOPED_GENI_FAILED_TRANSFER;
     uint8_t raw[I2C_HID_DESC_BYTES];
@@ -278,10 +323,11 @@ scoped_geni_hid_read(const struct scoped_geni_hid_config *config,
          * The donor instance/virtual IRQ mask are entirely stack local. */
         const uint32_t tx=guard.saved_tx, rx=guard.saved_rx;
         guard.denied=false;
+        if (first_denial) *first_denial=0;
         if (pristine_before_donor(&guard) && guard.saved_tx==tx && guard.saved_rx==rx) {
-            if(first_denial) *first_denial=0;
             return SCOPED_GENI_NO_ATTENTION;
         }
+        deny(&guard, SCOPED_GENI_DENY_REVALIDATION);
         return SCOPED_GENI_REFUSED_IO;
     }
     enum scoped_geni_hid_result stopped=end_transfer(&guard,&engine);

@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tomllib
 
+EVENT_DECL_SHA = "9f9e51072c66a315f68438872303fa8cf851fedb96988db0216324008390f620"
 CORE = "6f346bb4616a5e04e97f7d8fbc5d6a301fb2e7f4"
 HID = "e31e90a24c27ad6cbe981650d12a1a4124065b03"
 DONOR = "a33e9de7dcdf7f6b5615c5b37a60a2cfacfb90a8"
@@ -123,6 +124,51 @@ def save_report(path, report):
     tmp.replace(path)
 
 
+def publisher_edges(imports, keyboard, pointer):
+    """Match the exact six external names, including C++ argument mangling."""
+    result={}
+    for op in ("start","deliver","stop"):
+        key="_yoga_native_keyboard_"+op
+        base="yoga_event_pointer_"+op
+        prefix=f"__Z{len(base)}{base}"
+        matched=[symbol for symbol in imports if symbol.startswith(prefix)]
+        need(key in imports and key in keyboard and key not in pointer,
+             f"missing or ambiguous keyboard callback: {op}")
+        need(len(matched)==1 and matched[0] in pointer and matched[0] not in keyboard,
+             f"missing, ambiguous or mismatched pointer callback: {op}")
+        result[op]={"keyboard":key,"pointer":matched[0]}
+    return result
+
+
+def check_pointer_registration(obj, out, owner_imports, objcopy, slot_count):
+    """Prepare a disposable late object. Never add it to the boot archive."""
+    check = run_path(str(DEVICE/"tools/check-yoga-event-pointer-object.py"))
+    lifecycle = run_path(str(DEVICE/"tools/qualify-yoga-hid-inert-link.py"))
+    original = obj.read_bytes()
+    symbol = check["initializer"](original)["object_initializer"]
+    need(symbol in owner_imports and "_OSKextRegisterBoardClasses" in owner_imports,
+         "paired owner lacks the pointer constructor or registrar")
+    layout = check["ABI"]["layout"]
+    def definition(data):
+        candidates = [(kind,section) for name,kind,section,_ in layout(data)[1] if name==symbol]
+        need(len(candidates)==1 and candidates[0][1]!=0, "missing or duplicate pointer constructor")
+        return candidates[0][0]
+    need(definition(original)==0x0e,"pointer initializer must begin as local text")
+    late = out/"YogaNativeEventPointer.late.o"
+    need(not late.exists(),"refusing to reuse an earlier class object")
+    subprocess.run([str(objcopy),"--remove-section=__DATA,__mod_init_func",
+                    "--globalize-symbol="+symbol,str(obj),str(late)],check=True,timeout=60)
+    data = late.read_bytes()
+    lifecycle["check_no_mod_init"](data,False)
+    need(definition(data)==0x0f and obj.read_bytes()==original,
+         "pointer constructor export or source preservation failed")
+    slots = check["ABI"]["slots"]
+    need(slots(original,slot_count,table=check["TABLE"])==slots(data,slot_count,table=check["TABLE"]),
+         "pointer slot targets changed during initializer conversion")
+    return dict(symbol=symbol,late_sha256=sha(late),automatic_entries=0,
+                registered_at_runtime=False,link_qualified=False)
+
+
 def compile_owned_yoga(core, tree, donor, out, target, helpers, upstream, workdir, includes,
                        donorheaders, kernel_sdk, roots, report, *, relative_event=False):
     """Compile one real hardware-owner stack; do not activate any driver."""
@@ -161,6 +207,36 @@ def compile_owned_yoga(core, tree, donor, out, target, helpers, upstream, workdi
              f"real profile physical input unit failed to compile: {name}")
         target["check_object"](output.read_bytes(),name)
         objects[output.name]=sha(output)
+    if relative_event:
+        # The paired owner always references both publishers, even when
+        # pointer support is not requested at runtime. Keep all three
+        # translation units on exactly the same recorded C++ recipe.
+        key_src=root/"YogaNativeKeyboard.cpp"
+        key_obj=inputs/"YogaNativeKeyboard.o"
+        key_header=kernel_sdk/"HIDDriverKit/IOHIDDevice.h"
+        need(key_header.is_file(),"missing generated IOHIDDevice header")
+        cmd=helpers["compile_command"](upstream,key_src,key_obj,
+            ["-I",str(includes),"-I",str(donorheaders),"-idirafter",str(kernel_sdk)],
+            ["-I",str(tree/".cache/xnu-work/osfmk")])
+        need(compile_logged(cmd,workdir,out/"paired-keyboard.log",roots)==0,
+             "paired keyboard publisher did not compile")
+        target["check_object"](key_obj.read_bytes(),"paired keyboard publisher")
+        objects[key_obj.name]=sha(key_obj)
+        event_obj=out/"YogaNativeEventPointer.o"
+        need(sha(event_obj)==report["object_sha256"],"pointer object changed during audit")
+        def names(path,flags):
+            return import_names(capture(["xcrun","nm","-j",flags,str(path)]))
+        report["paired_callbacks"]=publisher_edges(names(own_out,"-u"),
+            names(key_obj,"-gU"),names(event_obj,"-gU"))
+        report["keyboard_source_sha256"]=sha(key_src)
+        report["generated_hid_header_sha256"]=sha(key_header)
+        report["keyboard_imports"]=names(key_obj,"-u")
+        report["pointer_imports"]=names(event_obj,"-u")
+        report["owner_imports"]=names(own_out,"-u")
+        save_report(out/"report.json",report)
+        report["pointer_registration"]=check_pointer_registration(
+            event_obj,out,report["owner_imports"],"llvm-objcopy",
+            report["event_class"]["authenticated_slots"])
     report["owned_provider_compile"]={"objects": objects,"without_auto_registration": True,
         "armcpu_binding_included":False,"hardware_active":False}
     save_report(out/"report.json",report)
@@ -243,6 +319,8 @@ def main():
         for name in ("IOHIDEventService.h","IOHIDUtility.h"):
             blob=subprocess.check_output(["git","-C",str(header_source),"show",
                                           HID+":IOHIDFamily/"+name],timeout=10)
+            need(name!="IOHIDEventService.h" or hashlib.sha256(blob).hexdigest()==EVENT_DECL_SHA,
+                 "unreviewed EventService header for declaration adapter")
             into=event/name
             into.write_bytes(blob)
             inputs[str(into.relative_to(includes))]=sha(into)
@@ -267,16 +345,24 @@ def main():
     target["check_object"](obj.read_bytes(),"native HID profile object")
     if args.relative_event_pointer:
         source=out/"EventServiceSizeWitness.cpp"
-        source.write_text('#include <IOKit/hidevent/IOHIDEventService.h>\n'
-                          'extern "C" const unsigned long long YogaHidBaseSizeWitness=sizeof(IOHIDEventService);\n')
+        source.write_text('#include "YogaEventServiceDeclarations.h"\n'
+                          '#pragma clang diagnostic push\n'
+                          '#pragma clang diagnostic ignored "-Wdeprecated-declarations"\n'
+                          'extern "C" const unsigned long long YogaHidBaseSizeWitness=sizeof(IOHIDEventService);\n'
+                          '#pragma clang diagnostic pop\n')
         witness=out/"EventServiceSizeWitness.o"
         check=helpers["compile_command"](upstream,source,witness,
-            ["-I",str(includes),"-idirafter",str(kernel_sdk)],["-I",str(tree/".cache/xnu-work/osfmk")])
+            ["-I",str(includes),"-I",str(DEVICE/"package/yoga-input-lab"),
+             "-idirafter",str(kernel_sdk)],["-I",str(tree/".cache/xnu-work/osfmk")])
         need(compile_logged(check,workdir,out/"event-size.log",roots)==0,"retained EventService size witness failed")
         target["check_object"](witness.read_bytes(),"exact EventService size witness")
         verifier=run_path(str(DEVICE/"tools/check-yoga-event-pointer-object.py"))
         report=dict(profile="macos-27.3-26C5035r",architecture="arm64e-apple-ios27.0",
-                    core_commit=CORE,selected_compiler=version,header_sha256=inputs,
+                    core_commit=CORE,hid_public_commit=HID,donor_commit=DONOR,
+                    link_qualified=False,runtime_qualified=False,inherited_targets_verified=False,
+                    selected_compiler=version,header_sha256=inputs,
+                    event_declaration_adapter_sha256=sha(src.with_name("YogaEventServiceDeclarations.h")),
+                    declaration_mode="pinned-apple-nonprivate-class-declarations",
                     generated_event_header_sha256=sha(generated),publisher_sha256=sha(src),
                     object_sha256=sha(obj),kernel_recipe_sha256=sha(recorded),hardware_active=False)
         report["event_class"]=verifier["verify"](obj.read_bytes(),witness.read_bytes(),
@@ -284,7 +370,7 @@ def main():
         save_report(out/"report.json",report)
         compile_owned_yoga(core,tree,donor,out,target,helpers,upstream,workdir,includes,
                            donorheaders,kernel_sdk,roots,report,relative_event=True)
-        print("PASS real exact EventService object, size/slot comparison and owner object; no linkage or boot")
+        print("PASS paired publisher objects and owner callbacks; inherited ABI, link and boot unverified")
         return
     undefined=import_names(capture(["xcrun","nm","-j","-u",str(obj)]))
     defined=import_names(capture(["xcrun","nm","-j",str(obj)]))

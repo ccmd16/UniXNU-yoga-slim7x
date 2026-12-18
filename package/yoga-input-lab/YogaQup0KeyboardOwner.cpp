@@ -10,11 +10,25 @@ extern "C" kmod_info_t g_kernel_kmod_info;
 extern "C" OSReturn OSKextRegisterBoardClasses(const char *,void (*)(void));
 extern "C" void yoga_qup0_owner_static_init(void)
     __asm__("__GLOBAL__sub_I_YogaQup0KeyboardOwner.cpp");
+#if defined(YOGA_RELATIVE_EVENT_TRIAL)
+// Defined only by the late pointer object. The ordinary compiler object
+// keeps this symbol local, so it cannot satisfy this cross-file reference.
+extern "C" void yoga_qup0_pointer_static_init(void)
+    __asm__("__GLOBAL__sub_I_YogaNativeEventPointer.cpp");
+#endif
 
 static uint32_t gYogaKbdPhase=0;
 static uint32_t gYogaKbdFrames=0;
 extern "C" {
 static uint32_t gYogaInputFirstDenial=0;
+#if defined(YOGA_RELATIVE_EVENT_TRIAL)
+static uint32_t gYogaPointerFrames=0;
+static uint32_t gYogaRetiredEndpoint=0;
+uint64_t yoga_input_pair_snapshot() {
+    return (uint64_t(__atomic_load_n(&gYogaRetiredEndpoint,__ATOMIC_ACQUIRE))<<32) |
+           __atomic_load_n(&gYogaPointerFrames,__ATOMIC_RELAXED);
+}
+#endif
 uint32_t yoga_input_first_denial() {
     return __atomic_load_n(&gYogaInputFirstDenial,__ATOMIC_ACQUIRE);
 }
@@ -43,11 +57,29 @@ class YogaQup0KeyboardOwner final : public IOService {
             owner->attempted=true;
             const auto status=owner->device.startSerialized(owner->getProvider(),owner);
             owner->setProperty("yoga-kbd-start-result",uint32_t(status),32);
+            if(status!=YOGA_SNAP_OK) {
+                const auto &input=owner->device.currentInput();
+                __atomic_store_n(&gYogaInputFirstDenial,input.first_denial,__ATOMIC_RELEASE);
+#if defined(YOGA_RELATIVE_EVENT_TRIAL)
+                if(owner->device.usePointer && input.attempted)
+                    __atomic_store_n(&gYogaRetiredEndpoint,uint32_t(input.target),__ATOMIC_RELEASE);
+#endif
+            }
             yogaKbdPhase(status==YOGA_SNAP_OK ? 32u :
                         0x100u | (uint32_t(owner->device.lastClaim)<<4) | uint32_t(status));
             if(status!=YOGA_SNAP_OK) return;
         } else {
             const auto result=owner->device.pollSerialized();
+#if defined(YOGA_RELATIVE_EVENT_TRIAL)
+            if(owner->device.usePointer) {
+                const auto &pair=owner->device.pair;
+                __atomic_store_n(&gYogaPointerFrames,pair.pointer_frames,__ATOMIC_RELAXED);
+                if(pair.retired && pair.key_published)
+                    __atomic_add_fetch(&gYogaKbdFrames,1u,__ATOMIC_RELAXED);
+                if(pair.retired)
+                    __atomic_store_n(&gYogaRetiredEndpoint,uint32_t(pair.selected),__ATOMIC_RELEASE);
+            }
+#endif
             if(result==YOGA_INPUT_RETIRED) {
                 owner->setProperty("yoga-kbd-retired",kOSBooleanTrue);
                 const auto &input=owner->device.currentInput();
@@ -141,6 +173,18 @@ extern "C" IOService *yoga_qup0_attach_keyboard_owner(IOService *nub) {
     if(__atomic_exchange_n(&attempted,true,__ATOMIC_ACQ_REL) ||
        OSKextRegisterBoardClasses(g_kernel_kmod_info.name,yoga_qup0_owner_static_init)!=kOSReturnSuccess)
         return nullptr;
+#if defined(YOGA_RELATIVE_EVENT_TRIAL)
+    // Use the same one-shot board registration path as the keyboard. Do
+    // this before opening the controller or scheduling the first timer.
+    unsigned pointerMode=0;
+    if(PE_parse_boot_argn("ytp",&pointerMode,sizeof(pointerMode))) {
+        if(pointerMode!=1 || !yoga::keylease::ResourceClaim::pointerBinding(nub))
+            return nullptr;
+        if(OSKextRegisterBoardClasses(g_kernel_kmod_info.name,
+                                      yoga_qup0_pointer_static_init)!=kOSReturnSuccess)
+            return nullptr;
+    }
+#endif
     auto *owner=OSTypeAlloc(YogaQup0KeyboardOwner);
     if(!owner) return nullptr;
     const bool attached=owner->init() && owner->attach(nub);

@@ -3,12 +3,53 @@
 """Fail-closed comparison against the exact #104 retained EventService vtable."""
 from argparse import ArgumentParser
 import json
+from struct import unpack_from
 from pathlib import Path
 from runpy import run_path
 
 ABI=run_path(str(Path(__file__).with_name("check-yoga-hid-slot-abi.py")))
 SELECT=run_path(str(Path(__file__).with_name("select-hid-event-abi.py")))["select"]
 TABLE="__ZTV22YogaNativeEventPointer"
+
+def initializer(obj):
+    """Check a project-owned relocatable object only, not final execution."""
+    need=ABI["require"]
+    sections,symbols=ABI["layout"](obj)
+    expected="__GLOBAL__sub_I_YogaNativeEventPointer.cpp"
+    offset=32
+    entries=[]
+    names=[]
+    for _ in range(unpack_from("<I",obj,16)[0]):
+        cmd,size=unpack_from("<II",obj,offset)
+        if cmd==0x19:
+            for i in range(unpack_from("<I",obj,offset+64)[0]):
+                row=offset+72+i*80
+                name,seg=unpack_from("<16s16s",obj,row)
+                name,seg=name.rstrip(b"\0"),seg.rstrip(b"\0")
+                names.append((seg,name))
+                kind=unpack_from("<I",obj,row+64)[0]&255
+                if kind in (9,0x16) or name in (b"__mod_init_func",b"__init_offsets"):
+                    need((seg,name,kind)==(b"__DATA",b"__mod_init_func",9),
+                         "unexpected pointer initializer section")
+                    entries.append(sections[len(names)-1])
+        offset+=size
+    need(len(entries)==1,"expected one pointer initializer section")
+    _,length,where,rel,count=entries[0]
+    need(length==8 and count==1 and where+8<=len(obj) and rel+8<=len(obj)
+         and obj[where:where+8]==bytes(8),"invalid pointer initializer extent or addend")
+    at,info=unpack_from("<iI",obj,rel)
+    idx=info&0xffffff
+    need(at==0 and info>>24==14 and idx<len(symbols),"invalid pointer constructor relocation")
+    symbol,kind,section,address=symbols[idx]
+    need(symbol==expected and kind&0xee==0x0e and 0<section<=len(names)
+         and names[section-1]==(b"__TEXT",b"__text")
+         and sum(n==expected for n,*_ in symbols)==1,"wrong pointer constructor target")
+    va,span,_,_,_=sections[section-1]
+    need(va<=address<va+span,"constructor outside text")
+    need(not any(n=="_OSKextRegisterBoardClasses" for n,*_ in symbols),
+         "automatic and explicit registration need a new lifecycle audit")
+    return dict(object_initializer=expected,final_execution_verified=False)
+
 
 def verify(obj,witness,receipt,profile_name):
     profile,rows=SELECT(profile_name,"arm64e",receipt)
@@ -25,7 +66,11 @@ def verify(obj,witness,receipt,profile_name):
                        "expected native dispatch slot is intercepted")
     own={index for index,(name,_) in enumerate(actual) if "22YogaNativeEventPointer" in name}
     ABI["require"](own and relative not in own and wheel not in own,"unexpected override in pointing dispatch")
-    return dict(base_instance_size=size,authenticated_slots=len(actual),override_count=len(own),
+    controls={str(i):actual[i][0] for i in profile["inheritance_controls"]}
+    ABI["require"](not own.intersection(profile["inheritance_controls"]),
+                   "unexpected local override in inherited controls")
+    return dict(initialization=initializer(obj),inherited_control_symbols=controls,
+                inherited_targets_verified=False,base_instance_size=size,authenticated_slots=len(actual),override_count=len(own),
                 retained_profile_only=True,link_qualified=False,runtime_qualified=False)
 
 if __name__=="__main__":

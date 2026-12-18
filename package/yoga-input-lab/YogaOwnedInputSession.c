@@ -26,7 +26,9 @@ enum yoga_snap_result yoga_input_prepare(struct yoga_input_session *s,
         (target!=YOGA_SNAP_KEYBOARD && target!=YOGA_SNAP_TOUCHPAD)) return YOGA_SNAP_UNOWNED;
     if(s->attempted) return YOGA_SNAP_ALREADY_ATTEMPTED;
     s->attempted=true;
-    enum yoga_snap_result status=yoga_snap_probe_one(lease,target,work,cap,&s->report);
+    s->target=target; /* retain endpoint on a failed probe, never the descriptor bytes */
+    enum yoga_snap_result status=yoga_snap_probe_one_diagnostic(
+        lease,target,work,cap,&s->report,&s->first_denial);
     if(status==YOGA_SNAP_OK) {
         const bool bound=target==YOGA_SNAP_KEYBOARD?
             yoga_physical_bind_keyboard(&s->route,work,s->report.descriptor.rdesc_length):
@@ -36,7 +38,6 @@ enum yoga_snap_result yoga_input_prepare(struct yoga_input_session *s,
     wipe(work,cap);
     if(status==YOGA_SNAP_OK) {
         s->owner=lease;
-        s->target=target;
         s->prepared=true;
     }
     return status;

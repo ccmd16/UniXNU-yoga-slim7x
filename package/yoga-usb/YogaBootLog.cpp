@@ -12,6 +12,7 @@ extern "C" unsigned yoga_paced_opens(void);
 // An actual definition is required for Darwin's host tests and/or a baseline
 // kernel without the optional owner; the owned archive supplies the strong one.
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_kbd_snapshot() { return 0; }
+extern "C" __attribute__((weak,noinline)) uint64_t yoga_input_pair_snapshot() { return 0; }
 extern "C" __attribute__((weak,noinline)) uint32_t yoga_input_first_denial() { return 0; }
 extern "C" void yoga_display_sample(yoga::DisplaySample *) __attribute__((weak));
 static void storeByte(uint64_t index, char value);
@@ -235,8 +236,16 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
     if (uint32_t(kbd)) {
         literal(" ykb_state="); decimal(uint32_t(kbd) & 0xffffu);
         literal(" ykb_frames="); decimal(kbd >> 32);
-        if ((uint32_t(kbd) & 0xffffu)==33 && (uint32_t(kbd)>>16)) {
+        const uint64_t pair=yoga_input_pair_snapshot();
+        if(pair) {
+            literal(" ytp_frames="); decimal(uint32_t(pair));
+            if(pair>>32) {literal(" yinput_endpoint="); decimal(pair>>32);}
+        }
+        const uint32_t state=uint32_t(kbd)&0xffffu;
+        if (state==33 && (uint32_t(kbd)>>16)) {
             literal(" ykb_why="); decimal(uint32_t(kbd)>>16);
+        }
+        if (state==33 || (state&0xff00u)==0x100u) {
             const uint32_t first=yoga_input_first_denial();
             if(first) {literal(" yinput_denial="); decimal(first);}
         }

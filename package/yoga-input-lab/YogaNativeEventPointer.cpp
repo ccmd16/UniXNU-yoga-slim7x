@@ -8,7 +8,12 @@
  */
 #include <IOKit/IOService.h>
 #include <IOKit/IOWorkLoop.h>
+#if defined(YOGA_RELATIVE_EVENT_HOST_MODEL)
 #include <IOKit/hidevent/IOHIDEventService.h>
+#else
+#include "YogaEventServiceDeclarations.h"
+#endif
+#include <IOKit/hid/IOHIDDeviceKeys.h>
 #include <IOKit/hid/IOHIDKeys.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSDictionary.h>
@@ -29,6 +34,12 @@ bool admitted(IOService *provider,const yoga_input_session *s)
 int32_t delta(uint8_t byte) { return byte < 128u ? byte : int32_t(byte)-256; }
 }
 
+// The SDK alternate declaration path deprecates the class without changing
+// its ABI. Ordinary direct dispatch is the only facility used here.
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#endif
 class YogaNativeEventPointer final : public IOHIDEventService {
     OSDeclareDefaultStructors(YogaNativeEventPointer)
     IOService *physicalOwner=nullptr;
@@ -108,7 +119,9 @@ void *yoga_event_pointer_start(void *p,const yoga_input_session *s)
     const bool started=attached && admitted(provider,s) && device->start(provider);
     if(started) {
         if(admitted(provider,s)) {
-            if(!(device->getState()&kIOServiceRegisteredState)) device->registerService();
+            // Pinned IOHIDEventService::start requests asynchronous matching
+            // unless the base explicitly suppresses registration. A clear
+            // registered bit here does not mean a second request is needed.
             return static_cast<IOService *>(device);
         }
         (void)device->terminate(kIOServiceSynchronous);
@@ -130,3 +143,6 @@ void yoga_event_pointer_stop(void *d)
     (void)device->terminate(kIOServiceSynchronous);
     device->release();
 }
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif

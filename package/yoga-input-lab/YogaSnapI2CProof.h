@@ -39,6 +39,9 @@
 #define YOGA_DENY_TIMEOUT_GUARD SCOPED_GENI_DENY_TIMEOUT_GUARD
 
 enum yoga_snap_result
+yoga_snap_probe_one_diagnostic(const struct yoga_snap_lease *,enum yoga_snap_hid_target,
+                     uint8_t *,uint32_t,struct yoga_snap_report *,uint32_t *);
+enum yoga_snap_result
 yoga_snap_probe_one(const struct yoga_snap_lease *lease, enum yoga_snap_hid_target target,
                     uint8_t *desc_buffer, uint32_t capacity, struct yoga_snap_report *result);
 enum yoga_snap_result

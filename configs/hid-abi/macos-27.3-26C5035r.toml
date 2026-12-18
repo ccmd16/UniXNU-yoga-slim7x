@@ -7,6 +7,8 @@ slot_evidence_sha256 = "b6cc6986d8b4fde2a6f9be3784824c611f1a22e626fbdf6d21ad4db3
 original_event_service_instance_size = 200
 authenticated_slots = 326
 control_slots = 334
+# Report compiler targets. These do not prove equality with stock.
+inheritance_controls = [12, 16]
 
 [dispatch_slots]
 relative = 288

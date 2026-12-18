@@ -2,8 +2,10 @@
 #pragma once
 #include "YogaQup0ResourceClaim.h"
 #include "YogaNativeKeyboard.h"
+extern "C" {
+#include "YogaSharedPoll.h"
+}
 #if defined(YOGA_RELATIVE_EVENT_TRIAL)
-#include "YogaPointerWorker.h"
 #include "YogaNativeEventPointer.h"
 #endif
 #include <IOKit/IOLib.h>
@@ -11,7 +13,6 @@
 #include <mach/mach_time.h>
 
 extern "C" {
-#include "YogaKeyboardWorker.h"
 bool yoga_safe_mmio_wr32(volatile uint32_t *,uint32_t,uint64_t *);
 void *armcpu_yoga_kbd_irq_domain();
 bool armcpu_yoga_kbd_irq_reserve(void *,IOService *,uint32_t);
@@ -21,15 +22,16 @@ void armcpu_yoga_kbd_irq_release(void *,IOService *,uint32_t);
 
 namespace yoga::keylease {
 /* Called only from one ResourceClaim-owning IOService work loop. No
- * constructors install a match, boot hook or timer. The keyboard-only
- * prototype has no DMA, raw report logging, recovery reset or retry. */
+ * constructors install a match, boot hook or timer. Both endpoints use
+ * the same controller reservation, descriptor scratch space and I/O gate. */
 struct NativeKeyboardTransport {
     ResourceClaim resource;
     IOMemoryMap *writeView=nullptr;
     yoga_keyboard_worker worker{};
 #if defined(YOGA_RELATIVE_EVENT_TRIAL)
     yoga_pointer_worker pointer{};
-    bool usePointer=false; // exactly one endpoint commissioned per attachment
+    bool usePointer=false;
+    yoga_shared_poll pair{YOGA_SNAP_KEYBOARD, false, false, 0};
 #endif
     struct yoga_snap_lease lease{};
     bool everWrote=false, retired=false;
@@ -44,8 +46,9 @@ struct NativeKeyboardTransport {
     static int attention(void *p,enum yoga_snap_hid_target target) {
         if(!exclusive(p)) return -1;
 #if defined(YOGA_RELATIVE_EVENT_TRIAL)
-        if(self(p)->usePointer)
-            return target==YOGA_SNAP_TOUCHPAD ? self(p)->resource.pointerAttentionLevel() : -1;
+        if (target != self(p)->pair.selected) return -1;
+        if (target == YOGA_SNAP_TOUCHPAD && self(p)->usePointer)
+            return self(p)->resource.pointerAttentionLevel();
 #endif
         return target==YOGA_SNAP_KEYBOARD ? self(p)->resource.attentionLevel() : -1;
     }
@@ -79,14 +82,24 @@ struct NativeKeyboardTransport {
         // checks lengths, descriptor pointer and command phase before it
         // calls here, and virtualizes its IRQ mask requests.
 #if defined(YOGA_RELATIVE_EVENT_TRIAL)
-        const uint32_t dev=(x->usePointer ? YOGA_BOARD_PTR_ADDRESS : YOGA_BOARD_KBD_ADDRESS)<<GENI_I2C_ADDR_SHIFT;
+        const bool touch=x->usePointer && x->pair.selected==YOGA_SNAP_TOUCHPAD;
+        const uint32_t dev=(touch ? YOGA_BOARD_PTR_ADDRESS : YOGA_BOARD_KBD_ADDRESS)
+                           <<GENI_I2C_ADDR_SHIFT;
 #else
         constexpr uint32_t dev=YOGA_BOARD_KBD_ADDRESS<<GENI_I2C_ADDR_SHIFT;
 #endif
         switch(off) {
         case GENI_M_CMD0:
-            if(!stableClock(p) ||
-               (value!=((GENI_I2C_OP_READ<<GENI_OPCODE_SHIFT)|dev) &&
+            // This final board check runs after the shared transport has
+            // armed RX. Preserve its cause before the generic write callback
+            // can only report false. Do not re-read hardware to diagnose it.
+            if(!stableClock(p)) {
+                auto &input=x->currentInput();
+                if(input.attempted && !input.first_denial)
+                    input.first_denial=SCOPED_GENI_DENY_CLOCK_SOURCE;
+                return false;
+            }
+            if((value!=((GENI_I2C_OP_READ<<GENI_OPCODE_SHIFT)|dev) &&
                 value!=((GENI_I2C_OP_WRITE<<GENI_OPCODE_SHIFT)|dev|GENI_I2C_STOP_STRETCH)))
                 return false;
             break;
@@ -166,48 +179,50 @@ struct NativeKeyboardTransport {
             stopSerialized();return YOGA_SNAP_UNREADY;
         }
         lease={this,ResourceClaim::QupAddress,exclusive,read,write,micros,pause,stableClock,irqQuiet,attention};
+        const yoga_keyboard_publisher pub{ioserviceOwner,attachOutput,deliverOutput,detachOutput};
+        auto result=yoga_keyboard_worker_start(&worker,&lease,&pub,descriptor,sizeof(descriptor));
 #if defined(YOGA_RELATIVE_EVENT_TRIAL)
-        if(usePointer) {
+        if(result==YOGA_SNAP_OK && usePointer) {
+            pair.selected=YOGA_SNAP_TOUCHPAD;
             const yoga_pointer_publisher events{ioserviceOwner,yoga_event_pointer_start,
                                                  yoga_event_pointer_deliver,yoga_event_pointer_stop};
-            const auto result=yoga_pointer_worker_start(&pointer,&lease,&events,descriptor,sizeof(descriptor));
-            if(result!=YOGA_SNAP_OK) stopSerialized();
-            return result;
+            result=yoga_pointer_worker_start(&pointer,&lease,&events,descriptor,sizeof(descriptor));
         }
 #endif
-        const yoga_keyboard_publisher pub{ioserviceOwner,attachOutput,deliverOutput,detachOutput};
-        const auto result=yoga_keyboard_worker_start(&worker,&lease,&pub,descriptor,sizeof(descriptor));
-        if(result!=YOGA_SNAP_OK) stopSerialized();
+        if(result!=YOGA_SNAP_OK) stopSerialized(false);
         return result;
     }
     yoga_input_session &currentInput() {
 #if defined(YOGA_RELATIVE_EVENT_TRIAL)
-        if(usePointer) return pointer.input;
+        if(usePointer && pair.selected==YOGA_SNAP_TOUCHPAD) return pointer.input;
 #endif
         return worker.input;
     }
     enum yoga_input_poll pollSerialized() {
         if(retired || !writeView) return YOGA_INPUT_RETIRED;
-        const int pressed=attention(this,currentInput().target);
-        if(pressed<0) {currentInput().retire_reason=YOGA_IR_GPIO;stopSerialized();return YOGA_INPUT_RETIRED;}
-        if(!pressed) return YOGA_INPUT_IDLE;
         enum yoga_input_poll result;
 #if defined(YOGA_RELATIVE_EVENT_TRIAL)
-        if(usePointer) result=yoga_pointer_worker_poll(&pointer,wire,sizeof(wire));
-        else
+        if(usePointer) {
+            result=yoga_poll_pair(&pair,&worker,&pointer,wire,sizeof(wire));
+        } else
 #endif
-            result=yoga_keyboard_worker_poll(&worker,wire,sizeof(wire));
-        if(result==YOGA_INPUT_RETIRED) stopSerialized();
+        {
+            const int ready=yoga_poll_attention(&worker.input);
+            if(ready==0) return YOGA_INPUT_IDLE;
+            result=ready<0 ? YOGA_INPUT_RETIRED :
+                yoga_keyboard_worker_poll(&worker,wire,sizeof(wire));
+        }
+        if(result==YOGA_INPUT_RETIRED) stopSerialized(false);
         return result;
     }
-    void stopSerialized() {
+    void stopSerialized(bool canInspect=true) {
         if(retired) return;
 #if defined(YOGA_RELATIVE_EVENT_TRIAL)
         if(usePointer) yoga_pointer_worker_stop(&pointer);
-        else
 #endif
-            yoga_keyboard_worker_stop(&worker);
-        const bool clean=!everWrote || safelyIdle();
+        yoga_keyboard_worker_stop(&worker);
+        // A refused transaction cannot authorize another MMIO read.
+        const bool clean=!everWrote || (canInspect && safelyIdle());
         retired=true;lease={};
         if(writeView) {writeView->release();writeView=nullptr;}
         if(clean) resource.releaseReadOnly();

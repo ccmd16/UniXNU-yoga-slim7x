@@ -48,15 +48,14 @@ def main():
         out = work / 'yoga-snap-donor-test'
         compiler = os.environ.get('CC', 'clang')
 
+        lab = ROOT/'package/yoga-input-lab'
+        production = [lab/name for name in ('YogaSnapI2CProof.c', 'YogaPhysicalInput.c',
+                      'YogaOwnedInputSession.c', 'YogaKeyboardWorker.c', 'YogaPointerWorker.c')]
+        production.extend(src/name for name in SOURCES)
         cmd = [compiler, '-std=gnu11', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
                '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
                '-I', str(src), '-I', str(model), str(ROOT / 'tests/yoga-snap-donor-proof.c'),
-               str(ROOT / 'package/yoga-input-lab/YogaSnapI2CProof.c'),
-               str(ROOT / 'package/yoga-input-lab/YogaPhysicalInput.c'),
-               str(ROOT / 'package/yoga-input-lab/YogaOwnedInputSession.c'),
-               str(ROOT / 'package/yoga-input-lab/YogaKeyboardWorker.c'),
-               str(ROOT / 'package/yoga-input-lab/YogaPointerWorker.c'),
-               *(str(src / f) for f in SOURCES), '-o', str(out)]
+               *map(str, production), '-o', str(out)]
         subprocess.run(cmd, check=True, timeout=90)
         subprocess.run([str(out)], check=True, timeout=60)
         route = work / 'yoga-physical-input-test'
@@ -99,6 +98,50 @@ def main():
                         '-o',str(mouse)],check=True,timeout=90)
         for mode in ('publish','no-start','failed-registrar'):
             subprocess.run([str(mouse),mode],check=True,timeout=20)
+        # Check the actual native transport in keyboard and paired modes.
+        # Supply only the declarations missing on Linux. The failed-lease
+        # test must not call timing or MMIO functions during teardown.
+        native = work/'native-includes'
+        for header, declarations in {
+            'IOKit/IOLib.h': 'void IODelay(unsigned);',
+            'kern/clock.h': 'void absolutetime_to_nanoseconds(uint64_t, uint64_t *);',
+            'mach/mach_time.h': 'uint64_t mach_absolute_time();',
+        }.items():
+            dest = native/header
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(declarations + '\n')
+        units = []
+        for unit in [*production, ROOT/'tests/yoga-native-geni-model.c']:
+            obj = work/(Path(unit).stem+'.host.o')
+            subprocess.run([compiler, '-std=gnu11', *common, '-I', str(model), '-c', unit, '-o', str(obj)],
+                           check=True, timeout=60)
+            units.append(str(obj))
+        for flags in ([], ['-DYOGA_RELATIVE_EVENT_TRIAL=1']):
+            probe = work/'native-stop'
+            subprocess.run([cxx, '-std=c++17', *common, '-DYOGA_NATIVE_TRANSPORT_TEST=1',
+                            *flags, '-I', str(native), '-I', str(lab),
+                            str(ROOT/'tests/yoga-qup0-resource-claim.cpp'), *units, '-o', str(probe)],
+                           check=True, timeout=60)
+            subprocess.run([str(probe)], check=True, timeout=120)
+            for command in range(1,9 if flags else 5):
+                subprocess.run([str(probe),'probe',str(command)],check=True,timeout=20)
+            for fault in ('gpio','read','lease','command','clock'):
+                subprocess.run([str(probe),fault],check=True,timeout=20)
+                if flags:
+                    subprocess.run([str(probe),fault,'pointer'],check=True,timeout=20)
+        event = work/'event-includes'
+        for header in ('IOKit/IOService.h','IOKit/IOWorkLoop.h','IOKit/hidevent/IOHIDEventService.h','IOKit/hid/IOHIDDeviceKeys.h',
+                       'IOKit/hid/IOHIDKeys.h','libkern/c++/OSBoolean.h','libkern/c++/OSDictionary.h',
+                       'libkern/c++/OSString.h','mach/mach_time.h'):
+            dest = event/header
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text('#include "yoga-relative-event-iokit-model.h"\n')
+        executable = work/'event-lifecycle'
+        subprocess.run([cxx, '-std=c++17', *common, '-DYOGA_RELATIVE_EVENT_HOST_MODEL=1', '-I', str(event), '-I', str(ROOT/'tests'),
+                        '-I', str(lab), str(ROOT/'tests/yoga-native-relative-event.cpp'),
+                        str(lab/'YogaNativeEventPointer.cpp'), '-o', str(executable)],
+                       check=True, timeout=60)
+        subprocess.run([str(executable)], check=True, timeout=20)
         if args.arm64e_objects:
             # The adapter + these three unchanged donor objects use only
             # standard C memory primitives. No IOKit or SDK shim: this checks

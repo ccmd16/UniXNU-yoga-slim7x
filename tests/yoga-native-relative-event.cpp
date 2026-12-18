@@ -35,10 +35,25 @@ int main()
     assert(!yoga_event_pointer_start(&owner,&s));
     assert(!model.reg && !model.n && !model.attach && !model.stops);
     model.allowStart=true;
+    model.delayed=false;
+    auto *immediate=yoga_event_pointer_start(&owner,&s);
+    assert(immediate && model.reg==1 && model.attach==1);
+    yoga_event_pointer_stop(immediate);
+    assert(model.stops==1 && !model.attach && !model.n);
+    model=Model{};
+    model.revokeOnStart=&held;
+    assert(!yoga_event_pointer_start(&owner,&s));
+    assert(!held && model.reg==1 && model.stops==1 && !model.attach && !model.n);
+    held=true;
+    model=Model{};
     s.report.descriptor.vendor_id=0x1234;
     s.report.descriptor.product_id=0x5678;
     auto *dev=yoga_event_pointer_start(&owner,&s);
     assert(dev && model.attach && model.starts==1 && model.reg==1);
+    auto *service=static_cast<IOService *>(dev);
+    assert(!(service->getState()&kIOServiceRegisteredState));
+    service->finishMatching();
+    assert((service->getState()&kIOServiceRegisteredState) && model.reg==1);
     assert(!yoga_event_pointer_deliver(&owner,nullptr) && !model.n);
     yoga_legacy_pointer_report r={{1,7,0xfd,0}};
     assert(yoga_event_pointer_deliver(dev,&r));
@@ -63,5 +78,12 @@ int main()
     yoga_event_pointer_stop(dev);
     assert(!model.attach && model.stops==1 && model.n==5 && model.events[4].kind==0 &&
            !model.events[4].buttons && !model.events[4].x && !model.events[4].y);
-    std::puts("PASS normal event-service port lifecycle, move/click, scroll-only, rejected frames, release before stop (host model)");
+    model=Model{};
+    model.suppress=true;
+    auto *suppressed=yoga_event_pointer_start(&owner,&s);
+    assert(suppressed && !model.reg);
+    yoga_event_pointer_stop(suppressed);
+    assert(model.stops==1 && !model.attach && !model.n);
+    model=Model{};
+    std::puts("PASS single base registration (immediate, pending, suppressed), lease loss during start, move/click, scroll-only, rejected frames, release before stop (host model)");
 }
