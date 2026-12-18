@@ -2,7 +2,7 @@ name: Yoga Slim 7x (macOS 27.3 USB root ESP)
 
 on:
   push:
-    branches: [codex/yoga-paired-abi3, main, codex/yoga-xr10-resume, codex/yoga-input-next, lab/yoga-internal-input-2424, lab/yoga-native-keyboard-source, lab/yoga-shared-legacy-pointer]
+    branches: [codex/yoga-paired-resume, main, codex/yoga-xr10-resume, codex/yoga-input-next, lab/yoga-internal-input-2424, lab/yoga-native-keyboard-source, lab/yoga-shared-legacy-pointer]
   workflow_dispatch:
     inputs:
       boot_profile:
@@ -32,15 +32,15 @@ permissions:
   contents: read
 
 env:
-  YOGA_KEYBOARD_SOURCE_AUDIT: ${{ (github.event_name == 'workflow_dispatch' && inputs.keyboard_source_audit) || (github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == 'd095a02e7f1ee73b279bda03bc4eeea0cebb0ccd' && !github.event.deleted) || (github.event_name == 'push' && github.ref == 'refs/heads/codex/yoga-paired-abi3' && github.event.created && !github.event.deleted && !github.event.forced && github.event.before == '0000000000000000000000000000000000000000') }}
-  YOGA_KEYBOARD_OWNED_LINK: ${{ github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == 'd095a02e7f1ee73b279bda03bc4eeea0cebb0ccd' && !github.event.deleted || (github.event_name == 'push' && github.ref == 'refs/heads/codex/yoga-paired-abi3' && github.event.created && !github.event.deleted && !github.event.forced && github.event.before == '0000000000000000000000000000000000000000') }}
+  YOGA_KEYBOARD_SOURCE_AUDIT: ${{ (github.event_name == 'workflow_dispatch' && inputs.keyboard_source_audit) || (github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == 'd095a02e7f1ee73b279bda03bc4eeea0cebb0ccd' && !github.event.deleted) || (github.event_name == 'push' && github.ref == 'refs/heads/codex/yoga-paired-resume' && github.event.created && !github.event.deleted && !github.event.forced && github.event.before == '0000000000000000000000000000000000000000') }}
+  YOGA_KEYBOARD_OWNED_LINK: ${{ github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == 'd095a02e7f1ee73b279bda03bc4eeea0cebb0ccd' && !github.event.deleted || (github.event_name == 'push' && github.ref == 'refs/heads/codex/yoga-paired-resume' && github.event.created && !github.event.deleted && !github.event.forced && github.event.before == '0000000000000000000000000000000000000000') }}
   HOMEBREW_NO_AUTO_UPDATE: 1
   HOMEBREW_NO_INSTALL_CLEANUP: 1
   HOMEBREW_NO_ENV_HINTS: 1
 
 jobs:
   build-stage1-esp:
-    if: ${{ github.ref != 'refs/heads/lab/yoga-shared-legacy-pointer' && (inputs.pointer_audit == '' || inputs.pointer_audit == 'off') && (github.event_name != 'push' || github.ref != 'refs/heads/lab/yoga-native-keyboard-source' || (github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == 'd095a02e7f1ee73b279bda03bc4eeea0cebb0ccd' && !github.event.deleted)) && (github.ref != 'refs/heads/codex/yoga-paired-abi3' || (github.event_name == 'push' && github.ref == 'refs/heads/codex/yoga-paired-abi3' && github.event.created && !github.event.deleted && !github.event.forced && github.event.before == '0000000000000000000000000000000000000000')) }}
+    if: ${{ github.ref != 'refs/heads/lab/yoga-shared-legacy-pointer' && (inputs.pointer_audit == '' || inputs.pointer_audit == 'off') && (github.event_name != 'push' || github.ref != 'refs/heads/lab/yoga-native-keyboard-source' || (github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == 'd095a02e7f1ee73b279bda03bc4eeea0cebb0ccd' && !github.event.deleted)) && (github.ref != 'refs/heads/codex/yoga-paired-resume' || (github.event_name == 'push' && github.ref == 'refs/heads/codex/yoga-paired-resume' && github.event.created && !github.event.deleted && !github.event.forced && github.event.before == '0000000000000000000000000000000000000000')) }}
     runs-on: macos-26
     timeout-minutes: 240
     steps:
@@ -233,11 +233,11 @@ jobs:
             --unixnu-root UniXNU --tree "$UNIXNU_OUT_DIR/tree" \
             --donor yoga-keyboard-donor --out "$RUNNER_TEMP/yoga-keyboard-source-audit" --registrar-source-audit \
             --hid-slot-fixture "$GITHUB_WORKSPACE/display-reference/scripts/hid-device-26C5035r.json"
-          if [[ "$YOGA_KEYBOARD_OWNED_LINK" == true && "$GITHUB_REF" != "refs/heads/codex/yoga-paired-abi3" ]]; then set -- "$@" --owned-provider; fi
+          if [[ "$YOGA_KEYBOARD_OWNED_LINK" == true && "$GITHUB_REF" != "refs/heads/codex/yoga-paired-resume" ]]; then set -- "$@" --owned-provider; fi
           "$@"
 
       - name: Compile shared owner and both publishers against the same XNU objects
-        if: github.ref == 'refs/heads/codex/yoga-paired-abi3'
+        if: github.ref == 'refs/heads/codex/yoga-paired-resume'
         run: |
           set -euo pipefail
           python3 UniXNU-yoga-slim7x/tools/build-yoga-hid-profile-object.py \

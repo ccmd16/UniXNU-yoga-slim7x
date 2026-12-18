@@ -167,6 +167,19 @@ def checked_boot_args(args, suffix=""):
                          f"selected arguments plus reserved USB suffix occupy {len(complete)}")
     return complete
 
+def paired_args(args):
+    tokens = args.split()
+    keys = [t.lstrip("-").split("=", 1)[0] for t in tokens]
+    if (tokens.count("fb-xr10-diff=1") != 1 or "fb-xr10-raw-shadow" in keys
+            or "ytp" in keys or any(keys.count(k) > 1 for k in LAB_COMPACT)):
+        raise ValueError("paired display requires a single XR10 diff profile")
+    # Reuse only previously checked numeric shorthand for the USB suffix budget.
+    compact = [t[:-2] if t.endswith("=1") and t[:-2] in LAB_COMPACT else t for t in tokens]
+    result = " ".join(compact + ["ytp=1", "fb-xr10-raw-shadow=1"])
+    checked_boot_args(result, MAX_USB_RAM_SUFFIX)
+    return result
+
+
 def compose_kernel_args(payload, usb_root, profile):
     values = [str(x) for x in payload.get("kernel_args",
               ["-v", "serial=3", "vc-text=1", "timebase-hz=19200000", "debug=0x14e"])]
@@ -289,7 +302,7 @@ def main():
         kernel_args = compose_kernel_args(payload_cfg, usb_root, args.boot_profile)
         keyboard_lab = keyboard_lab_receipt(args, usb_root)
         if keyboard_lab and keyboard_lab.get("paired"):
-            kernel_args = checked_boot_args(kernel_args + " ytp=1")
+            kernel_args = paired_args(kernel_args)
             checked_boot_args(kernel_args, MAX_USB_RAM_SUFFIX)
     except ValueError as exc:
         parser.error(str(exc))

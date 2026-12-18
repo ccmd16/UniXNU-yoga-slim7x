@@ -125,7 +125,7 @@ def main():
             subprocess.run([str(probe)], check=True, timeout=120)
             for command in range(1,9 if flags else 5):
                 subprocess.run([str(probe),'probe',str(command)],check=True,timeout=20)
-            for fault in ('gpio','read','lease','command','clock','wait-lease','wait-overrun'):
+            for fault in ('drop','gpio','read','lease','command','clock','wait-lease','wait-overrun'):
                 subprocess.run([str(probe),fault],check=True,timeout=20)
                 if flags:
                     subprocess.run([str(probe),fault,'pointer'],check=True,timeout=20)

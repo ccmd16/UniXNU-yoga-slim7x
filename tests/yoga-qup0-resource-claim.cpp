@@ -79,7 +79,7 @@ void fixture_delay(unsigned);
 static bool sim=false,refusedProbe=false;
 static unsigned waitedUs=0;
 static unsigned failCommand=0,probeCommands=0;
-enum class Fault { None, PostArm, Read, Clock, Lease, Command, WaitLease, WaitOverrun };
+enum class Fault { None, Drop, PostArm, Read, Clock, Lease, Command, WaitLease, WaitOverrun };
 static unsigned waitFaultReads=0,waitFaultWrites=0,waitFaultUs=0;
 static Fault fault=Fault::None;
 static bool armed=false;
@@ -94,7 +94,8 @@ extern "C" bool yoga_safe_mmio_rd32(const volatile uint32_t *v,uint32_t *out,uin
     assert(!refusedProbe);
     const auto addr=reinterpret_cast<uint64_t>(v);
     if(addr==0xf103004 || addr==0xf143004) {
-      if(armed && fault==Fault::PostArm) {*out=1;return true;}
+      if(armed && fault==Fault::Drop) {*out=1;return true;}
+      if(armed && fault==Fault::PostArm) return false; // unreadable, not deasserted
       *out=fixture_line(addr==0xf103004);return true;
     }
     if(addr>=0xb80000 && addr<0xb84000 && addr!=0xb8007c) {
@@ -341,6 +342,7 @@ int main() {
 #endif
  if(argc>=2) {
     const struct {const char *name;Fault kind;unsigned expected;} injections[]={
+      {"drop",Fault::Drop,SCOPED_GENI_DENY_POST_ARM_GPIO},
       {"gpio",Fault::PostArm,SCOPED_GENI_DENY_POST_ARM_GPIO},
       {"read",Fault::Read,SCOPED_GENI_DENY_READ_CALLBACK},
       {"clock",Fault::Clock,SCOPED_GENI_DENY_CLOCK_SOURCE},
@@ -357,8 +359,20 @@ int main() {
     testNub=&nub;
     const bool pointerFault=argc==3;
     assert(!pointerFault || (paired && !strcmp(argv[2],"pointer")));
-    fixture_queue(1,pointerFault?2:paired);
+    fixture_queue(1,pointerFault?2:(fault==Fault::Drop?0:paired));
     const auto priorWrites=writes;
+    if(fault==Fault::Drop) {
+        assert(live.pollSerialized()==YOGA_INPUT_IDLE && armed && !stops);
+        assert(writes>=priorWrites+1 && writes<=priorWrites+2 && currentlyOwned);
+        fault=Fault::None;
+        armed=false;
+        assert(live.pollSerialized()==(pointerFault?YOGA_INPUT_IDLE:YOGA_INPUT_FRAME));
+        assert(keys==ticks+!pointerFault && pointers==(paired?ticks+pointerFault:0u) && !stops);
+        live.stopSerialized();
+        assert(!liveMaps && !currentlyOwned);
+        printf("PASS late drop paired=%d pointer=%d next tick delivered\n",paired,pointerFault);
+        return 0;
+    }
     assert(live.pollSerialized()==YOGA_INPUT_RETIRED && armed);
     const auto &input=live.currentInput();
     assert(input.target==(pointerFault?YOGA_SNAP_TOUCHPAD:YOGA_SNAP_KEYBOARD));

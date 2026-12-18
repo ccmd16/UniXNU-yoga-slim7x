@@ -81,3 +81,11 @@ refactor does not import firmware, automatic bus recovery, trust changes,
 or a second physical owner.
 
 [donor]: https://github.com/sqlsec/Snapdragon-Hackintosh/tree/b7eb8dd7dd46efda09a0c7af4ad4fec116ba17b6/tools/stage1-kc/native-input
+
+Snapshot 2498 retired both devices at keyboard denial 8. The old code
+could not distinguish an unreadable line from normal deassertion there.
+Only an explicit zero before CMD0 can now cancel an armed length.
+Verify exclusive ownership, IRQ reservation, clocks, idle bus, empty FIFOs
+and the exact staged RX length before restoring the saved length. Recheck
+the original state before returning idle. Do not issue a bus command or
+retry in this tick. Unreadable GPIO and failed rollback remain terminal.

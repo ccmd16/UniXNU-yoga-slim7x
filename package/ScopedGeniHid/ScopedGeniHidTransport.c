@@ -21,7 +21,7 @@ struct guarded_bus {
     uint32_t *first_denial;
     /* Input: keep the proposed read length in software until the final
      * attention check. No physical write is issued for a cancelled poll. */
-    bool pending_rx, attempted_write, vanished;
+    bool pending_rx, attempted_write, vanished, cancelled_rx;
 };
 
 static void deny(struct guarded_bus *b,enum scoped_geni_hid_denial stage) {
@@ -129,7 +129,11 @@ static void donor_write(void *ctx,uint32_t reg,uint32_t value) {
                 deny(b,SCOPED_GENI_DENY_IRQ_CHANGED);
                 return;
             }
-            if(b->lease->attention(b->lease->owner,b->target)!=1) {
+            const int armed_attention=b->lease->attention(b->lease->owner,b->target);
+            if(armed_attention!=1) {
+                // Suppress all remaining donor callbacks, including CMD0.
+                // Only a known deassertion can be rolled back after return.
+                b->cancelled_rx=armed_attention==0;
                 deny(b,SCOPED_GENI_DENY_POST_ARM_GPIO);
                 return;
             }
@@ -316,6 +320,26 @@ scoped_geni_hid_probe_diagnostic(const struct scoped_geni_hid_config *config,
     return stopped==SCOPED_GENI_OK?result:stopped;
 }
 
+// RX_TRANS_LEN only stages a length. No command has started. Restore
+// exactly that register under the original lease and verify both snapshots.
+// Never retry the read, acknowledge IRQs or touch an active controller.
+static bool cancel_staged_rx(const struct guarded_bus *g) {
+    struct guarded_bus check=*g;
+    check.denied=false;
+    if (!g->input_only || !g->pending_rx || !g->attempted_write || g->commands ||
+        !pristine_before_donor(&check) || check.saved_tx!=g->saved_tx ||
+        check.saved_rx!=g->expected_rx) return false;
+    if (g->expected_rx!=g->saved_rx) {
+        uint32_t irq;
+        if (!checked_read(&check,GENI_M_IRQ_EN,&irq) || irq!=g->expected_irq ||
+            !tool_owns(&check) ||
+            !g->lease->write(g->lease->owner,GENI_I2C_RX_TRANS_LEN,g->saved_rx))
+            return false;
+    }
+    return pristine_before_donor(&check) && check.saved_tx==g->saved_tx &&
+           check.saved_rx==g->saved_rx;
+}
+
 enum scoped_geni_hid_result
 scoped_geni_hid_read(const struct scoped_geni_hid_config *config,
                    const struct scoped_geni_hid_lease *lease, enum scoped_geni_hid_role target,
@@ -332,6 +356,11 @@ scoped_geni_hid_read(const struct scoped_geni_hid_config *config,
                                                   report->descriptor.max_input,&failure,first_denial);
     if (started!=SCOPED_GENI_OK) return started;
     failure=geni_i2c_read(&engine,guard.address,wire,report->descriptor.max_input);
+    if (guard.cancelled_rx) {
+        if (!cancel_staged_rx(&guard)) return SCOPED_GENI_REFUSED_IO;
+        if (first_denial) *first_denial=0;
+        return SCOPED_GENI_NO_ATTENTION;
+    }
     if (guard.vanished && !guard.commands && !guard.attempted_write) {
         /* Only a deasserted GPIO before any physical write can be idle.
          * Recheck ownership and a pristine bus from the original snapshot;

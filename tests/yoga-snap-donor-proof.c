@@ -276,8 +276,7 @@ int main(void) {
     CHECK(model.commands==retire && M.irq_en==0x33c0007e &&
           !KBD.power_on && !TPAD.power_on && !KBD.resets && !TPAD.resets &&
           !M.cancels && !M.aborts && !M.illegal_writes);
-    /* Neither inaccessible GPIO, a changed lease during revalidation,
-     * nor a late drop after the RX length write is a recoverable idle. */
+    /* Inaccessible GPIO and loss of ownership are always terminal. */
     for(unsigned test=0;test<4;test++) {
         setup(); model.owner=true; model.irq_held=true;
         uint8_t data[I2C_HID_MAX_INPUT]={0};
@@ -285,7 +284,7 @@ int main(void) {
         CHECK(yoga_snap_probe_one(&permission,YOGA_SNAP_KEYBOARD,descriptor,sizeof(descriptor),&fixture)==YOGA_SNAP_OK);
         dev_push(&KBD,tab,sizeof(tab));
         model.inject_at=model.attention_calls+(test==0?1:test==3?3:2);
-        model.injected_level=test<2?-1:0;
+        model.injected_level=test==2?0:-1;
         model.flip_lease_on_sample=test==2;
         const unsigned w=model.writes,c=model.commands;
         uint32_t denial=0;
@@ -394,6 +393,21 @@ int main(void) {
         CHECK(mk.sends==i+2 && mp.sends==i+4 && pair.pointer_frames==mp.sends);
         CHECK(mp.bytes[0]==((i&1)?0:1) && !mk.stops && !mp.stops);
     }
+    // Snapshot 2498: a keyboard attention pulse ends between length and CMD0.
+    // Neither endpoint should retire or consume a queued key on cancellation.
+    dev_push(&KBD,tab,sizeof(tab));
+    const unsigned before_cmd=model.commands, prior_rx=M.rx_len;
+    for(unsigned i=0;i<32;++i) {
+        model.inject_at=model.attention_calls+4;
+        model.injected_level=0;
+        CHECK(yoga_poll_pair(&pair,&shared_keyboard,&shared_pointer,frame,sizeof(frame))==YOGA_INPUT_IDLE);
+        CHECK(!pair.retired && !shared_keyboard.input.first_denial &&
+              model.commands==before_cmd && M.rx_len==prior_rx && !M.cancels && !M.aborts);
+    }
+    model.inject_at=0;
+    CHECK(yoga_poll_pair(&pair,&shared_keyboard,&shared_pointer,frame,sizeof(frame))==YOGA_INPUT_FRAME);
+    CHECK(model.commands==before_cmd+1 && !pair.retired);
+    puts("PASS: late GPIO cancellation restores RX, no command, next Tab delivered");
     const unsigned idle_reads=model.reads, idle_writes=model.writes;
     CHECK(yoga_poll_pair(&pair,&shared_keyboard,&shared_pointer,frame,sizeof(frame))==YOGA_INPUT_IDLE);
     CHECK(model.reads==idle_reads && model.writes==idle_writes);
@@ -429,7 +443,7 @@ int main(void) {
     CHECK(yoga_poll_pair(&late,&late_keyboard,&late_pointer,frame,sizeof(frame))==YOGA_INPUT_RETIRED);
     CHECK(late.retired && late.key_published && late.selected==YOGA_SNAP_TOUCHPAD);
     CHECK(late_pointer.input.first_denial==SCOPED_GENI_DENY_INITIAL_GPIO);
-    CHECK(mk.sends==66 && mk.stops==2 && mp.stops==2);
+    CHECK(mk.sends==67 && mk.stops==2 && mp.stops==2);
     model.inject_at=0;
     // An intentionally non-Yoga board wiring. Neither generic transport
     // function may sneak back to the Yoga I2C address/descriptor constants.
