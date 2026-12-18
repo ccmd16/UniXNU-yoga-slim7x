@@ -12,13 +12,16 @@ def ready(tree):
     obj = tree / "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837"
     framework = tree / ".cache/fakeroot/System/Library/Frameworks/Kernel.framework/Versions/A"
     if not any((framework / d / "kern/clock.h").is_file() for d in ("Headers", "PrivateHeaders")):
+        print("Kernel framework clock.h missing")
         return False
-    for leaf in ("osfmk/DEVELOPMENT/startup.o.json", "iokit/DEVELOPMENT/IOPlatformExpert.cpp.json"):
+    for leaf in ("osfmk/DEVELOPMENT/startup.o.json", "iokit/DEVELOPMENT/IOPlatformExpert.cpo.json"):
         try:
             record = json.loads((obj / leaf).read_text().strip().rstrip(","))
-        except (OSError, ValueError):
+        except (OSError, ValueError) as exc:
+            print(f'{leaf}: {exc}')
             return False
         if not isinstance(record, dict) or not record.get("arguments"):
+            print(f'{leaf}: missing compiler arguments')
             return False
     return True
 

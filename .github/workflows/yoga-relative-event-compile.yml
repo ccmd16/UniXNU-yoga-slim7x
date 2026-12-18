@@ -2,14 +2,14 @@ name: Yoga native pointer compile only
 
 on:
   push:
-    branches: [lab/yoga-relative-event-ci, codex/hid-2461-records]
+    branches: [lab/yoga-relative-event-ci, codex/hid-2461-cpo]
 
 permissions:
   contents: read
 
 jobs:
   compile-relative-event:
-    if: ${{ (github.ref == 'refs/heads/lab/yoga-relative-event-ci' || github.ref == 'refs/heads/codex/hid-2461-records') && github.event.created && !github.event.deleted && !github.event.forced && github.event.before == '0000000000000000000000000000000000000000' }}
+    if: ${{ (github.ref == 'refs/heads/lab/yoga-relative-event-ci' || github.ref == 'refs/heads/codex/hid-2461-cpo') && github.event.created && !github.event.deleted && !github.event.forced && github.event.before == '0000000000000000000000000000000000000000' }}
     runs-on: macos-26
     timeout-minutes: 140
     env:
