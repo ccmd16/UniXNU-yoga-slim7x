@@ -56,15 +56,29 @@ def adapt(source, dest, tool, name, count, init):
     sections, syms = abi["layout"](original)
     indices = [i for i, row in enumerate(syms) if row == (reserved, 1, 0, 0)]
     need(len(indices) == 1, "expected a unique undefined reserved method")
-    uses = [r for _, _, _, rel, n in sections for r in range(rel, rel+8*n, 8)
-            if unpack_from("<I", original, r+4)[0] & 0x08ffffff == 0x08000000 | indices[0]]
-    need(len(uses) == 1, "reserved method is referenced outside slot 16")
+    targets = [i for i, row in enumerate(syms) if row == (dispatch, 1, 0, 0)]
+    need(len(targets) == 1, "missing existing native Dispatch import")
+    # The metaclass uses the same reserved method. Only the instance table
+    # inherits the retained HID interface. Keep the metaclass unchanged.
+    [(section, address)] = [(sec, va) for sym,k,sec,va in syms if sym == name and k & 14 == 14]
+    start, _, _, rel, n = sections[section-1]
+    slot = address - start + 16 + 16*8
+    [offset] = [r for r in range(rel, rel+8*n, 8) if unpack_from("<i", original,r)[0] == slot]
+    info = unpack_from("<I", original, offset+4)[0]
+    need(info == (0xbe000000 | indices[0]), "expected authenticated external method reference")
+    # Resolve the board object's single relocation before the native linker.
+    # Keep the original authentication data and every other reference.
+    from struct import pack_into
+    prepared = bytearray(original)
+    pack_into("<I", prepared, offset+4, (info & 0xff000000) | targets[0])
+    slots[16] = (dispatch, 0x8ee2)
+    need(abi["slots"](prepared, count, table=name) == slots, "unexpected relocation change")
+    temp = dest.with_suffix(".input.o")
+    temp.write_bytes(prepared)
     subprocess.run([str(tool), "--remove-section=__DATA,__mod_init_func",
-                    "--globalize-symbol="+init, "--redefine-sym="+reserved+"="+dispatch,
-                    str(source), str(dest)], check=True)
+                    "--globalize-symbol="+init, str(temp), str(dest)], check=True)
     cooked = dest.read_bytes()
     link["check_no_mod_init"](cooked, False)
-    slots[16] = (dispatch, 0x8ee2)
     need(abi["slots"](cooked, count, table=name) == slots, "unexpected virtual slot change")
     return slots
 
