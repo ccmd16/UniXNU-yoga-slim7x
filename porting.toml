@@ -223,7 +223,7 @@ findings = [
 ]
 completion = ["Kernel console and macOS WindowServer scanout present cleanly."]
 limits = ["Snapshot 2498 reached language selection with visual artifacts. No proof of a display deadlock or panel rate. Trial backports GopFramebuffer 33e1ccbd and selects raw XR10 shadow only in the paired package."]
-next_action = ["Compare active intervals and inspect xr10_raw, validated versus retired, artifacts and visible motion after 110 s."]
+next_action = ["Compare active intervals and inspect xr10_raw, validated versus retired and visible motion after 110 s. Post-120 host candidate reuses the pinned producer retry instead of copying on the first unknown fence; display link and actual latch NOT RUN. See docs/yoga-120-consolidated.md."]
 evidence = [
   { kind = "device", revision = "90bf20d897596513b54e833c332b7c4243827541", command = "python3 tools/read-yoga-boot-log.py boot116.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/50291028086", result = "Verified #116 snapshot 2596 at 182.983 s, panic=0, keyboard 3 frames 2 down 1 up, pointer 901 frames. XR10 8 sample mismatches across 2548 copies. Data 305432 resident pages with zero short transfers. User saw the format alert and corruption again." },
   { kind = "host", revision = "fa53a0eb97217ddf6a248507b84b3b7c9bc49030", command = "python3 tools/check-yoga-root-alignment.py verified/esp/EFI/UniXNU/Payloads/kernel.macho", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/50307494101", result = "#120 archive 17233122918 SHA256 dca5b44a20772c482ada106b19c8b70ce17aa95eee5d4573d30ff77f17f8c1a5. Local post-package check passed at 0xfffffff00c9fad40, paired audit 17231744088 matched. Added same check to paired CI after this run. USB readback 8/8, 1000-byte args. #118 archived and #116 retained. Hardware NOT RUN." },
@@ -348,7 +348,7 @@ evidence = [
 ]
 completion = ["APFS System + Data volumes mount and launchd starts."]
 limits = ["Data replay across boots is seed-specific and needs hardware validation. The auxiliary ISC is volatile and has no SEP backing."]
-next_action = ["Check live sync times, raw record digest and replay on a second boot of the same build."]
+next_action = ["Check live sync times, raw record digest and replay on a second boot of the same build. Post-120 passive diagnostics label the early USB sample and distinguish PORTSC PED from connected and PP; no change to the SS2 root transport. See docs/yoga-120-consolidated.md."]
 
 [[area]]
 id = "gpu"
@@ -518,7 +518,7 @@ findings = [
 ]
 completion = ["Built-in keyboard and trackpad input work in macOS."]
 limits = ["Owner confirmed cursor motion only. Click, keyboard and multitouch unverified. Relative reports do not provide contact data. Trial rolls back only a verified pre-command GPIO drop."]
-next_action = ["Verify repeated Tab, movement and click release past 110 s. Check for any new endpoint denial and verify no stale key state."]
+next_action = ["Verify real repeat press/release and pointer motion, click and release past 110 s. Post-120 tested a bounded drain of transport-valid filtered reports and split GPIO withdrawal counters; #120 runtime 4 down/3 up still needs attribution. See docs/yoga-120-consolidated.md."]
 evidence = [
   { kind = "device", revision = "90bf20d897596513b54e833c332b7c4243827541", command = "python3 tools/read-yoga-boot-log.py boot116.bin", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/50291028086", result = "Verified #116 snapshot 2596 at 182.983 s, panic=0, keyboard 3 frames 2 down 1 up, pointer 901 frames. XR10 8 sample mismatches across 2548 copies. Data 305432 resident pages with zero short transfers. User saw the format alert and corruption again." },
   { kind = "host", revision = "fa53a0eb97217ddf6a248507b84b3b7c9bc49030", command = "python3 tools/check-yoga-root-alignment.py verified/esp/EFI/UniXNU/Payloads/kernel.macho", reference = "https://github.com/ccmd16/UniXNU-yoga-slim7x/actions/runs/50307494101", result = "#120 archive 17233122918 SHA256 dca5b44a20772c482ada106b19c8b70ce17aa95eee5d4573d30ff77f17f8c1a5. Local post-package check passed at 0xfffffff00c9fad40, paired audit 17231744088 matched. Added same check to paired CI after this run. USB readback 8/8, 1000-byte args. #118 archived and #116 retained. Hardware NOT RUN." },

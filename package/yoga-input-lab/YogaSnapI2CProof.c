@@ -26,6 +26,13 @@ yoga_snap_read_one_diagnostic(const struct yoga_snap_lease *lease,enum yoga_snap
 }
 
 enum yoga_snap_result
+yoga_snap_read_one_detail(const struct yoga_snap_lease *lease,enum yoga_snap_hid_target target,
+                   const struct yoga_snap_report *r,uint8_t *wire,uint32_t cap,uint32_t *phase,
+                   enum scoped_geni_hid_idle *idle) {
+    return scoped_geni_hid_read_detail(&yoga_qup_board_config,lease,target,r,wire,cap,phase,idle);
+}
+
+enum yoga_snap_result
 yoga_snap_read_one(const struct yoga_snap_lease *lease, enum yoga_snap_hid_target target,
                    const struct yoga_snap_report *report, uint8_t *wire, uint32_t capacity) {
     return scoped_geni_hid_read(&yoga_qup_board_config,lease,target,report,wire,capacity,NULL);

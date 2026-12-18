@@ -41,11 +41,19 @@ static inline enum yoga_input_poll yoga_poll_pair(
     if (keyboard->input.owner && keyboard->input.owner == pointer->input.owner &&
         keyboard->input.online && pointer->input.online) {
         for(unsigned i=0;i<2;++i) {
+            const uint32_t empty = keyboard->input.empty, malformed = keyboard->input.malformed;
             const int ready = yoga_poll_attention(&keyboard->input);
             key=ready<0 ? YOGA_INPUT_RETIRED : ready==0 ? YOGA_INPUT_IDLE :
                 yoga_keyboard_worker_poll(keyboard,wire,capacity);
-            if(key!=YOGA_INPUT_FRAME) break;
-            ++pair->key_published;
+            if(key==YOGA_INPUT_FRAME) {
+                ++pair->key_published;
+            } else if(key!=YOGA_INPUT_FILTERED || keyboard->input.empty!=empty ||
+                      keyboard->input.malformed!=malformed) {
+                break;
+            }
+            // A transport-valid filtered report still drains one queued
+            // item. Recheck attention before reading the next one, as for a
+            // published report; an empty, malformed or withdrawn read ends it.
         }
         if(key!=YOGA_INPUT_RETIRED && pair->key_published) key=YOGA_INPUT_FRAME;
     } else {

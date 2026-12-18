@@ -15,6 +15,20 @@ struct DisplaySample {
     unsigned waits, ready, unavailable;
 };
 
+enum class Xr10FenceDecision : uint8_t { CpuOnly, Ready, Waiting, NoRetry };
+
+// GOP may read a CPU-only source without a fence. If a GPU fence interface is
+// linked, one upstream probe owns the readiness snapshot and retry lifecycle.
+// A missing timer or no query for this path must never imply a ready frame.
+template <typename Probe>
+Xr10FenceDecision xr10GopFence(bool anyInterface, bool globalInterface,
+                             bool hasTimer, Probe probe)
+{
+    if (!anyInterface) return Xr10FenceDecision::CpuOnly;
+    if (!globalInterface || !hasTimer) return Xr10FenceDecision::NoRetry;
+    return probe() ? Xr10FenceDecision::Ready : Xr10FenceDecision::Waiting;
+}
+
 inline bool xr10RowLayout(uint64_t stride, uint64_t bytes, uint32_t width, uint32_t height)
 {
     const uint64_t rowBytes = uint64_t(width) * sizeof(uint32_t);

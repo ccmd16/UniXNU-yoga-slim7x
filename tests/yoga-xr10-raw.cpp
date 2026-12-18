@@ -15,6 +15,18 @@ bool compareFrame(uint32_t w,uint32_t h,uint32_t pitch,bool valid) {
     return a==b && memcmp(dst[0],dst[1],pitch*h*4)==0;
 }
 void correctness() {
+    // Production copy admission calls upstream exactly once per attempt. An
+    // unknown first result and a known outstanding fence both wait.
+    using Fence = yoga::Xr10FenceDecision;
+    unsigned queries=0;
+    auto probe=[&]{ return ++queries>=3; };
+    assert(yoga::xr10GopFence(false,false,false,probe)==Fence::CpuOnly);
+    assert(yoga::xr10GopFence(true,false,true,probe)==Fence::NoRetry);
+    assert(yoga::xr10GopFence(true,true,false,probe)==Fence::NoRetry);
+    assert(!queries);
+    assert(yoga::xr10GopFence(true,true,true,probe)==Fence::Waiting && queries==1);
+    assert(yoga::xr10GopFence(true,true,true,probe)==Fence::Waiting && queries==2);
+    assert(yoga::xr10GopFence(true,true,true,probe)==Fence::Ready && queries==3);
     const yoga::Xr10ShadowLayout panel{W,H,W*4,W*4};
     auto mode=panel;
     bool valid=true;

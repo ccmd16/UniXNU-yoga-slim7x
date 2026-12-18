@@ -691,7 +691,7 @@ void yogaSampleReport()
         yoga_gpu_cx_probe();
     }
     yogaSampleProgress(current, 2);
-    if (current == 3 && !yogaCriticalPending()) {
+    if (current == yoga::kUsbPreflightReport && !yogaCriticalPending()) {
         yogaHidPreflight();
         yogaPeripheralUsbPreflight(0);
         yogaPeripheralUsbPreflight(1);

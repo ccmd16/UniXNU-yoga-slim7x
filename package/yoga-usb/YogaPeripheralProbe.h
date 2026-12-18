@@ -21,12 +21,15 @@ bool usbClocksReady(Read read) {
     const auto enabled = [](uint32_t v) {return (v & ((1u<<31) | 1u)) == 1u;};
     return read(0x18, master) && enabled(master) && read(0x8c, cfg) && enabled(cfg);
 }
+// One-time, read-only sample. The writer may repeat it after this report.
+constexpr uint64_t kUsbPreflightReport = 3;
 constexpr uint32_t kDwc3Gsts = 0xc118, kDwc3Id = 0xc120;
 enum class UsbPortState : uint8_t { Unavailable, OwnedByCdc, ClocksNotReady, BadCore, NotHost, BadXhci, Halted, Running };
 struct UsbPortProbe {
     UsbPortState state = UsbPortState::Unavailable;
     uint8_t ports = 0, powered = 0, attached = 0;
     uint16_t failedAt = 0;
+    uint8_t enabled = 0;
 };
 inline const char *usbPortStateName(UsbPortState state) {
     switch (state) {
@@ -69,7 +72,8 @@ UsbPortProbe readPeripheralUsb(Read read) {
         if (!read(off, port) || port == UINT32_MAX)
             return {UsbPortState::Unavailable, 0, 0, 0, uint16_t(off)};
         if (port & (1u << 9)) ++out.powered;  // Logical PORTSC.PP, not measured VBUS.
-        if (port & 1u) ++out.attached;
+        if (port & (1u << 1)) ++out.enabled; // PORTSC.PED, independent of PP/CCS.
+        if (port & 1u) ++out.attached;       // PORTSC.CCS.
     }
     return out;
 }

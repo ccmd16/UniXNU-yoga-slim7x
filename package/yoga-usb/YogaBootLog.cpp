@@ -15,6 +15,7 @@ extern "C" __attribute__((weak,noinline)) uint64_t yoga_kbd_snapshot() { return 
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_input_pair_snapshot() { return 0; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_key_edges() { return UINT64_MAX; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_key_poll_snapshot() { return 0; }
+extern "C" __attribute__((weak,noinline)) uint64_t yoga_key_attention_snapshot() { return 0; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_data_health() { return UINT64_MAX; }
 extern "C" __attribute__((weak,noinline)) uint32_t yoga_isc_errors() { return UINT32_MAX; }
 extern "C" __attribute__((weak,noinline)) uint32_t yoga_input_first_denial() { return 0; }
@@ -165,12 +166,13 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
     // without splitting a heartbeat or disturbing the console timestamp.
     char line[1664];
     unsigned used = 0;
-    auto literal = [&](const char *s) { while (*s && used < sizeof(line)) line[used++] = *s++; };
+    // Retain a line ending even when every optional diagnostic is present.
+    auto literal = [&](const char *s) { while (*s && used + 1 < sizeof(line)) line[used++] = *s++; };
     auto decimal = [&](uint64_t v) {
         char digits[20];
         unsigned n = 0;
         do { digits[n++] = '0' + v % 10; v /= 10; } while (v);
-        while (n && used < sizeof(line)) line[used++] = digits[--n];
+        while (n && used + 1 < sizeof(line)) line[used++] = digits[--n];
     };
     const uint64_t state = __atomic_load_n(&progress, __ATOMIC_ACQUIRE);
     const uint64_t now = xhci_now_us();
@@ -273,6 +275,11 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
         literal(" ykb_empty="); decimal((drops>>16)&65535);
         literal(" ykb_invalid="); decimal((drops>>32)&65535);
         literal(" ykb_filtered="); decimal(drops>>48);
+        const auto at=yoga_key_attention_snapshot();
+        if (at) {
+            literal(" ykb_cancel_stage="); decimal(at&65535); literal("/");
+            decimal((at>>16)&65535); literal("/"); decimal((at>>32)&65535);
+        }
         if(edges!=UINT64_MAX) {
             literal(" ykb_down="); decimal(uint32_t(edges));
             literal(" ykb_up="); decimal(edges>>32);
@@ -302,16 +309,22 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
             else literal("na");
         }
     }
+    bool usbProbePrinted = false;
     for (unsigned i = 0; i < 2; ++i) if (const auto *port = yogaPeripheralUsbResult(i)) {
+        if (!usbProbePrinted) {
+            literal(" usb_probe_report="); decimal(yoga::kUsbPreflightReport);
+            usbProbePrinted = true;
+        }
         literal(i ? " usb_ss1=" : " usb_ss0="); literal(yoga::usbPortStateName(port->state));
         if (port->failedAt) { literal(i ? " usb_ss1_reg=" : " usb_ss0_reg="); decimal(port->failedAt); }
         if (port->ports) {
             literal(i ? " usb_ss1_ports=" : " usb_ss0_ports="); decimal(port->ports);
             literal(i ? " usb_ss1_portpower=" : " usb_ss0_portpower="); decimal(port->powered);
             literal(i ? " usb_ss1_connected=" : " usb_ss0_connected="); decimal(port->attached);
+            literal(i ? " usb_ss1_ped=" : " usb_ss0_ped="); decimal(port->enabled);
         }
     }
-    literal("\n");
+    line[used++] = '\n';
     const uint64_t pos = __atomic_fetch_add(&total, used, __ATOMIC_RELAXED);
     for (unsigned i = 0; i < used; ++i) storeByte(pos + i, line[i]);
 }

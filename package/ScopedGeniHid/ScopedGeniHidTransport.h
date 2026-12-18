@@ -40,6 +40,11 @@ enum scoped_geni_hid_result {
     SCOPED_GENI_FAILED_TRANSFER, SCOPED_GENI_INVALID_DESC, SCOPED_GENI_REFUSED_IO,
     SCOPED_GENI_NOT_QUIESCENT, SCOPED_GENI_ALREADY_ATTEMPTED, SCOPED_GENI_NO_ATTENTION
 };
+/* Successful idle outcomes have no refusal; report where GPIO went inactive. */
+enum scoped_geni_hid_idle {
+    SCOPED_GENI_IDLE_NONE=0, SCOPED_GENI_IDLE_START, SCOPED_GENI_IDLE_BEFORE_LENGTH,
+    SCOPED_GENI_IDLE_RESTORED_LENGTH
+};
 struct scoped_geni_hid_report {
     struct i2c_hid_desc descriptor;
     struct hid_rdesc_info layout;
@@ -55,6 +60,11 @@ scoped_geni_hid_probe(const struct scoped_geni_hid_config *,const struct scoped_
 enum scoped_geni_hid_result
 scoped_geni_hid_read(const struct scoped_geni_hid_config *,const struct scoped_geni_hid_lease *,
                      enum scoped_geni_hid_role,const struct scoped_geni_hid_report *,uint8_t *,uint32_t,uint32_t *);
+
+enum scoped_geni_hid_result
+scoped_geni_hid_read_detail(const struct scoped_geni_hid_config *,const struct scoped_geni_hid_lease *,
+                     enum scoped_geni_hid_role,const struct scoped_geni_hid_report *,uint8_t *,uint32_t,
+                     uint32_t *first_denial,enum scoped_geni_hid_idle *idle);
 
 /* One descriptor probe per invocation: two register-address/read pairs,
  * no SET_POWER, RESET, feature/output report, HID publish or background run.

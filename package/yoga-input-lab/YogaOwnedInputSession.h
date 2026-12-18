@@ -23,6 +23,7 @@ struct yoga_input_session {
     /* Aggregate terminal cause only: no input bytes or usage identifiers. */
     uint32_t retire_reason, first_denial;
     uint32_t withdrawn, empty, malformed, ignored;
+    uint32_t withdrawn_at_start, withdrawn_before_length, withdrawn_restored_length;
     bool attempted, prepared, online;
 };
 enum yoga_input_retire {

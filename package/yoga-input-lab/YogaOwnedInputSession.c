@@ -66,11 +66,15 @@ enum yoga_input_poll yoga_input_poll_one(struct yoga_input_session *s,uint8_t *w
         return YOGA_INPUT_RETIRED;
     }
     const uint32_t n=s->report.descriptor.max_input;
-    enum yoga_snap_result status=yoga_snap_read_one_diagnostic(s->owner,s->target,&s->report,wire,cap,&s->first_denial);
+    enum scoped_geni_hid_idle idle;
+    enum yoga_snap_result status=yoga_snap_read_one_detail(s->owner,s->target,&s->report,wire,cap,&s->first_denial,&idle);
     if(status!=YOGA_SNAP_OK) {
         wipe(wire,n);
         if(status==YOGA_SNAP_NO_ATTENTION) {
             ++s->withdrawn;
+            if(idle==SCOPED_GENI_IDLE_START) ++s->withdrawn_at_start;
+            if(idle==SCOPED_GENI_IDLE_BEFORE_LENGTH) ++s->withdrawn_before_length;
+            if(idle==SCOPED_GENI_IDLE_RESTORED_LENGTH) ++s->withdrawn_restored_length;
             return YOGA_INPUT_IDLE;
         }
         s->retire_reason=(uint32_t)YOGA_IR_TRANSPORT+(uint32_t)status;

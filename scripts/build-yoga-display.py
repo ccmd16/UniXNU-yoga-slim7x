@@ -124,7 +124,7 @@ body = once(body, '        startVsync();startDirect();return true;',
             """        startVsync();startDirect();
         // The GOP copy path also consumes GPU surfaces. Use the existing
         // work-loop wakeup and stop/revoke path without mapping any DPU.
-        if(!directOn && !fenceTimer && &native_adreno_fences) {
+        if(!directOn && !fenceTimer && (&native_adreno_fences || &native_adreno_fences_detail)) {
             if(auto *wl=getWorkLoop()) {
                 fenceTimer=IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::fenceFired);
                 if(fenceTimer && wl->addEventSource(fenceTimer)!=kIOReturnSuccess) {
@@ -137,18 +137,21 @@ body = once(body, '        const bool xr10=nativeXr10(format,planes);',
             '        const bool xr10=nativeXr10(format,planes);\n'
             """        if(!xr10)xr10ShadowLayout.forOrdinary(shadowValid);
         if(xr10) {
-            uint32_t submitted=0,retired=0;
-            // Capture once via gpuWrote. Never chase later submissions.
-            if(fenceTimer && (fenceFor==request || (&native_adreno_fences &&
-                native_adreno_fences(&submitted,&retired)))) {
-                const bool first=fenceFor!=request;
-                if(!gpuWrote(request)) {
-                    if(first)yoga_xr10_fence(1);
-                    transferred=true;
-                    return;
-                }
-                yoga_xr10_fence(2);
-            } else yoga_xr10_fence(0);
+            const bool globalFence=&native_adreno_fences || &native_adreno_fences_detail;
+            const bool first=fenceFor!=request;
+            const auto decision=yoga::xr10GopFence(globalFence || &native_adreno_surface_fence,
+                globalFence,fenceTimer!=nullptr,[&]{return gpuWrote(request);});
+            if(decision==yoga::Xr10FenceDecision::NoRetry) {
+                yoga_xr10_fence(0);
+                native_legacy_transfer_observed(kIOReturnNotReady,request,0);
+                return;
+            }
+            if(decision==yoga::Xr10FenceDecision::Waiting) {
+                if(first)yoga_xr10_fence(1);
+                transferred=true;
+                return;
+            }
+            if(decision==yoga::Xr10FenceDecision::Ready)yoga_xr10_fence(2);
         }""")
 # #89 measured the row conversion but omitted the source mapping and cache
 # maintenance that precede each copy. Preserve the ordering and cover every read.

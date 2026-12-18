@@ -20,6 +20,10 @@ extern "C" void yoga_qup0_pointer_static_init(void)
 static uint32_t gYogaKbdPhase=0;
 static uint32_t gYogaKbdFrames=0;
 static uint64_t gYogaKeyPoll;
+static uint64_t gYogaKeyAttention;
+extern "C" uint64_t yoga_key_attention_snapshot() {
+    return __atomic_load_n(&gYogaKeyAttention,__ATOMIC_ACQUIRE);
+}
 extern "C" uint64_t yoga_key_poll_snapshot() {
     return __atomic_load_n(&gYogaKeyPoll,__ATOMIC_ACQUIRE);
 }
@@ -78,6 +82,8 @@ class YogaQup0KeyboardOwner final : public IOService {
             auto sat=[](uint32_t n)->uint64_t {return n>65535?65535:n;};
             __atomic_store_n(&gYogaKeyPoll,sat(k.withdrawn)|(sat(k.empty)<<16)|
                 (sat(k.malformed)<<32)|(sat(k.ignored)<<48),__ATOMIC_RELEASE);
+            __atomic_store_n(&gYogaKeyAttention,sat(k.withdrawn_at_start)|
+                (sat(k.withdrawn_before_length)<<16)|(sat(k.withdrawn_restored_length)<<32),__ATOMIC_RELEASE);
             unsigned frames=result==YOGA_INPUT_FRAME?1u:0u;
 #if defined(YOGA_RELATIVE_EVENT_TRIAL)
             if(owner->device.usePointer) {

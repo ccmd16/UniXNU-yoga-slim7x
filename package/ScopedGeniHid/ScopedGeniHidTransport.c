@@ -341,11 +341,12 @@ static bool cancel_staged_rx(const struct guarded_bus *g) {
 }
 
 enum scoped_geni_hid_result
-scoped_geni_hid_read(const struct scoped_geni_hid_config *config,
+scoped_geni_hid_read_detail(const struct scoped_geni_hid_config *config,
                    const struct scoped_geni_hid_lease *lease, enum scoped_geni_hid_role target,
                    const struct scoped_geni_hid_report *report, uint8_t *wire, uint32_t capacity,
-                   uint32_t *first_denial) {
+                   uint32_t *first_denial, enum scoped_geni_hid_idle *idle) {
     if(first_denial) *first_denial=0;
+    if(idle) *idle=SCOPED_GENI_IDLE_NONE;
     if (!report || !wire || !report->descriptor.input_register ||
         report->descriptor.max_input<3 || report->descriptor.max_input>I2C_HID_MAX_INPUT ||
         report->descriptor.max_input>capacity) return SCOPED_GENI_INVALID_DESC;
@@ -354,11 +355,15 @@ scoped_geni_hid_read(const struct scoped_geni_hid_config *config,
     uint32_t failure;
     enum scoped_geni_hid_result started=start_transfer(config,lease,target,&guard,&engine,true,
                                                   report->descriptor.max_input,&failure,first_denial);
-    if (started!=SCOPED_GENI_OK) return started;
+    if (started!=SCOPED_GENI_OK) {
+        if(idle && started==SCOPED_GENI_NO_ATTENTION) *idle=SCOPED_GENI_IDLE_START;
+        return started;
+    }
     failure=geni_i2c_read(&engine,guard.address,wire,report->descriptor.max_input);
     if (guard.cancelled_rx) {
         if (!cancel_staged_rx(&guard)) return SCOPED_GENI_REFUSED_IO;
         if (first_denial) *first_denial=0;
+        if (idle) *idle=SCOPED_GENI_IDLE_RESTORED_LENGTH;
         return SCOPED_GENI_NO_ATTENTION;
     }
     if (guard.vanished && !guard.commands && !guard.attempted_write) {
@@ -370,6 +375,7 @@ scoped_geni_hid_read(const struct scoped_geni_hid_config *config,
         guard.denied=false;
         if (first_denial) *first_denial=0;
         if (pristine_before_donor(&guard) && guard.saved_tx==tx && guard.saved_rx==rx) {
+            if (idle) *idle=SCOPED_GENI_IDLE_BEFORE_LENGTH;
             return SCOPED_GENI_NO_ATTENTION;
         }
         deny(&guard, SCOPED_GENI_DENY_REVALIDATION);
@@ -378,5 +384,13 @@ scoped_geni_hid_read(const struct scoped_geni_hid_config *config,
     enum scoped_geni_hid_result stopped=end_transfer(&guard,&engine);
     if (stopped!=SCOPED_GENI_OK) return stopped;
     return failure==GENI_I2C_OK?SCOPED_GENI_OK:SCOPED_GENI_FAILED_TRANSFER;
+}
+
+enum scoped_geni_hid_result
+scoped_geni_hid_read(const struct scoped_geni_hid_config *config,
+                     const struct scoped_geni_hid_lease *lease, enum scoped_geni_hid_role target,
+                     const struct scoped_geni_hid_report *report, uint8_t *wire, uint32_t capacity,
+                     uint32_t *first_denial) {
+    return scoped_geni_hid_read_detail(config,lease,target,report,wire,capacity,first_denial,0);
 }
 

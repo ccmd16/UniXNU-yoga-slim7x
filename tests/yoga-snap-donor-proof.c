@@ -405,9 +405,26 @@ int main(void) {
               model.commands==before_cmd && M.rx_len==prior_rx && !M.cancels && !M.aborts);
     }
     model.inject_at=0;
+    CHECK(shared_keyboard.input.withdrawn==32 && shared_keyboard.input.withdrawn_restored_length==32 &&
+          !shared_keyboard.input.withdrawn_at_start && !shared_keyboard.input.withdrawn_before_length);
     CHECK(yoga_poll_pair(&pair,&shared_keyboard,&shared_pointer,frame,sizeof(frame))==YOGA_INPUT_FRAME);
     CHECK(model.commands==before_cmd+1 && !pair.retired);
     puts("PASS: late GPIO cancellation restores RX, no command, next Tab delivered");
+    // Run the real paired scheduler with a transport-valid rollover in front of
+    // an actual all-clear report. The pointer must still get its turn.
+    const unsigned sent_keys=mk.sends, sent_pointer=mp.sends;
+    const unsigned ignored=shared_keyboard.input.ignored;
+    const uint8_t rollover[]={0x32,0,0,1,0,0,0,0,0};
+    dev_push(&KBD,rollover,sizeof(rollover));
+    dev_push(&KBD,cancel,sizeof(cancel));
+    dev_push(&TPAD,move,sizeof(move));
+    CHECK(yoga_poll_pair(&pair,&shared_keyboard,&shared_pointer,frame,sizeof(frame))==YOGA_INPUT_FRAME);
+    CHECK(pair.key_published==1 && mk.sends==sent_keys+1 && mp.sends==sent_pointer+1);
+    CHECK(shared_keyboard.input.ignored==ignored+1 && mp.bytes[0]==1);
+    dev_push(&TPAD,still,sizeof(still)); // no synthetic release on silence
+    CHECK(yoga_poll_pair(&pair,&shared_keyboard,&shared_pointer,frame,sizeof(frame))==YOGA_INPUT_IDLE);
+    CHECK(!pair.key_published && mk.sends==sent_keys+1 && mp.sends==sent_pointer+1);
+    puts("PASS: rollover keyboard report drains before a real release, pointer still runs");
     const unsigned idle_reads=model.reads, idle_writes=model.writes;
     CHECK(yoga_poll_pair(&pair,&shared_keyboard,&shared_pointer,frame,sizeof(frame))==YOGA_INPUT_IDLE);
     CHECK(model.reads==idle_reads && model.writes==idle_writes);
@@ -421,7 +438,7 @@ int main(void) {
     CHECK(yoga_poll_pair(&pair,&shared_keyboard,&shared_pointer,frame,sizeof(frame))==YOGA_INPUT_RETIRED);
     CHECK(model.reads==reads+1 && model.attention_calls==samples+1 && pair.selected==YOGA_SNAP_KEYBOARD);
     model.fail_read=false;
-    CHECK(mp.sends==67 && mp.stops==1 && model.writes==writes &&
+    CHECK(mp.sends==sent_pointer+1 && mp.stops==1 && model.writes==writes &&
           shared_keyboard.input.first_denial==SCOPED_GENI_DENY_READ_CALLBACK);
 
     CHECK(mk.stops==1 && model.writes==writes && !M.cancels && !M.aborts &&
@@ -443,7 +460,7 @@ int main(void) {
     CHECK(yoga_poll_pair(&late,&late_keyboard,&late_pointer,frame,sizeof(frame))==YOGA_INPUT_RETIRED);
     CHECK(late.retired && late.key_published && late.selected==YOGA_SNAP_TOUCHPAD);
     CHECK(late_pointer.input.first_denial==SCOPED_GENI_DENY_INITIAL_GPIO);
-    CHECK(mk.sends==67 && mk.stops==2 && mp.stops==2);
+    CHECK(mk.sends==sent_keys+2 && mk.stops==2 && mp.stops==2);
     model.inject_at=0;
     // An intentionally non-Yoga board wiring. Neither generic transport
     // function may sneak back to the Yoga I2C address/descriptor constants.

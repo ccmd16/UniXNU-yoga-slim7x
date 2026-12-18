@@ -48,6 +48,10 @@ enum yoga_snap_result
 yoga_snap_read_one_diagnostic(const struct yoga_snap_lease *, enum yoga_snap_hid_target,
                   const struct yoga_snap_report *, uint8_t *, uint32_t, uint32_t *first_denial);
 enum yoga_snap_result
+yoga_snap_read_one_detail(const struct yoga_snap_lease *, enum yoga_snap_hid_target,
+                  const struct yoga_snap_report *, uint8_t *, uint32_t, uint32_t *first_denial,
+                  enum scoped_geni_hid_idle *idle);
+enum yoga_snap_result
 yoga_snap_read_one(const struct yoga_snap_lease *, enum yoga_snap_hid_target,
                   const struct yoga_snap_report *, uint8_t *, uint32_t);
 

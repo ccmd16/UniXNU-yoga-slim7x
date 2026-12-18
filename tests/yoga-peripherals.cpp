@@ -24,7 +24,7 @@ struct Registers {
             case 4: value = option == 1 ? 0xff000020u : 0x02000020u; break;
             case 0x44: value = option == 2 ? 1u<<12 : (expected == UsbPortState::Halted ? 1u : 0u); break;
             case 0x440: value = option == 3 ? 0xffffffffu : (1u<<9) | 1u; break;
-            case 0x450: value = 0; break;
+            case 0x450: value = option == 4 ? 3u : 0u; break;
             default: assert(false); return false;
         }
         return true;
@@ -56,7 +56,10 @@ static void usb() {
         auto probe = readPeripheralUsb([&](unsigned o, uint32_t &v){return r(o,v);});
         assert(probe.state == kind);
         if (kind == UsbPortState::Running || kind == UsbPortState::Halted) {
-            assert(r.reads == 7 && probe.ports == 2 && probe.powered == 1 && probe.attached == 1);
+            assert(r.reads == 7 && probe.ports == 2 && probe.powered == 1 && probe.attached == 1 && !probe.enabled);
+            r.option = 4; r.reads = 0;
+            const auto mixed = readPeripheralUsb([&](unsigned o, uint32_t &v){return r(o,v);});
+            assert(r.reads == 7 && mixed.ports == 2 && mixed.powered == 1 && mixed.attached == 2 && mixed.enabled == 1);
         } else {
             assert(probe.ports == 0 && probe.powered == 0 && probe.attached == 0);
             assert(r.last == (kind == UsbPortState::BadCore ? kDwc3Id : kind == UsbPortState::NotHost ? kDwc3Gsts : 0));
