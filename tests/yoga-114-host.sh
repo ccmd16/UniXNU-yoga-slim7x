@@ -8,7 +8,7 @@ export CXX=${CXX:-clang++}
 d=$(mktemp -d)
 trap 'rm -rf -- "$d"' EXIT
 flags=(-std=c++17 -O2 -Wall -Wextra -Werror)
-for t in yoga-flush-pool yoga-xr10-raw yoga-xr10 yoga-data-telemetry; do
+for t in yoga-flush-pool yoga-xr10-raw yoga-xr10 yoga-data-telemetry yoga-dpu-evidence; do
     "$CXX" "${flags[@]}" -pthread -Ipackage/yoga-usb tests/"$t".cpp -o "$d/$t"
     "$d/$t"
 done
