@@ -48,7 +48,7 @@ def once(source, old, new):
 # 33e1ccbdc01a468db634ec8f6241743b627ede19 to a private copy.
 # The pinned ABI and Yoga CPU-copy completion contract remain unchanged.
 source_text = gop.read_text()
-if os.environ.get("GITHUB_REF") == "refs/heads/codex/yoga-paired-resume":
+if os.environ.get("GITHUB_REF") == "refs/heads/codex/yoga-event-stripes":
     import subprocess
     import tempfile
     with tempfile.TemporaryDirectory() as scratch:
@@ -139,7 +139,12 @@ body = once(body, flush, """        const uint64_t mappedBytes=source->getLength
                 mappedBytes,allocation,sourceStride,width,height);
         }
         const uint64_t flushStart=xr10?yogaXrTicks():0;
-        flush_dcache64((addr64_t)source->getVirtualAddress(),(unsigned)flushBytes,false);
+        const uintptr_t baseVA=source->getVirtualAddress();
+        // Only the validated, tightly packed colour plane can take this path.
+        // Keep the mapping retained through the join and preserve full-flush diagnostics.
+        if(flushBytes==mappedBytes || !yoga_flush_stripes(baseVA,flushBytes,
+            [](uintptr_t a,unsigned n) {flush_dcache64((addr64_t)a,n,false);}))
+            flush_dcache64((addr64_t)baseVA,(unsigned)flushBytes,false);
         const uint64_t flushEnd=xr10?yogaXrTicks():0;""")
 body = once(body,
             '        if(half) {\n'
@@ -195,6 +200,7 @@ body = once(body,
             'OSSafeReleaseNULL(bootMapping);bootMapping=mapping;mapping=nullptr;primary=video.v_display==1;\n'
             '                shadowValid=false;')
 body = r'''#include "YogaXr10Scanout.h"
+extern "C" bool yoga_flush_stripes(uintptr_t,uint64_t,void (*)(uintptr_t,unsigned));
 extern "C" void yoga_xr10_copy_observed(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, bool);
 static inline uint64_t yogaXrTicks() {
     uint64_t ticks;
@@ -389,7 +395,7 @@ print(f'Yoga Ethernet: {len(eth_used)} original bindings, {eth_vt} matches {len(
 keyboard_audit = os.environ.get('YOGA_INERT_KEYBOARD_AUDIT')
 if keyboard_audit:
     require(os.environ.get('GITHUB_ACTIONS') == 'true' and
-            os.environ.get('GITHUB_REF') in ('refs/heads/lab/yoga-native-keyboard-source', 'refs/heads/codex/yoga-paired-resume'),
+            os.environ.get('GITHUB_REF') in ('refs/heads/lab/yoga-native-keyboard-source', 'refs/heads/codex/yoga-event-stripes'),
             'keyboard prelink witness only in isolated CI')
     from runpy import run_path
     auditor = device / 'tools/qualify-yoga-hid-inert-link.py'
@@ -405,7 +411,7 @@ if keyboard_audit:
             'inert keyboard plan provenance and original kernelcache')
     hid_plan['check_no_mod_init'](obj.read_bytes(), True)
     late = folder / 'YogaNativeKeyboard.late.o'
-    paired = os.environ.get('GITHUB_REF') == 'refs/heads/codex/yoga-paired-resume'
+    paired = os.environ.get('GITHUB_REF') == 'refs/heads/codex/yoga-event-stripes'
     if paired:
         pair_tool = device / 'tools/yoga-paired-link.py'
         late, pointer, owned_dir, native = run_path(str(pair_tool))['objects'](

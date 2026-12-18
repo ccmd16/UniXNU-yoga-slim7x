@@ -179,7 +179,11 @@ struct NativeKeyboardTransport {
             stopSerialized();return YOGA_SNAP_UNREADY;
         }
         lease={this,ResourceClaim::QupAddress,exclusive,read,write,micros,pause,stableClock,irqQuiet,attention};
-        const yoga_keyboard_publisher pub{ioserviceOwner,attachOutput,deliverOutput,detachOutput};
+        yoga_keyboard_publisher pub{ioserviceOwner,attachOutput,deliverOutput,detachOutput};
+#if defined(YOGA_RELATIVE_EVENT_TRIAL)
+        if(usePointer) pub={ioserviceOwner,yoga_event_keyboard_start,
+                            yoga_event_keyboard_deliver,yoga_event_keyboard_stop};
+#endif
         auto result=yoga_keyboard_worker_start(&worker,&lease,&pub,descriptor,sizeof(descriptor));
 #if defined(YOGA_RELATIVE_EVENT_TRIAL)
         if(result==YOGA_SNAP_OK && usePointer) {

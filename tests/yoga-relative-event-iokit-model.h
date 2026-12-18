@@ -19,10 +19,12 @@ struct Model {
 extern Model model;
 inline uint64_t mach_absolute_time() {return ++model.clock;}
 struct OSString {
+    void release() {}
     static OSString *withCString(const char *) {static OSString s;return &s;}
 };
 struct OSDictionary {
-    static OSDictionary *withCapacity(unsigned n) {assert(n==1);return new OSDictionary;}
+    static OSDictionary *withCapacity(unsigned n) {assert(n==1 || n==2);return new OSDictionary;}
+    bool setObject(const char *,OSString *s) {return s!=nullptr;}
     void setObject(const char *,bool value) {assert(value);}
     void release() {delete this;}
 };
@@ -69,6 +71,10 @@ protected:
     virtual UInt32 getVendorID() {return 0;}
     virtual UInt32 getProductID() {return 0;}
     virtual UInt32 getVersion() {return 0;}
+    void dispatchKeyboardEvent(uint64_t t,unsigned page,int key,bool down) {
+        assert(page==7 && getPrimaryUsage()==6 && model.n<16);
+        model.events[model.n++]={2,t,key,down,0};
+    }
     void dispatchRelativePointerEvent(uint64_t t,SInt32 x,SInt32 y,UInt32 b,IOOptionBits opts) {
         assert(!opts && model.n<16);model.events[model.n++]={0,t,x,y,b};
     }
@@ -78,7 +84,7 @@ protected:
 public:
     bool init(OSDictionary *properties) {return properties;}
     bool start(IOService *p) override {
-        assert(getWorkLoop() && getPrimaryUsage()==2 && getPrimaryUsagePage()==1 &&
+        assert(getWorkLoop() && (getPrimaryUsage()==2 || getPrimaryUsage()==6) && getPrimaryUsagePage()==1 &&
                getReportInterval()==8000 && getTransport() && getProduct());
         if(!handleStart(p)) return false;
         // The pinned EventService base requests asynchronous registration.

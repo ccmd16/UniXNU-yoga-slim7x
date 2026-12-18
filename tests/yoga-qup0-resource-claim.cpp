@@ -411,3 +411,13 @@ int main() {
  puts("PASS: exact pointer GPIO3 needs opt-in metadata, is read-only and shares one existing reservation");
  puts("PASS real ResourceClaim host simulation: flags, exact native private metadata, no maps before open + IRQ, fail-closed clean release, RO only before clock/pin gate and bounded write mapping.");
 }
+
+#if defined(YOGA_RELATIVE_EVENT_TRIAL)
+void *yoga_event_keyboard_start(void *p,const yoga_input_session *s) {
+    return yoga_native_keyboard_start(static_cast<IOService *>(p),s);
+}
+bool yoga_event_keyboard_deliver(void *p,const yoga_input_session *s) {
+    return yoga_native_keyboard_deliver(static_cast<IOService *>(p),s);
+}
+void yoga_event_keyboard_stop(void *p) {yoga_native_keyboard_stop(static_cast<IOService *>(p));}
+#endif

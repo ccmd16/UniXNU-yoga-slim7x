@@ -231,6 +231,10 @@ def compile_owned_yoga(core, tree, donor, out, target, helpers, upstream, workdi
         report["keyboard_source_sha256"]=sha(key_src)
         report["generated_hid_header_sha256"]=sha(key_header)
         report["keyboard_imports"]=names(key_obj,"-u")
+        keys={"_yoga_event_keyboard_"+op for op in ("start","deliver","stop")}
+        need(keys <= set(names(own_out,"-u")) & set(names(event_obj,"-gU")),
+             "event keyboard owner/publisher edge missing")
+        report["event_keyboard_callbacks"]=sorted(keys)
         report["pointer_imports"]=names(event_obj,"-u")
         report["owner_imports"]=names(own_out,"-u")
         save_report(out/"report.json",report)

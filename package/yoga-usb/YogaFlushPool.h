@@ -1,0 +1,67 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+#include <stdint.h>
+
+// One board-lifetime pool. All fields are protected by lock. Only a claimed
+// stripe pins the caller's mapping. Late wakeups never retain a job pointer.
+namespace yoga {
+struct FlushPool {
+    using Flush = void (*)(uintptr_t,unsigned);
+    static constexpr unsigned stripe=2944u*4*80, bytes=stripe*23;
+    static_assert(stripe%4096==0 && bytes==2944u*4*1840);
+    IOLock *lock;
+    unsigned workers, next, busy;
+    uintptr_t address;
+    Flush flush;
+
+    void drain() {
+        while(flush && next<bytes) {
+            const uintptr_t start=address+next;
+            auto op=flush;
+            next+=stripe;
+            ++busy;
+            IOLockUnlock(lock);
+            op(start,stripe);
+            IOLockLock(lock);
+            if(!--busy && next==bytes) IOLockWakeup(lock,&busy,false);
+        }
+    }
+
+    static void worker(void *arg,wait_result_t) {
+        auto &p=*static_cast<FlushPool *>(arg);
+        IOLockLock(p.lock);
+        for(;;) {
+            p.drain();
+            IOLockSleep(p.lock,&p.next,THREAD_UNINT);
+        }
+    }
+
+    void start() {
+        lock=IOLockAlloc();
+        if(!lock) return;
+        for(unsigned i=0;i<3;++i) {
+            thread_t thread;
+            if(kernel_thread_start(worker,this,&thread)!=KERN_SUCCESS) break;
+            thread_deallocate(thread);
+            ++workers;
+        }
+    }
+
+    bool run(uintptr_t base,uint64_t size,Flush op) {
+        if(!workers || !op || !base || (base&4095) || size!=bytes ||
+           base>UINTPTR_MAX-bytes) return false;
+        IOLockLock(lock);
+        if(flush) {IOLockUnlock(lock);return false;}
+        address=base;
+        next=0;
+        flush=op;
+        IOLockWakeup(lock,&next,false);
+        drain();
+        while(busy) IOLockSleep(lock,&busy,THREAD_UNINT);
+        flush=nullptr;
+        address=0;
+        IOLockUnlock(lock);
+        return true;
+    }
+};
+}

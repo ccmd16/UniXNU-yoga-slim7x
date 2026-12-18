@@ -130,6 +130,9 @@ def verify(data, record, audit, plan):
     for n, va in plan["event_bindings"].items():
         if link["code_target"](n):
             need(branches.get(n) == va, f"wrong retained event branch {n}")
+    keys={"_yoga_event_keyboard_"+op for op in ("start","deliver","stop")}
+    need(report.get("event_keyboard_callbacks")==sorted(keys) and
+         symbols(data,kernel,keys).keys()==keys, "missing event keyboard callbacks")
     callbacks = {n for row in report["paired_callbacks"].values() for n in row.values()}
     need(len(callbacks) == 6 and symbols(data,kernel,callbacks).keys() == callbacks, "missing paired callbacks")
     origin = next(unpack_from("<Q", raw, 24)[0] for cmd, raw in mach["commands"](data, 0)
@@ -158,5 +161,5 @@ def verify(data, record, audit, plan):
             else:
                 need((child ^ inherited) & 0x3fffffff == 0, f"{name} inherited {i}: {n}")
         print(f"Verified {name}: {count} slots, including native Dispatch at 16")
-    return dict(paired_dispatch_verified=True, paired_callbacks=6, event_slots=326,
+    return dict(paired_dispatch_verified=True, paired_callbacks=6, event_keyboard_callbacks=3, event_slots=326,
                 event_branches=58, runtime_qualified=False)

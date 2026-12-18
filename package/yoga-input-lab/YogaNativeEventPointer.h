@@ -10,3 +10,8 @@ struct yoga_legacy_pointer_report;
 void *yoga_event_pointer_start(void *,const yoga_input_session *);
 bool yoga_event_pointer_deliver(void *,const yoga_legacy_pointer_report *);
 void yoga_event_pointer_stop(void *);
+extern "C" {
+void *yoga_event_keyboard_start(void *,const yoga_input_session *);
+bool yoga_event_keyboard_deliver(void *,const yoga_input_session *);
+void yoga_event_keyboard_stop(void *);
+}

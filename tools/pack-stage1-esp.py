@@ -241,7 +241,7 @@ def keyboard_lab_receipt(args,usb_root):
        linked["automatic_initializer"] is not False or linked["hardware_active"] is not False:
         raise ValueError("native keyboard owner is not link-qualified for this kernel")
     paired = linked.get("paired_dispatch_verified") is True
-    if paired and (linked.get("event_slots"),linked.get("paired_callbacks"),linked.get("event_branches")) != (326,6,58):
+    if paired and (linked.get("event_slots"),linked.get("paired_callbacks"),linked.get("event_branches"),linked.get("event_keyboard_callbacks")) != (326,6,58,3):
         raise ValueError("incomplete paired event receipt")
     return {"paired": paired, "stock_system_image_sha256":exact_os,"matching_candidates":candidates,
             "original_fileset_sha256":actual_sha,"runtime_qualified":False,

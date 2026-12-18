@@ -16,7 +16,12 @@
 #include <machine/machine_routines.h>
 #include <sys/proc.h>
 
+#include <kern/thread.h>
+#include <IOKit/IOLocks.h>
+#include "YogaFlushPool.h"
+
 namespace {
+yoga::FlushPool stripes{};
 IOService *pending;
 bool initialized;
 PE_Video panel;
@@ -37,6 +42,9 @@ unsigned sample(const unsigned &counter) { return __atomic_load_n(&counter, __AT
 }
 
 extern "C" {
+bool yoga_flush_stripes(uintptr_t address,uint64_t bytes,yoga::FlushPool::Flush op) {
+    return stripes.run(address,bytes,op);
+}
 uint64_t xhci_now_us(void);
 extern kmod_info_t g_kernel_kmod_info;
 extern kern_return_t OSKextLoadKextWithIdentifier(const char *);
@@ -87,6 +95,8 @@ void native_legacy_display_late_probe(void) {
         return;
     }
     root->release();
+    stripes.start();
+    IOLog("Yoga FB: %u cache workers\n",stripes.workers);
     // Report stock IOGPUFamily load status (AppleDisplayManager is not in the
     // 26C5035r prelinked closure; never manufacture a synthetic manager).
     IOLog("Yoga panel: IOGPUFamily load=%x\n", (unsigned)native_iogpu_load_status);
