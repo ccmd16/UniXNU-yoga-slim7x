@@ -196,6 +196,13 @@ def check_hid_static(targets, work, upstream):
         ("YogaNativeKeyboard", "IOHIDDevice", "#include <IOKit/hid/IOHIDDevice.h>", len(stock["slots"])),
         ("YogaNativeEventPointer","IOHIDEventService",'#include "YogaEventServiceDeclarations.h"', 326),
     )
+    for header in ("IOHIDDevice.h","IOHIDEventService.h"):
+        # Generated compiler inputs are attributed without exposing their bytes.
+        sdk=Path(capture(["xcrun","--sdk","macosx","--show-sdk-path"]))
+        path=sdk/KERNEL_HEADERS/"HIDDriverKit"/header
+        if not path.is_file():
+            raise ValueError("required generated SDK header absent: "+header)
+        print(f"Apple generated {header} SHA256 {abi['digest'](path.read_bytes())}",flush=True)
     print(f"Fixture stock {abi['HID_FIXTURE_BLOB']}; retained {abi['digest'](retained)}; "
           "real Apple arm64e iOS target, no exact XNU compilation database",flush=True)
     errors=[]
@@ -205,6 +212,10 @@ def check_hid_static(targets, work, upstream):
         cmd=[a for a in flags if a!="-fsyntax-only"]
         at=cmd.index("-target")+1
         cmd[at]="arm64e-apple-ios27.0"
+        # Apple's public XNU makedefs/MakeInc.def declares CFLAGS_KERNEL=-mkernel
+        # and CXXFLAGS_KERNEL=-fapple-kext; use the stock ABI mode, not custom
+        # discriminators, generated-layout substitutions, or an inferred recipe.
+        cmd.extend(("-mkernel","-fapple-kext"))
         out=work/(name+"-ios.o")
         witness=work/(name+"-witness.cpp")
         witness.write_text(header+'\n#pragma clang diagnostic ignored "-Wdeprecated-declarations"\n'

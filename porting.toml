@@ -748,7 +748,7 @@ inputs = ["UniXNU Format 2 packaging and macos-26 GitHub Actions CI."]
 configuration = ["stage1-kernel.yml validates the porting record, signs and validates the pinned IPSW windows, prelinks the native EL1 4 KiB kernel, and packages it with the EFI loaders, verified policy bundle and Data seed."]
 procedure = ["Run stage1-kernel.yml and porting-record.yml on every push to main."]
 findings = [
-  "The isolated SDK audit may create temporary MH_OBJECT files only. A stock or retained HID fixture rejection blocks the static comparison; no Apple dependency is stubbed, no kernel is linked, and no build output is uploaded for deployment.",
+  "The isolated SDK audit uses the public Apple XNU kernel/KEXT compiler mode for its iOS-target static checks and may create temporary MH_OBJECT files only. A stock or retained HID fixture rejection blocks the static comparison; no Apple dependency is stubbed, no kernel is linked, and no build output is uploaded for deployment.",
   "The public ShengUfs source adapter adds observation-only first-read and matching breadcrumbs. They do not select or rewrite windows, alter the image manifest, or change the official production and deployment gates.",
   "Require all six original IOSurface targets at final paired link in addition to IOHIDDevice and IOHIDEventService dispatch proofs. Hardware: NOT RUN.",
   "Stage1 #118 failed before input/display testing at Root storage start. The photographed memcpy+0x3c in yogaUsbRead4k used gScratch at residue 12 mod 16, shifted four bytes after the ISC counter. Align the three static block buffers explicitly and check gScratch again after prelink. No change to media geometry.",
