@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   compile-relative-event:
-    if: ${{ github.ref == 'refs/heads/lab/yoga-relative-event-ci' && !github.event.created && !github.event.deleted && !github.event.forced && github.event.before == '6fb6565bdc433eddf6039c1bbff83274e991aa04' }}
+    if: ${{ github.ref == 'refs/heads/lab/yoga-relative-event-ci' && !github.event.created && !github.event.deleted && !github.event.forced && github.event.before == 'd44e6387257dcdb6ae1ebef10a78fd48f427d556' }}
     runs-on: macos-26
     timeout-minutes: 140
     env:
@@ -159,6 +159,17 @@ jobs:
             fi
           done
           exit "$failures"
+      - name: Compare iOS 26.0 deployment target only with the original SDK and Apple clang
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/yoga-event-deployment-comparison"
+          python3 UniXNU-yoga-slim7x/tools/build-yoga-hid-profile-object.py \
+            --unixnu-root UniXNU --tree "$UNIXNU_OUT_DIR/tree" --donor yoga-donor \
+            --out "$out" --relative-event-pointer --event-deployment-comparison 26.0 \
+            --retained-event-slots UniXNU-yoga-slim7x/tests/fixtures/yoga-eventservice-104-slots.json
+          xcrun nm -j -u "$out/YogaNativeEventPointer.o" | LC_ALL=C sort -u > "$out/publisher-undefined-nm.txt"
+          python3 -c 'import json,sys; v=json.load(open(sys.argv[1])); print({k:v[k] for k in ("architecture","selected_compiler","deployment_arguments","kernel_recipe_sha256","compiler_slot_targets")})' "$out/report.json"
       - name: Retain relocatable publisher, compile receipts and errors only
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
@@ -176,6 +187,11 @@ jobs:
             ${{ runner.temp }}/yoga-event-sdk-comparison/**/YogaNativeEventPointer.o
             ${{ runner.temp }}/yoga-event-sdk-comparison/**/EventServiceSizeWitness.o
             ${{ runner.temp }}/yoga-event-sdk-comparison/**/publisher-undefined-nm.txt
+            ${{ runner.temp }}/yoga-event-deployment-comparison/*.log
+            ${{ runner.temp }}/yoga-event-deployment-comparison/report.json
+            ${{ runner.temp }}/yoga-event-deployment-comparison/YogaNativeEventPointer.o
+            ${{ runner.temp }}/yoga-event-deployment-comparison/EventServiceSizeWitness.o
+            ${{ runner.temp }}/yoga-event-deployment-comparison/publisher-undefined-nm.txt
             ${{ runner.temp }}/yoga-pointer-base-prepare.log
           if-no-files-found: warn
           retention-days: 7

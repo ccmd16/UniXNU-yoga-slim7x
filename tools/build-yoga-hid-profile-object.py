@@ -166,6 +166,29 @@ def compile_owned_yoga(core, tree, donor, out, target, helpers, upstream, workdi
         "armcpu_binding_included":False,"hardware_active":False}
     save_report(out/"report.json",report)
 
+def record_with_event_deployment(record):
+    """Preserve the original recipe except explicit iOS deployment arguments."""
+    original=record["arguments"]
+    changed=[]
+    args=[]
+    targets=0
+    for a in original:
+        updated=a
+        for form in ("", "-target=", "--target="):
+            old=form+"arm64e-apple-ios27.0"
+            if a in (old,old+".0"):
+                updated=form+"arm64e-apple-ios26.0"
+                targets+=1
+                break
+        if a in ("-miphoneos-version-min=27.0","-miphoneos-version-min=27.0.0",
+                 "-mios-version-min=27.0","-mios-version-min=27.0.0"):
+            updated=a.split("=",1)[0]+"=26.0"
+        args.append(updated)
+        if updated!=a: changed.append([a,updated])
+    need(targets==1 and changed,"expected one exact recorded iOS 27.0 Apple arm64e target")
+    return dict(record,arguments=args),changed
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--unixnu-root",type=Path,required=True)
@@ -184,7 +207,14 @@ def main():
     ap.add_argument("--retained-event-slots",type=Path,help="exact #104 pointer ABI receipt for compile comparison")
     ap.add_argument("--event-sdk-comparison", choices=("26.1-after","26.1-system"),
                     help="isolated real Apple header-only A/B using Xcode 26.1.1, no provider link")
+    ap.add_argument("--event-deployment-comparison", choices=("26.0",),
+                    help="existing isolated compile-only lane: change only iOS deployment, never link")
     args = ap.parse_args()
+    if args.event_deployment_comparison:
+        need(not args.event_sdk_comparison,"separate compiler target and SDK variables")
+        need(args.relative_event_pointer and os.environ.get("GITHUB_ACTIONS") == "true" and
+             os.environ.get("GITHUB_REF") == "refs/heads/lab/yoga-relative-event-ci",
+             "deployment comparison restricted to existing compile-only CI branch")
     if args.event_sdk_comparison:
         need(args.relative_event_pointer and os.environ.get("GITHUB_ACTIONS") == "true" and
              os.environ.get("GITHUB_REF") == "refs/heads/lab/yoga-relative-event-ci",
@@ -241,6 +271,19 @@ def main():
     need(appleclang.is_absolute() and appleclang.is_file(), "recorded XNU compiler missing")
     version=capture([str(appleclang),"--version"]).splitlines()[0]
     need("clang" in version.lower(), "unexpected recorded XNU compiler")
+    effective_record=upstream
+    object_target=target
+    deployment_arguments=[]
+    if args.event_deployment_comparison:
+        effective_record,deployment_arguments=record_with_event_deployment(upstream)
+        # The original recorder and all baseline objects were already
+        # checked against the selected profile. A second checker only
+        # verifies the alternate experiment's MH_OBJECT build version.
+        try:
+            os.environ["UNIXNU_IOS_VERSION"]="26.0"
+            object_target=run_path(str(core/"scripts/kernel_target.py"))
+        finally:
+            os.environ["UNIXNU_IOS_VERSION"]="27.0"
 
     out.mkdir(parents=True,exist_ok=False)
     includes=out/"include"
@@ -283,14 +326,14 @@ def main():
     src=DEVICE/"package/yoga-input-lab"/(unit+".cpp")
     obj=out/(unit+".o")
     comparison_trace=["-H"] if args.event_sdk_comparison else []
-    cmd=helpers["compile_command"](upstream,src,obj,
+    cmd=helpers["compile_command"](effective_record,src,obj,
         ["-I",str(includes),"-I",str(donorheaders),kernel_search,str(kernel_sdk),*comparison_trace],
         ["-I",str(tree/".cache/xnu-work/osfmk")])
     roots=((out,"<audit>"),(tree,"<xnu-tree>"),(core,"<core>"),
            (sdk,"<sdk>"),(DEVICE,"<device>"),(Path.home(),"<runner-home>"))
     if compile_logged(cmd,workdir,out/"compile.log",roots):
         raise SystemExit("real profile publisher compilation failed")
-    target["check_object"](obj.read_bytes(),"native HID profile object")
+    object_target["check_object"](obj.read_bytes(),"native HID profile object")
     if args.relative_event_pointer:
         source=out/"EventServiceSizeWitness.cpp"
         source.write_text('#include "YogaEventServiceDeclarations.h"\n'
@@ -299,13 +342,14 @@ def main():
                           'extern "C" const unsigned long long YogaHidBaseSizeWitness=sizeof(IOHIDEventService);\n'
                           '#pragma clang diagnostic pop\n')
         witness=out/"EventServiceSizeWitness.o"
-        check=helpers["compile_command"](upstream,source,witness,
+        check=helpers["compile_command"](effective_record,source,witness,
             ["-I",str(includes),"-I",str(DEVICE/"package/yoga-input-lab"),
              kernel_search,str(kernel_sdk),*comparison_trace],["-I",str(tree/".cache/xnu-work/osfmk")])
         need(compile_logged(check,workdir,out/"event-size.log",roots)==0,"retained EventService size witness failed")
-        target["check_object"](witness.read_bytes(),"exact EventService size witness")
+        object_target["check_object"](witness.read_bytes(),"exact EventService size witness")
         verifier=run_path(str(DEVICE/"tools/check-yoga-event-pointer-object.py"))
-        report=dict(profile="macos-27.3-26C5035r",architecture="arm64e-apple-ios27.0",
+        report=dict(profile="macos-27.3-26C5035r",architecture=object_target["TRIPLE"],
+                    deployment_arguments=deployment_arguments, target_comparison=args.event_deployment_comparison,
                     core_commit=CORE,selected_compiler=version,header_sha256=inputs,
                     generated_event_header_sha256=sha(generated),publisher_sha256=sha(src),
                     event_declaration_adapter_sha256=sha(src.with_name("YogaEventServiceDeclarations.h")),
@@ -319,6 +363,9 @@ def main():
         save_report(out/"report.json",report)
         report["event_class"]=verifier["verify"](obj.read_bytes(),witness.read_bytes(),args.retained_event_slots.read_bytes())
         save_report(out/"report.json",report)
+        if args.event_deployment_comparison:
+            print("PASS exact alternate deployment object shape (not linked or ABI-qualified)")
+            return
         if args.event_sdk_comparison:
             print("PASS Apple SDK comparison object shape (not linked or ABI-qualified)")
             return
