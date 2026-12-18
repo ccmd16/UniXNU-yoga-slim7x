@@ -178,6 +178,7 @@ inputs = ["UEFI GOP framebuffer for 14.5-inch 2944x1840 OLED eDP panel."]
 configuration = ["Stage 1 uses macos-verbose-text-console (vc-text=1) on DarwinBoot GOP PE_state.video; GopFramebuffer is enabled for the IOBSD transition."]
 procedure = ["Confirm vc-text=1 kernel console renders on panel during Stage 1 boot."]
 findings = [
+  "Host audit: EDID 89.99876 Hz is a panel capability; no physical vblank or latch trace was captured. The 90 Hz analyzer now rejects orphan GPU completions, late events for the warmup and records after the closing vblank. A frame beginning in the real capture tail is still allowed. Synthetic examples are not hardware qualification.",
   "Resolve six IOSurface getters from the selected profile. Validate the packed b3a8 colour plane against geometry, allocation and mapping. Apply both offsets and invalidate the raw shadow after an unstable sample or display generation change. No native DPU flip yet.",
   "Stage1 #118 failed before input/display testing at Root storage start. The photographed memcpy+0x3c in yogaUsbRead4k used gScratch at residue 12 mod 16, shifted four bytes after the ISC counter. Align the three static block buffers explicitly and check gScratch again after prelink. No change to media geometry.",
   "Wait via NativeLegacyDisplay gpuWrote and its work-loop timer before mapping XR10 when Adreno has provided a timeline. Measure gpu_wait, gpu_ready and gpu_na. Sample sparse-to-dense changes before selecting parallel conversion.",
@@ -363,6 +364,7 @@ inputs = ["Qualcomm Adreno X1-85 (chip_id 0x43050c01, A7xx architecture)."]
 configuration = ["Target UniXNU/Adreno740 + UniXNU/AdrenoMetal (ADRENO_7XX_GEN2 lineage) with live EL1 X1E GMU/SMMU/GX bring-up."]
 procedure = ["Keep X1-85 GPUCC/SMMU-CB1/GMU/HFI/OOB GX live from EL1, hand off to Adreno740 SMMU CB0 + NativeAdrenoRing + NativeAdrenoSubmit + native_adreno_publish + AGXAccelerator (IOAccelerator), and pair with macOS 27.3 AdrenoMetal/Turnip bundle."]
 findings = [
+  "On #122 the changed-interval CPU side averaged 0.067 ms map + 4.776 ms flush + 8.897 ms copy = 13.740 ms, exceeding 11.111 ms at 90 Hz. This is pipeline cost, not a measured panel period. Candidate requests write-combining only on the matching GOP raster, with original mapping fallback; hardware effect is untested.",
   "The paired build gates the CPU copy on the existing Adreno completion path. Sampled source changes can invalidate deltas but cannot establish GPU ownership or a panel latch.",
   "Route the CPU scanout consumer through the existing global GPU completion query. A global sequence does not prove a producer submitted the correct surface.",
   "The shared board worker's absent input hook now has a defined neutral fallback. Sampling/display/frequency behavior is otherwise unchanged.",
@@ -485,6 +487,8 @@ inputs = ["Built-in I2C-HID keyboard and precision touchpad on Yoga Slim 7x."]
 configuration = ["Staged for Stage 4 after Stage 2 userland bring-up."]
 procedure = ["Port I2C-HID keyboard and touchpad driver to UniXNU."]
 findings = [
+  "Host-only continuation from #122: Linux HID over I2C completes RESET on wire length zero. An owned read now forwards ordinary input to the existing canonical publisher exactly once during that wait; length 2 and 0xffff remain empty, not positive RESET acknowledgements. Unknown vendor, aliased command, lease loss and rejected commands remain fail-closed.",
+  "Exact donor a33e9de7dcdf7f6b5615c5b37a60a2cfacfb90a8 with ASan/UBSan: early press/release reproduced the old loss, and both early reports and empty-before-reset now pass. Fresh freestanding ARM64e input archive: abd05d6363eb7683526d80383f981dd992e47d211860842dbd3c86d99ced4267. This is not an SDK/IOKit-linked kernel, USB image or physical keyboard retest.",
   "Release old modifier edges before asserting new ones. Preserve the last valid keys on HID POSTFail and ErrorUndefined. Host donor and paired provider tests cannot establish Setup Assistant input.",
   "Stage1 #118 failed before input/display testing at Root storage start. The photographed memcpy+0x3c in yogaUsbRead4k used gScratch at residue 12 mod 16, shifted four bytes after the ISC counter. Align the three static block buffers explicitly and check gScratch again after prelink. No change to media geometry.",
   "Boot #116 reported held arrows. Poll up to two separately authorized keyboard reports before one pointer check. Use a short 2 ms burst, then 8 ms idle. Never turn silence into a release. Check ykb_cancel, empty, invalid and filtered alongside edge counts.",
