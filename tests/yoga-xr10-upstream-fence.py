@@ -18,6 +18,9 @@ def pinned(path):
         ["git", "-C", str(upstream), "show", revision + ":" + path], text=True)
 actual = pinned("NativeLegacyDisplay.cpp")
 script = ast.parse(pinned(upstream_script))
+recipe = ast.parse((root/"scripts/build-yoga-display.py").read_text())
+gate, = (node.value for node in ast.walk(recipe) if isinstance(node, ast.Constant)
+         and isinstance(node.value, str) and "const auto decision=yoga::xr10GopFence(" in node.value)
 harness, = (ast.literal_eval(node.value) for node in script.body
             if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
             and node.targets[0].id == "harness")
@@ -66,21 +69,42 @@ fields = r'''
     uint64_t nowUs(){return clockNow/1000;}
     void clearStaged(){}
     void disarmFenceWatch(){fenceWatchArmed=false;}
+    bool shadowValid{};
+    yoga::Xr10ShadowLayout xr10ShadowLayout{};
+    unsigned copied{}, unready{}, gpuVote[3]{};
+    void yoga_xr10_fence(unsigned mode){ assert(mode<3); ++gpuVote[mode]; }
+    enum { kIOReturnNotReady=123 };
+    void native_legacy_transfer_observed(int code,const OriginalLegacySwapRequest *,unsigned bytes){
+        assert(code==kIOReturnNotReady && !bytes); ++unready;
+    }
+    void offerXr10(const OriginalLegacySwapRequest *request){
+        const bool xr10=true;
+#include "yoga-gate.inc"
+        ++copied;  // Stands in for mapping and writing the real GOP surface.
+    }
 '''
 harness = exactly(harness, "struct Display {", prefix + "\nstruct Display {")
 harness = exactly(harness, '#include "methods.inc"', fields + '\n#include "methods.inc"')
 harness = exactly(harness, '    std::puts("PASS:', r'''
     // Exercise Yoga's integrated gate with the pinned upstream retry body.
-    using Vote=yoga::Xr10FenceDecision;
+    Display yoga;
     queryDetail=detail;
-    auto gate=[&]{return yoga::xr10GopFence(true,true,true,[&]{return d.gpuWrote(&a);});};
-    query(false,0,0,1);assert(gate()==Vote::Waiting && d.timer.delay==200 && !d.fenceCaptured);
-    query(true,190,189);assert(gate()==Vote::Waiting && d.fenceTarget==190);
-    query(true,199,189);assert(gate()==Vote::Waiting && d.fenceTarget==190);
-    query(true,200,190);assert(gate()==Vote::Ready && !d.timer.delay);
-    query(false,0,0,1);assert(gate()==Vote::Waiting);
-    d.cancelSwapsAfterTimeout();
-    assert(!d.timer.delay && !d.fenceFor && !d.transferred);
+    query(false,0,0,1);yoga.offerXr10(&a);
+    assert(!yoga.copied && yoga.transferred && yoga.gpuVote[1]==1 && yoga.timer.delay==200 && !yoga.fenceCaptured);
+    query(true,190,189);yoga.offerXr10(&a);
+    assert(!yoga.copied && yoga.fenceTarget==190 && yoga.gpuVote[1]==1);
+    query(true,199,189);yoga.offerXr10(&a);
+    assert(!yoga.copied && yoga.fenceTarget==190);
+    query(true,200,190);yoga.offerXr10(&a);
+    assert(yoga.copied==1 && yoga.gpuVote[2]==1 && !yoga.timer.delay);
+    query(false,0,0,1);yoga.offerXr10(&b);
+    assert(yoga.copied==1 && yoga.transferred);
+    yoga.cancelSwapsAfterTimeout();
+    assert(!yoga.timer.delay && !yoga.fenceFor && !yoga.transferred && yoga.copied==1);
+    yoga.fenceTimer=nullptr; yoga.offerXr10(&a);
+    assert(yoga.unready==1 && yoga.gpuVote[0]==1 && yoga.copied==1);
+    queryDetail=nullptr; yoga.offerXr10(&a);
+    assert(yoga.unready==1 && yoga.copied==2); // True CPU-only path.
     std::puts("PASS:''')
 gpu_at = actual.index("    bool gpuWrote(")
 cancel_at = actual.index("    bool cancelSwapsAfterTimeout()")
@@ -91,6 +115,7 @@ methods = (
 with tempfile.TemporaryDirectory(prefix="yoga-xr10-upstream-") as d:
     p = Path(d)
     (p/"methods.inc").write_text("\n".join(methods).replace(" override", ""))
+    (p/"yoga-gate.inc").write_text(gate.removeprefix("        const bool xr10=nativeXr10(format,planes);\n"))
     (p/"test.cpp").write_text(harness)
     subprocess.run([os.environ.get("CXX","clang++"), "-Wall", "-Wextra", "-Werror",
                     "-std=c++17", "-fsanitize=address,undefined", "-fno-sanitize-recover=all",

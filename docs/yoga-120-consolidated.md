@@ -60,8 +60,9 @@ alert.
 
 - `bash tests/yoga-114-host.sh /path/to/snap-i2c-hid/src`
 - `CXX=clang++ python3 -B tests/yoga-peripherals.py`
-- `python3 -B tests/yoga-xr10-upstream-fence.py /path/to/GopFramebuffer` runs the actual pinned fence and cancellation methods with an updated host mock. The untouched upstream harness at this commit omits newer fields and cannot compile against its own source. This local extension models the global fence only.
+- `python3 -B tests/yoga-xr10-upstream-fence.py /path/to/GopFramebuffer` compiles the generated Yoga XR10 gate and actual pinned fence/cancellation methods together with an updated host mock. The untouched upstream harness at this commit omits newer fields and cannot compile against its own source. This local extension models the global fence only.
 - `LLVM_AR=llvm-ar-18 python3 -B tools/test-yoga-snap-donor.py /path/to/pinned/Snapintosh-X1E --arm64e-objects /tmp/yoga-120-arm64e-input.a`
+- `clang++ --target=arm64e-apple-ios27.0 -ffreestanding -std=c++17 -Ipackage/yoga-usb -O2 -Wall -Wextra -Werror -c tests/yoga-120-cxx-portable.cpp -o /tmp/yoga-120-cxx-portable.o` produces a Mach-O ARM64e object for the portable display and USB logic, SHA256 4f4a3488db37303d55ddcab4d257c7cdf0e0be95e45857320aa61666bf86b128.
 - ARM64e compile-only archive SHA256 431ef95c5a71968368cb0db53feb6e37ae2f2efac2f0ff0d66af8ffc23993a2f.
   Includes the input C sources; no IOKit link, display framework link or final
   kernel build. All new runtime outcomes remain unverified.
@@ -69,7 +70,7 @@ alert.
   by an exact branch and creation event. Do not relabel another branch or
   use the default runner as evidence of package equivalence. A reviewed
   supported build path with exact #120 paired/ABI configuration is still
-  needed before another real-machine test. Existing #120 remains untouched.
+  needed before another real-machine test. The exact C++ profile audit requires Darwin, Xcode xcrun and the Apple SDK; neither this Windows host nor its WSL provides them. Existing #120 remains untouched.
 - In that test, compare repeated real press/release vs published transitions
   and withdrawal stage, pointer-focused movement/click/drag and up events,
   and image artifacts separately from GPU queue/fence and panel timing.
