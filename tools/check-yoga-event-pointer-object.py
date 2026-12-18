@@ -11,6 +11,7 @@ ABI=run_path(str(Path(__file__).with_name("check-yoga-hid-slot-abi.py")))
 FIXTURE="b6cc6986d8b4fde2a6f9be3784824c611f1a22e626fbdf6d21ad4db3d4b43dc5"
 TABLE="__ZTV22YogaNativeEventPointer"
 SIZE=200
+OWN={0,1,7,190,191,215,272,274,276,278,279,282,295,303,304}
 
 def verify(obj,witness,receipt):
     ABI["require"](sha256(receipt).hexdigest()==FIXTURE,"not the exact sealed #104 EventService slot evidence")
@@ -27,7 +28,7 @@ def verify(obj,witness,receipt):
         ABI["require"](actual[slot][0]=="__ZN17IOHIDEventService"+suffix,
                        "expected native dispatch slot is intercepted")
     own={index for index,(name,_) in enumerate(actual) if "22YogaNativeEventPointer" in name}
-    ABI["require"](own and 288 not in own and 290 not in own,"unexpected override in pointing dispatch")
+    ABI["require"](own==OWN,f"unexpected EventService override slots: {sorted(own^OWN)}")
     return dict(base_instance_size=size,authenticated_slots=len(actual),override_count=len(own),
                 retained_profile_only=True,link_qualified=False,runtime_qualified=False)
 

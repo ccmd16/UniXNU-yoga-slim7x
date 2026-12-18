@@ -8,7 +8,11 @@
  */
 #include <IOKit/IOService.h>
 #include <IOKit/IOWorkLoop.h>
+#if defined(YOGA_RELATIVE_EVENT_HOST_MODEL)
 #include <IOKit/hidevent/IOHIDEventService.h>
+#else
+#include "YogaEventServiceDeclarations.h"
+#endif
 #include <IOKit/hid/IOHIDDeviceKeys.h>
 #include <IOKit/hid/IOHIDKeys.h>
 #include <libkern/c++/OSBoolean.h>
@@ -30,6 +34,12 @@ bool admitted(IOService *provider,const yoga_input_session *s)
 int32_t delta(uint8_t byte) { return byte < 128u ? byte : int32_t(byte)-256; }
 }
 
+// The SDK alternate declaration path deprecates the class without changing
+// its ABI. Ordinary direct dispatch is the only facility used here.
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#endif
 class YogaNativeEventPointer final : public IOHIDEventService {
     OSDeclareDefaultStructors(YogaNativeEventPointer)
     IOService *physicalOwner=nullptr;
@@ -131,3 +141,6 @@ void yoga_event_pointer_stop(void *d)
     (void)device->terminate(kIOServiceSynchronous);
     device->release();
 }
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif

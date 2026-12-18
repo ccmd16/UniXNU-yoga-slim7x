@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   compile-relative-event:
-    if: ${{ github.ref == 'refs/heads/lab/yoga-relative-event-ci' && !github.event.created && !github.event.deleted && !github.event.forced && github.event.before == 'e36e0ed9934c1e1fe5f6bbc4ac1c5aa6d30cfdcd' }}
+    if: ${{ github.ref == 'refs/heads/lab/yoga-relative-event-ci' && !github.event.created && !github.event.deleted && !github.event.forced && github.event.before == '18a479c393e32b9bae27cf6625333fc538b405b0' }}
     runs-on: macos-26
     timeout-minutes: 140
     env:

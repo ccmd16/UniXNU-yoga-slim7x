@@ -18,6 +18,7 @@ CORE = "6f346bb4616a5e04e97f7d8fbc5d6a301fb2e7f4"
 HID = "e31e90a24c27ad6cbe981650d12a1a4124065b03"
 DONOR = "a33e9de7dcdf7f6b5615c5b37a60a2cfacfb90a8"
 DEVICE = Path(__file__).resolve().parents[1]
+EVENT_DECL_SHA = "9f9e51072c66a315f68438872303fa8cf851fedb96988db0216324008390f620"
 DONOR_SRC = "Snapintosh/drivers/snap-i2c-hid/src"
 OBJDIR = Path("build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837")
 
@@ -243,6 +244,8 @@ def main():
         for name in ("IOHIDEventService.h","IOHIDUtility.h"):
             blob=subprocess.check_output(["git","-C",str(header_source),"show",
                                           HID+":IOHIDFamily/"+name],timeout=10)
+            need(name != "IOHIDEventService.h" or hashlib.sha256(blob).hexdigest() == EVENT_DECL_SHA,
+                 "unpinned Apple EventService declaration ABI; review both declaration modes")
             into=event/name
             into.write_bytes(blob)
             inputs[str(into.relative_to(includes))]=sha(into)
@@ -267,17 +270,23 @@ def main():
     target["check_object"](obj.read_bytes(),"native HID profile object")
     if args.relative_event_pointer:
         source=out/"EventServiceSizeWitness.cpp"
-        source.write_text('#include <IOKit/hidevent/IOHIDEventService.h>\n'
-                          'extern "C" const unsigned long long YogaHidBaseSizeWitness=sizeof(IOHIDEventService);\n')
+        source.write_text('#include "YogaEventServiceDeclarations.h"\n'
+                          '#pragma clang diagnostic push\n'
+                          '#pragma clang diagnostic ignored "-Wdeprecated-declarations"\n'
+                          'extern "C" const unsigned long long YogaHidBaseSizeWitness=sizeof(IOHIDEventService);\n'
+                          '#pragma clang diagnostic pop\n')
         witness=out/"EventServiceSizeWitness.o"
         check=helpers["compile_command"](upstream,source,witness,
-            ["-I",str(includes),"-idirafter",str(kernel_sdk)],["-I",str(tree/".cache/xnu-work/osfmk")])
+            ["-I",str(includes),"-I",str(DEVICE/"package/yoga-input-lab"),
+             "-idirafter",str(kernel_sdk)],["-I",str(tree/".cache/xnu-work/osfmk")])
         need(compile_logged(check,workdir,out/"event-size.log",roots)==0,"retained EventService size witness failed")
         target["check_object"](witness.read_bytes(),"exact EventService size witness")
         verifier=run_path(str(DEVICE/"tools/check-yoga-event-pointer-object.py"))
         report=dict(profile="macos-27.3-26C5035r",architecture="arm64e-apple-ios27.0",
                     core_commit=CORE,selected_compiler=version,header_sha256=inputs,
                     generated_event_header_sha256=sha(generated),publisher_sha256=sha(src),
+                    event_declaration_adapter_sha256=sha(src.with_name("YogaEventServiceDeclarations.h")),
+                    declaration_mode="pinned-apple-nonprivate-class-declarations",
                     object_sha256=sha(obj),kernel_recipe_sha256=sha(recorded),hardware_active=False)
         report["event_class"]=verifier["verify"](obj.read_bytes(),witness.read_bytes(),args.retained_event_slots.read_bytes())
         save_report(out/"report.json",report)
