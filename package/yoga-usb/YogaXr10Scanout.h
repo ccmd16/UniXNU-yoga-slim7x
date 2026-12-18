@@ -128,7 +128,8 @@ struct Xr10ShadowLayout {
 // Alternative shadow representation: store packed XR10, not the converted
 // BGRA. The mask excludes component low bits and the unused top two bits,
 // making a zero delta exactly equivalent to unchanged BGRA output.
-inline uint64_t copyXr10RawShadow(volatile uint32_t *destination, uint64_t destinationBytes,
+template <bool denseHint>
+inline uint64_t copyXr10RawShadowImpl(volatile uint32_t *destination, uint64_t destinationBytes,
                                   uint64_t destinationStride, const uint32_t *source,
                                   uint64_t sourceBytes, uint64_t sourceStride,
                                   uint32_t width, uint32_t height, uint32_t *shadow, bool shadowValid)
@@ -181,6 +182,18 @@ inline uint64_t copyXr10RawShadow(volatile uint32_t *destination, uint64_t desti
                 const uint64_t p0=load(in+x), p1=load(in+x+2);
                 const uint64_t d0=(p0^load(prior+x))&maskPair, d1=(p1^load(prior+x+2))&maskPair;
                 if (!(d0|d1)) continue;
+                if constexpr (denseHint) {
+                    // Masked deltas are less than 2^31 in each lane, so
+                    // adding this bias cannot carry across pixel lanes.
+                    // A high bit then means that pixel really changed.
+                    constexpr uint64_t bias=0x7fffffff7fffffffull, high=0x8000000080000000ull;
+                    static_assert((maskPair&high)==0);
+                    if ((((d0+bias)&(d1+bias))&high)==high) {
+                        writePair(x,p0);
+                        writePair(x+2,p1);
+                        continue;
+                    }
+                }
                 diffPair(x,p0,d0);
                 diffPair(x+2,p1,d1);
             }
@@ -198,6 +211,13 @@ inline uint64_t copyXr10RawShadow(volatile uint32_t *destination, uint64_t desti
     return stored * sizeof(uint32_t);
 }
 
+inline uint64_t copyXr10RawShadow(volatile uint32_t *dst,uint64_t dstBytes,uint64_t dstStride,
+                                  const uint32_t *src,uint64_t srcBytes,uint64_t srcStride,
+                                  uint32_t width,uint32_t height,uint32_t *shadow,bool valid)
+{
+    return copyXr10RawShadowImpl<false>(dst,dstBytes,dstStride,src,srcBytes,srcStride,width,height,shadow,valid);
+}
+
 // Do not depend solely on the previous frame after a cursor-only update.
 inline bool xr10LooksDense(const uint32_t *in,const uint32_t *prior) {
     unsigned changed=0;
@@ -207,8 +227,22 @@ inline bool xr10LooksDense(const uint32_t *in,const uint32_t *prior) {
     }
     return false;
 }
+// Keep the saturated inner loop off mixed stripes. Only choose it when 192
+// spread-out visible pixels in this exact-size, cache-coherent stripe all
+// changed. This is an optimization hint, never a correctness predicate.
+inline bool xr10NearFullStripe(const uint32_t *src,const uint32_t *prior) {
+    constexpr unsigned width=2944, rows=80, count=width*rows, samples=192;
+    constexpr uint32_t visible=0x3fcff3fcu;
+    for(unsigned i=0;i<samples;++i) {
+        const unsigned offset=i*(count/samples)+((i*1171u)%(count/samples));
+        if (!((src[offset]^prior[offset])&visible)) return false;
+    }
+    return true;
+}
+
 // Dispatch must join before returning, or decline without claiming any rows.
 using StripeDispatch = bool (*)(uintptr_t,uint64_t,void (*)(void *,unsigned),void *);
+template <bool saturationFast=true>
 inline uint64_t copyDenseXr10(volatile uint32_t *dst,uint64_t dstBytes,uint64_t dstStride,
                               const uint32_t *src,uint64_t srcBytes,uint64_t srcStride,
                               uint32_t width,uint32_t height,uint32_t *shadow,bool valid,
@@ -229,8 +263,9 @@ inline uint64_t copyDenseXr10(volatile uint32_t *dst,uint64_t dstBytes,uint64_t 
     auto copy=[](void *arg,unsigned i) {
         auto &j=*static_cast<Job *>(arg);
         const auto at=i*(stripe/4);
-        j.stored[i]=copyXr10RawShadow(j.out+at,stripe,row,j.in+at,stripe,row,
-                                      2944,80,j.prior+at,j.valid);
+        const auto convert=saturationFast && j.valid && xr10NearFullStripe(j.in+at,j.prior+at)
+            ? copyXr10RawShadowImpl<true> : copyXr10RawShadowImpl<false>;
+        j.stored[i]=convert(j.out+at,stripe,row,j.in+at,stripe,row,2944,80,j.prior+at,j.valid);
 #if defined(__aarch64__)
         __asm__ volatile("dsb sy" ::: "memory");
 #endif
