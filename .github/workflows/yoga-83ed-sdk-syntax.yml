@@ -44,6 +44,18 @@ jobs:
       - name: Check driver types against the installed Apple SDK, without linking
         working-directory: device
         run: python3 -B tools/check-yoga-apple-sdk-syntax.py --apple-hid ../apple-hid --donor ../donor
-      - name: Verify disposable owned relocatables and HID static fixture comparisons
+      - name: Verify disposable owned relocatables
+        id: owned_objects
         working-directory: device
-        run: python3 -B tools/check-yoga-apple-sdk-syntax.py --objects --owned-relocatable --hid-static ../layout-fixture --apple-hid ../apple-hid --donor ../donor
+        run: python3 -B tools/check-yoga-apple-sdk-syntax.py --objects --owned-relocatable --apple-hid ../apple-hid --donor ../donor
+      - name: Check pinned HID static fixtures with the default Xcode
+        working-directory: device
+        run: python3 -B tools/check-yoga-apple-sdk-syntax.py --hid-static ../layout-fixture --apple-hid ../apple-hid --donor ../donor
+      - name: Check the same strict fixtures with installed Xcode 27.0
+        if: ${{ !cancelled() && steps.owned_objects.outcome == 'success' }}
+        working-directory: device
+        env:
+          DEVELOPER_DIR: /Applications/Xcode_27.app/Contents/Developer
+        run: |
+          test -d "$DEVELOPER_DIR" || { echo "Runner does not provide Xcode 27.0"; exit 1; }
+          python3 -B tools/check-yoga-apple-sdk-syntax.py --hid-static ../layout-fixture --apple-hid ../apple-hid --donor ../donor

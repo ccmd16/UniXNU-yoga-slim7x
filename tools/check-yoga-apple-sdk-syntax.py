@@ -215,7 +215,10 @@ def check_hid_static(targets, work, upstream):
         # Apple's public XNU makedefs/MakeInc.def declares CFLAGS_KERNEL=-mkernel
         # and CXXFLAGS_KERNEL=-fapple-kext; use the stock ABI mode, not custom
         # discriminators, generated-layout substitutions, or an inferred recipe.
-        cmd.extend(("-mkernel","-fapple-kext"))
+        # The selected UniXNU profile runs macOS userspace on an iOS-platform
+        # kernel. Its public build-xnu-4k-baseline.sh sets this definition to
+        # select the actual padded macOS kext vtables; do not fake the triple.
+        cmd.extend(("-mkernel","-fapple-kext","-DXNU_TARGET_OS_OSX"))
         out=work/(name+"-ios.o")
         witness=work/(name+"-witness.cpp")
         witness.write_text(header+'\n#pragma clang diagnostic ignored "-Wdeprecated-declarations"\n'
