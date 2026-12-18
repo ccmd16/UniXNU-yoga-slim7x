@@ -106,6 +106,12 @@ def verified_plist(root, relation):
     return None
 
 def receipt_for_root(root, verified_pin, legacy_pointer=False):
+    # Canonicalize the caller's trusted root, not a path from the image. On
+    # macOS TMPDIR may use /var while a resolved plist starts /private/var.
+    # verified_plist still resolves and bounds every individual candidate.
+    root = root.resolve(strict=True)
+    if not root.is_dir():
+        raise ValueError("the verified mount root must be a directory")
     receipt = {}
     for relative in BUNDLES:
         metadata = verified_plist(root, relative)
@@ -151,7 +157,9 @@ def verified_legacy_pointer_candidates(receipt, exact_pin):
 @contextmanager
 def read_only_os_mount(image):
     """Attach one already hash-checked IPSW image, never import Data seeding."""
-    tmp=Path(tempfile.mkdtemp(prefix="yoga-stock-os-"))
+    # Anchor the true parent before the image is attached. Never infer the
+    # trusted root from an image entity or a post-attach symlink.
+    tmp=Path(tempfile.mkdtemp(prefix="yoga-stock-os-")).resolve(strict=True)
     point=tmp/"os"
     point.mkdir()
     dev=None
@@ -167,7 +175,8 @@ def read_only_os_mount(image):
         dev=entries[0]["dev-entry"]
         paths=[Path(item["mount-point"]).resolve() for item in entries if item.get("mount-point")]
         launchd=(point/"sbin/launchd").resolve()
-        if paths != [point.resolve()] or not launchd.is_relative_to(point.resolve()) or not launchd.is_file():
+        if (point.resolve(strict=True) != point or paths != [point]
+                or not launchd.is_relative_to(point) or not launchd.is_file()):
             raise ValueError("the requested mount is not a macOS System volume")
         yield point
     finally:

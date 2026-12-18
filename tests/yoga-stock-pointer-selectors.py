@@ -60,7 +60,10 @@ assert classify({**simple,"DeviceUsagePairs":False},True)=="unreviewed-usage-pai
 
 paths=model["BUNDLES"]
 with TemporaryDirectory() as td:
-    stock=Path(td)
+    stock=Path(td)/"os"
+    # Model the macOS var/private-var alias even on Linux.
+    alias=Path(td)/"os-aliased"
+    alias.symlink_to(stock.resolve(),target_is_directory=True)
     def fixture(path, bundle, flags, pairs):
         rel=stock/path/"Contents"/"Info.plist"
         rel.parent.mkdir(parents=True,exist_ok=True)
@@ -77,6 +80,19 @@ with TemporaryDirectory() as td:
     rejected(lambda:select(old,pin),"pointer-specific")
     full=model["receipt_for_root"](stock,pin,legacy_pointer=True)
     assert select(full,pin)==[{"bundle":"com.apple.iokit.IOHIDEventDriver","personality":"Hybrid"}]
+    assert model["receipt_for_root"](alias,pin,legacy_pointer=True)==full
+    # Canonicalizing the trusted root must not admit an actual escape. Use
+    # existing sibling files with matching path prefixes (not a string check).
+    plist=stock/paths[2]/"Contents/Info.plist"
+    outside=stock.with_name("os-another-volume")
+    outside.mkdir()
+    copied=outside/"Info.plist"
+    copied.write_bytes(plist.read_bytes())
+    plist.unlink()
+    plist.symlink_to(copied.resolve())
+    rejected(lambda:model["receipt_for_root"](alias,pin,legacy_pointer=True),"symlink escaped")
+    plist.unlink()
+    plist.write_bytes(copied.read_bytes())
     rejected(lambda:select(full,"wrong-pin"),"pinned")
     altered=copy.deepcopy(full)
     altered["bundles"][str(paths[2])]["personalities"][0]["all_selector_keys"].append("ExtraRestriction")
@@ -153,7 +169,7 @@ with TemporaryDirectory() as td:
     mounted={}
     def attach(cmd):
         assert cmd[:6]==["/usr/bin/hdiutil","attach","-readonly","-nobrowse","-noverify","-mountpoint"]
-        assert cmd[7:]==["-plist",str(image)]
+        assert cmd[7:]==["-plist",str(image.resolve())]
         point=Path(cmd[6])
         mounted["path"]=point
         (point/"sbin").mkdir()

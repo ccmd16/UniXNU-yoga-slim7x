@@ -59,6 +59,11 @@ def exercise(reader, scripts, mode):
             # No mount outside the test-controlled temporary root.
             assert point.resolve().is_relative_to(scratch)
             assert point.is_dir() and not list(point.iterdir())
+            if mode == "redirected-root":
+                redirected = scratch / "lookalike"
+                redirected.mkdir()
+                point.rmdir()
+                point.symlink_to(redirected, target_is_directory=True)
             launchd = point / "sbin/launchd"
             launchd.parent.mkdir()
             if mode == "escaped":
@@ -87,6 +92,12 @@ def exercise(reader, scripts, mode):
                 while leaf != point:
                     leaf.rmdir()
                     leaf = leaf.parent
+            if mode == "redirected-root":
+                assert point.is_symlink()
+                point.unlink()
+                redirected = scratch / "lookalike"
+                redirected.rmdir()
+                point.mkdir()
             events.append("detach:own-whole-device")
 
         ctx.enter_context(chdir(core))
@@ -106,7 +117,7 @@ def exercise(reader, scripts, mode):
             assert Path(path).name in {CLI.name, "inspect-yoga-stock-hid.py"}, path
             return original_run(path, *args, **kwargs)
         ctx.enter_context(patch.object(runpy, "run_path", checked_run))
-        if mode in {"digest", "extra", "escaped"}:
+        if mode in {"digest", "extra", "escaped", "redirected-root"}:
             try:
                 runpy.run_path(str(CLI), run_name="__main__")
             except ValueError as exc:
@@ -143,10 +154,10 @@ def main():
     from unixnu import ipsw
     assert Path(ipsw.__file__).resolve() == (scripts / "unixnu/ipsw.py").resolve()
     assert callable(ipsw.decrypt_aea)
-    for mode in ("plain", "encrypted", "digest", "extra", "escaped"):
+    for mode in ("plain", "encrypted", "digest", "extra", "escaped", "redirected-root"):
         exercise(ipsw, scripts, mode)
     print("PASS: clean core imports + stock-only CLI: plain/AEA fetch, hash before mount, "
-          "both receipts, reject extra mount/escaping launchd and detach only acquired device (mock).")
+          "both receipts, reject extra mount/escaping launchd/redirected root and detach own device (mock).")
 
 
 if __name__ == "__main__":

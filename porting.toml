@@ -15,7 +15,7 @@ inputs = ["Lenovo Yoga Slim 7x (Qualcomm Snapdragon X Elite X1E-78-100, 12x Oryo
 configuration = ["Format 2 board.toml targets macos-27.3-26C5035r with yoga_slim7x_macos_defconfig and the verified source storage runtime."]
 procedure = ["Validate configuration with ./unixnu defconfig yoga_slim7x_macos_defconfig -D ../UniXNU-yoga-slim7x and porting-record.py check."]
 findings = [
-  "Only the first ordinary fast-forward from the exact failed #105 revision on the existing isolated pointer ref may automatically retry the stock-only audit. Ref creation, deletion, force and later pushes do not qualify; link contract stays dispatch-only, and the branch cannot build an ESP.",
+  "Only the first ordinary fast-forward from the exact failed #106 preflight revision on the existing isolated pointer ref may automatically retry the stock-only audit. Ref creation, deletion, force and later pushes do not qualify; link contract stays dispatch-only, and the branch cannot build an ESP.",
   "The failed keyboard prototype expanded the shared arm-io ranges from 24 to 72 bytes. ArmCpu mapGic rejects that shape before initializing the host GIC; the next isolated keyboard profile preserves the original tuple and maps two private resources only after the native IRQ lease.",
   "Check the pinned ArmCpu component HEAD and all three byte-exact native Git patch stages before compiling the one-shot owned input profile.",
   "Rearm exactly one owned-input qualification after the native Darwin host regression rejected an undefined optional hook. The experimental build scope is unchanged.",
@@ -440,6 +440,7 @@ inputs = ["Built-in I2C-HID keyboard and precision touchpad on Yoga Slim 7x."]
 configuration = ["Staged for Stage 4 after Stage 2 userland bring-up."]
 procedure = ["Port I2C-HID keyboard and touchpad driver to UniXNU."]
 findings = [
+  "The read-only stock pointer audit normalizes the caller-supplied mount root on macOS, explicitly tests root aliases, and still rejects any metadata resolution outside the acquired mount.",
   "The clean-checkout CLI smoke uses the pinned framework import, a synthetic image, the real stock-only CLI and mocked fetch/attach/detach. It checks receipt contents and digest/wrong-mount rejection without downloading an OS or executing guest code.",
   "The stock-only selector audit mounts the exact OS without importing the Data-seed script or DarwinBoot test tooling; selector policy is unchanged.",
   "Keep a complete negative stock pointer receipt distinct from invalid provenance, and skip the compiler when there is no reviewed ordinary match. No property coercion or endpoint activation.",
@@ -634,6 +635,7 @@ inputs = ["UniXNU Format 2 packaging and macos-26 GitHub Actions CI."]
 configuration = ["stage1-kernel.yml validates the porting record, signs and validates the pinned IPSW windows, prelinks the native EL1 4 KiB kernel, and packages it with the EFI loaders, verified policy bundle and Data seed."]
 procedure = ["Run stage1-kernel.yml and porting-record.yml on every push to main."]
 findings = [
+  "Anchor the scratch mount directory before hdiutil attaches the exact hashed image; a different post-attach mount root, extra volume or escaping plist fails closed. No change to normal linked or ESP packaging.",
   "Run the stock-only dependency smoke before installing IPSW tooling or fetching the OS. This is a host regression, not native HID qualification or hardware evidence.",
   "The standalone stock scan is independent of packaged ramdisk helpers. The normal signed and sealed build path remains unchanged.",
   "Split the legacy-pointer stock receipt from the gated native link-contract job. A stock-only audit never builds or seals a kernel. The contract job restores an exact native cache without saving and uploads diagnostics and JSON receipts only.",

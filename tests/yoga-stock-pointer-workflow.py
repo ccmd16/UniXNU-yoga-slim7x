@@ -8,7 +8,7 @@ import re
 
 FLOW = (Path(__file__).resolve().parents[1] / ".github/workflows/stage1-kernel.yml").read_text()
 POINTER = "refs/heads/lab/yoga-shared-legacy-pointer"
-BASE = "7444b6dc53c23932370f5369631f7144fd2ae24e"
+BASE = "9da5cfcaedfc886fd39e04721829919ad803f701"
 STOCK, LINK, ESP = "pointer-stock", "pointer-link-contract", "build-stage1-esp"
 
 
@@ -42,7 +42,7 @@ count = 0
 for ref, event, before, created, deleted, forced, mode, keyboard, profile, eligible in product(
         (POINTER, "refs/heads/main", "refs/heads/lab/unrelated"),
         ("push", "workflow_dispatch", "pull_request"),
-        (BASE, "0"*40, "f"*40), (False, True), (False, True), (False, True),
+        (BASE, "7444b6dc53c23932370f5369631f7144fd2ae24e", "0"*40, "f"*40), (False, True), (False, True), (False, True),
         ("", "off", "stock-only", "link-contract"), (False, True), ("default", "input-display-2424"),
         ("true", "false")):
     env = {"github.ref": ref, "github.event_name": event, "github.event.before": before,

@@ -439,11 +439,11 @@ jobs:
           retention-days: 7
 
 
-  # Rearm only the first ordinary fast-forward from the exact failed #105
-  # revision. Branch creation, deletion, force pushes and later updates cannot
+  # Rearm only the first ordinary fast-forward from the exact failed #106
+  # preflight revision. Creation, deletion, force pushes and later updates cannot
   # auto-run this lane. ESP is always excluded; link-contract is manual only.
   pointer-stock:
-    if: ${{ github.ref == 'refs/heads/lab/yoga-shared-legacy-pointer' && ((github.event_name == 'push' && !github.event.created && !github.event.deleted && !github.event.forced && github.event.before == '7444b6dc53c23932370f5369631f7144fd2ae24e') || (github.event_name == 'workflow_dispatch' && (inputs.pointer_audit == 'stock-only' || inputs.pointer_audit == 'link-contract') && !inputs.keyboard_source_audit && inputs.boot_profile == 'default')) }}
+    if: ${{ github.ref == 'refs/heads/lab/yoga-shared-legacy-pointer' && ((github.event_name == 'push' && !github.event.created && !github.event.deleted && !github.event.forced && github.event.before == '9da5cfcaedfc886fd39e04721829919ad803f701') || (github.event_name == 'workflow_dispatch' && (inputs.pointer_audit == 'stock-only' || inputs.pointer_audit == 'link-contract') && !inputs.keyboard_source_audit && inputs.boot_profile == 'default')) }}
     name: Read stock legacy-pointer selectors
     runs-on: macos-26
     timeout-minutes: 75
