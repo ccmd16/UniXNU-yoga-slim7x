@@ -9,6 +9,7 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/hidevent/IOHIDEventService.h>
+#include <IOKit/hid/IOHIDDeviceKeys.h>
 #include <IOKit/hid/IOHIDKeys.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSDictionary.h>

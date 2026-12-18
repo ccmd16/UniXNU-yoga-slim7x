@@ -15,7 +15,7 @@ inputs = ["Lenovo Yoga Slim 7x (Qualcomm Snapdragon X Elite X1E-78-100, 12x Oryo
 configuration = ["Format 2 board.toml targets macos-27.3-26C5035r with yoga_slim7x_macos_defconfig and the verified source storage runtime."]
 procedure = ["Validate configuration with ./unixnu defconfig yoga_slim7x_macos_defconfig -D ../UniXNU-yoga-slim7x and porting-record.py check."]
 findings = [
-  "A unique branch creation gates the EventService compiler and receipt only; its job does not build a bootable output or run on main.",
+  "A single exact fast-forward rearms the EventService compiler and receipt only. Retry may continue after the observed unrelated ISC archive error only with real native objects/records; never builds an ESP or runs on main.",
   "Only the first ordinary fast-forward from the exact failed #106 preflight revision on the existing isolated pointer ref may automatically retry the stock-only audit. Ref creation, deletion, force and later pushes do not qualify; link contract stays dispatch-only, and the branch cannot build an ESP.",
   "The failed keyboard prototype expanded the shared arm-io ranges from 24 to 72 bytes. ArmCpu mapGic rejects that shape before initializing the host GIC; the next isolated keyboard profile preserves the original tuple and maps two private resources only after the native IRQ lease.",
   "Check the pinned ArmCpu component HEAD and all three byte-exact native Git patch stages before compiling the one-shot owned input profile.",
@@ -236,6 +236,7 @@ inputs = ["Yoga right-side USB 1 SS2, the 26C5035r IPSW System and cryptex volum
 configuration = ["Use the right xHCI controller with 512-byte logical USB sectors, the verified System and cryptex windows, and a packed APFS Data seed held in RAM."]
 procedure = ["Build and verify the root windows, confirm the physical external USB sector ranges, and publish the System and Data devices from the native USB transport."]
 findings = [
+  "The compile-only USB-tail recovery does not build or replace USB storage; pass through only the generated native compiler records after that exact archive error.",
   "The source-only relative EventService trial and aggregate refusal enum do not change USB root/log/Data access, boot configuration or payloads.",
   "A stock-only metadata read enters one newly attached read-only OS image and detaches exactly its own whole device; no disk data, system file or Data seed is written.",
   "Stock-only audit fetches the hash-pinned System image and scans both HID personalities in a single read-only mount; optional exact native ABI audit uses temporary root-policy files without making a Data seed.",
@@ -442,6 +443,7 @@ inputs = ["Built-in I2C-HID keyboard and precision touchpad on Yoga Slim 7x."]
 configuration = ["Staged for Stage 4 after Stage 2 userland bring-up."]
 procedure = ["Port I2C-HID keyboard and touchpad driver to UniXNU."]
 findings = [
+  "Use the pinned IOHIDDeviceKeys header for the stock Built-In key when compiling the EventService implementation.",
   "For a code-21 input retirement the owned transport can expose a stable first-denial category without diagnostic register values, input reports, key names or coordinates; retirement behavior is unchanged.",
   "Port the donor integer EventService publication to the existing relative-only endpoint and same QUP0 lease, with independent native ABI and mocked lifecycle checks. The direct trial stays unlinked and does not assume a stock IOHIDInterface matcher.",
   "The exact #107 receipt identifies a stock DriverKit mouse usage candidate without validating early or normal attachment. The independent event-service signature-only witness does not mistake the exact IOHIDDevice fixture for IOHIDEventService ABI or authorize direct publication.",
@@ -641,6 +643,7 @@ inputs = ["UniXNU Format 2 packaging and macos-26 GitHub Actions CI."]
 configuration = ["stage1-kernel.yml validates the porting record, signs and validates the pinned IPSW windows, prelinks the native EL1 4 KiB kernel, and packages it with the EFI loaders, verified policy bundle and Data seed."]
 procedure = ["Run stage1-kernel.yml and porting-record.yml on every push to main."]
 findings = [
+  "Allow only the exact initial CI commit to rearm once. After complete compile records, ignore only the observed unrelated ISC archive request and preserve its diagnostics, with no new kernel packaging step.",
   "The opt-in private ADT pointer metadata is exactly reversible and adds no GIC range or IRQ. Standalone EventService and owner compiler audit generates no ESP, normal board config or linked object.",
   "The source-only precision/legacy endpoint signature witness is not linked, added to a collection, staged to ESP or referenced by the stock audit workflow.",
   "Anchor the scratch mount directory before hdiutil attaches the exact hashed image; a different post-attach mount root, extra volume or escaping plist fails closed. No change to normal linked or ESP packaging.",
