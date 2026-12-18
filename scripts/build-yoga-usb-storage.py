@@ -189,7 +189,13 @@ def adapt_transport():
 
 def adapt_ram_block(native):
     native = replace(native, '#include "SparseDisk.h"',
-                     '#include "SparseDisk.h"\n#include "YogaDataOverlay.h"\n#include "YogaDataJournal.h"')
+                     '''#include "SparseDisk.h"
+#include "YogaDataOverlay.h"
+#include "YogaDataJournal.h"
+static uint64_t dataHealth;
+extern "C" uint64_t yoga_data_health() {
+  return __atomic_load_n(&dataHealth,__ATOMIC_RELAXED);
+}''')
     native = replace(native, '  bool isBig = false;', '  bool isBig = false;\n  YogaDataOverlay yogaData;\n  YogaDataJournal journal;')
     native = replace(native, '  memcpy(native_ram_block_seed_sha256,seedHash,32);',
                      '''  if (isBig && !journal.open(big, yogaData, seedHash)) {
@@ -206,6 +212,8 @@ def adapt_ram_block(native):
   if (isBig && !direct) {
     const bool write = buffer->getDirection() == kIODirectionOut;
     actual = journal.transfer(big, yogaData, seedHash, buffer, write, block * 512, bytes, noMemory);
+    const uint64_t health = yogaData.healthAfter(yoga_data_health(), actual==bytes, write, noMemory);
+    __atomic_store_n(&dataHealth, health, __ATOMIC_RELAXED);
     firstWrite = write && actual == bytes && !yogaData.reported;
     if (firstWrite) yogaData.reported = true;
     __atomic_fetch_add(write ? &native_ram_block_writes : &native_ram_block_reads, 1, __ATOMIC_RELAXED);

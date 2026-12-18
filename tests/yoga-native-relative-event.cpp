@@ -6,6 +6,7 @@
 #include <cstring>
 
 Model model;
+extern "C" uint64_t yoga_key_edges();
 bool owns(void *p) {return p && *static_cast<bool *>(p);}
 
 int main()
@@ -94,6 +95,17 @@ int main()
     assert(!yoga_event_pointer_deliver(keyboard,&r));
     s.online=true;
     auto &keys=s.route.keys;
+    for(unsigned i=0;i<4;++i) {
+        keys.keys[0]=0x2b;
+        assert(yoga_event_keyboard_deliver(keyboard,&s));
+        assert(yoga_event_keyboard_deliver(keyboard,&s));
+        keys.keys[0]=0;
+        assert(yoga_event_keyboard_deliver(keyboard,&s));
+        assert(model.n==2*(i+1) && model.events[2*i].x==0x2b &&
+               model.events[2*i].y && !model.events[2*i+1].y);
+    }
+    assert(yoga_key_edges()==((4ull<<32)|4));
+    model.n=0;
     keys.modifiers=2;
     keys.keys[0]=4;
     keys.keys[1]=4;
@@ -110,6 +122,7 @@ int main()
     assert(model.events[3].x==0xe1 && !model.events[3].y);
     assert(model.events[4].x==5 && model.events[4].y);
     yoga_event_keyboard_stop(keyboard);
+    assert(yoga_key_edges()==((7ull<<32)|7));
     assert(model.n==6 && model.events[5].x==5 && !model.events[5].y && !model.attach);
     std::puts("PASS physical keyboard transitions, role separation and stop");
     std::puts("PASS single base registration (immediate, pending, suppressed), lease loss during start, move/click, scroll-only, rejected frames, release before stop (host model)");

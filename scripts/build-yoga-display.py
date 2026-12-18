@@ -116,7 +116,8 @@ body = once(body,
             '        const bool xr10=nativeXr10(format,planes);')
 body = once(body, 'void *shadow=nullptr;uint64_t shadowBytes=0;bool shadowValid=false;',
             'void *shadow=nullptr;uint64_t shadowBytes=0;bool shadowValid=false;\n'
-            '    yoga::Xr10ShadowLayout xr10ShadowLayout{};bool xr10RawEnabled=false;')
+            '    yoga::Xr10ShadowLayout xr10ShadowLayout{};bool xr10RawEnabled=false,xr10Dense=false;\n'
+            '    unsigned shadowGeneration=0;')
 body = once(body, '        startVsync();startDirect();return true;',
             '        unsigned raw=0;PE_parse_boot_argn("fb-xr10-raw-shadow",&raw,sizeof(raw));\n'
             '        xr10RawEnabled=(raw==1);\n'
@@ -160,7 +161,9 @@ body = once(body,
             const bool canShadow=(diff==1 && shadow && shadowBytes>=length);
             const bool useRaw=(xr10RawEnabled && canShadow && width==2944 && height==1840);
             const yoga::Xr10ShadowLayout layout{width,height,sourceStride,video.v_rowBytes};
-            const bool priorValid=xr10ShadowLayout.usable(canShadow && shadowValid,useRaw,layout);
+            const unsigned generation=yoga_scanout_generation();
+            const bool priorValid=xr10ShadowLayout.usable(canShadow && shadowValid &&
+                generation==shadowGeneration,useRaw,layout);
             const uint64_t copyStart=yogaXrTicks();
             const auto applyCopy=[&](auto copy) { return copy(
                 reinterpret_cast<volatile uint32_t *>(bootMapping->getVirtualAddress()),
@@ -168,15 +171,33 @@ body = once(body,
                 reinterpret_cast<const uint32_t *>(source->getVirtualAddress()),
                 source->getLength(),sourceStride,width,height,
                 canShadow?static_cast<uint32_t *>(shadow):nullptr,priorValid); };
-            const uint64_t stored=useRaw?applyCopy(yoga::copyXr10RawShadow):applyCopy(yoga::copyXr10Rows);
+            const bool parallel=useRaw && (!priorValid || xr10Dense) &&
+                flushBytes<mappedBytes && video.v_rowBytes==2944*4 && sourceStride==2944*4;
+            const uint64_t stored=parallel?applyCopy([](auto... a) {
+                return yoga::copyDenseXr10(a...,yoga_copy_stripes);
+            }):useRaw?applyCopy(yoga::copyXr10RawShadow):applyCopy(yoga::copyXr10Rows);
             if(stored==UINT64_MAX) {
                 shadowValid=false;
                 OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
             }
             __asm__ volatile("dsb sy" ::: "memory");
+            // Compare visible bits after the join. Never log pixels.
+            if(parallel) {
+                auto *pixels=reinterpret_cast<const volatile uint32_t *>(baseVA);
+                auto *prior=static_cast<const uint32_t *>(shadow);
+                for(unsigned i=0;i<23;++i) {
+                    const auto at=(i*80+40)*2944+1472;
+                    if((pixels[at]^prior[at])&0x3fcff3fcu) {
+                        yoga_xr10_unstable();
+                        break;
+                    }
+                }
+            }
             yoga_xr10_copy_observed(yogaXrTicks()-copyStart,stored,mapEnd-mapStart,flushEnd-flushStart,
                                     mappedBytes-flushBytes,useRaw);
             xr10ShadowLayout=useRaw?layout:yoga::Xr10ShadowLayout{};
+            xr10Dense=useRaw && stored>2944ull*1840;
+            shadowGeneration=generation;
             shadowValid=canShadow;OSSafeReleaseNULL(source);transferred=true;countFormat(9);
             obsPath(5);
             native_legacy_transfer_observed(kIOReturnSuccess,request,length);
@@ -201,6 +222,9 @@ body = once(body,
             '                shadowValid=false;')
 body = r'''#include "YogaXr10Scanout.h"
 extern "C" bool yoga_flush_stripes(uintptr_t,uint64_t,void (*)(uintptr_t,unsigned));
+extern "C" bool yoga_copy_stripes(uintptr_t,uint64_t,void (*)(void *,unsigned),void *);
+extern "C" unsigned yoga_scanout_generation();
+extern "C" void yoga_xr10_unstable();
 extern "C" void yoga_xr10_copy_observed(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, bool);
 static inline uint64_t yogaXrTicks() {
     uint64_t ticks;

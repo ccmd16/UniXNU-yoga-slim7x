@@ -13,7 +13,7 @@ CAPACITY = 2 * 1024 * 1024
 SLOT = BLOCK + CAPACITY
 
 
-def read_log(raw):
+def read_log(raw, previous=False):
     if (len(raw) != BLOCK + 2 * SLOT or raw[:8] != b'YOGALOG1' or
             struct.unpack_from('<I', raw, 24)[0] != len(raw) // BLOCK):
         raise ValueError('Invalid Yoga USB log container')
@@ -28,7 +28,10 @@ def read_log(raw):
             snapshots.append((seq, total, panic, payload))
     if not snapshots:
         raise ValueError('No committed XNU logs in this container')
-    seq, total, panic, payload = max(snapshots, key=lambda snap: snap[0])
+    snapshots.sort(key=lambda snap: snap[0], reverse=True)
+    if previous and (len(snapshots)<2 or snapshots[0][0]==snapshots[1][0]):
+        raise ValueError('No distinct older verified snapshot')
+    seq, total, panic, payload = snapshots[int(previous)]
     if total > len(payload):
         middle = CAPACITY // 2
         omitted = f'\n[{total - len(payload)} bytes omitted]\n'.encode()
@@ -86,6 +89,7 @@ def format_xr10(start, end, delta, counter_hz):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('log', type=Path)
+    parser.add_argument('--previous', action='store_true', help='older verified slot, possibly the same boot')
     parser.add_argument('--xr10', action='store_true',
                         help='show XR10 interval averages, not panel FPS; default is the raw snapshot')
     parser.add_argument('--since-us', type=int, help='only pair samples at or beyond this boot timestamp')
@@ -98,7 +102,7 @@ def main():
     if args.counter_hz is not None and not 0 < args.counter_hz < 1 << 64:
         parser.error('--counter-hz must be a positive 64-bit frequency')
     try:
-        seq, panic, payload = read_log(args.log.read_bytes())
+        seq, panic, payload = read_log(args.log.read_bytes(), args.previous)
     except (OSError, ValueError) as error:
         parser.exit(1, f'{error}\n')
     print(f'Snapshot {seq}, panic={panic}', file=sys.stderr)

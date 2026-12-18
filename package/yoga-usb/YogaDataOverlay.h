@@ -13,6 +13,18 @@ struct YogaDataOverlay {
     uint64_t resident = 0;
     bool reported = false;
 
+    // Called under the same gate as transfer. Preserve the FIRST short I/O
+    // class even when the journal rejects every subsequent operation.
+    uint64_t healthAfter(uint64_t prior, bool complete, bool write, bool oom) const {
+        uint64_t value=(prior & ~0xffffffULL) | (resident/pageSize);
+        if (complete) return value;
+        if (!(prior>>32)) {
+            const unsigned reason=oom ? (resident>=limit?1:2) : (write?3:4);
+            value|=uint64_t(reason)<<24;
+        }
+        return (prior>>32)==0xffffffffu ? value : value+(1ULL<<32);
+    }
+
     template<class T> bool ensure(T *&ptr) {
         static_assert(sizeof(T) == pageSize, "expected one memory page");
         if (ptr) return true;

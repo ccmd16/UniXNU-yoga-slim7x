@@ -11,6 +11,7 @@ struct DisplaySample {
     uint64_t first, copies, lastTicks, lastBytes;
     uint64_t totalTicks, changed, slow, mapTicks, flushTicks, pathSlow, sparedBytes, rawCopies;
     unsigned validated, retired, rejected, faults, vsyncs, late;
+    unsigned striped, unstable, generations;
 };
 
 inline bool xr10RowLayout(uint64_t stride, uint64_t bytes, uint32_t width, uint32_t height)
@@ -182,4 +183,41 @@ inline uint64_t copyXr10RawShadow(volatile uint32_t *destination, uint64_t desti
     return stored * sizeof(uint32_t);
 }
 
+// Dispatch must join before returning, or decline without claiming any rows.
+using StripeDispatch = bool (*)(uintptr_t,uint64_t,void (*)(void *,unsigned),void *);
+inline uint64_t copyDenseXr10(volatile uint32_t *dst,uint64_t dstBytes,uint64_t dstStride,
+                              const uint32_t *src,uint64_t srcBytes,uint64_t srcStride,
+                              uint32_t width,uint32_t height,uint32_t *shadow,bool valid,
+                              StripeDispatch dispatch)
+{
+    constexpr unsigned row=2944*4, stripe=row*80, bytes=stripe*23;
+    const auto fits=[](uintptr_t a) {return a && !(a&3) && a<=UINTPTR_MAX-bytes;};
+    if(!fits(uintptr_t(dst)) || !fits(uintptr_t(src)) || !fits(uintptr_t(shadow)) ||
+       width!=2944 || height!=1840 || dstStride!=row || srcStride!=row ||
+       dstBytes<bytes || srcBytes<bytes) return UINT64_MAX;
+    struct Job {
+        volatile uint32_t *out;
+        const uint32_t *in;
+        uint32_t *prior;
+        bool valid;
+        uint64_t stored[23];
+    } job{dst,src,shadow,valid,{}};
+    auto copy=[](void *arg,unsigned i) {
+        auto &j=*static_cast<Job *>(arg);
+        const auto at=i*(stripe/4);
+        j.stored[i]=copyXr10RawShadow(j.out+at,stripe,row,j.in+at,stripe,row,
+                                      2944,80,j.prior+at,j.valid);
+#if defined(__aarch64__)
+        __asm__ volatile("dsb sy" ::: "memory");
+#endif
+    };
+    if(!dispatch || !dispatch(uintptr_t(src),bytes,copy,&job))
+        return copyXr10RawShadow(dst,dstBytes,dstStride,src,srcBytes,srcStride,width,height,shadow,valid);
+    uint64_t total=0;
+    for(auto n:job.stored) {
+        if(n>stripe) return UINT64_MAX;
+        total+=n;
+    }
+    return total;
+}
 }  // namespace yoga

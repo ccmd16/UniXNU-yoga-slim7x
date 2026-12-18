@@ -13,15 +13,22 @@ struct FlushPool {
     unsigned workers, next, busy;
     uintptr_t address;
     Flush flush;
+    using Task = void (*)(void *,unsigned);
+    Task task;
+    void *context;
 
     void drain() {
-        while(flush && next<bytes) {
+        while((flush || task) && next<bytes) {
             const uintptr_t start=address+next;
             auto op=flush;
+            auto fn=task;
+            auto arg=context;
+            const unsigned index=next/stripe;
             next+=stripe;
             ++busy;
             IOLockUnlock(lock);
-            op(start,stripe);
+            if(fn) fn(arg,index);
+            else op(start,stripe);
             IOLockLock(lock);
             if(!--busy && next==bytes) IOLockWakeup(lock,&busy,false);
         }
@@ -47,18 +54,22 @@ struct FlushPool {
         }
     }
 
-    bool run(uintptr_t base,uint64_t size,Flush op) {
-        if(!workers || !op || !base || (base&4095) || size!=bytes ||
+    bool run(uintptr_t base,uint64_t size,Flush op,Task fn=nullptr,void *arg=nullptr) {
+        if(!workers || (!!op==!!fn) || (fn && !arg) || !base || (base&4095) || size!=bytes ||
            base>UINTPTR_MAX-bytes) return false;
         IOLockLock(lock);
-        if(flush) {IOLockUnlock(lock);return false;}
+        if(flush || task) {IOLockUnlock(lock);return false;}
         address=base;
         next=0;
         flush=op;
+        task=fn;
+        context=arg;
         IOLockWakeup(lock,&next,false);
         drain();
         while(busy) IOLockSleep(lock,&busy,THREAD_UNINT);
         flush=nullptr;
+        task=nullptr;
+        context=nullptr;
         address=0;
         IOLockUnlock(lock);
         return true;

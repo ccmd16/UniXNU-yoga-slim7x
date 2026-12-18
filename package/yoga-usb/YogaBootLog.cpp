@@ -13,6 +13,8 @@ extern "C" unsigned yoga_paced_opens(void);
 // kernel without the optional owner; the owned archive supplies the strong one.
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_kbd_snapshot() { return 0; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_input_pair_snapshot() { return 0; }
+extern "C" __attribute__((weak,noinline)) uint64_t yoga_key_edges() { return UINT64_MAX; }
+extern "C" __attribute__((weak,noinline)) uint64_t yoga_data_health() { return UINT64_MAX; }
 extern "C" __attribute__((weak,noinline)) uint32_t yoga_input_first_denial() { return 0; }
 extern "C" void yoga_display_sample(yoga::DisplaySample *) __attribute__((weak));
 static void storeByte(uint64_t index, char value);
@@ -43,6 +45,7 @@ uint8_t *transfer;
 uint64_t total;
 uint64_t earlyDropped;
 uint64_t nextSequence = 1;
+bool previousBoot;
 uint64_t lastSaved;
 bool ready;
 bool panicSaved;
@@ -125,7 +128,8 @@ bool save(bool panic, bool *acquired = nullptr, bool queue = false)
 bool validSnapshot(uint32_t slot, const Snapshot &old)
 {
     if (memcmp(old.magic, "YOGASNP1", 8) || !old.sequence || old.sequence == UINT64_MAX ||
-        !old.bytes || old.bytes > kLogBytes || old.bytes > old.total) return false;
+        !old.bytes || old.bytes != (old.total>kLogBytes?kLogBytes:old.total) ||
+        old.panic>1 || old.reserved) return false;
     uint32_t crc = UINT32_MAX;
     for (uint32_t offset = 0; offset < old.bytes; offset += kChunkBytes) {
         const uint32_t bytes = old.bytes - offset < kChunkBytes ? old.bytes - offset : kChunkBytes;
@@ -157,7 +161,7 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
 {
     // Single reservation. A console producer can interrupt this writer
     // without splitting a heartbeat or disturbing the console timestamp.
-    char line[1152];
+    char line[1408];
     unsigned used = 0;
     auto literal = [&](const char *s) { while (*s && used < sizeof(line)) line[used++] = *s++; };
     auto decimal = [&](uint64_t v) {
@@ -179,6 +183,12 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
     const uint64_t fatal = __atomic_load_n(&criticalState, __ATOMIC_ACQUIRE);
     literal(" critical_pid="); decimal(fatal >> 8);
     literal(" critical_stage="); decimal(fatal & 255);
+    const auto data=yoga_data_health();
+    if(data!=UINT64_MAX) {
+        literal(" data_pages="); decimal(data & 0xffffff);
+        literal(" data_reason="); decimal((data>>24)&255);
+        literal(" data_short="); decimal(data>>32);
+    }
     if (yoga_display_sample) {
         yoga::DisplaySample display{};
         yoga_display_sample(&display);
@@ -200,6 +210,9 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
         literal(" fb_faults="); decimal(display.faults);
         literal(" fb_vsync="); decimal(display.vsyncs);
         literal(" fb_late="); decimal(display.late);
+        literal(" xr10_striped="); decimal(display.striped);
+        literal(" xr10_unstable="); decimal(display.unstable);
+        literal(" fb_gen="); decimal(display.generations);
     }
     if (const YogaHidProbe *hid = yogaHidResult()) {
         if (hid->status == YogaHidProbe::Ready) {
@@ -249,6 +262,11 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
             const uint32_t first=yoga_input_first_denial();
             if(first) {literal(" yinput_denial="); decimal(first);}
         }
+        const auto edges=yoga_key_edges();
+        if(edges!=UINT64_MAX) {
+            literal(" ykb_down="); decimal(uint32_t(edges));
+            literal(" ykb_up="); decimal(edges>>32);
+        }
     }
     uint64_t census = 0;
     if (yogaUsbCensusResult(census)) {
@@ -290,7 +308,9 @@ void worker(void *, wait_result_t)
             if (record) checkpoint(tick, failures, elapsed);
             const uint64_t start = xhci_now_us();
             writerStage(tick, 2);
-            if (!save(false, nullptr, true) && record) ++failures;
+            // Keep one verified prior slot through a short accidental re-entry.
+            // Panic and synchronous critical saves are never throttled.
+            if ((!previousBoot || !tick || tick>=5) && !save(false, nullptr, true) && record) ++failures;
             elapsed = xhci_now_us() - start;
             writerStage(tick, 0);
         }
@@ -448,6 +468,7 @@ extern "C" void yoga_bootlog_start(void)
             nextSequence = old.sequence + 1;
         }
     }
+    previousBoot=nextSequence>1;
     __atomic_store_n(&ready, true, __ATOMIC_RELEASE);
     printf("Yoga boot log: verified external log region\n");
     thread_t thread;

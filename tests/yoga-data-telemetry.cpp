@@ -365,6 +365,19 @@ static void cacheTests() {
     assert(!d.update(98, 4, 0, -9999) && d.update(97, 4, 10, 810) == -1);
 }
 int main() {
+    {
+        YogaDataOverlay data;
+        data.resident=data.limit;
+        auto health=data.healthAfter(0,false,true,true);
+        assert(health==((1ull<<32)|(1u<<24)|524288u));
+        data.resident=4096;
+        health=data.healthAfter(health,false,false,false);
+        assert(health==((2ull<<32)|(1u<<24)|1u));
+        assert(data.healthAfter(health,true,true,false)==health);
+        assert((data.healthAfter(0,false,true,true)>>24 & 255)==2);
+        assert((data.healthAfter(0,false,true,false)>>24 & 255)==3);
+        assert((data.healthAfter(0,false,false,false)>>24 & 255)==4);
+    }
     using K = YogaKeySession;
     K session{};
     assert(session.request(17,0,0,false,false,false) == K::NotReady);

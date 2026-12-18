@@ -28,6 +28,7 @@ PE_Video panel;
 unsigned offered, retired, copied, rejected, faults, clients, stage, lastHz;
 unsigned opens, validated, invalidSurfaces, powerEvents, vsyncs, missed;
 unsigned lastPower = UINT32_MAX;
+unsigned scanoutGeneration, stripedCopies, unstableCopies;
 uint64_t xr10FirstUs, xr10Copies, xr10Ticks, xr10StoredBytes;
 uint64_t xr10TotalTicks, xr10Changed, xr10Slow, xr10MapTicks, xr10FlushTicks;
 uint64_t xr10PathSlow, xr10SparedBytes, xr10RawCopies;
@@ -44,6 +45,11 @@ unsigned sample(const unsigned &counter) { return __atomic_load_n(&counter, __AT
 extern "C" {
 bool yoga_flush_stripes(uintptr_t address,uint64_t bytes,yoga::FlushPool::Flush op) {
     return stripes.run(address,bytes,op);
+}
+bool yoga_copy_stripes(uintptr_t address,uint64_t bytes,yoga::FlushPool::Task fn,void *arg) {
+    if (!stripes.run(address,bytes,nullptr,fn,arg)) return false;
+    count(stripedCopies);
+    return true;
 }
 uint64_t xhci_now_us(void);
 extern kmod_info_t g_kernel_kmod_info;
@@ -181,8 +187,13 @@ void native_legacy_client_observed(IOReturn rc, IOUserClient *) {
     if (!rc) count(clients);
     if (sample(opens) <= 12) IOLog("Yoga FB: open=%x pid=%d\n", (unsigned)rc, (int)proc_selfpid());
 }
+unsigned yoga_scanout_generation() {
+    return __atomic_load_n(&scanoutGeneration,__ATOMIC_ACQUIRE);
+}
 void native_legacy_pm_observed(unsigned event, IOReturn rc, unsigned long ordinal) {
-    if (event == 4 && !rc) __atomic_store_n(&lastPower, (unsigned)ordinal, __ATOMIC_RELAXED);
+    if (event == 4 && !rc &&
+        __atomic_exchange_n(&lastPower,(unsigned)ordinal,__ATOMIC_RELAXED)!=(unsigned)ordinal)
+        __atomic_add_fetch(&scanoutGeneration,1u,__ATOMIC_RELEASE);
     if (count(powerEvents) <= 8)
         IOLog("Yoga FB: pm event=%u ordinal=%lu result=%x\n", event, ordinal, (unsigned)rc);
 }
@@ -221,6 +232,9 @@ void yoga_xr10_copy_observed(uint64_t ticks, uint64_t bytes, uint64_t mapTicks,
     if (rawShadow) __atomic_add_fetch(&xr10RawCopies, 1, __ATOMIC_RELAXED);
     __atomic_add_fetch(&xr10Copies, 1, __ATOMIC_RELEASE);
 }
+void yoga_xr10_unstable() {
+    __atomic_add_fetch(&unstableCopies,1u,__ATOMIC_RELAXED);
+}
 void yoga_display_sample(yoga::DisplaySample *out)
 {
     out->copies = __atomic_load_n(&xr10Copies, __ATOMIC_ACQUIRE);
@@ -235,6 +249,9 @@ void yoga_display_sample(yoga::DisplaySample *out)
     out->pathSlow = __atomic_load_n(&xr10PathSlow, __ATOMIC_RELAXED);
     out->sparedBytes = __atomic_load_n(&xr10SparedBytes, __ATOMIC_RELAXED);
     out->rawCopies = __atomic_load_n(&xr10RawCopies, __ATOMIC_RELAXED);
+    out->striped=sample(stripedCopies);
+    out->unstable=sample(unstableCopies);
+    out->generations=sample(scanoutGeneration);
     out->validated = sample(validated);
     out->retired = sample(retired);
     out->rejected = sample(rejected);

@@ -77,14 +77,15 @@ void IOSleep(unsigned ms) {
         // Simulate a sampler stuck inside the first slow CPU0 print.
         yogaSampleProgress(46, 11);
         yoga_critical_stage(173, 1);
-        assert(queued == 91 && syncs == 182);
+        assert(queued == (previousBoot?87u:91u) && syncs == 2*queued);
     }
     if (ticks == 94) {
-        assert(queued == 95 && syncs == 190);
+        assert(queued == (previousBoot?91u:95u) && syncs == 2*queued);
         yoga_critical_stage(173, 2);
     }
     if (ticks == 112) yoga_critical_stage(173, 3);
-    if (ticks == 5) assert(nextSequence == 7); // first early checkpoint committed
+    if (ticks==4 && previousBoot) assert(nextSequence==2);
+    if (ticks==5) assert(nextSequence==(previousBoot?3u:7u));
     if (++ticks == 241) throw Finished{};
     yoga_bootlog_putc('x');
 }
@@ -130,6 +131,7 @@ int main(int argc, char **argv) {
     uint32_t blocks = kFileBlocks;
     memcpy(media, "YOGALOG1", 8);
     memcpy(media + 24, &blocks, 4);
+    previousBoot = mode==1;
     deny = true; // Simulate constant contention on the opportunistic path.
     try { worker(nullptr, 0); } catch (Finished &) {}
     assert(yogaWriterProgress() == (240ull << 8));
@@ -170,7 +172,7 @@ int main(int argc, char **argv) {
     assert(test_yoga_bootstrap_count() > 0);
 #endif
     assert(displayReports == 34 && powerReports == 11 && pulses == 1);
-    assert(queued == 145 && tries == 0 && syncs == 290);
+    assert(queued == (previousBoot?141u:145u) && tries == 0 && syncs == 2*queued);
     assert(!yogaUsbLogLock(false) && tries == 1);
     assert(claimBus() && !yoga_bootlog_panic());
     assert(busy && pauses == 100 && tries == 1);
@@ -180,7 +182,7 @@ int main(int argc, char **argv) {
     fail = false;
     for (char ch : "\nYoga first panic: host sample\n") yoga_bootlog_putc(ch);
     assert(yoga_bootlog_panic() && yoga_bootlog_panic());
-    assert(syncs == 292 && !busy && panicSaved);
+    assert(syncs == 2*queued+2 && !busy && panicSaved);
     FILE *out = fopen(argv[1], "wb");
     assert(out && fwrite(media, 1, sizeof(media), out) == sizeof(media));
     assert(fclose(out) == 0);

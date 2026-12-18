@@ -32,6 +32,7 @@ with tempfile.TemporaryDirectory() as temp:
     (work / "display-sample.cpp").write_text("""
 namespace display_test {
 unsigned validated, retired, rejected, faults, vsyncs, missed;
+unsigned stripedCopies=1, unstableCopies=1, scanoutGeneration=2;
 unsigned sample(const unsigned &v) { return __atomic_load_n(&v, __ATOMIC_RELAXED); }
 """ + counters + """
 extern "C" {
@@ -58,6 +59,8 @@ extern "C" uint64_t yoga_input_pair_snapshot() {
     return getenv("YOGA_TEST_RETIRED") ? (2ull << 32) | 17u : 0;
 }
 extern "C" uint32_t yoga_input_first_denial() { return 13; }
+extern "C" uint64_t yoga_key_edges() { return (2ull << 32) | 3; }
+extern "C" uint64_t yoga_data_health() { return (1ull << 32) | (3u<<24) | 42; }
 extern "C" void yoga_qup0_bootstrap() { ++calls; }
 extern "C" unsigned test_yoga_bootstrap_count() { return calls; }
 """)
@@ -69,6 +72,10 @@ extern "C" unsigned test_yoga_bootstrap_count() { return calls; }
                    capture_output=True)
     _, _, strong = read_log(strong_log.read_bytes())
     assert b" ykb_state=32 ykb_frames=3" in strong and b" ykb_why=" not in strong
+    assert b" ykb_down=3 ykb_up=2" in strong
+    assert b" data_pages=42 data_reason=3 data_short=1" in strong
+    older, _, _ = read_log(strong_log.read_bytes(), previous=True)
+    assert older < read_log(strong_log.read_bytes())[0]
     failed = work / "pointer-probe.bin"
     subprocess.run([str(with_keyboard),str(failed),"0"],timeout=15,check=True,
                    capture_output=True,env={**os.environ,"YOGA_TEST_ATTACH":"1"})
@@ -111,10 +118,17 @@ extern "C" unsigned test_yoga_bootstrap_count() { return calls; }
         assert b"xr10_map_ticks=15 xr10_flush_ticks=39" in early
         assert b"xr10_path_slow=2 xr10_spared=10838016 xr10_raw=1" in early
         assert b"fb_valid=4 fb_retired=3 fb_rejected=1 fb_faults=2 fb_vsync=60 fb_late=5" in early
+        assert b"xr10_striped=1 xr10_unstable=1 fb_gen=2" in early
     data = bytearray(log.read_bytes())
     seq, panic, text = read_log(data)
     assert (seq, panic) == (146, 1) and b"Yoga first panic: host sample" in text
     data[515 * 4096] ^= 1
+    try:
+        read_log(data, previous=True)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("corrupt previous slot accepted")
     seq, panic, text = read_log(data)
     assert (seq, panic) == (145, 0)
     assert b"Yoga writer: tick=94 report=46 phase=11" in text

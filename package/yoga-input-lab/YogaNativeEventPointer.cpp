@@ -23,6 +23,11 @@
 #include "YogaKeyboardReport.h"
 #include "YogaNativeEventPointer.h"
 
+static uint32_t keyDownCount, keyUpCount;
+extern "C" uint64_t yoga_key_edges() {
+    return uint64_t(__atomic_load_n(&keyUpCount,__ATOMIC_RELAXED))<<32 |
+           __atomic_load_n(&keyDownCount,__ATOMIC_RELAXED);
+}
 namespace {
 bool admitted(IOService *provider,const yoga_input_session *s,bool keyboard)
 {
@@ -56,15 +61,19 @@ class YogaNativeEventPointer final : public IOHIDEventService {
     }
     void transition(const uint8_t *next) {
         const auto now=mach_absolute_time();
+        auto send=[&](unsigned usage,bool down) {
+            dispatchKeyboardEvent(now,7,usage,down);
+            __atomic_fetch_add(down?&keyDownCount:&keyUpCount,1u,__ATOMIC_RELAXED);
+        };
         for(unsigned i=2;i<8;++i)
             if(held[i] && !contains(held,i,held[i]) && !contains(next,8,held[i]))
-                dispatchKeyboardEvent(now,7,held[i],false);
+                send(held[i],false);
         for(unsigned i=0;i<8;++i)
             if((held[0]^next[0]) & (1u<<i))
-                dispatchKeyboardEvent(now,7,0xe0+i,(next[0] & (1u<<i))!=0);
+                send(0xe0+i,(next[0] & (1u<<i))!=0);
         for(unsigned i=2;i<8;++i)
             if(next[i] && !contains(next,i,next[i]) && !contains(held,8,next[i]))
-                dispatchKeyboardEvent(now,7,next[i],true);
+                send(next[i],true);
         for(unsigned i=0;i<8;++i) held[i]=next[i];
     }
 
