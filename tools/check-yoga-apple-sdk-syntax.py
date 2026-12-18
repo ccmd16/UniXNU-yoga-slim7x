@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Run a standard AppleClang syntax audit, never compile a boot image or ABI witness.
+"""Run AppleClang syntax and optional disposable object checks.
 
-Uses only Xcode's installed SDK and public header sources. This script does not
-contact the network, produce or link objects, run driver code, invoke UniXNU,
-or fetch profiles, kernelcaches, blobs or IPSWs.
+Uses only Xcode's installed SDK and public header sources. No network, linker,
+boot image, object upload, driver execution, kernel ABI check or UniXNU build.
 """
 import argparse
 import hashlib
 from pathlib import Path
 import platform
+import struct
 import subprocess
 import tempfile
 
@@ -87,10 +87,83 @@ def syntax(command, source, sdk_root=None, timeout=45):
     return result.returncode == 0
 
 
+def check_macho(data):
+    # Native 64-bit Mach-O relocatable, actual arm64e CPU subtype, macOS 27.
+    if len(data)<32:
+        raise ValueError("truncated Mach-O header")
+    magic,cpu,subtype,kind,n,size,_,_=struct.unpack_from("<8I",data)
+    if (magic,cpu,subtype & 0x00ffffff,kind)!=(0xfeedfacf,0x0100000c,2,1):
+        raise ValueError("expected arm64e Mach-O MH_OBJECT, never an executable")
+    offset=32
+    end=offset+size
+    if end>len(data):
+        raise ValueError("truncated Mach-O load commands")
+    versions=[]
+    for _ in range(n):
+        if offset+8>end:
+            raise ValueError("truncated load-command header")
+        kind,count=struct.unpack_from("<2I",data,offset)
+        if count<8 or count%8 or offset+count>end:
+            raise ValueError("invalid load-command bounds")
+        if kind==0x32:  # LC_BUILD_VERSION
+            if count<24:
+                raise ValueError("truncated build-version command")
+            lib,minimum,_,_=struct.unpack_from("<4I",data,offset+8)
+            versions.append((lib,minimum))
+        offset+=count
+    if offset!=end or versions!=[(1,27<<16)]:
+        raise ValueError("expected exactly one macOS 27.0 deployment target")
+
+
+def check_objects(targets, work):
+    defs,imports={},{}
+    for command,source,_ in targets:
+        name=source.stem
+        output=work/(name+".o")
+        assert command.count("-fsyntax-only")==1
+        args=[a for a in command if a!="-fsyntax-only"]
+        compiled=subprocess.run([*args,"-c",str(source),"-o",str(output)],cwd=ROOT,timeout=60)
+        if compiled.returncode:
+            raise ValueError(f"object compilation failed: {source.name}")
+        check_macho(output.read_bytes())
+        defs[name]=set(capture(["xcrun","nm","-g","-U","-j",str(output)]).splitlines())
+        imports[name]=set(capture(["xcrun","nm","-u","-j",str(output)]).splitlines())
+        print(f"PASS {name}: macOS arm64e relocatable, {len(defs[name])} defined globals, "
+              f"{len(imports[name])} unresolved imports (not a link)", flush=True)
+
+    edges=[
+        ("YogaKeyboardWorker","YogaOwnedInputSession","_yoga_input_poll_marker"),
+        ("YogaQup0KeyboardOwner","YogaKeyboardWorker","_yoga_keyboard_worker_poll_marker"),
+    ]
+    for op in ("start","deliver","stop"):
+        for publisher,stem in (("YogaNativeKeyboard","yoga_native_keyboard_"),
+                               ("YogaNativeEventPointer","yoga_event_keyboard_"),
+                               ("YogaNativeEventPointer","yoga_event_pointer_")):
+            suffix=stem+op
+            owner=imports["YogaQup0KeyboardOwner"]
+            if stem=="yoga_event_pointer_":
+                # Mach-O extra leading underscore, then Itanium ABI symbol.
+                matched=[s for s in owner if s.startswith(f"__Z{len(suffix)}{suffix}")]
+                if len(matched)!=1:
+                    raise ValueError(f"expected a single exact C++ callback identity for {suffix}")
+                symbol=matched[0]
+            else:
+                symbol="_"+suffix
+            edges.append(("YogaQup0KeyboardOwner",publisher,symbol))
+
+    for src,dst,symbol in edges:
+        providers=[obj for obj,names in defs.items() if symbol in names]
+        if symbol not in imports[src] or providers!=[dst]:
+            raise ValueError(f"missing or ambiguous ordinary source edge {src} -> {dst}: {symbol}")
+    print(f"PASS {len(edges)} explicit C/C++ source-object references; "
+          "private platform imports and inherited ABI not verified", flush=True)
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--apple-hid", type=Path, required=True, help="local pinned public IOHIDFamily checkout")
     cli.add_argument("--donor", type=Path, required=True, help="local pinned public Snapintosh checkout")
+    cli.add_argument("--objects", action="store_true", help="also check temporary relocatable objects")
     args = cli.parse_args()
     if platform.system() != "Darwin" or platform.machine() != "arm64":
         cli.error("real arm64 macOS with Xcode 27 required; host stand-ins are not accepted")
@@ -106,7 +179,8 @@ def main():
     if not Path(cc).is_absolute() or not compiler.startswith("Apple clang"):
         cli.error("expected Apple's Clang from the selected Xcode")
     print(f"Source {capture(['git','rev-parse','HEAD'])}; SDK {sdk_version}; {compiler}", flush=True)
-    print("Scope: syntax only. ABI, link, boot and hardware behavior are not tested.", flush=True)
+    mode="syntax and disposable objects" if args.objects else "syntax only"
+    print(f"Scope: {mode}. ABI, link, boot and hardware behavior are not tested.", flush=True)
     common = [cc, "-target", "arm64e-apple-macosx27.0", "-isysroot", str(sdk),
               "-fsyntax-only", "-fno-color-diagnostics", "-ferror-limit=10"]
 
@@ -132,8 +206,17 @@ def main():
                     ([*kc, "-DYOGA_RELATIVE_EVENT_TRIAL=1"], LAB / "YogaQup0KeyboardOwner.cpp", k),
                     (kc, USB / "YogaDisplay.cpp", k)]
         results = [syntax(command, source, kernel) for command, source, kernel in targets]
-        print(f"Apple SDK syntax: {sum(results)}/{len(results)}; no artifact generated.", flush=True)
-        return 0 if all(results) else 1
+        print(f"Apple SDK syntax: {sum(results)}/{len(results)}", flush=True)
+        if not all(results):
+            return 1
+        if args.objects:
+            try:
+                check_objects(targets, Path(temp))
+            except (ValueError, OSError, subprocess.SubprocessError) as e:
+                print("FAIL isolated Apple SDK object check:", e, flush=True)
+                return 1
+        print("No boot image or uploaded artifact generated.", flush=True)
+        return 0
 
 
 if __name__ == "__main__":
