@@ -315,6 +315,11 @@ int main() {
  }
 #ifdef YOGA_RELATIVE_EVENT_TRIAL
  if(argc==1) {
+    const auto beforeKeys=keys;
+    fixture_queue(1,0);
+    fixture_queue(0,0);
+    assert(live.pollSerialized()==YOGA_INPUT_FRAME && live.pair.key_published==2);
+    assert(keys==beforeKeys+2 && fixture_line(0));
     // Independent GPIOs on one controller. Queue a full click before a tick,
     // then press Tab while the pointer release is still waiting. One bounded
     // read per ready endpoint must not lose the release or starve the key.

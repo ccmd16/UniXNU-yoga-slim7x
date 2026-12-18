@@ -172,6 +172,7 @@ IOReturn yogaUsbRead4k(uint8_t lun, uint64_t lba, uint32_t blocks, void *buffer)
     const uint64_t count = static_cast<uint64_t>(blocks) * kSectorsPerBlock;
     if (!storageReady || lun || !blocks || !buffer || lba > UINT32_MAX / kSectorsPerBlock ||
         sector < firstSector || sector >= endSector || count > endSector - sector) {
+        __atomic_fetch_add(&readErrors,1,__ATOMIC_RELAXED);
         return kIOReturnBadArgument;
     }
     const uint64_t entered = xhci_now_us();
@@ -179,6 +180,7 @@ IOReturn yogaUsbRead4k(uint8_t lun, uint64_t lba, uint32_t blocks, void *buffer)
     const uint64_t acquired = xhci_now_us();
     if (!claimNormalBus()) {
         IOLockUnlock(ioLock);
+        __atomic_fetch_add(&readErrors,1,__ATOMIC_RELAXED);
         return kIOReturnBusy;
     }
     auto fetch = [](uint64_t at, uint32_t n) {
@@ -374,6 +376,8 @@ extern "C" bool yoga_usb_read_zap(uint8_t *buf, uint32_t maxBytes, uint32_t *out
 #include <libkern/c++/OSIterator.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSData.h>
+#include <libkern/c++/OSString.h>
+#include <libkern/c++/OSBoolean.h>
 
 static void yogaProbeGraphics()
 {
@@ -436,6 +440,39 @@ YogaHidProbe hidProbe;
 bool hidPublished;
 uint64_t usbCensus;
 bool usbCensusPublished;
+uint64_t mediaCensus=UINT64_MAX;
+
+// Four 16-bit masks indexed only by the transient BSD disk number.
+// Never retain volume names, UUIDs or content beyond this traversal.
+static uint64_t mediaBits(IORegistryEntry *media) {
+    if(!media) return 0;
+    auto *name=media->copyProperty("BSD Name");
+    auto *str=OSDynamicCast(OSString,name);
+    const char *p=str?str->getCStringNoCopy():nullptr;
+    unsigned unit=16;
+    if(p && !strncmp(p,"disk",4) && p[4]>='0' && p[4]<='9') {
+        p+=4;
+        unit=0;
+        while(*p>='0' && *p<='9' && unit<16) unit=unit*10+unsigned(*p++-'0');
+        if(*p && *p!='s') unit=16;
+    }
+    if(name) name->release();
+    if(unit>=16) return 0;
+    auto *whole=media->copyProperty("Whole");
+    const bool disk=whole==kOSBooleanTrue;
+    const bool slice=whole==kOSBooleanFalse;
+    if(whole) whole->release();
+    const uint64_t bit=1ull<<unit;
+    if(!disk) return slice?bit<<16:0;
+    auto *write=media->copyProperty("Writable");
+    auto *content=media->copyProperty("Content");
+    auto *kind=OSDynamicCast(OSString,content);
+    const uint64_t flags=bit | (write==kOSBooleanTrue?bit<<32:0) |
+                         (kind && kind->getLength()==0?bit<<48:0);
+    if(write) write->release();
+    if(content) content->release();
+    return flags;
+}
 yoga::UsbPortProbe peripheralUsb[2];
 bool peripheralUsbPublished[2];
 
@@ -447,18 +484,22 @@ void yogaInputCensus(uint64_t report) {
     const char *names[yoga::kUsbCensusFields] = {
         "AppleUSBXHCI", "IOUSBHostDevice", "AppleUSBHub", "IOUSBHostHIDDevice", "IOHIDDevice"};
     int present[yoga::kUsbCensusFields] = {-1, -1, -1, -1, -1};
+    uint64_t media=UINT64_MAX;
     auto *it = gIOServicePlane ?
         IORegistryIterator::iterateOver(gIOServicePlane, kIORegistryIterateRecursively) : nullptr;
     if (it) {
         for (unsigned attempt = 0; attempt < 2; ++attempt) {
             int entries[yoga::kUsbCensusFields] = {};
+            uint64_t masks=0;
             unsigned visited = 0;
             while (auto *node = it->getNextObject()) {
                 if (++visited > 8192 || !it->isValid()) break;
+                if(node->metaCast("IOMedia")) masks|=mediaBits(OSDynamicCast(IORegistryEntry,node));
                 for (unsigned i = 0; i < yoga::kUsbCensusFields; ++i)
                     if (node->metaCast(names[i])) ++entries[i];
             }
             if (visited <= 8192 && it->isValid()) {
+                media=masks;
                 for (unsigned i = 0; i < yoga::kUsbCensusFields; ++i) present[i] = entries[i];
                 break;
             }
@@ -467,6 +508,7 @@ void yogaInputCensus(uint64_t report) {
         it->release();
     }
     const uint64_t counts = yoga::usbInputCensus(report, present);
+    __atomic_store_n(&mediaCensus,media,__ATOMIC_RELEASE);
     __atomic_store_n(&usbCensus, counts, __ATOMIC_RELAXED);
     __atomic_store_n(&usbCensusPublished, true, __ATOMIC_RELEASE);
 }
@@ -574,6 +616,13 @@ void yogaHidPreflight()
 }
 }
 
+uint64_t yogaMediaCensus() {
+    return __atomic_load_n(&mediaCensus,__ATOMIC_ACQUIRE);
+}
+uint64_t yogaMediaFailures() {
+    return (__atomic_load_n(&readErrors,__ATOMIC_RELAXED)&0xffffffffull) |
+           (__atomic_load_n(&native_ram_block_failures,__ATOMIC_RELAXED)<<32);
+}
 bool yogaUsbCensusResult(uint64_t &sample)
 {
     if (!__atomic_load_n(&usbCensusPublished, __ATOMIC_ACQUIRE)) return false;

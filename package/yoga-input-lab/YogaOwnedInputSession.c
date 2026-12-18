@@ -69,18 +69,24 @@ enum yoga_input_poll yoga_input_poll_one(struct yoga_input_session *s,uint8_t *w
     enum yoga_snap_result status=yoga_snap_read_one_diagnostic(s->owner,s->target,&s->report,wire,cap,&s->first_denial);
     if(status!=YOGA_SNAP_OK) {
         wipe(wire,n);
-        if(status==YOGA_SNAP_NO_ATTENTION) return YOGA_INPUT_IDLE;
+        if(status==YOGA_SNAP_NO_ATTENTION) {
+            ++s->withdrawn;
+            return YOGA_INPUT_IDLE;
+        }
         s->retire_reason=(uint32_t)YOGA_IR_TRANSPORT+(uint32_t)status;
         yoga_input_stop(s);
         return YOGA_INPUT_RETIRED;
     }
     enum yoga_input_poll verdict=YOGA_INPUT_FILTERED;
     struct i2c_hid_input frame;
-    if(i2c_hid_classify_input(&s->report.layout,wire,n,&frame)==I2C_HID_IN_REPORT &&
-       s->sink.online(s->sink.context)) {
+    const int kind=i2c_hid_classify_input(&s->report.layout,wire,n,&frame);
+    if(kind==I2C_HID_IN_EMPTY) ++s->empty;
+    else if(kind!=I2C_HID_IN_REPORT) ++s->malformed;
+    else if(s->sink.online(s->sink.context)) {
         if (s->target==YOGA_SNAP_KEYBOARD) {
             const int r=yoga_physical_keys(&s->route,wire,n,s->sink.key,s->sink.context);
             if(r==HID_KBD_EVENTS) verdict=YOGA_INPUT_FRAME;
+            else ++s->ignored;
         } else {
             const int r=yoga_physical_pointer(&s->route,wire,n,s->sink.move,s->sink.scroll,s->sink.context);
             if(r==HID_POINTER_EVENTS) verdict=YOGA_INPUT_FRAME;

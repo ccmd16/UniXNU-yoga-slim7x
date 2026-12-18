@@ -104,6 +104,15 @@ int main(int argc, char **argv) {
     const unsigned expectedReads[] = {0, 0, 1, 3, 15, 9, 12, 5, 0, 18, 18, 18, 18, 16, 0, 9};
     assert(probeReads == expectedReads[mode]);
     uint64_t c = 0;
+    IORegistryEntry testDisk{};
+    testDisk.flags=1;
+    assert(mediaBits(&testDisk)==((1ull<<9)|(1ull<<41)|(1ull<<57)));
+    unitName.s="disk9s2";
+    testDisk.flags=0;
+    assert(mediaBits(&testDisk)==(1ull<<25));
+    unitName.s="disk16";
+    assert(!mediaBits(&testDisk));
+    unitName.s="disk9";
     assert(!yogaUsbCensusResult(c));
     censusEnabled = mode >= 4;
     yogaInputCensus(1);

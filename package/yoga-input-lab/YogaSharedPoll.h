@@ -5,11 +5,11 @@
 
 /* Called on the controller work loop. The selected role also bounds the
  * address allowed by the board's write callback. Never advance after a
- * terminal result. One poll per enabled endpoint bounds work per tick. */
+ * terminal result. At most two keyboard reads and one pointer read per tick. */
 struct yoga_shared_poll {
     enum yoga_snap_hid_target selected;
     bool retired;
-    bool key_published;
+    uint8_t key_published;
     uint32_t pointer_frames;
 };
 
@@ -35,19 +35,23 @@ static inline enum yoga_input_poll yoga_poll_pair(
     struct yoga_pointer_worker *pointer, uint8_t *wire, uint32_t capacity)
 {
     if (pair->retired) return YOGA_INPUT_RETIRED;
-    pair->key_published = false;
+    pair->key_published = 0;
     pair->selected = YOGA_SNAP_KEYBOARD;
     enum yoga_input_poll key = YOGA_INPUT_RETIRED;
     if (keyboard->input.owner && keyboard->input.owner == pointer->input.owner &&
         keyboard->input.online && pointer->input.online) {
-        const int ready = yoga_poll_attention(&keyboard->input);
-        if (ready == 0) key = YOGA_INPUT_IDLE;
-        if (ready == 1) key = yoga_keyboard_worker_poll(keyboard, wire, capacity);
+        for(unsigned i=0;i<2;++i) {
+            const int ready = yoga_poll_attention(&keyboard->input);
+            key=ready<0 ? YOGA_INPUT_RETIRED : ready==0 ? YOGA_INPUT_IDLE :
+                yoga_keyboard_worker_poll(keyboard,wire,capacity);
+            if(key!=YOGA_INPUT_FRAME) break;
+            ++pair->key_published;
+        }
+        if(key!=YOGA_INPUT_RETIRED && pair->key_published) key=YOGA_INPUT_FRAME;
     } else {
         keyboard->input.retire_reason = YOGA_IR_LEASE;
     }
     if (key != YOGA_INPUT_RETIRED) {
-        pair->key_published = key == YOGA_INPUT_FRAME;
         pair->selected = YOGA_SNAP_TOUCHPAD;
         const int ready = yoga_poll_attention(&pointer->input);
         if (ready == 0) return key;

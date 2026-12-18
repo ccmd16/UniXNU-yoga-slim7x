@@ -12,6 +12,7 @@ struct DisplaySample {
     uint64_t totalTicks, changed, slow, mapTicks, flushTicks, pathSlow, sparedBytes, rawCopies;
     unsigned validated, retired, rejected, faults, vsyncs, late;
     unsigned striped, unstable, generations;
+    unsigned waits, ready, unavailable;
 };
 
 inline bool xr10RowLayout(uint64_t stride, uint64_t bytes, uint32_t width, uint32_t height)
@@ -183,6 +184,15 @@ inline uint64_t copyXr10RawShadow(volatile uint32_t *destination, uint64_t desti
     return stored * sizeof(uint32_t);
 }
 
+// Do not depend solely on the previous frame after a cursor-only update.
+inline bool xr10LooksDense(const uint32_t *in,const uint32_t *prior) {
+    unsigned changed=0;
+    for(unsigned i=0;i<23;++i) {
+        const auto at=(i*80+40)*2944+1472;
+        if(((in[at]^prior[at])&0x3fcff3fcu) && ++changed>=6) return true;
+    }
+    return false;
+}
 // Dispatch must join before returning, or decline without claiming any rows.
 using StripeDispatch = bool (*)(uintptr_t,uint64_t,void (*)(void *,unsigned),void *);
 inline uint64_t copyDenseXr10(volatile uint32_t *dst,uint64_t dstBytes,uint64_t dstStride,

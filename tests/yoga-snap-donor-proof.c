@@ -438,7 +438,7 @@ int main(void) {
     CHECK(yoga_keyboard_worker_start(&late_keyboard,&permission,&pk,descriptor,sizeof(descriptor))==YOGA_SNAP_OK);
     CHECK(yoga_pointer_worker_start(&late_pointer,&permission,&pm,descriptor,sizeof(descriptor))==YOGA_SNAP_OK);
     dev_push(&KBD,tab,sizeof(tab));
-    model.inject_at=model.attention_calls+5; /* keyboard gate + three checks, pointer gate */
+    model.inject_at=model.attention_calls+6; /* keyboard gate + three checks, drain recheck, pointer gate */
     model.injected_level=-1;
     CHECK(yoga_poll_pair(&late,&late_keyboard,&late_pointer,frame,sizeof(frame))==YOGA_INPUT_RETIRED);
     CHECK(late.retired && late.key_published && late.selected==YOGA_SNAP_TOUCHPAD);

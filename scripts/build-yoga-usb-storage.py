@@ -89,7 +89,12 @@ def adapt_isc(native):
     # Keep auxiliary media outside the signed root publication plan. It has
     # no vr_view and cannot satisfy a verified System/App/OS UUID query.
     anchor = 'class NativeUfsBlock : public IOBlockStorageDevice {'
-    native = replace(native, anchor, '#include "YogaIsc.h"\n' + anchor)
+    native = replace(native, anchor, '''#include "YogaIsc.h"
+static uint32_t yogaIscFailures;
+extern "C" uint32_t yoga_isc_errors() {
+  return __atomic_load_n(&yogaIscFailures,__ATOMIC_RELAXED);
+}
+''' + anchor)
     native = replace(native, '  char label[32] = {};', '''  char label[32] = {};
   YogaDataOverlay iscStorage;
   YogaDataOverlay *isc = nullptr;
@@ -121,12 +126,16 @@ def adapt_isc(native):
     if (!online) return kIOReturnNotReady;
     const bool writing = buffer->getDirection () == kIODirectionOut;
     if (!writing && buffer->getDirection () != kIODirectionIn) return kIOReturnBadArgument;
-    if (writing && !seed.writable (block * 512, count * 512)) return kIOReturnNotWritable;
+    if (writing && !seed.writable (block * 512, count * 512)) {
+      __atomic_add_fetch(&yogaIscFailures,1u,__ATOMIC_RELAXED);
+      return kIOReturnNotWritable;
+    }
     bool oom = false;
     IOLockLock (windowLock);
     const uint64_t actual = iscFailed ? 0 : isc->transfer (seed, buffer, writing, block * 512, count * 512, oom);
     const IOReturn result = actual == count * 512 ? kIOReturnSuccess : (oom ? kIOReturnNoMemory : kIOReturnIOError);
     if (writing && result) iscFailed = true;
+    if (result) __atomic_add_fetch(&yogaIscFailures,1u,__ATOMIC_RELAXED);
     const bool report = !isc->reported && writing && !result;
     if (report) isc->reported = true;
     IOLockUnlock (windowLock);

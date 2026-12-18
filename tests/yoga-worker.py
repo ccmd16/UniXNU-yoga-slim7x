@@ -16,7 +16,7 @@ with tempfile.TemporaryDirectory() as temp:
                  "IOKit/IOBufferMemoryDescriptor.h", "IOKit/IOService.h",
                  "IOKit/IODeviceTreeSupport.h", "kern/thread.h", "kern/task.h",
                  "pexpert/pexpert.h", "libkern/c++/OSData.h", "libkern/c++/OSIterator.h",
-                 "libkern/c++/OSDictionary.h"):
+                 "libkern/c++/OSString.h", "libkern/c++/OSBoolean.h", "libkern/c++/OSDictionary.h"):
         (work / name).parent.mkdir(parents=True, exist_ok=True)
         (work / name).touch()
     source = (usb / "YogaUsbTransport.cpp").read_text()
@@ -33,6 +33,7 @@ with tempfile.TemporaryDirectory() as temp:
 namespace display_test {
 unsigned validated, retired, rejected, faults, vsyncs, missed;
 unsigned stripedCopies=1, unstableCopies=1, scanoutGeneration=2;
+unsigned fenceStats[3]={0,1,3};
 unsigned sample(const unsigned &v) { return __atomic_load_n(&v, __ATOMIC_RELAXED); }
 """ + counters + """
 extern "C" {
@@ -60,6 +61,8 @@ extern "C" uint64_t yoga_input_pair_snapshot() {
 }
 extern "C" uint32_t yoga_input_first_denial() { return 13; }
 extern "C" uint64_t yoga_key_edges() { return (2ull << 32) | 3; }
+extern "C" uint32_t yoga_isc_errors() { return 7; }
+extern "C" uint64_t yoga_key_poll_snapshot() {return 0x4000300020001ull;}
 extern "C" uint64_t yoga_data_health() { return (1ull << 32) | (3u<<24) | 42; }
 extern "C" void yoga_qup0_bootstrap() { ++calls; }
 extern "C" unsigned test_yoga_bootstrap_count() { return calls; }
@@ -73,6 +76,8 @@ extern "C" unsigned test_yoga_bootstrap_count() { return calls; }
     _, _, strong = read_log(strong_log.read_bytes())
     assert b" ykb_state=32 ykb_frames=3" in strong and b" ykb_why=" not in strong
     assert b" ykb_down=3 ykb_up=2" in strong
+    assert b"ykb_cancel=1 ykb_empty=2 ykb_invalid=3 ykb_filtered=4" in strong
+    assert b"root_err=0 ram_err=0 isc_err=7" in strong
     assert b" data_pages=42 data_reason=3 data_short=1" in strong
     older, _, _ = read_log(strong_log.read_bytes(), previous=True)
     assert older < read_log(strong_log.read_bytes())[0]
@@ -119,6 +124,7 @@ extern "C" unsigned test_yoga_bootstrap_count() { return calls; }
         assert b"xr10_path_slow=2 xr10_spared=10838016 xr10_raw=1" in early
         assert b"fb_valid=4 fb_retired=3 fb_rejected=1 fb_faults=2 fb_vsync=60 fb_late=5" in early
         assert b"xr10_striped=1 xr10_unstable=1 fb_gen=2" in early
+        assert b"gpu_wait=1 gpu_ready=3 gpu_na=0" in early
     data = bytearray(log.read_bytes())
     seq, panic, text = read_log(data)
     assert (seq, panic) == (146, 1) and b"Yoga first panic: host sample" in text

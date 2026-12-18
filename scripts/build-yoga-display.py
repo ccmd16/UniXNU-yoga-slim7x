@@ -48,7 +48,7 @@ def once(source, old, new):
 # 33e1ccbdc01a468db634ec8f6241743b627ede19 to a private copy.
 # The pinned ABI and Yoga CPU-copy completion contract remain unchanged.
 source_text = gop.read_text()
-if os.environ.get("GITHUB_REF") == "refs/heads/codex/yoga-114-scanout":
+if os.environ.get("GITHUB_REF") == "refs/heads/codex/yoga-116-release":
     import subprocess
     import tempfile
     with tempfile.TemporaryDirectory() as scratch:
@@ -121,10 +121,35 @@ body = once(body, 'void *shadow=nullptr;uint64_t shadowBytes=0;bool shadowValid=
 body = once(body, '        startVsync();startDirect();return true;',
             '        unsigned raw=0;PE_parse_boot_argn("fb-xr10-raw-shadow",&raw,sizeof(raw));\n'
             '        xr10RawEnabled=(raw==1);\n'
-            '        startVsync();startDirect();return true;')
+            """        startVsync();startDirect();
+        // The GOP copy path also consumes GPU surfaces. Use the existing
+        // work-loop wakeup and stop/revoke path without mapping any DPU.
+        if(!directOn && !fenceTimer && &native_adreno_fences) {
+            if(auto *wl=getWorkLoop()) {
+                fenceTimer=IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::fenceFired);
+                if(fenceTimer && wl->addEventSource(fenceTimer)!=kIOReturnSuccess) {
+                    OSSafeReleaseNULL(fenceTimer);
+                }
+            }
+        }
+        return true;""")
 body = once(body, '        const bool xr10=nativeXr10(format,planes);',
             '        const bool xr10=nativeXr10(format,planes);\n'
-            '        if(!xr10)xr10ShadowLayout.forOrdinary(shadowValid);')
+            """        if(!xr10)xr10ShadowLayout.forOrdinary(shadowValid);
+        if(xr10) {
+            uint32_t submitted=0,retired=0;
+            // Capture once via gpuWrote. Never chase later submissions.
+            if(fenceTimer && (fenceFor==request || (&native_adreno_fences &&
+                native_adreno_fences(&submitted,&retired)))) {
+                const bool first=fenceFor!=request;
+                if(!gpuWrote(request)) {
+                    if(first)yoga_xr10_fence(1);
+                    transferred=true;
+                    return;
+                }
+                yoga_xr10_fence(2);
+            } else yoga_xr10_fence(0);
+        }""")
 # #89 measured the row conversion but omitted the source mapping and cache
 # maintenance that precede each copy. Preserve the ordering and cover every read.
 mapping = '        IOMemoryMap *source=memory->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache);'
@@ -171,8 +196,10 @@ body = once(body,
                 reinterpret_cast<const uint32_t *>(source->getVirtualAddress()),
                 source->getLength(),sourceStride,width,height,
                 canShadow?static_cast<uint32_t *>(shadow):nullptr,priorValid); };
-            const bool parallel=useRaw && (!priorValid || xr10Dense) &&
-                flushBytes<mappedBytes && video.v_rowBytes==2944*4 && sourceStride==2944*4;
+            const bool parallel=useRaw && flushBytes<mappedBytes &&
+                video.v_rowBytes==2944*4 && sourceStride==2944*4 &&
+                (!priorValid || xr10Dense || yoga::xr10LooksDense(
+                    reinterpret_cast<const uint32_t *>(baseVA),static_cast<const uint32_t *>(shadow)));
             const uint64_t stored=parallel?applyCopy([](auto... a) {
                 return yoga::copyDenseXr10(a...,yoga_copy_stripes);
             }):useRaw?applyCopy(yoga::copyXr10RawShadow):applyCopy(yoga::copyXr10Rows);
@@ -225,6 +252,7 @@ extern "C" bool yoga_flush_stripes(uintptr_t,uint64_t,void (*)(uintptr_t,unsigne
 extern "C" bool yoga_copy_stripes(uintptr_t,uint64_t,void (*)(void *,unsigned),void *);
 extern "C" unsigned yoga_scanout_generation();
 extern "C" void yoga_xr10_unstable();
+extern "C" void yoga_xr10_fence(unsigned);
 extern "C" void yoga_xr10_copy_observed(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, bool);
 static inline uint64_t yogaXrTicks() {
     uint64_t ticks;
@@ -419,7 +447,7 @@ print(f'Yoga Ethernet: {len(eth_used)} original bindings, {eth_vt} matches {len(
 keyboard_audit = os.environ.get('YOGA_INERT_KEYBOARD_AUDIT')
 if keyboard_audit:
     require(os.environ.get('GITHUB_ACTIONS') == 'true' and
-            os.environ.get('GITHUB_REF') in ('refs/heads/lab/yoga-native-keyboard-source', 'refs/heads/codex/yoga-114-scanout'),
+            os.environ.get('GITHUB_REF') in ('refs/heads/lab/yoga-native-keyboard-source', 'refs/heads/codex/yoga-116-release'),
             'keyboard prelink witness only in isolated CI')
     from runpy import run_path
     auditor = device / 'tools/qualify-yoga-hid-inert-link.py'
@@ -435,7 +463,7 @@ if keyboard_audit:
             'inert keyboard plan provenance and original kernelcache')
     hid_plan['check_no_mod_init'](obj.read_bytes(), True)
     late = folder / 'YogaNativeKeyboard.late.o'
-    paired = os.environ.get('GITHUB_REF') == 'refs/heads/codex/yoga-114-scanout'
+    paired = os.environ.get('GITHUB_REF') == 'refs/heads/codex/yoga-116-release'
     if paired:
         pair_tool = device / 'tools/yoga-paired-link.py'
         late, pointer, owned_dir, native = run_path(str(pair_tool))['objects'](

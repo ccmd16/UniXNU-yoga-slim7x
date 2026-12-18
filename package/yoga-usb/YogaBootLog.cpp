@@ -14,7 +14,9 @@ extern "C" unsigned yoga_paced_opens(void);
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_kbd_snapshot() { return 0; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_input_pair_snapshot() { return 0; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_key_edges() { return UINT64_MAX; }
+extern "C" __attribute__((weak,noinline)) uint64_t yoga_key_poll_snapshot() { return 0; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_data_health() { return UINT64_MAX; }
+extern "C" __attribute__((weak,noinline)) uint32_t yoga_isc_errors() { return UINT32_MAX; }
 extern "C" __attribute__((weak,noinline)) uint32_t yoga_input_first_denial() { return 0; }
 extern "C" void yoga_display_sample(yoga::DisplaySample *) __attribute__((weak));
 static void storeByte(uint64_t index, char value);
@@ -161,7 +163,7 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
 {
     // Single reservation. A console producer can interrupt this writer
     // without splitting a heartbeat or disturbing the console timestamp.
-    char line[1408];
+    char line[1664];
     unsigned used = 0;
     auto literal = [&](const char *s) { while (*s && used < sizeof(line)) line[used++] = *s++; };
     auto decimal = [&](uint64_t v) {
@@ -213,6 +215,9 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
         literal(" xr10_striped="); decimal(display.striped);
         literal(" xr10_unstable="); decimal(display.unstable);
         literal(" fb_gen="); decimal(display.generations);
+        literal(" gpu_wait="); decimal(display.waits);
+        literal(" gpu_ready="); decimal(display.ready);
+        literal(" gpu_na="); decimal(display.unavailable);
     }
     if (const YogaHidProbe *hid = yogaHidResult()) {
         if (hid->status == YogaHidProbe::Ready) {
@@ -263,12 +268,29 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
             if(first) {literal(" yinput_denial="); decimal(first);}
         }
         const auto edges=yoga_key_edges();
+        const auto drops=yoga_key_poll_snapshot();
+        literal(" ykb_cancel="); decimal(drops&65535);
+        literal(" ykb_empty="); decimal((drops>>16)&65535);
+        literal(" ykb_invalid="); decimal((drops>>32)&65535);
+        literal(" ykb_filtered="); decimal(drops>>48);
         if(edges!=UINT64_MAX) {
             literal(" ykb_down="); decimal(uint32_t(edges));
             literal(" ykb_up="); decimal(edges>>32);
         }
     }
     uint64_t census = 0;
+    const uint64_t masks=yogaMediaCensus();
+    const uint64_t failuresByMedia=yogaMediaFailures();
+    literal(" root_err="); decimal(uint32_t(failuresByMedia));
+    literal(" ram_err="); decimal(failuresByMedia>>32);
+    const auto isc=yoga_isc_errors();
+    if(isc!=UINT32_MAX) {literal(" isc_err="); decimal(isc);}
+    if(masks!=UINT64_MAX) {
+        literal(" disk_whole="); decimal(masks&65535);
+        literal(" disk_sliced="); decimal((masks>>16)&65535);
+        literal(" disk_rw="); decimal((masks>>32)&65535);
+        literal(" disk_empty_content="); decimal(masks>>48);
+    }
     if (yogaUsbCensusResult(census)) {
         literal(" usb_census_report="); decimal(census >> yoga::kUsbReportShift);
         const char *fields[yoga::kUsbCensusFields] = {

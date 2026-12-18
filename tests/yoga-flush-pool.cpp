@@ -51,6 +51,8 @@ static void dense() {
     for(unsigned frame=0;frame<5;++frame) {
         if(frame==2) for(unsigned i=0;i<n;i+=Pool::stripe/4) src[i]^=0x3fffffffu;
         if(frame==3) for(auto &p:src) p=~p;
+        if(frame==1 || frame==2) assert(!yoga::xr10LooksDense(src,prior.data()));
+        if(frame==3) assert(yoga::xr10LooksDense(src,prior.data()));
         if(frame==4) out[1]=0;
         bool valid=frame!=0 && frame!=4;
         auto want=yoga::copyXr10RawShadow(ref.data(),Pool::bytes,stride,src,Pool::bytes,

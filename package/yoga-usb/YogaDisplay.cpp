@@ -29,6 +29,7 @@ unsigned offered, retired, copied, rejected, faults, clients, stage, lastHz;
 unsigned opens, validated, invalidSurfaces, powerEvents, vsyncs, missed;
 unsigned lastPower = UINT32_MAX;
 unsigned scanoutGeneration, stripedCopies, unstableCopies;
+unsigned fenceStats[3];
 uint64_t xr10FirstUs, xr10Copies, xr10Ticks, xr10StoredBytes;
 uint64_t xr10TotalTicks, xr10Changed, xr10Slow, xr10MapTicks, xr10FlushTicks;
 uint64_t xr10PathSlow, xr10SparedBytes, xr10RawCopies;
@@ -235,6 +236,9 @@ void yoga_xr10_copy_observed(uint64_t ticks, uint64_t bytes, uint64_t mapTicks,
 void yoga_xr10_unstable() {
     __atomic_add_fetch(&unstableCopies,1u,__ATOMIC_RELAXED);
 }
+void yoga_xr10_fence(unsigned index) {
+    if(index<3) __atomic_add_fetch(&fenceStats[index],1u,__ATOMIC_RELAXED);
+}
 void yoga_display_sample(yoga::DisplaySample *out)
 {
     out->copies = __atomic_load_n(&xr10Copies, __ATOMIC_ACQUIRE);
@@ -252,6 +256,9 @@ void yoga_display_sample(yoga::DisplaySample *out)
     out->striped=sample(stripedCopies);
     out->unstable=sample(unstableCopies);
     out->generations=sample(scanoutGeneration);
+    out->unavailable=sample(fenceStats[0]);
+    out->waits=sample(fenceStats[1]);
+    out->ready=sample(fenceStats[2]);
     out->validated = sample(validated);
     out->retired = sample(retired);
     out->rejected = sample(rejected);

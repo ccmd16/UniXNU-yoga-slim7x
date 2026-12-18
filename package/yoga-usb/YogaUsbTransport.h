@@ -26,6 +26,8 @@ struct YogaHidProbe {
 };
 const YogaHidProbe *yogaHidResult();
 bool yogaUsbCensusResult(uint64_t &sample);
+uint64_t yogaMediaCensus();
+uint64_t yogaMediaFailures();
 const yoga::UsbPortProbe *yogaPeripheralUsbResult(unsigned index);
 void yogaSampleReport();
 uint64_t yogaWriterProgress();

@@ -113,7 +113,21 @@ struct OSData {
     unsigned getLength() { return 0; }
     void *getBytesNoCopy() { return nullptr; }
 };
+struct OSString {
+    const char *s;
+    const char *getCStringNoCopy() {return s;}
+    unsigned getLength() {return unsigned(strlen(s));}
+    void release() {}
+};
+static OSString yes{"true"},no{"false"},blank{""},unitName{"disk9"};
+static auto *kOSBooleanTrue=&yes,*kOSBooleanFalse=&no;
 struct IORegistryEntry {
+    OSString *copyProperty(const char *k) {
+        if(!strcmp(k,"BSD Name")) return &unitName;
+        if(!strcmp(k,"Whole")) return flags&1?&yes:&no;
+        if(!strcmp(k,"Writable")) return &yes;
+        return &blank;
+    }
     unsigned flags = 0;
     static IORegistryEntry *fromPath(const char *, int) { return nullptr; }
     OSData *getProperty(const char *) { return nullptr; }
