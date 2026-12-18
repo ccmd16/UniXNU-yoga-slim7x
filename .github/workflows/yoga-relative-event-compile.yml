@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   compile-relative-event:
-    if: ${{ github.ref == 'refs/heads/lab/yoga-relative-event-ci' && !github.event.created && !github.event.deleted && !github.event.forced && github.event.before == '18a479c393e32b9bae27cf6625333fc538b405b0' }}
+    if: ${{ github.ref == 'refs/heads/lab/yoga-relative-event-ci' && !github.event.created && !github.event.deleted && !github.event.forced && github.event.before == 'd511d190b71ce8dd11529ff541eb4fa80bb8edda' }}
     runs-on: macos-26
     timeout-minutes: 140
     env:
@@ -116,7 +116,17 @@ jobs:
         run: |
           set -euo pipefail
           python3 UniXNU-yoga-slim7x/tools/build-yoga-hid-profile-object.py             --unixnu-root UniXNU --tree "$UNIXNU_OUT_DIR/tree" --donor yoga-donor             --out "$RUNNER_TEMP/yoga-relative-event-audit" --relative-event-pointer             --retained-event-slots UniXNU-yoga-slim7x/tests/fixtures/yoga-eventservice-104-slots.json
-      - name: Retain compile receipts and errors only
+      - name: Retain the actual publisher object's undefined imports and checksums
+        working-directory: ${{ runner.temp }}/yoga-relative-event-audit
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s YogaNativeEventPointer.o
+          test -s EventServiceSizeWitness.o
+          xcrun nm -j -u YogaNativeEventPointer.o | LC_ALL=C sort -u > publisher-undefined-nm.txt
+          test -s publisher-undefined-nm.txt
+          shasum -a 256 YogaNativeEventPointer.o EventServiceSizeWitness.o publisher-undefined-nm.txt report.json > SHA256SUMS
+      - name: Retain relocatable publisher, compile receipts and errors only
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
         with:
@@ -124,6 +134,10 @@ jobs:
           path: |
             ${{ runner.temp }}/yoga-relative-event-audit/*.log
             ${{ runner.temp }}/yoga-relative-event-audit/report.json
+            ${{ runner.temp }}/yoga-relative-event-audit/YogaNativeEventPointer.o
+            ${{ runner.temp }}/yoga-relative-event-audit/EventServiceSizeWitness.o
+            ${{ runner.temp }}/yoga-relative-event-audit/publisher-undefined-nm.txt
+            ${{ runner.temp }}/yoga-relative-event-audit/SHA256SUMS
             ${{ runner.temp }}/yoga-pointer-base-prepare.log
           if-no-files-found: warn
           retention-days: 7
