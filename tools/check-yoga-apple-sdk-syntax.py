@@ -9,6 +9,7 @@ import argparse
 import hashlib
 from pathlib import Path
 import platform
+from runpy import run_path
 import struct
 import subprocess
 import tempfile
@@ -18,6 +19,8 @@ LAB = ROOT / "package/yoga-input-lab"
 USB = ROOT / "package/yoga-usb"
 HID = "e31e90a24c27ad6cbe981650d12a1a4124065b03"
 DONOR = "a33e9de7dcdf7f6b5615c5b37a60a2cfacfb90a8"
+PUBLIC_FIXTURE_REF = "632d260efe314b07a481d260367b4d4984a2c4b2"
+PROFILE = "macos-27.3-26C5035r"
 EVENT_SHA = "9f9e51072c66a315f68438872303fa8cf851fedb96988db0216324008390f620"
 KERNEL_HEADERS = "System/Library/Frameworks/Kernel.framework/Versions/A/Headers"
 HID_TYPES = ("geni-i2c.h", "hid-rdesc.h", "i2c-hid.h", "hid-keyboard.h", "hid-pointer.h")
@@ -116,7 +119,7 @@ def check_macho(data):
         raise ValueError("expected exactly one macOS 27.0 deployment target")
 
 
-def check_objects(targets, work):
+def check_objects(targets, work, *, relocatable=False):
     defs,imports={},{}
     for command,source,_ in targets:
         name=source.stem
@@ -158,6 +161,77 @@ def check_objects(targets, work):
             raise ValueError(f"missing or ambiguous ordinary source edge {src} -> {dst}: {symbol}")
     print(f"PASS {len(edges)} explicit C/C++ source-object references; "
           "private platform imports and inherited ABI not verified", flush=True)
+    if relocatable:
+        # Only the three project-owned C translation units, no SDK libraries,
+        # platform definitions, stubs, executable linkage, or constructor edits.
+        names=("YogaOwnedInputSession","YogaKeyboardWorker","YogaPointerWorker")
+        owned_defs=set.union(*(defs[n] for n in names))
+        owned_requires=set.union(*(imports[n] for n in names))
+        expected=owned_requires-owned_defs
+        if not expected or "_yoga_input_poll_marker" not in owned_requires & owned_defs:
+            raise ValueError("the object set does not carry a real internal edge and unresolved platform imports")
+        linked=work/"YogaOwnedWorkerRelocatable.o"
+        sdk=capture(["xcrun","--sdk","macosx","--show-sdk-version"])
+        subprocess.run(["xcrun","ld","-r","-arch","arm64e","-platform_version","macos",
+                        "27.0",sdk,"-o",str(linked),*(str(work/(n+".o")) for n in names)],
+                       cwd=ROOT,timeout=60,check=True)
+        check_macho(linked.read_bytes())
+        got=set(capture(["xcrun","nm","-u","-j",str(linked)]).splitlines())
+        if got!=expected:
+            raise ValueError("relocatable link did not preserve exactly the expected unresolved imports")
+        print(f"PASS Apple ld -r: {len(owned_requires & owned_defs)} owned references resolved; "
+              f"{len(got)} external imports still unresolved; MH_OBJECT, never a kext/image",flush=True)
+
+
+def check_hid_static(targets, work, upstream):
+    """Compare authentic compiler objects to read-only, provenance-bound fixtures.
+    This is not the exact UniXNU compile recipe, import closure or a final link.
+    """
+    verify_git(upstream, PUBLIC_FIXTURE_REF)
+    abi=run_path(str(ROOT/"tools/check-yoga-hid-slot-abi.py"))
+    event=run_path(str(ROOT/"tools/check-yoga-event-pointer-object.py"))
+    stock=abi["load_fixture"](blob(upstream,PUBLIC_FIXTURE_REF,"scripts/hid-device-26C5035r.json"))
+    retained=(ROOT/"tests/fixtures/yoga-eventservice-104-slots.json").read_bytes()
+    audits=(
+        ("YogaNativeKeyboard", "IOHIDDevice", "#include <IOKit/hid/IOHIDDevice.h>", len(stock["slots"])),
+        ("YogaNativeEventPointer","IOHIDEventService",'#include "YogaEventServiceDeclarations.h"', 326),
+    )
+    print(f"Fixture stock {abi['HID_FIXTURE_BLOB']}; retained {abi['digest'](retained)}; "
+          "real Apple arm64e iOS target, no exact XNU compilation database",flush=True)
+    errors=[]
+    for name,base,header,n in audits:
+        flags,source,_=next(t for t in targets if t[1].stem==name)
+        # Compile with a real iOS target; never relabel or edit Mach-O headers.
+        cmd=[a for a in flags if a!="-fsyntax-only"]
+        at=cmd.index("-target")+1
+        cmd[at]="arm64e-apple-ios27.0"
+        out=work/(name+"-ios.o")
+        witness=work/(name+"-witness.cpp")
+        witness.write_text(header+'\n#pragma clang diagnostic ignored "-Wdeprecated-declarations"\n'
+                           +'extern "C" const unsigned long long YogaHidBaseSizeWitness=sizeof('+base+');\n')
+        size=work/(name+"-witness.o")
+        try:
+            for src,dst in ((source,out),(witness,size)):
+                subprocess.run([*cmd,"-I",str(LAB),"-c",str(src),"-o",str(dst)],
+                               cwd=ROOT,timeout=60,check=True)
+            actual,proof=out.read_bytes(),size.read_bytes()
+            observed=abi["witness_size"](proof)
+            print(f"{name}: observed base size {observed}, object SHA256 {abi['digest'](actual)}, "
+                  f"size witness {abi['digest'](proof)}",flush=True)
+            if base=="IOHIDDevice":
+                record=abi["compare"](abi["slots"](actual,n),stock,observed)
+                print(f"PASS stock IOHIDDevice static size={record['instance_size']}; "
+                      f"authenticated slots={record['slots']}; descriptor slot={record['descriptor_slot']}",flush=True)
+            else:
+                record=event["verify"](actual,proof,retained,PROFILE)
+                print(f"PASS retained #104 EventService static size={record['base_instance_size']}; "
+                      f"authenticated slots={record['authenticated_slots']}; "
+                      "original inherited targets remain unverified",flush=True)
+        except (OSError,ValueError,IndexError,KeyError,struct.error,subprocess.SubprocessError) as exc:
+            errors.append(name)
+            print(f"FAIL {name} ABI comparison: {exc}",flush=True)
+    if errors:
+        raise ValueError("static ABI evidence rejected for " + ", ".join(errors))
 
 
 def main():
@@ -165,7 +239,11 @@ def main():
     cli.add_argument("--apple-hid", type=Path, required=True, help="local pinned public IOHIDFamily checkout")
     cli.add_argument("--donor", type=Path, required=True, help="local pinned public Snapintosh checkout")
     cli.add_argument("--objects", action="store_true", help="also check temporary relocatable objects")
+    cli.add_argument("--owned-relocatable", action="store_true", help="link the three C workers only via Apple ld -r")
+    cli.add_argument("--hid-static", type=Path, help="pinned public ABI fixture checkout for a separate iOS-target audit")
     args = cli.parse_args()
+    if args.owned_relocatable and not args.objects:
+        cli.error("--owned-relocatable requires --objects")
     if platform.system() != "Darwin" or platform.machine() != "arm64":
         cli.error("real arm64 macOS with Xcode 27 required; host stand-ins are not accepted")
     sdk = Path(capture(["xcrun", "--sdk", "macosx", "--show-sdk-path"]))
@@ -211,14 +289,21 @@ def main():
         print(f"Apple SDK syntax: {sum(results)}/{len(results)}", flush=True)
         if not all(results):
             return 1
+        ok=True
         if args.objects:
             try:
-                check_objects(targets, Path(temp))
+                check_objects(targets, Path(temp),relocatable=args.owned_relocatable)
             except (ValueError, OSError, subprocess.SubprocessError) as e:
                 print("FAIL isolated Apple SDK object check:", e, flush=True)
-                return 1
+                ok=False
+        if args.hid_static:
+            try:
+                check_hid_static(targets,Path(temp),args.hid_static.resolve())
+            except (ValueError, OSError, subprocess.SubprocessError) as e:
+                print("FAIL isolated Apple SDK HID check:", e, flush=True)
+                ok=False
         print("No boot image or uploaded artifact generated.", flush=True)
-        return 0
+        return 0 if ok else 1
 
 
 if __name__ == "__main__":

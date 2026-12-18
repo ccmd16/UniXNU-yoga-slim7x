@@ -33,9 +33,17 @@ jobs:
           path: donor
           persist-credentials: false
           sparse-checkout: Snapintosh/drivers/snap-i2c-hid/src
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: UniXNU/UniXNU-sheng
+          ref: 632d260efe314b07a481d260367b4d4984a2c4b2
+          path: layout-fixture
+          persist-credentials: false
+          sparse-checkout: scripts/hid-device-26C5035r.json
+          sparse-checkout-cone-mode: false
       - name: Check driver types against the installed Apple SDK, without linking
         working-directory: device
         run: python3 -B tools/check-yoga-apple-sdk-syntax.py --apple-hid ../apple-hid --donor ../donor
-      - name: Inspect disposable relocatable objects and direct references, no linker
+      - name: Verify disposable owned relocatables and HID static fixture comparisons
         working-directory: device
-        run: python3 -B tools/check-yoga-apple-sdk-syntax.py --objects --apple-hid ../apple-hid --donor ../donor
+        run: python3 -B tools/check-yoga-apple-sdk-syntax.py --objects --owned-relocatable --hid-static ../layout-fixture --apple-hid ../apple-hid --donor ../donor
