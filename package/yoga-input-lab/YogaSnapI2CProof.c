@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "YogaSnapI2CProof.h"
+#include <stddef.h>
 
 #define YOGA_QUP0_SE0_PHYS 0x00b80000ULL
 #define YOGA_HID_I2C_RATE 400000u
@@ -23,11 +24,16 @@ struct guarded_bus {
     bool reading, input_only;
     uint64_t start, last;
     bool denied;
+    uint32_t *first_denial;
     /* Input: keep the proposed read length in software until the final
      * attention check. No physical write is issued for a cancelled poll. */
     bool pending_rx, attempted_write, vanished;
 };
 
+static void deny(struct guarded_bus *b,enum yoga_snap_denial_phase stage) {
+    b->denied=true;
+    if(b->first_denial && !*b->first_denial) *b->first_denial=(uint32_t)stage;
+}
 static bool tool_owns(const struct guarded_bus *b) {
     return !b->denied && b->lease->exclusive(b->lease->owner) &&
            (!b->expected_irq || (b->lease->irq_quiesced &&
@@ -37,7 +43,7 @@ static bool checked_read(struct guarded_bus *b, uint32_t reg, uint32_t *value) {
     if (!tool_owns(b) || reg >= GENI_WINDOW_BYTES || (reg & 3u) ||
         (reg == GENI_RX_FIFO && !b->reading) ||
         !b->lease->read(b->lease->owner, reg, value)) {
-        b->denied=true;
+        deny(b,YOGA_DENY_GUARD_READ);
         return false;
     }
     return true;
@@ -72,14 +78,14 @@ static bool whitelist_write(const struct guarded_bus *b, uint32_t reg, uint32_t 
 static void donor_write(void *ctx,uint32_t reg,uint32_t value) {
     struct guarded_bus *b=ctx;
     if (!tool_owns(b) || !whitelist_write(b,reg,value)) {
-        b->denied=true;
+        deny(b,YOGA_DENY_WRITE_POLICY);
         return;
     }
     /* The donor's MASKED start requests zero and its stop restores the
      * saved value. Treat both requests as virtual; never write IRQ_EN. */
     uint32_t actual;
     if (!checked_read(b,GENI_M_IRQ_EN,&actual) || actual!=b->expected_irq) {
-        b->denied=true;
+        deny(b,YOGA_DENY_IRQ_CHANGED);
         return;
     }
     if (reg==GENI_M_IRQ_EN) return;
@@ -93,23 +99,29 @@ static void donor_write(void *ctx,uint32_t reg,uint32_t value) {
         /* Own the controller first; hardware checks do not create a lease. */
         if(!checked_read(b,GENI_SER_M_CLK_CFG,&clock) || clock!=YOGA_093_DIVIDER ||
            !b->lease->clocks(b->lease->owner)) {
-            b->denied=true;
+            deny(b,YOGA_DENY_CLOCK);
             return;
         }
         if (b->input_only) {
             const int attention=b->lease->attention(b->lease->owner,b->target);
             if (!b->pending_rx || attention!=1) {
                 b->vanished=b->pending_rx && attention==0 && !b->attempted_write;
-                b->denied=true;
+                deny(b,YOGA_DENY_PREFLIGHT_GPIO);
                 return;
             }
             /* Both operations use the original board whitelist. Never
              * launch if ownership, mask or address preconditions changed. */
             b->attempted_write=true;
-            if (!b->lease->write(b->lease->owner,GENI_I2C_RX_TRANS_LEN,b->expected_rx) ||
-                !checked_read(b,GENI_M_IRQ_EN,&actual) || actual!=b->expected_irq ||
-                b->lease->attention(b->lease->owner,b->target)!=1) {
-                b->denied=true;
+            if (!b->lease->write(b->lease->owner,GENI_I2C_RX_TRANS_LEN,b->expected_rx)) {
+                deny(b,YOGA_DENY_ARM_READ_LENGTH);
+                return;
+            }
+            if (!checked_read(b,GENI_M_IRQ_EN,&actual) || actual!=b->expected_irq) {
+                deny(b,YOGA_DENY_IRQ_CHANGED);
+                return;
+            }
+            if(b->lease->attention(b->lease->owner,b->target)!=1) {
+                deny(b,YOGA_DENY_POST_ARM_GPIO);
                 return;
             }
             b->pending_rx=false;
@@ -118,13 +130,13 @@ static void donor_write(void *ctx,uint32_t reg,uint32_t value) {
         b->reading=(value>>GENI_OPCODE_SHIFT)==GENI_I2C_OP_READ;
     }
     b->attempted_write=true;
-    if (!b->lease->write(b->lease->owner,reg,value)) b->denied=true;
+    if (!b->lease->write(b->lease->owner,reg,value)) deny(b,YOGA_DENY_WRITE_CALLBACK);
 }
 static uint64_t donor_time(void *ctx) {
     struct guarded_bus *b=ctx;
     uint64_t t=b->lease->micros(b->lease->owner);
     if (!tool_owns(b) || ++b->ticks>100000u || t<b->start || t-b->start<b->last || t-b->start>=YOGA_TRIAL_MAX_US) {
-        b->denied=true;
+        deny(b,YOGA_DENY_TIMEOUT_GUARD);
         /* Expedite bounded donor poll exit even after ownership was lost. */
         b->last+=500000u;
     } else b->last=t-b->start;
@@ -171,13 +183,13 @@ static int donor_reg(struct guarded_bus *guard, struct geni_i2c *bus, uint16_t r
 
 static enum yoga_snap_result start_transfer(const struct yoga_snap_lease *lease,
       enum yoga_snap_hid_target target, struct guarded_bus *guard,
-      struct geni_i2c *engine, bool input, uint32_t expected_rx, uint32_t *failure) {
+      struct geni_i2c *engine, bool input, uint32_t expected_rx, uint32_t *failure, uint32_t *first_denial) {
     if (!lease || !lease->owner || lease->controller_phys!=YOGA_QUP0_SE0_PHYS || !lease->exclusive ||
         !lease->read || !lease->write || !lease->micros || !lease->pause || !lease->clocks ||
         (target!=YOGA_SNAP_KEYBOARD && target!=YOGA_SNAP_TOUCHPAD) || !lease->exclusive(lease->owner))
         return YOGA_SNAP_UNOWNED;
     *guard=(struct guarded_bus){ .lease=lease, .target=target, .input_only=input, .expected_rx=expected_rx,
-        .address=target==YOGA_SNAP_KEYBOARD?0x3a:0x2c, .start=lease->micros(lease->owner) };
+        .address=target==YOGA_SNAP_KEYBOARD?0x3a:0x2c, .first_denial=first_denial, .start=lease->micros(lease->owner) };
     uint32_t irq;
     if (!checked_read(guard,GENI_M_IRQ_EN,&irq)) return YOGA_SNAP_REFUSED_IO;
     if (irq && (irq!=YOGA_094_COMMON_IRQ || !lease->irq_quiesced ||
@@ -186,7 +198,15 @@ static enum yoga_snap_result start_transfer(const struct yoga_snap_lease *lease,
     if(!pristine_before_donor(guard))return guard->denied?YOGA_SNAP_REFUSED_IO:YOGA_SNAP_UNREADY;
     if (input) {
         const int attention=lease->attention ? lease->attention(lease->owner,target) : -1;
-        if (attention!=1) return attention==0 ? YOGA_SNAP_NO_ATTENTION : YOGA_SNAP_REFUSED_IO;
+        if(attention<0) {
+            deny(guard,YOGA_DENY_INITIAL_GPIO);
+            return YOGA_SNAP_REFUSED_IO;
+        }
+        if(attention==0) return YOGA_SNAP_NO_ATTENTION;
+        if(attention!=1) {
+            deny(guard,YOGA_DENY_INITIAL_GPIO);
+            return YOGA_SNAP_REFUSED_IO;
+        }
     }
 
     struct geni_i2c_io io={guard,donor_read,donor_write,donor_time,donor_delay};
@@ -213,7 +233,7 @@ yoga_snap_probe_one(const struct yoga_snap_lease *lease, enum yoga_snap_hid_targ
     if(!desc_buffer || !capacity || !out) return YOGA_SNAP_UNOWNED;
     struct guarded_bus guard;
     struct geni_i2c engine;
-    enum yoga_snap_result result=start_transfer(lease,target,&guard,&engine,false,0,&out->donor_failure);
+    enum yoga_snap_result result=start_transfer(lease,target,&guard,&engine,false,0,&out->donor_failure,NULL);
     if (result!=YOGA_SNAP_OK) return result;
     result=YOGA_SNAP_FAILED_TRANSFER;
     uint8_t raw[I2C_HID_DESC_BYTES];
@@ -239,8 +259,10 @@ yoga_snap_probe_one(const struct yoga_snap_lease *lease, enum yoga_snap_hid_targ
 }
 
 enum yoga_snap_result
-yoga_snap_read_one(const struct yoga_snap_lease *lease, enum yoga_snap_hid_target target,
-                   const struct yoga_snap_report *report, uint8_t *wire, uint32_t capacity) {
+yoga_snap_read_one_diagnostic(const struct yoga_snap_lease *lease, enum yoga_snap_hid_target target,
+                   const struct yoga_snap_report *report, uint8_t *wire, uint32_t capacity,
+                   uint32_t *first_denial) {
+    if(first_denial) *first_denial=0;
     if (!report || !wire || !report->descriptor.input_register ||
         report->descriptor.max_input<3 || report->descriptor.max_input>I2C_HID_MAX_INPUT ||
         report->descriptor.max_input>capacity) return YOGA_SNAP_INVALID_DESC;
@@ -248,7 +270,7 @@ yoga_snap_read_one(const struct yoga_snap_lease *lease, enum yoga_snap_hid_targe
     struct geni_i2c engine;
     uint32_t failure;
     enum yoga_snap_result started=start_transfer(lease,target,&guard,&engine,true,
-                                                  report->descriptor.max_input,&failure);
+                                                  report->descriptor.max_input,&failure,first_denial);
     if (started!=YOGA_SNAP_OK) return started;
     failure=geni_i2c_read(&engine,guard.address,wire,report->descriptor.max_input);
     if (guard.vanished && !guard.commands && !guard.attempted_write) {
@@ -258,13 +280,21 @@ yoga_snap_read_one(const struct yoga_snap_lease *lease, enum yoga_snap_hid_targe
          * The donor instance/virtual IRQ mask are entirely stack local. */
         const uint32_t tx=guard.saved_tx, rx=guard.saved_rx;
         guard.denied=false;
-        if (pristine_before_donor(&guard) && guard.saved_tx==tx && guard.saved_rx==rx)
+        if (pristine_before_donor(&guard) && guard.saved_tx==tx && guard.saved_rx==rx) {
+            if(first_denial) *first_denial=0;
             return YOGA_SNAP_NO_ATTENTION;
+        }
         return YOGA_SNAP_REFUSED_IO;
     }
     enum yoga_snap_result stopped=end_transfer(&guard,&engine);
     if (stopped!=YOGA_SNAP_OK) return stopped;
     return failure==GENI_I2C_OK?YOGA_SNAP_OK:YOGA_SNAP_FAILED_TRANSFER;
+}
+
+enum yoga_snap_result
+yoga_snap_read_one(const struct yoga_snap_lease *lease, enum yoga_snap_hid_target target,
+                   const struct yoga_snap_report *report, uint8_t *wire, uint32_t capacity) {
+    return yoga_snap_read_one_diagnostic(lease,target,report,wire,capacity,NULL);
 }
 
 enum yoga_snap_result

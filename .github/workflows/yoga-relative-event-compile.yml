@@ -1,0 +1,113 @@
+name: Yoga native pointer compile only
+
+on:
+  push:
+    branches: [lab/yoga-relative-event-ci]
+
+permissions:
+  contents: read
+
+jobs:
+  compile-relative-event:
+    if: ${{ github.ref == 'refs/heads/lab/yoga-relative-event-ci' && github.event.created && !github.event.deleted && !github.event.forced && github.event.before == '0000000000000000000000000000000000000000' }}
+    runs-on: macos-26
+    timeout-minutes: 140
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: UniXNU-yoga-slim7x
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ccmd16/UniXNU
+          ref: 6f346bb4616a5e04e97f7d8fbc5d6a301fb2e7f4
+          path: UniXNU
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ccmd16/Snapintosh-X1E
+          ref: a33e9de7dcdf7f6b5615c5b37a60a2cfacfb90a8
+          path: yoga-donor
+          sparse-checkout: |
+            Snapintosh/drivers/snap-i2c-hid/src
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU-sheng
+          ref: 632d260efe314b07a481d260367b4d4984a2c4b2
+          path: display-reference
+          sparse-checkout: |
+            scripts
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU-sheng
+          ref: 00ba90984e831e4c6ce30ec3d8a56e6434e9f1af
+          path: storage-reference
+          persist-credentials: false
+      - name: Verify the required SDK header before preparing native objects
+        run: |
+          set -euo pipefail
+          sdk="$(xcrun --sdk macosx --show-sdk-path)"
+          test -f "$sdk/System/Library/Frameworks/Kernel.framework/Versions/A/Headers/HIDDriverKit/IOHIDEventService.h"
+          echo 'Apple’s actual kernel EventService header is present.'
+      - name: Install audited native compile tools
+        run: |
+          set -euo pipefail
+          brew install llvm lld mtools dtc openssl@3 bison pkgconf ninja blacktop/tap/ipsw
+          if ! command -v unifdef >/dev/null; then
+            brew install unifdef
+            echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+          fi
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+      - name: Resolve the pinned macOS profile and source trees
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          ./unixnu defconfig yoga_slim7x_macos_defconfig -D ../UniXNU-yoga-slim7x
+          ./unixnu fetch
+          ./unixnu tree
+          out="$(./unixnu status --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["output"])')"
+          echo "UNIXNU_OUT_DIR=$out" >> "$GITHUB_ENV"
+          echo "YOGA_DISPLAY_REFERENCE=$GITHUB_WORKSPACE/display-reference" >> "$GITHUB_ENV"
+          echo "YOGA_STORAGE_REFERENCE=$GITHUB_WORKSPACE/storage-reference" >> "$GITHUB_ENV"
+      - name: Restore the existing native XNU compile records without saving
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            UniXNU/out/yoga-slim7x/macos-27.3-26C5035r/yoga_slim7x_macos/tree/build/xnu/ios-obj
+            UniXNU/out/yoga-slim7x/macos-27.3-26C5035r/yoga_slim7x_macos/tree/build/xnu/obj
+            UniXNU/out/yoga-slim7x/macos-27.3-26C5035r/yoga_slim7x_macos/tree/.cache/fakeroot
+            UniXNU/out/yoga-slim7x/macos-27.3-26C5035r/yoga_slim7x_macos/tree/.cache/xnu-work
+            UniXNU/out/yoga-slim7x/macos-27.3-26C5035r/yoga_slim7x_macos/xnu-inputs.json
+          key: yoga-xnu-v1-6f346bb4-${{ hashFiles('UniXNU-yoga-slim7x/feeds.toml', 'UniXNU-yoga-slim7x/configs/yoga_slim7x_macos_defconfig', 'UniXNU-yoga-slim7x/patches/**') }}
+      - name: Prepare base XNU compile records on a cold cache, without prelink
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          native="$UNIXNU_OUT_DIR/tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837"
+          if test -s "$native/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json" &&
+             test -s "$native/osfmk/DEVELOPMENT/startup.o.json"; then
+            echo 'Reusing recorded native compiler commands.'
+          else
+            ./unixnu build kernel --skip-prelink
+          fi
+      - name: Compile the relative event service and its owner, compare exact slot/size evidence
+        run: |
+          set -euo pipefail
+          python3 UniXNU-yoga-slim7x/tools/build-yoga-hid-profile-object.py             --unixnu-root UniXNU --tree "$UNIXNU_OUT_DIR/tree" --donor yoga-donor             --out "$RUNNER_TEMP/yoga-relative-event-audit" --relative-event-pointer             --retained-event-slots UniXNU-yoga-slim7x/tests/fixtures/yoga-eventservice-104-slots.json
+      - name: Retain compile receipts and errors only
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: yoga-relative-event-compile-receipt
+          path: |
+            ${{ runner.temp }}/yoga-relative-event-audit/*.log
+            ${{ runner.temp }}/yoga-relative-event-audit/report.json
+          if-no-files-found: warn
+          retention-days: 7

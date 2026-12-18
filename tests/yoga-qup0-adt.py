@@ -71,6 +71,20 @@ assert private.props["yoga-kbd-mmio"].data == pack("<4Q", *m.GENI, *m.ATTN_GPIO6
 assert private.props["ownership-policy-version"].data == pack("<I", 2)
 assert "reg" not in private.props and "ranges" not in private.props
 assert isolated[:f.start+4] + pack("<I",len(o.children)) + isolated[f.start+8:private.start] + isolated[private.end:] == original
+assert "yoga-legacy-pointer-hid" not in private.props
+ptr_adt=m.plan(original,relative_pointer=True)
+ptr_owner=m.parse(ptr_adt).child(b"arm-io").child(b"yoga-kbd-qup0")
+assert armcpu_gic_geometry(ptr_adt)==armcpu_gic_geometry(original)
+assert ptr_owner.props["yoga-legacy-pointer-hid"].data==pack("<3I",0x2c,0x20,3)
+assert ptr_owner.props["yoga-legacy-pointer-gpio-ro"].data==pack("<2Q",*m.ATTN_GPIO3)
+assert ptr_owner.props["interrupts"].data==private.props["interrupts"].data
+assert "reg" not in ptr_owner.props and "ranges" not in ptr_owner.props
+before=len(ptr_owner.props)-2
+assert list(ptr_owner.props)[before:]==["yoga-legacy-pointer-hid","yoga-legacy-pointer-gpio-ro"]
+pointer_only_suffix=ptr_owner.props["yoga-legacy-pointer-hid"].start
+# Remove exactly those two appended private fields; output reverts byte for
+# byte to the original keyboard-generated overlay for unmodified profiles.
+assert ptr_adt[:ptr_owner.start]+pack("<I",before)+ptr_adt[ptr_owner.start+4:pointer_only_suffix]+ptr_adt[ptr_owner.end:]==isolated
 rejected(fixture(spi=373))
 rejected(fixture(gic_reg=pack("<4Q",0,0x10000,0x1000000,0x300000)))
 rejected(isolated)

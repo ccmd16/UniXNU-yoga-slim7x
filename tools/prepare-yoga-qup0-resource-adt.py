@@ -16,6 +16,7 @@ COMPAT = b"lenovo,yoga-slim7x-qup0-se0\0"
 NAME = b"yoga-kbd-qup0\0"
 GENI = 0x00b80000, 0x4000
 ATTN_GPIO67 = 0x0f143000, 0x1000
+ATTN_GPIO3 = 0x0f103000, 0x1000
 SPI = 373
 ENDIAN32 = b"\x02\0\0\0"
 ORIGINAL_SOC_MAP = (0, 0x17000000, 0x1000000)
@@ -92,7 +93,7 @@ def entries(root):
     for child in root.children:
         yield from entries(child)
 
-def plan(data):
+def plan(data, *, relative_pointer=False):
     root = parse(data)
     need(root.end == len(data) and root.props["name"].data == b"device-tree\0", "not a complete ADT")
     need(b"lenovo,yoga-slim7x" in root.props["compatible"].data.split(b"\0")
@@ -130,11 +131,14 @@ def plan(data):
     need(len(raw_gic)==32, "unexpected ArmCpu GIC register shape")
     for address,length in (unpack_from("<QQ",raw_gic,0),unpack_from("<QQ",raw_gic,16)):
         resolve(existing,address,length)
-    for target,length in (GENI,ATTN_GPIO67):
+    apertures = (GENI, ATTN_GPIO67) + ((ATTN_GPIO3,) if relative_pointer else ())
+    for i,(target,length) in enumerate(apertures):
+        need(all(not overlaps(target,length,p,n) for p,n in apertures[:i]),
+             "private apertures overlap")
         need(all(not overlaps(target,length,old_phys,old_size) for _,old_phys,old_size in existing),
              "private physical aperture would alias the original arm-io bus")
 
-    blob = plist([
+    properties = [
         ("name", NAME), ("compatible", COMPAT), ("device_type", b"yoga-reserved-i2c\0"),
         # Private contract, not ordinary reg/ranges; no automatic bus mapping
         # and no mutable address supplied to IOService.
@@ -143,7 +147,13 @@ def plan(data):
         ("qup-protocol", pack("<I",3)), ("hid-keyboard-address", pack("<I",0x3a)),
         ("hid-descriptor-register", pack("<I",1)), ("hid-attention-gpio", pack("<I",67)),
         ("ownership-policy-version", pack("<I",LAYOUT_CONTRACT)),
-    ])
+    ]
+    if relative_pointer:
+        # Append only private metadata to the SAME owner: Linux Yoga I2C0,
+        # QTEC touchpad 0x2c/0x20, GPIO3. No secondary IRQ claim or reg range.
+        properties.extend((("yoga-legacy-pointer-hid",pack("<3I",0x2c,0x20,3)),
+                           ("yoga-legacy-pointer-gpio-ro",pack("<2Q",*ATTN_GPIO3))))
+    blob = plist(properties)
     out = (data[:arm.start+4] + pack("<I",len(arm.children)+1) +
            data[arm.start+8:arm.end] + blob + data[arm.end:])
     transformed = parse(out)
@@ -168,11 +178,12 @@ def main():
     p.add_argument("source", type=Path)
     p.add_argument("--base-sha256", required=True)
     p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--relative-pointer",action="store_true",help="append private GPIO3/endpoint metadata; never deploy")
     a = p.parse_args()
     data = a.source.read_bytes()
     need(a.source.resolve() != a.out.resolve() and not a.out.exists(), "source and output must be distinct")
     need(sha256(data).hexdigest() == a.base_sha256.lower(), "ADT does not match the selected build")
-    result = plan(data)
+    result = plan(data,relative_pointer=a.relative_pointer)
     with a.out.open("xb") as output:
         output.write(result)
     print("Verified opt-in ADT resource only:", sha256(result).hexdigest())

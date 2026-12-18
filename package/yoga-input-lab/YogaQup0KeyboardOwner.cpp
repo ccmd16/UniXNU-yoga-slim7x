@@ -13,6 +13,12 @@ extern "C" void yoga_qup0_owner_static_init(void)
 
 static uint32_t gYogaKbdPhase=0;
 static uint32_t gYogaKbdFrames=0;
+extern "C" {
+static uint32_t gYogaInputFirstDenial=0;
+uint32_t yoga_input_first_denial() {
+    return __atomic_load_n(&gYogaInputFirstDenial,__ATOMIC_ACQUIRE);
+}
+}
 static void yogaKbdPhase(uint32_t phase) {
     __atomic_store_n(&gYogaKbdPhase,phase,__ATOMIC_RELEASE);
 }
@@ -44,7 +50,9 @@ class YogaQup0KeyboardOwner final : public IOService {
             const auto result=owner->device.pollSerialized();
             if(result==YOGA_INPUT_RETIRED) {
                 owner->setProperty("yoga-kbd-retired",kOSBooleanTrue);
-                const uint32_t why=owner->device.worker.input.retire_reason;
+                const auto &input=owner->device.currentInput();
+                const uint32_t why=input.retire_reason;
+                __atomic_store_n(&gYogaInputFirstDenial,input.first_denial,__ATOMIC_RELEASE);
                 yogaKbdPhase(33u | ((why ? why : uint32_t(YOGA_IR_INACTIVE))<<16));
                 return;
             }
@@ -80,6 +88,9 @@ class YogaQup0KeyboardOwner final : public IOService {
     }
 
 public:
+#if defined(YOGA_RELATIVE_EVENT_TRIAL)
+    IOWorkLoop *getWorkLoop() const override {return loop;}
+#endif
     bool start(IOService *nub) override {
         // The qualified UI/event driver comes from the stock verified OS.
         // A later boot caller supplies this real IOPlatformDevice, and the

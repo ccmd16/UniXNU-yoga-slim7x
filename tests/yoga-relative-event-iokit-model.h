@@ -1,0 +1,80 @@
+/* SPDX-License-Identifier: MIT */
+#pragma once
+#include <assert.h>
+#include <stdint.h>
+using UInt32=uint32_t;
+using SInt32=int32_t;
+using IOOptionBits=uint32_t;
+constexpr unsigned kIOServiceSynchronous=1,kIOServiceRegisteredState=2;
+static constexpr const char *kIOHIDBuiltInKey="Built-In";
+inline bool kOSBooleanTrue=true;
+struct ModelEvent {unsigned kind;uint64_t time;int x,y;unsigned buttons;};
+struct Model {
+    unsigned attach=0, starts=0, stops=0, reg=0, n=0;
+    uint64_t clock=0;
+    bool allowStart=true;
+    ModelEvent events[16]{};
+};
+extern Model model;
+inline uint64_t mach_absolute_time() {return ++model.clock;}
+struct OSString {
+    static OSString *withCString(const char *) {static OSString s;return &s;}
+};
+struct OSDictionary {
+    static OSDictionary *withCapacity(unsigned n) {assert(n==1);return new OSDictionary;}
+    void setObject(const char *,bool value) {assert(value);}
+    void release() {delete this;}
+};
+class IOWorkLoop {};
+class IOService {
+    IOService *provider=nullptr;
+    unsigned state=0;
+    bool inactive=false;
+public:
+    IOWorkLoop *loop=nullptr;
+    virtual ~IOService()=default;
+    virtual IOWorkLoop *getWorkLoop() const {return loop;}
+    virtual bool start(IOService *) {return true;}
+    virtual void stop(IOService *) {}
+    bool attach(IOService *p) {assert(p && !provider);provider=p;++model.attach;return true;}
+    void detach(IOService *p) {assert(provider==p);provider=nullptr;--model.attach;}
+    bool isInactive() const {return inactive;}
+    bool terminate(unsigned policy) {
+        assert(policy==kIOServiceSynchronous && provider); inactive=true;
+        stop(provider);detach(provider);return true;
+    }
+    unsigned getState() const {return state;}
+    void registerService() {assert(!(state&kIOServiceRegisteredState));state|=kIOServiceRegisteredState;++model.reg;}
+    void release() {delete this;}
+};
+class IOHIDEventService : public IOService {
+protected:
+    virtual bool handleStart(IOService *) {return model.allowStart;}
+    virtual OSString *getTransport() {return nullptr;}
+    virtual OSString *getProduct() {return nullptr;}
+    virtual UInt32 getPrimaryUsage() {return 0;}
+    virtual UInt32 getPrimaryUsagePage() {return 0;}
+    virtual UInt32 getReportInterval() {return 0;}
+    virtual UInt32 getVendorID() {return 0;}
+    virtual UInt32 getProductID() {return 0;}
+    virtual UInt32 getVersion() {return 0;}
+    void dispatchRelativePointerEvent(uint64_t t,SInt32 x,SInt32 y,UInt32 b,IOOptionBits opts) {
+        assert(!opts && model.n<16);model.events[model.n++]={0,t,x,y,b};
+    }
+    void dispatchScrollWheelEvent(uint64_t t,SInt32 axis1,SInt32 axis2,SInt32 axis3,IOOptionBits opts) {
+        assert(!opts && !axis2 && !axis3 && model.n<16);model.events[model.n++]={1,t,axis1,0,0};
+    }
+public:
+    bool init(OSDictionary *properties) {return properties;}
+    bool start(IOService *p) override {
+        assert(getWorkLoop() && getPrimaryUsage()==2 && getPrimaryUsagePage()==1 &&
+               getReportInterval()==8000 && getTransport() && getProduct());
+        if(!handleStart(p)) return false;
+        ++model.starts;return true;
+    }
+    void stop(IOService *) override {++model.stops;}
+};
+#define OSDeclareDefaultStructors(type)
+#define OSDefineMetaClassAndStructors(type,base)
+#define OSTypeAlloc(type) new type
+#define OSDynamicCast(type,ptr) dynamic_cast<type *>(ptr)

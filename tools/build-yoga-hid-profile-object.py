@@ -124,16 +124,17 @@ def save_report(path, report):
 
 
 def compile_owned_yoga(core, tree, donor, out, target, helpers, upstream, workdir, includes,
-                       donorheaders, kernel_sdk, roots, report):
+                       donorheaders, kernel_sdk, roots, report, *, relative_event=False):
     """Compile one real hardware-owner stack; do not activate any driver."""
     root = DEVICE / "package/yoga-input-lab"
     inputs = out / "owned-input"
     inputs.mkdir(exist_ok=False)
     owner = root / "YogaQup0KeyboardOwner.cpp"
     own_out = inputs / "YogaQup0KeyboardOwner.o"
+    owner_flags = ["-DYOGA_RELATIVE_EVENT_TRIAL=1"] if relative_event else []
     cmd = helpers["compile_command"](
         upstream, owner, own_out, ["-I", str(includes), "-I", str(donorheaders),
-                                 "-idirafter", str(kernel_sdk)],
+                                 "-idirafter", str(kernel_sdk), *owner_flags],
         ["-I", str(tree/".cache/xnu-work/osfmk")])
     need(compile_logged(cmd,workdir,out/"owned-provider-compile.log",roots)==0,
          "exact arm64e provider failed to compile")
@@ -147,6 +148,8 @@ def compile_owned_yoga(core, tree, donor, out, target, helpers, upstream, workdi
     donor_src = donor / DONOR_SRC
     donor_names = ("geni-i2c.c","hid-rdesc.c","i2c-hid.c","hid-keyboard.c","hid-pointer.c")
     owned_names = ("YogaPhysicalInput.c","YogaOwnedInputSession.c","YogaSnapI2CProof.c","YogaKeyboardWorker.c")
+    if relative_event:
+        owned_names += ("YogaPointerWorker.c",)
     names_paths = [(donor_src,n) for n in donor_names] + [(root,n) for n in owned_names]
     objects = {own_out.name: sha(own_out)}
     for directory,name in names_paths:
@@ -175,7 +178,14 @@ def main():
     ap.add_argument("--legacy-pointer",action="store_true",
                     help="compile the separate inert pointer, requiring the exact HID base fixture")
     ap.add_argument("--owned-provider",action="store_true",help="compile the exact native QUP owner (isolated lab)")
+    ap.add_argument("--relative-event-pointer",action="store_true",
+                    help="compile direct IOHIDEventService and the same serialized owner, no linkage")
+    ap.add_argument("--retained-event-slots",type=Path,help="exact #104 pointer ABI receipt for compile comparison")
     args = ap.parse_args()
+    if args.relative_event_pointer:
+        need(args.retained_event_slots and not any((args.legacy_pointer,args.hid_slot_fixture,
+             args.registrar_source_audit,args.owned_provider,args.sealed_kernel)),
+             "event pointer audit requires only its exact sealed slot fixture and source compile")
     if args.legacy_pointer:
         need(args.hid_slot_fixture and args.registrar_source_audit and not args.owned_provider and
              not args.sealed_kernel,
@@ -193,8 +203,9 @@ def main():
     need(rev(header_source)==HID and rev(donor)==DONOR, "wrong prepared HID checkout or donor headers")
     sdk=Path(capture(["xcrun","--sdk","macosx","--show-sdk-path"]))
     kernel_sdk=sdk/"System/Library/Frameworks/Kernel.framework/Versions/A/Headers"
-    generated=kernel_sdk/"HIDDriverKit/IOHIDDevice.h"
-    need(generated.is_file(), "Apple SDK is missing generated kernel HIDDriverKit/IOHIDDevice.h")
+    sdk_unit="IOHIDEventService.h" if args.relative_event_pointer else "IOHIDDevice.h"
+    generated=kernel_sdk/"HIDDriverKit"/sdk_unit
+    need(generated.is_file(), f"Apple SDK is missing generated kernel HIDDriverKit/{sdk_unit}")
     os.environ.update(UNIXNU_XNU_ARCH="arm64e",UNIXNU_IOS_VERSION="27.0")
     target=run_path(str(core/"scripts/kernel_target.py"))
     helpers=run_path(str(core/"scripts/build-sheng-source-drivers.py"))
@@ -223,6 +234,18 @@ def main():
             dest=dst/Path(name).name
             dest.write_bytes(blob)
             inputs[str(dest.relative_to(includes))]=sha(dest)
+    if args.relative_event_pointer:
+        # The reviewed stock header lives in IOHIDFamily's event subdir at
+        # build install time. Use actual pinned code and generated Apple SDK
+        # declarations, not the synthetic host IOKit model.
+        event=includes/"IOKit/hidevent"
+        event.mkdir(parents=True,exist_ok=True)
+        for name in ("IOHIDEventService.h","IOHIDUtility.h"):
+            blob=subprocess.check_output(["git","-C",str(header_source),"show",
+                                          HID+":IOHIDFamily/"+name],timeout=10)
+            into=event/name
+            into.write_bytes(blob)
+            inputs[str(into.relative_to(includes))]=sha(into)
     donorheaders=includes/"snap-donor"
     donorheaders.mkdir()
     for name in ("geni-i2c.h","hid-rdesc.h","i2c-hid.h","hid-keyboard.h","hid-pointer.h"):
@@ -230,7 +253,8 @@ def main():
         dest.write_bytes(subprocess.check_output(
             ["git","-C",str(donor),"show",DONOR+":"+DONOR_SRC+"/"+name],timeout=10))
         inputs[str(dest.relative_to(includes))]=sha(dest)
-    unit="YogaNativeLegacyPointer" if args.legacy_pointer else "YogaNativeKeyboard"
+    unit=("YogaNativeEventPointer" if args.relative_event_pointer else
+          "YogaNativeLegacyPointer" if args.legacy_pointer else "YogaNativeKeyboard")
     src=DEVICE/"package/yoga-input-lab"/(unit+".cpp")
     obj=out/(unit+".o")
     cmd=helpers["compile_command"](upstream,src,obj,
@@ -240,7 +264,27 @@ def main():
            (sdk,"<sdk>"),(DEVICE,"<device>"),(Path.home(),"<runner-home>"))
     if compile_logged(cmd,workdir,out/"compile.log",roots):
         raise SystemExit("real profile publisher compilation failed")
-    target["check_object"](obj.read_bytes(),"native keyboard profile object")
+    target["check_object"](obj.read_bytes(),"native HID profile object")
+    if args.relative_event_pointer:
+        source=out/"EventServiceSizeWitness.cpp"
+        source.write_text('#include <IOKit/hidevent/IOHIDEventService.h>\n'
+                          'extern "C" const unsigned long long YogaHidBaseSizeWitness=sizeof(IOHIDEventService);\n')
+        witness=out/"EventServiceSizeWitness.o"
+        check=helpers["compile_command"](upstream,source,witness,
+            ["-I",str(includes),"-idirafter",str(kernel_sdk)],["-I",str(tree/".cache/xnu-work/osfmk")])
+        need(compile_logged(check,workdir,out/"event-size.log",roots)==0,"retained EventService size witness failed")
+        target["check_object"](witness.read_bytes(),"exact EventService size witness")
+        verifier=run_path(str(DEVICE/"tools/check-yoga-event-pointer-object.py"))
+        report=dict(profile="macos-27.3-26C5035r",architecture="arm64e-apple-ios27.0",
+                    core_commit=CORE,selected_compiler=version,header_sha256=inputs,
+                    generated_event_header_sha256=sha(generated),publisher_sha256=sha(src),
+                    object_sha256=sha(obj),kernel_recipe_sha256=sha(recorded),hardware_active=False)
+        report["event_class"]=verifier["verify"](obj.read_bytes(),witness.read_bytes(),args.retained_event_slots.read_bytes())
+        save_report(out/"report.json",report)
+        compile_owned_yoga(core,tree,donor,out,target,helpers,upstream,workdir,includes,
+                           donorheaders,kernel_sdk,roots,report,relative_event=True)
+        print("PASS real exact EventService object, size/slot comparison and owner object; no linkage or boot")
+        return
     undefined=import_names(capture(["xcrun","nm","-j","-u",str(obj)]))
     defined=import_names(capture(["xcrun","nm","-j",str(obj)]))
     need(any("11IOHIDDevice" in name for name in undefined) and "_OSKextRegisterBoardClasses" in undefined,

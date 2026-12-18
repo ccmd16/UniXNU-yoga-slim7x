@@ -65,7 +65,7 @@ enum yoga_input_poll yoga_input_poll_one(struct yoga_input_session *s,uint8_t *w
         return YOGA_INPUT_RETIRED;
     }
     const uint32_t n=s->report.descriptor.max_input;
-    enum yoga_snap_result status=yoga_snap_read_one(s->owner,s->target,&s->report,wire,cap);
+    enum yoga_snap_result status=yoga_snap_read_one_diagnostic(s->owner,s->target,&s->report,wire,cap,&s->first_denial);
     if(status!=YOGA_SNAP_OK) {
         wipe(wire,n);
         if(status==YOGA_SNAP_NO_ATTENTION) return YOGA_INPUT_IDLE;

@@ -21,7 +21,7 @@ struct yoga_input_session {
     struct yoga_input_sink sink;
     enum yoga_snap_hid_target target;
     /* Aggregate terminal cause only: no input bytes or usage identifiers. */
-    uint32_t retire_reason;
+    uint32_t retire_reason, first_denial;
     bool attempted, prepared, online;
 };
 enum yoga_input_retire {

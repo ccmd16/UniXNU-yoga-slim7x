@@ -2,6 +2,10 @@
 #pragma once
 #include "YogaQup0ResourceClaim.h"
 #include "YogaNativeKeyboard.h"
+#if defined(YOGA_RELATIVE_EVENT_TRIAL)
+#include "YogaPointerWorker.h"
+#include "YogaNativeEventPointer.h"
+#endif
 #include <IOKit/IOLib.h>
 #include <kern/clock.h>
 #include <mach/mach_time.h>
@@ -23,6 +27,10 @@ struct NativeKeyboardTransport {
     ResourceClaim resource;
     IOMemoryMap *writeView=nullptr;
     yoga_keyboard_worker worker{};
+#if defined(YOGA_RELATIVE_EVENT_TRIAL)
+    yoga_pointer_worker pointer{};
+    bool usePointer=false; // exactly one endpoint commissioned per attachment
+#endif
     struct yoga_snap_lease lease{};
     bool everWrote=false, retired=false;
     Acquire lastClaim=Acquire::Disabled;
@@ -34,7 +42,12 @@ struct NativeKeyboardTransport {
     static bool irqQuiet(void *p) {return exclusive(p);}
     static bool stableClock(void *p) {return exclusive(p) && self(p)->resource.liveTiming()==Timing::Good;}
     static int attention(void *p,enum yoga_snap_hid_target target) {
-        return exclusive(p) && target==YOGA_SNAP_KEYBOARD ? self(p)->resource.attentionLevel():-1;
+        if(!exclusive(p)) return -1;
+#if defined(YOGA_RELATIVE_EVENT_TRIAL)
+        if(self(p)->usePointer)
+            return target==YOGA_SNAP_TOUCHPAD ? self(p)->resource.pointerAttentionLevel() : -1;
+#endif
+        return target==YOGA_SNAP_KEYBOARD ? self(p)->resource.attentionLevel() : -1;
     }
     static uint64_t micros(void *) {
         uint64_t ns=0;
@@ -65,7 +78,11 @@ struct NativeKeyboardTransport {
         // Second hardware-boundary envelope. The audited donor also
         // checks lengths, descriptor pointer and command phase before it
         // calls here, and virtualizes its IRQ mask requests.
+#if defined(YOGA_RELATIVE_EVENT_TRIAL)
+        const uint32_t dev=(x->usePointer ? 0x2cu : 0x3au)<<GENI_I2C_ADDR_SHIFT;
+#else
         constexpr uint32_t dev=0x3au<<GENI_I2C_ADDR_SHIFT;
+#endif
         switch(off) {
         case GENI_M_CMD0:
             if(!stableClock(p) ||
@@ -128,32 +145,68 @@ struct NativeKeyboardTransport {
         unsigned run=0;
         if(retired || writeView || !PE_parse_boot_argn("ykb",&run,sizeof(run)) || run!=1)
             return YOGA_SNAP_UNOWNED;
+#if defined(YOGA_RELATIVE_EVENT_TRIAL)
+        unsigned ptrMode=0;
+        const bool requested=PE_parse_boot_argn("ytp",&ptrMode,sizeof(ptrMode));
+        if(requested && (ptrMode!=1 || !ResourceClaim::pointerBinding(nub)))
+            return YOGA_SNAP_UNREADY;
+        usePointer=requested;
+#endif
         const IrqDomain irq{armcpu_yoga_kbd_irq_domain(),armcpu_yoga_kbd_irq_reserve,
                             armcpu_yoga_kbd_irq_owned,armcpu_yoga_kbd_irq_release};
         lastClaim=resource.acquireReadOnly(nub,ioserviceOwner,irq);
         if(lastClaim!=Acquire::ReadyReadOnly) return YOGA_SNAP_UNOWNED;
+#if defined(YOGA_RELATIVE_EVENT_TRIAL)
+        if(usePointer && !resource.mapLegacyPointerAttention()) {
+            stopSerialized();return YOGA_SNAP_UNREADY;
+        }
+#endif
         writeView=resource.mapEngineForWrite();
         if(!writeView || writeView->getLength()!=ResourceClaim::QupSize || !originals() || !safelyIdle()) {
             stopSerialized();return YOGA_SNAP_UNREADY;
         }
         lease={this,ResourceClaim::QupAddress,exclusive,read,write,micros,pause,stableClock,irqQuiet,attention};
+#if defined(YOGA_RELATIVE_EVENT_TRIAL)
+        if(usePointer) {
+            const yoga_pointer_publisher events{ioserviceOwner,yoga_event_pointer_start,
+                                                 yoga_event_pointer_deliver,yoga_event_pointer_stop};
+            const auto result=yoga_pointer_worker_start(&pointer,&lease,&events,descriptor,sizeof(descriptor));
+            if(result!=YOGA_SNAP_OK) stopSerialized();
+            return result;
+        }
+#endif
         const yoga_keyboard_publisher pub{ioserviceOwner,attachOutput,deliverOutput,detachOutput};
         const auto result=yoga_keyboard_worker_start(&worker,&lease,&pub,descriptor,sizeof(descriptor));
         if(result!=YOGA_SNAP_OK) stopSerialized();
         return result;
     }
+    yoga_input_session &currentInput() {
+#if defined(YOGA_RELATIVE_EVENT_TRIAL)
+        if(usePointer) return pointer.input;
+#endif
+        return worker.input;
+    }
     enum yoga_input_poll pollSerialized() {
         if(retired || !writeView) return YOGA_INPUT_RETIRED;
-        const int pressed=resource.attentionLevel();
-        if(pressed<0) {worker.input.retire_reason=YOGA_IR_GPIO;stopSerialized();return YOGA_INPUT_RETIRED;}
+        const int pressed=attention(this,currentInput().target);
+        if(pressed<0) {currentInput().retire_reason=YOGA_IR_GPIO;stopSerialized();return YOGA_INPUT_RETIRED;}
         if(!pressed) return YOGA_INPUT_IDLE;
-        const auto result=yoga_keyboard_worker_poll(&worker,wire,sizeof(wire));
+        enum yoga_input_poll result;
+#if defined(YOGA_RELATIVE_EVENT_TRIAL)
+        if(usePointer) result=yoga_pointer_worker_poll(&pointer,wire,sizeof(wire));
+        else
+#endif
+            result=yoga_keyboard_worker_poll(&worker,wire,sizeof(wire));
         if(result==YOGA_INPUT_RETIRED) stopSerialized();
         return result;
     }
     void stopSerialized() {
         if(retired) return;
-        yoga_keyboard_worker_stop(&worker);
+#if defined(YOGA_RELATIVE_EVENT_TRIAL)
+        if(usePointer) yoga_pointer_worker_stop(&pointer);
+        else
+#endif
+            yoga_keyboard_worker_stop(&worker);
         const bool clean=!everWrote || safelyIdle();
         retired=true;lease={};
         if(writeView) {writeView->release();writeView=nullptr;}

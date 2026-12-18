@@ -303,7 +303,9 @@ int main(void) {
         model.injected_level=test<2?-1:0;
         model.flip_lease_on_sample=test==2;
         const unsigned w=model.writes,c=model.commands;
-        CHECK(yoga_snap_read_one(&permission,YOGA_SNAP_KEYBOARD,&fixture,data,sizeof(data))==YOGA_SNAP_REFUSED_IO);
+        uint32_t denial=0;
+        CHECK(yoga_snap_read_one_diagnostic(&permission,YOGA_SNAP_KEYBOARD,&fixture,data,sizeof(data),&denial)==YOGA_SNAP_REFUSED_IO);
+        CHECK(denial==(test==0?YOGA_DENY_INITIAL_GPIO:test==3?YOGA_DENY_POST_ARM_GPIO:YOGA_DENY_PREFLIGHT_GPIO));
         CHECK(model.commands==c && model.writes==w+(test==3) && !M.cancels && !M.aborts);
         model.flip_lease_on_sample=false;model.inject_at=0;
     }

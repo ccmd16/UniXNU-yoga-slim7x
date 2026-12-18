@@ -55,6 +55,17 @@ yoga_snap_probe_one(const struct yoga_snap_lease *lease, enum yoga_snap_hid_targ
 /* One attention-gated plain input read. No pointer write, RESET, SET_POWER,
  * features or output reports. Consume the buffer only on OK. Validated
  * descriptor and caller-owned serialized work loop required. */
+/* Optional first refusal phase only. No register payload, address, key,
+ * cursor coordinates or report bytes are retained. */
+enum yoga_snap_denial_phase {
+    YOGA_DENY_NONE=0,YOGA_DENY_GUARD_READ,YOGA_DENY_WRITE_POLICY,YOGA_DENY_IRQ_CHANGED,
+    YOGA_DENY_CLOCK,YOGA_DENY_INITIAL_GPIO,YOGA_DENY_PREFLIGHT_GPIO,
+    YOGA_DENY_ARM_READ_LENGTH,YOGA_DENY_POST_ARM_GPIO,YOGA_DENY_WRITE_CALLBACK,
+    YOGA_DENY_TIMEOUT_GUARD
+};
+enum yoga_snap_result
+yoga_snap_read_one_diagnostic(const struct yoga_snap_lease *, enum yoga_snap_hid_target,
+                  const struct yoga_snap_report *, uint8_t *, uint32_t, uint32_t *first_denial);
 enum yoga_snap_result
 yoga_snap_read_one(const struct yoga_snap_lease *, enum yoga_snap_hid_target,
                   const struct yoga_snap_report *, uint8_t *, uint32_t);
