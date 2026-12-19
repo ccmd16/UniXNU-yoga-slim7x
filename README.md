@@ -15,6 +15,12 @@ Native **macOS 27.3 (`26C5035r`, arm64e, EL1 4 KiB XNU)** bring-up repository fo
 
 ## Current evidence
 
+[Native input, Hamoa display and Adreno retirement](docs/yoga-native-drivers.md)
+tracks the changes after #130 and how to exercise them offline. GPIO67
+interrupt delivery needs a live SoC interrupt service. Native flips require
+the MDSS clocks, power and display-domain buffers described in the
+[DP3 handoff](docs/yoga-dpu-dp3.md). Without them the board uses polling and GOP.
+
 [Yoga #130 review, upstream choices and offline reproduction](docs/yoga-130-review.md)
 covers the external-root desktop, lost keyboard releases, XR10 corruption and the remaining MDSS handoff.
 The local driver changes have only been exercised offline. Hardware: NOT RUN.

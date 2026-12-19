@@ -1,11 +1,13 @@
-# Yoga 83ED / X1E DP3 read-only handoff
+# Yoga 83ED / X1E DP3 and constrained dual-pipe scanout
 
 [YogaDp3ReadPort](../package/yoga-dpu/YogaDp3ReadPort.h) is an independent
 read-only adapter for the existing `package/yoga-dpu/YogaPanelClock.h`.
-Hardware status is **NOT RUN**. No provider has been found on this board
-that can issue a current display grant. There are no physical addresses,
-register mappings, IRQ operations, boot argument changes, device claims
-or writes in the adapter.
+[YogaHamoaMdss](../package/yoga-dpu/YogaHamoaMdss.h) supplies that read
+service and, with a separate exclusive grant, the actual dual-pipe submit
+and latch backend. The hardware status is **NOT RUN**. No current Yoga
+platform service has demonstrated the required live grant. Without that
+owner the session is absent, no display registers are touched and the
+firmware framebuffer remains the presentation path.
 
 ## Present boundary
 
@@ -48,7 +50,7 @@ aperture. The read port rejects AUX, P0/P1, status/clear, the other interfaces,
 unaligned offsets and every other address. The owner must additionally enforce
 its own permissions on every individual access.
 
-## Required platform integration
+## Platform and board responsibilities
 
 A native platform driver must already own active MDSS power and interconnects,
 the MMCX power vote, display interface and MDP clocks, and the DP3 link, PHY
@@ -56,25 +58,58 @@ and pixel clock. It must be able to bind the current GOP consumer to that panel
 and invalidate access atomically with power, remap, mode or route transitions.
 Hamoa's DT describes static topology. It cannot create these live grants.
 
-1. The trusted driver supplies a nonzero display identity and `Service`.
-   `pin` returns a fresh token with a display-unique, non-reusable generation
-   and the attested sizes of three separate resources. Keep the resources
-   and power pinned through `unpin`. Reject a token from any other display.
-   No token or function pointer comes from the device tree.
-2. The driver validates and performs each `readPinned` under its own lifetime
-   lock. Any failed read terminates the sample. Even a malformed pinned grant
-   must be releasable once. `unpin` always releases and reports whether the
-   snapshot remained valid.
-3. After `bindGop`, call `ReadPort(service, id).sample()` from the serialized
-   display workloop twice during existing startup work, before the first
-   refresh query. If timing or authorization is unavailable the existing
-   boot rate remains in effect. Keep the current boot-rate path when no owner
-   exists. Clear stale evidence on detach or cancellation while stopped.
-   Use `beam(out)` for one independently authorized snapshot. A successful
-   snapshot does not acknowledge presentation or retire any surface.
-4. The next integration test needs proof of a real owner plus a real Darwin
-   build. Do not use a successful fixture, a firmware framebuffer, an idle
-   controller, a DT address or an externally observed EDID as permission.
+1. On the serialized display workloop after `bindGop`, the trusted owner
+   supplies `bindPanel` with three retained, uncached kernel-task IOMemoryMaps
+   and a nonzero display identity and increasing epoch. The board checks
+   [map metadata and physical segments](https://github.com/apple-oss-distributions/xnu/blob/main/iokit/IOKit/IOMemoryDescriptor.h#L840-L891)
+   against the exact [MDP](https://github.com/torvalds/linux/blob/master/arch/arm64/boot/dts/qcom/hamoa.dtsi#L5237-L5258)
+   and [DP3](https://github.com/torvalds/linux/blob/master/arch/arm64/boot/dts/qcom/hamoa.dtsi#L5529-L5547)
+   subresources. AHB and LINK are read-only. The AUX gap is never read.
+   No platform callback, mapping or token may originate in the device tree.
+2. The owner keeps these mappings and the mode valid through successful
+   unbind. Its nonblocking `pin` serializes against competing operations,
+   denies new pins before any revocation and protects the hardware for the
+   whole transaction. `current` rechecks authority before each access and
+   `unpin` must always release and return the final validity verdict.
+   The separate `TimingOnly` path requires read-only MDP, verified DP3 and
+   LEN8AC2 binding, link/PHY, clocks, power and interconnects and zero
+   scanout IOVAs. Counters must already be enabled.
+3. The startup rate remains frozen at first use. Timing observations can
+   track the panel independently. In the absence of a valid owner, neither
+   startup nor presentation attempts to enable counters or guess a mode.
+4. `Present` additionally requires exclusive CTL0/VIG0/VIG1 ownership,
+   a working display SMMU, stable linear BGRA8888 and an immutable set
+   of four independently backed, readable display-domain mappings. Keep
+   the original GOP mapping and three private buffers. Each address must
+   be nonzero and page aligned. Each exact 21,667,840 byte interval must fit
+   in 32 bits without intersecting any other. The provider cannot infer
+   disjoint physical backing from disjoint IOVAs. The owner verifies both
+   the physical backing and the producer-fence and cache-clean completion
+   in its program pin. No page-table entries are changed by this backend.
+
+## Submit and retirement
+
+* The Hamoa path keeps the existing 2944 × 1840 split and 11776-byte pitch.
+  It verifies timing, fetch selection, both cropped halves, unchanged
+  stride, linear format, unpack pattern, operation mode and old addresses.
+  It only writes [VIG0 and VIG1 source addresses](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_sspp.c#L18-L30)
+  then orders the two writes before [CTL0 pipe flush](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_ctl.c#L176-L186).
+  No timing engine, layer, pixel format, cursor, stride, interrupt control
+  or global cache control register is modified. Firmware with any other
+  layout remains unsupported. The profile needs confirmation on this unit.
+* The [same-model driver](https://github.com/sqlsec/Snapdragon-Hackintosh/blob/b7eb8dd7dd46efda09a0c7af4ad4fec116ba17b6/tools/stage1-kc/native-display/X1EGopDisplay.cpp#L9287-L9307)
+  uses two VIGs and [defers completion until flush bits clear](https://github.com/sqlsec/Snapdragon-Hackintosh/blob/b7eb8dd7dd46efda09a0c7af4ad4fec116ba17b6/tools/stage1-kc/native-display/X1EGopDisplay.cpp#L8639-L8665).
+  Here both flush bits must first be observed pending. A later coherent
+  hardware INTF5 frame, drained flush, matching mode, two matching source
+  readbacks and the same epoch together qualify a latch. An immediate
+  self-clear that cannot be witnessed is treated as uncertain. A software
+  timer can request another check but cannot establish presentation.
+* A refusal before any store leaves the old frame intact. After a partial
+  store, failed validation or timeout the affected buffers stay held.
+  An orderly return to GOP submits the original IOVA and waits for the same
+  latch proof. An uncertain transition requires a positive `fetchStopped`
+  from the owner before teardown. A stopped engine by itself does not
+  restore the original mode. The platform must re-establish scanout.
 
 ## Offline checks
 
@@ -90,5 +125,10 @@ cover 15 exact words, all byte offsets in both logical views below 0x90000,
 18 invalid grants with zero reads, all 21 read-failure positions, pin refusal,
 revocation, release count, minimum-size windows and generation changes. The
 freestanding arm64e object had zero unresolved imports. Test fixtures use
-the pinned sqlsec timing constants. No hardware service implementation,
-Darwin kernel link or real panel run is part of these checks.
+the pinned sqlsec timing and 10-bit headers for reference. The native
+backend runs against memory-backed map objects. Its checks cover all
+45 authorization positions during submit and 41 during latch, rollover,
+cross-frame refusal, map and IOVA rejection, quarantine, and a return
+to GOP. A freestanding arm64e link includes the provider and the extracted
+production observation call. These tests cannot establish the firmware
+layout, IOKit runtime, SMMU ownership, actual latch or panel frame rate.
