@@ -498,6 +498,7 @@ inputs = ["Built-in I2C-HID keyboard and precision touchpad on Yoga Slim 7x."]
 configuration = ["Staged for Stage 4 after Stage 2 userland bring-up."]
 procedure = ["Port I2C-HID keyboard and touchpad driver to UniXNU."]
 findings = [
+  "Keep the fixed historical event receipt (15 overrides, inherited setter) separate from current qualification and assert production rejects that object.",
   "Use the paired keyboard event service LED setter, not the inactive device path. Queue only the standard indicators, verify the QTEC report, ownership and pending input before a bounded work-loop transfer. Preserve firmware setup and pointer reads. Physical output is pending.",
   "Desktop trial #123 produced 252 pointer frames, no keyboard frames and no observed reset response. No confirmed physical typing sequence. Preserve firmware HID state on this paired route and accelerate polling for pointer-only activity. No LED or gesture claim.",
   "Preserve the 768-byte input session prefix for the native publishers. Append report classification state for the 83ED precision collection. Keep mouse input on its legacy path and never synthesize gestures from precision packets. Require both publishers to compile with the pinned XNU flags and generated IOKit headers.",

@@ -49,7 +49,18 @@ _,symbols=audit["ABI"]["layout"](obj)
 need(len(undefined)==344 and set(undefined)=={n for n,k,section,_ in symbols if k==1 and not section},
      "undefined names do not match the compiler object")
 fixture=(root/"tests/fixtures/yoga-eventservice-104-slots.json").read_bytes()
-result=audit["verify"](obj,witness,fixture,report["profile"])
+# The immutable receipt predates keyboard LED output. Never use it to
+# qualify a production publisher, even if every discriminator matches.
+slots,own,result=audit["_inspect_event"](obj,witness,fixture,report["profile"])
+need(len(own)==15 and slots[285]==("__ZN17IOHIDEventService15setElementValueEjjj",0xe604)
+     and slots[286]==("__ZN17IOHIDEventService15getElementValueEjj",0x8660),
+     "historical LED entries or override count changed")
+try:
+    audit["verify"](obj,witness,fixture,report["profile"])
+except ValueError as error:
+    need("wrong keyboard LED hook" in str(error),"unexpected production rejection")
+else:
+    raise AssertionError("accepted historical publisher for the LED build")
 need(all(result[k]==v for k,v in report["event_class"].items()),"historical size or slot checks differ")
 need(result["inherited_control_symbols"]=={
     "12":"__ZN17IOHIDEventService8DispatchE5IORPC",

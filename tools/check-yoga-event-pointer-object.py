@@ -51,7 +51,7 @@ def initializer(obj):
     return dict(object_initializer=expected,final_execution_verified=False)
 
 
-def verify(obj,witness,receipt,profile_name):
+def _inspect_event(obj,witness,receipt,profile_name):
     profile,rows=SELECT(profile_name,"arm64e",receipt)
     size_expected=profile["original_event_service_instance_size"]
     relative=profile["dispatch_slots"]["relative"]
@@ -66,15 +66,20 @@ def verify(obj,witness,receipt,profile_name):
                        "expected native dispatch slot is intercepted")
     own={index for index,(name,_) in enumerate(actual) if "22YogaNativeEventPointer" in name}
     ABI["require"](own and relative not in own and wheel not in own,"unexpected override in pointing dispatch")
-    ABI["require"](len(own)==16 and actual[285]==("__ZN22YogaNativeEventPointer15setElementValueEjjj",0xe604)
-                   and actual[286]==("__ZN17IOHIDEventService15getElementValueEjj",0x8660),
-                   "wrong keyboard LED hook or inherited query")
     controls={str(i):actual[i][0] for i in profile["inheritance_controls"]}
     ABI["require"](not own.intersection(profile["inheritance_controls"]),
                    "unexpected local override in inherited controls")
-    return dict(initialization=initializer(obj),inherited_control_symbols=controls,
+    return actual, own, dict(initialization=initializer(obj),inherited_control_symbols=controls,
                 inherited_targets_verified=False,base_instance_size=size,authenticated_slots=len(actual),override_count=len(own),
                 retained_profile_only=True,link_qualified=False,runtime_qualified=False)
+
+def verify(obj,witness,receipt,profile_name):
+    actual, own, result = _inspect_event(obj,witness,receipt,profile_name)
+    ABI["require"](len(own)==16 and actual[285]==("__ZN22YogaNativeEventPointer15setElementValueEjjj",0xe604)
+                   and actual[286]==("__ZN17IOHIDEventService15getElementValueEjj",0x8660),
+                   "wrong keyboard LED hook or inherited query")
+    return result
+
 
 if __name__=="__main__":
     p=ArgumentParser(description=__doc__)
