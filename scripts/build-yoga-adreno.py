@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 
@@ -58,18 +59,30 @@ ADRENO_CPP = (
 
 sources = sorted(p for p in (ROOT / 'kits/ArmSmmu4K').glob('ArmSmmu4K*.c'))
 sources += [ROOT / 'kits/AdrenoPM4/AdrenoPM4.c']
-sources += [ROOT / 'drivers/Adreno740' / name for name in ADRENO_CPP]
+driver = ROOT / 'drivers/Adreno740'
+adapter = runpy.run_path(str(DEVICE / 'scripts/yoga_adreno_source.py'))
+staged = adapter['materialize'](driver)
+for name, text in staged.items():
+    (out / name).write_bytes(text.encode())
+sources += [(out if name in staged else driver) / name for name in ADRENO_CPP]
 sources += [DEVICE / 'package/yoga-usb/YogaAdrenoRuntime.cpp']
 
 trace_hash = hashlib.sha256()
 for path in sorted((ROOT / 'drivers/Adreno740').glob('Native*')):
     if path.is_file():
         trace_hash.update(path.name.encode())
-        trace_hash.update(path.read_bytes())
+        trace_hash.update(staged[path.name].encode() if path.name in staged else path.read_bytes())
 trace_id = trace_hash.hexdigest()[:16]
 (out / 'gpu-trace-build.json').write_text(json.dumps({
     'source_sha256': trace_hash.hexdigest(),
     'trace_source_id': trace_id,
+    'adreno_revision': adapter['REVISION'],
+    'retirement_sources': {
+        **adapter['PINS'],
+        **{p.name: hashlib.sha256(p.read_text().encode()).hexdigest()
+           for p in (adapter['BRIDGE'], adapter['ISSUED'])},
+        **{'staged/' + k: hashlib.sha256(v.encode()).hexdigest() for k, v in staged.items()},
+    },
     'target': TRIPLE,
 }, indent=2) + '\n')
 
@@ -130,6 +143,7 @@ required = (
     '_AdrenoPM4Type7',
     '_NativeAdrenoGpuContextBringup',
     '_native_adreno_publish',
+    '_yoga_adreno_retirement',
     '_yoga_gpu_live_bringup',
     '_yoga_gpu_live_status_report',
     '_yoga_gpu_live_is_active',

@@ -57,6 +57,11 @@ with tempfile.TemporaryDirectory() as temp:
             want.insert(want.end(), {writes, idle, CCU_INVALIDATE_COLOR});
             if (!fetch) want.push_back(CCU_INVALIDATE_DEPTH);
             want.insert(want.end(), {CACHE_INVALIDATE7, idle});
+        } else if (std::getenv("NATIVE_METAL_SPLIT_ALL_BARRIERS")) {
+            // Preserve the dirty-domain decisions but fence clean before invalidate.
+            want.insert(want.end(), {writes, idle});
+            if (!fetch) want.insert(want.end(), {CCU_INVALIDATE_COLOR, CCU_INVALIDATE_DEPTH});
+            want.insert(want.end(), {CACHE_INVALIDATE7, idle});
         } else {
             if (!fetch) want.insert(want.end(), {CCU_INVALIDATE_COLOR, CCU_INVALIDATE_DEPTH});
             want.insert(want.end(), {CACHE_INVALIDATE7, writes, idle});
@@ -75,26 +80,97 @@ with tempfile.TemporaryDirectory() as temp:
             }
             i += count;
         }
+        if (events != want) {
+            std::fprintf(stderr, "chip=%#x fetch=%d observed:", chip, int(fetch));
+            for (auto ev:events) std::fprintf(stderr, " %u", ev);
+            std::fprintf(stderr, " expected:");
+            for (auto ev:want) std::fprintf(stderr, " %u", ev);
+            std::fputc(10, stderr);
+        }
         assert(draws == 2 && events == want);
         nm_pm4_a740_result_free(&res);''')
     # The Yoga desktop uses a linear b3a8 primary plane. Reuse the draw and
     # pipeline fixture independently of the upstream compressed array case.
     linear = (case[:case.index('    const uint32_t W =')] + '''
     const uint32_t W = 2944, H = 1840;
-    const uint32_t linear_pitch = W * H * 4;
+    const uint32_t bpp = alpha ? 1u : 4u;
+    const uint16_t fmt = alpha ? NM_FMT_R8_UNORM : NM_FMT_BGR10A2_UNORM;
+    const uint32_t linear_pitch = W * H * bpp;
 ''' + case[case.index('    // 2. End to end:'):])
-    linear = linear.replace('check_barrier(', 'check_b3a8(').replace('NM_FMT_BGRA8_UNORM', 'NM_FMT_BGR10A2_UNORM')
-    linear = linear.replace('u.total_bo_bytes', 'linear_pitch').replace('u.pixel_pitch', 'W * 4')
+    linear = linear.replace('check_barrier(', 'check_b3a8(bool alpha, ').replace('NM_FMT_BGRA8_UNORM', 'fmt')
+    linear = linear.replace('u.total_bo_bytes', 'linear_pitch').replace('u.pixel_pitch', 'W * bpp')
     linear = linear.replace('NM_LAYOUT_UBWC_4', 'NM_LAYOUT_LINEAR')
+    linear = linear.replace('        assert(draws == 2 && events == want);', '''
+        assert(draws == 2 && events == want);
+        const std::vector<uint32_t> words(res.words,res.words + res.word_count);
+        uint32_t value = 0;
+        // Check the actual render-backend packets, not just the requested PSO.
+        const auto expectedInfo = RB_MRT_BUF_INFO(
+            A7XX, 0, .color_format = (alpha ? FMT6_8_UNORM : FMT6_10_10_10_2_UNORM_DEST),
+            .color_tile_mode = TILE6_LINEAR, .color_swap = (alpha ? WZYX : WXYZ),
+            .losslesscompen = false);
+        const auto expectedPitch = A6XX_RB_MRT_PITCH(0, .rb_mrt_pitch = W * bpp);
+        assert(::last_reg_value(words, expectedInfo.reg, &value) && value == expectedInfo.value);
+        assert(::last_reg_value(words, expectedPitch.reg, &value) && value == expectedPitch.value);
+''')
+    assert 'const auto expectedInfo' in linear
     check = root/'check.cpp'
     check.write_text('#define main upstream_main\n#include "pm4_a740_test.cpp"\n'
-                     + '#undef main\n' + case + '\n' + linear + '''
+                     + '#undef main\n' + case + '\n' + linear + r'''
+// Upstream test_mesa_tu6_emit_flushes_barrier_and_gmem_epilogue_order
+// selects expectations by DISABLE_FAST_SYNC only. Independently decode
+// the producer's forced-split mode, including the X1-85, without editing
+// that assertion or changing any runtime defaults.
+static void check_epilogue(uint32_t chip) {
+    nm::pm4::IbLimits lim{};
+    lim.emit_ib1_preamble=false;
+    lim.chip_id=chip;
+    nm::pm4::IbWriter w(lim);
+    assert(w.ensure_budget(128u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+    assert(nm::pm4::emit_gmem_pass_epilogue(w) == NM_EMIT_OK);
+    nm::pm4::SegmentedBatch batch{};
+    assert(w.finish(batch)==NM_EMIT_OK);
+    const bool a750 = chip == NM_ADRENO750_CHIP_ID;
+    const bool split = a750 || std::getenv("NATIVE_METAL_DISABLE_FAST_SYNC") ||
+                       std::getenv("NATIVE_METAL_SPLIT_ALL_BARRIERS");
+    constexpr unsigned writes=256, idle=257;
+    std::vector<unsigned> actual, expected{
+        CCU_CLEAN_COLOR, CCU_CLEAN_DEPTH, CCU_RESOLVE_CLEAN,
+        static_cast<unsigned>(a750 ? CACHE_CLEAN : CACHE_FLUSH7)
+    };
+    if (split) expected.insert(expected.end(), {writes, idle});
+    expected.insert(expected.end(), {CCU_INVALIDATE_COLOR, CCU_INVALIDATE_DEPTH, CACHE_INVALIDATE7});
+    if (!split) expected.push_back(writes);
+    expected.push_back(idle);
+    for (size_t i=0; i<batch.words.size();) {
+        auto header=batch.words[i++];
+        auto type=header>>28;
+        assert(type==4 || type==7);
+        auto count=header & (type==4 ? 0x7fu : 0x7fffu);
+        assert(count<=batch.words.size()-i);
+        auto op=(header>>16)&0x7fu;
+        if (type==7 && op==CP_EVENT_WRITE7 && count) {
+            auto ev=batch.words[i]&255;
+            if (ev==CCU_CLEAN_COLOR || ev==CCU_CLEAN_DEPTH || ev==CCU_RESOLVE_CLEAN ||
+                ev==CCU_INVALIDATE_COLOR || ev==CCU_INVALIDATE_DEPTH ||
+                ev==CACHE_CLEAN || ev==CACHE_FLUSH7 || ev==CACHE_INVALIDATE7)
+                actual.push_back(ev);
+        } else if (type==7 && op==CP_WAIT_MEM_WRITES) actual.push_back(writes);
+        else if (type==7 && op==CP_WAIT_FOR_IDLE) actual.push_back(idle);
+        i+=count;
+    }
+    assert(actual==expected);
+}
 int main(int argc, char **argv) {
-    for (auto chip : {NM_ADRENO_X185_CHIP_ID, NM_ADRENO740_CHIP_ID, NM_ADRENO750_CHIP_ID})
+    for (auto chip : {NM_ADRENO_X185_CHIP_ID, NM_ADRENO740_CHIP_ID, NM_ADRENO750_CHIP_ID}) {
+        check_epilogue(chip);
         for (bool fetch : {false, true}) {
             check_barrier(chip, fetch);
-            check_b3a8(chip, fetch);
+            check_b3a8(false, chip, fetch);
+            check_b3a8(true, chip, fetch);
         }
+    }
+    if (argc==2 && !std::strcmp(argv[1], "--yoga-only")) return 0;
     return upstream_main(argc, argv);
 }
 ''')
@@ -110,4 +186,9 @@ int main(int argc, char **argv) {
     env = {k:v for k,v in os.environ.items() if not k.startswith('NATIVE_METAL_')}
     for controls in ({}, {'NATIVE_METAL_DISABLE_FAST_SYNC':'1'}):
         subprocess.run([root/'check'], cwd=root, env={**env, **controls}, check=True)
-    print('PASS: 24 X1-85/A740/A750 SYSMEM cases, compressed BGRA8 and linear BGR10A2, both PM4 modes')
+    # Experimental split is deliberately separate. The original upstream
+    # suite fails its one-WFI assertion in that mode at the current pin.
+    subprocess.run([root/'check','--yoga-only'], cwd=root,
+                   env={**env, 'NATIVE_METAL_SPLIT_ALL_BARRIERS':'1'}, check=True)
+    print('PASS: 54 Yoga SYSMEM and 9 GMEM cases on X1-85/A740/A750 across default, legacy and split')
+    print('PASS: upstream PM4 default and legacy. Forced split is Yoga-only (upstream assertion 8158).')

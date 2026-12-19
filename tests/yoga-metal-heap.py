@@ -17,6 +17,30 @@ ffi = Path('rust/native-metal-v2-ffi/src/lib.rs')
 transport = Path('rust/backend-xnu-adreno/src/transport.rs')
 
 
+def exercise_planes(root, patched, upstream):
+    begin = upstream.index("    // 'b3a8' (RGB10A8_2P_XR10) reports bpr==0")
+    end = upstream.index("    // '&BGA'", begin)
+    (root/'upstream-fallback.inc').write_text(upstream[begin:end])
+    marker = '    if (surfFourCC == yoga::b3a8::fourCC) {'
+    assert patched.count(marker) == 2
+    begin = 0
+    for overload in ('primary', 'slice'):
+        begin = patched.index(marker, begin)
+        end = patched.index(' else if (surfBase && planeBase', begin)
+        (root/(overload + '.inc')).write_text(patched[begin:end] + '\n')
+        begin = end
+    header = (root/objc).parent
+    assert (header/'YogaB3A8.h').read_bytes() == (
+        Path(__file__).resolve().parents[1]/'package/yoga-metal/YogaB3A8.h').read_bytes()
+    assert patched.count('yoga::b3a8::viewFormat(') == patched.count('yoga::b3a8::fits(') == 2
+    flags = [os.environ.get('CXX', 'clang++'), '-std=c++20', '-Wall', '-Wextra', '-Werror',
+             '-I', str(root), '-I', str(header), str(Path(__file__).with_name('yoga-metal-b3a8.cpp').resolve())]
+    if os.environ.get('SANITIZE'):
+        flags += ['-fsanitize=address,undefined', '-fno-sanitize-recover=all']
+    subprocess.run([*flags, '-o', 'planes'], cwd=root, check=True)
+    subprocess.run([root/'planes'], check=True)
+
+
 def check_patches(root):
     patch = builder['patch_nativemetal_for_x185']
     patch(root)
@@ -60,7 +84,7 @@ int main() {
     subprocess.run([root/'tags'], check=True)
     assert 'NMV2DeviceState *commitSt = cb->_deviceState ?: nm_v2_state(_device);' in patched
     assert 'isWs && !sWsInlineCommit && hasExtIosWrite && !wsAsyncOk' in patched
-    assert 'nm_v2_map_mtl_pixel_format(10u)' in patched
+    exercise_planes(root, patched, (source/objc).read_text())
     # Sizing, placement and GPU-ordered alias init must stay on the same upstream
     # implementation. In particular, no return to a blanket heap UBWC override.
     for rel in ('rust/metal-plan/src/batch_builder.rs', 'rust/metal-plan/src/resource.rs',
@@ -92,6 +116,25 @@ def exercise_x185(root):
     replace(root/ffi, case, case + '\n\n    #[test]\n' + large)
     with (root/ffi).open('a') as out:
         out.write(r"""
+// Upstream wait_spin_budget_timeout_and_status_page_guards still hard-codes
+// 45 us. Keep that test intact and separately verify this pin's actual policy.
+#[test]
+fn yoga_wait_policy_and_poisoned_status() {
+    use backend_xnu_adreno::abi::status_page::{FLAG_IRQ_RETIRE, FLAG_POISONED};
+    assert_eq!(DEFAULT_WAIT_SPIN_US, 15);
+    for (input, expected) in [(None, 15000), (Some("bad"), 15000), (Some("0"), 0),
+                              (Some(" 45 "), 45000), (Some("501"), 500000)] {
+        assert_eq!(parse_wait_spin_budget_ns(input), expected);
+    }
+    assert_eq!(remaining_timeout_after_spin(16_000, 15_000), 1_000);
+    assert_eq!(remaining_timeout_after_spin(10_000, 15_000), 1);
+    assert_eq!(remaining_timeout_after_spin(0, 15_000), 0);
+    assert!(status_page_can_spin(FLAG_IRQ_RETIRE, 2, u32::MAX));
+    assert!(!status_page_can_spin(FLAG_IRQ_RETIRE, u32::MAX, 2));
+    assert!(!status_page_can_spin(FLAG_IRQ_RETIRE | FLAG_POISONED, 2, 2));
+    assert!(!status_page_can_spin(0, 2, 2));
+}
+
 #[test]
 fn yoga_device_and_xr_compat() {
     let mut dev = core::ptr::null_mut();
@@ -100,6 +143,7 @@ fn yoga_device_and_xr_compat() {
     assert_eq!(nm_v2_device_get_info(dev, &mut info), NM_V2_OK);
     assert_eq!(info.chip_id, 0x43050c01);
     assert!(!native_metal_schema::is_supported_adreno_chip(0));
+    assert_eq!(nm_v2_map_mtl_pixel_format(0), PixelFormat::None as u16);
     for fmt in [550, 551, 554, 555] {
         assert_eq!(nm_v2_map_mtl_pixel_format(fmt), PixelFormat::Bgr10A2Unorm as u16);
         assert_eq!(nm_v2_required_linear_bytes_per_row(nm_v2_map_mtl_pixel_format(fmt), 2944), 11776);
@@ -110,30 +154,48 @@ fn yoga_device_and_xr_compat() {
     // Owned R8 allocations use a 256-byte pitch alignment. The b3a8 fallback
     // for imported IOSurfaces is only 64-byte aligned. Test both real views.
     let alpha = nm_v2_map_mtl_pixel_format(10);
+    assert_eq!(nm_v2_bytes_per_pixel(alpha), 1);
     assert_eq!(nm_v2_required_linear_bytes_per_row(alpha, 2944), 3072);
-    let mut backing = vec![0u8; 27086848 + 4095];
+    let mut backing = vec![0u8; 27086848 + 4095 + 12288];
     let base = (backing.as_mut_ptr() as u64 + 4095) & !4095;
     let kind = ResourceKind::ExternalIoSurface as u16;
     let color = nm_v2_map_mtl_pixel_format(550);
+    assert_eq!(nm_v2_bytes_per_pixel(color), 4);
     let mut surface = NmV2ResourceInfo::default();
     let mut access = 3;
-    assert_eq!(nm_v2_resource_alloc_ex(dev, kind, 27086848, 4096, color, ImageLayout::Linear as u16,
-        2944, 1840, 11776, base, access, &mut access, &mut surface), NM_V2_OK);
-    for (offset, pitch, format) in [(0, 11776u32, color), (11776 * 1840, 2944u32, alpha)] {
-        let mut view = NmV2ResourceInfo::default();
-        assert_eq!(nm_v2_resource_create_view(dev, surface.token_id, surface.token_generation,
-            surface.token_kind, surface.token_flags, kind, offset, u64::from(pitch) * 1840,
-            format, 2944, 1840, pitch, &mut view), NM_V2_OK);
-        assert_eq!(view.gpu_va, surface.gpu_va + offset);
-        assert_eq!(nm_v2_resource_destroy(dev, view.token_id, view.token_generation,
-            view.token_kind, view.token_flags), NM_V2_OK);
+    for (front, gap) in [(0u64, 0u64), (4096, 8192)] {
+        let total = 27086848 + front + gap;
+        assert_eq!(nm_v2_resource_alloc_ex(dev, kind, total, 4096, color, ImageLayout::Linear as u16,
+            2944, 1840, 11776, base, access, &mut access, &mut surface), NM_V2_OK);
+        let mut rgb = NmV2ResourceInfo::default();
+        let mut a8 = NmV2ResourceInfo::default();
+        for (offset, pitch, format, view) in [(front, 11776u32, color, &mut rgb),
+                                               (front + 11776 * 1840 + gap, 2944u32, alpha, &mut a8)] {
+            assert_eq!(nm_v2_resource_create_view(dev, surface.token_id, surface.token_generation,
+                surface.token_kind, surface.token_flags, kind, offset, u64::from(pitch) * 1840,
+                format, 2944, 1840, pitch, view), NM_V2_OK);
+            assert_eq!(view.gpu_va, surface.gpu_va + offset);
+        }
+        assert_eq!(a8.gpu_va-rgb.gpu_va, 11776 * 1840 + gap);
+        let mut invalid = NmV2ResourceInfo::default();
+        let import = |generation, at, view: &mut NmV2ResourceInfo|
+            nm_v2_resource_create_view(dev, surface.token_id, generation,
+                surface.token_kind, surface.token_flags, kind, at, 2944 * 1840,
+                alpha, 2944, 1840, 2944, view);
+        assert_eq!(import(surface.token_generation, total-100, &mut invalid), NM_V2_ERR_INVALID_ARG);
+        assert_eq!(import(surface.token_generation, u64::MAX-42, &mut invalid), NM_V2_ERR_INVALID_ARG);
+        assert_eq!(import(surface.token_generation+1, front, &mut invalid), NM_V2_ERR_PLAN);
+        for view in [&a8, &rgb, &surface] {
+            assert_eq!(nm_v2_resource_destroy(dev, view.token_id, view.token_generation,
+                view.token_kind, view.token_flags), NM_V2_OK);
+        }
+        assert_eq!(import(surface.token_generation, front, &mut invalid), NM_V2_ERR_PLAN);
     }
-    assert_eq!(nm_v2_resource_destroy(dev, surface.token_id, surface.token_generation,
-        surface.token_kind, surface.token_flags), NM_V2_OK);
     nm_v2_device_destroy(dev);
 }
 """)
-    required = ('yoga_large_heap', 'yoga_device_and_xr_compat', test,
+    required = ('yoga_large_heap', 'yoga_device_and_xr_compat', 'yoga_wait_policy_and_poisoned_status',
+                'nm03_opt_nm1_gmem_fb_fetch_and_status_page_view_retire', test,
                 'v417_lazy_gpu_ubwc_flag_init_for_aliased_heap_textures',
                 'rule1_3_5_heap_aliasing_inserts_barrier_and_retains_parent_heap',
                 'xnu_backend_method19_submit_manifest_seed_and_legacy',
@@ -141,7 +203,7 @@ fn yoga_device_and_xr_compat() {
     env = {k:v for k,v in os.environ.items() if not k.startswith(('NATIVE_METAL_', 'NM_V2_'))}
     result = subprocess.run(['cargo', 'test', '--locked', '--offline', '--lib',
                              '-p', 'backend-xnu-adreno', '-p', 'metal-plan', '-p', 'native-metal-v2-ffi',
-                             '--', 'yoga_', 'ubwc', 'heap', 'manifest'], env=env, cwd=root,
+                             '--', 'yoga_', 'ubwc', 'heap', 'manifest', 'view', 'fence', 'destroy_ex'], env=env, cwd=root,
                             stdout=subprocess.PIPE, text=True)
     print(result.stdout)
     result.check_returncode()

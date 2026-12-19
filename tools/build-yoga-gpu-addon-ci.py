@@ -134,6 +134,60 @@ static inline bool yoga_has_mobile_dpu_layout(IOSurfaceRef surface) {
                  '        if (geomUbwcScanoutEligible && nm_v2_dpu_ubwc_scanout_mode() != 0 &&\n')
 
 
+def patch_yoga_planes(objc: Path) -> None:
+    """Use identical bounds and view formats for direct, shadow and sliced b3a8."""
+    header = Path(__file__).resolve().parents[1] / "package/yoga-metal/YogaB3A8.h"
+    shutil.copyfile(header, objc.with_name(header.name))
+    anchor = 'static inline int nm_v2_dpu_ubwc_scanout_mode(void) {'
+    replace_once(objc, anchor, '#include "YogaB3A8.h"\n\n' + anchor)
+
+    # Keep NativeMetal's lock, view lifetime and direct/shadow selection. A
+    # missing pitch alone does not invalidate the two actual base addresses.
+    text = objc.read_text()
+    old = "    // 'b3a8' (RGB10A8_2P_XR10) reports bpr==0"
+    if old in text:
+        begin = text.index(old)
+        end = text.index("    // '&BGA'", begin)
+        objc.write_text(text[:begin] + text[end:])
+    # The slice overload stores pitch and height as const, unlike slice zero.
+    for name in ('bpr', 'planeHeight'):
+        old = f'    const size_t {name} = (planeCount > 0) ? IOSurfaceGet'
+        replace_once(objc, old, old.replace('const size_t', 'size_t'))
+    slice_anchor = '    const size_t allocSize = IOSurfaceGetAllocSize(iosurface);\n    uint64_t nextPlaneRel = (uint64_t)allocSize;'
+    replace_once(objc, slice_anchor,
+                 '    const OSType surfFourCC = IOSurfaceGetPixelFormat(iosurface);\n' + slice_anchor)
+    # Select both addresses within the lock. Preserve upstream YCbCr and all
+    # other surfaces. Derive the actual slice bound even with an implicit A8.
+    select = '''    if (surfFourCC == yoga::b3a8::fourCC) {
+        yoga::b3a8::Plane resolved{};
+        if (!yoga::b3a8::select(iosurface, surfBase, allocSize, planeCount, plane,
+                                desc.width, desc.height, resolved)) {
+            IOSurfaceUnlock(iosurface, kIOSurfaceLockReadOnly, nullptr);
+            nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "b3a8_layout", desc, 0, 0);
+            return nil;
+        }
+        planeBase = resolved.base;
+        bpr = resolved.pitch;
+        planeHeight = resolved.height;
+        nextPlaneRel = resolved.limit;
+    } else '''
+    for first in ('p0Addr', 'pAddr'):
+        original = ('    if (surfBase && planeBase && planeCount > 1) {\n'
+                    '        const uintptr_t sAddr = (uintptr_t)surfBase;\n'
+                    f'        const uintptr_t {first} = (uintptr_t)planeBase;')
+        replace_once(objc, original, select + original.lstrip())
+    slice_fmt = '''    const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
+    const uint32_t bpp = nm_v2_bytes_per_pixel(fmt);
+    const NSUInteger reqMips = desc.mipmapLevelCount ? desc.mipmapLevelCount : 1;'''
+    replace_once(objc, slice_fmt, '''    const uint16_t fmt = nm_v2_map_mtl_pixel_format(
+        yoga::b3a8::viewFormat(surfFourCC, plane, (uint64_t)desc.pixelFormat));
+    const uint32_t bpp = nm_v2_bytes_per_pixel(fmt);
+    if (!yoga::b3a8::fits(surfFourCC, plane, bpp)) return nil;
+    const NSUInteger reqMips = desc.mipmapLevelCount ? desc.mipmapLevelCount : 1;''')
+    if objc.read_text().count("yoga::b3a8::select(") != 2:
+        raise SystemExit('NativeMetal b3a8 direct/slice import changed')
+
+
 def patch_nativemetal_for_x185(nm: Path) -> None:
     """Admit Adreno X1-85 (0x43050c01), which shares the exact A740 (a7xx_gen2) A6xxGPUInfo in Mesa 85fda3b36405."""
     # 1. Rust schema chip allowlist
@@ -216,10 +270,9 @@ def patch_nativemetal_for_x185(nm: Path) -> None:
         emitter_path.write_text(em_text.replace(em_old, em_new))
         print(f'Patched {em_count} A740_GEN2 chip_id checks in emitter.cpp', flush=True)
     patch_yoga_presentation(nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm')
-    # 6. Withhold 10-bit/XR10 capabilities matching AdrenoMetal NativeMetalCapabilities.rs so macOS 27.3
-    # WindowServer prefers 8-bit BGRA scanout, and ALSO map XR10 pixel formats (550..555) in
-    # nm_v2_map_mtl_pixel_format() + plane-1 R8Unorm so if SkyLight still wraps an XR10 / 'b3a8'
-    # composite destination IOSurface, it never receives nil / SIGABRT.
+    patch_yoga_planes(nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm')
+    # Keep extended XR disabled: our BGR10A2 compatibility target is UNORM.
+    # Select the A8 view only on the second plane of a verified b3a8 surface.
     replace_once(
         nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm',
         '- (BOOL)supportsBGR10A2 { return YES; }\n'
@@ -242,18 +295,20 @@ def patch_nativemetal_for_x185(nm: Path) -> None:
         '    }\n'
         '    const uint16_t fmt = bindBiPlanarYCbCr\n'
         '        ? ycbcrFmt\n'
-        '        : (((rawMtlFmt == 550u || rawMtlFmt == 551u) && plane == 1u)\n'
-        '            ? nm_v2_map_mtl_pixel_format(10u)\n'
-        '            : nm_v2_map_mtl_pixel_format(rawMtlFmt));',
+        '        : nm_v2_map_mtl_pixel_format(yoga::b3a8::viewFormat(surfFourCC, plane, rawMtlFmt));\n'
+        '    if (surfFourCC == yoga::b3a8::fourCC &&\n'
+        '        !yoga::b3a8::fits(surfFourCC, plane, nm_v2_bytes_per_pixel(fmt))) {\n'
+        '        nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "b3a8_view", desc, fmt, 0);\n'
+        '        return nil;\n'
+        '    }',
     )
     replace_once(
         nm / 'rust/native-metal-v2-ffi/src/lib.rs',
         '        325 => PixelFormat::Rgba32Float as u16,         // MTLPixelFormatRGB32Float\n'
         '        _ => PixelFormat::None as u16,',
         '        325 => PixelFormat::Rgba32Float as u16,         // MTLPixelFormatRGB32Float\n'
-        '        // Extended XR10 formats (550..555): map 32-bit XR10 (RGB10A8_2P_XR10 plane 0 / BGR10_XR)\n'
-        '        // to Bgr10A2Unorm (4 bpp) and 64-bit BGRA10_XR to Rgba16Float (8 bpp) so WindowServer\n'
-        '        // WSCompositeDestinationCreateWithMetalTexture never gets nil / SIGABRT.\n'
+        '        // Legacy internal storage choices, not native extended-range conversions.\n'
+        '        // The IOSurface importer rejects 552/553 on b3a8 before this FP16 fallback.\n'
         '        550 | 551 | 554 | 555 => PixelFormat::Bgr10A2Unorm as u16,\n'
         '        552 | 553 => PixelFormat::Rgba16Float as u16,\n'
         '        _ => PixelFormat::None as u16,',
