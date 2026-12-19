@@ -287,6 +287,7 @@ inputs = ["Yoga right-side USB 1 SS2, the 26C5035r IPSW System and cryptex volum
 configuration = ["Use the right xHCI controller with 512-byte logical USB sectors, the verified System and cryptex windows, and a packed APFS Data seed held in RAM."]
 procedure = ["Build and verify the root windows, confirm the physical external USB sector ranges, and publish the System and Data devices from the native USB transport."]
 findings = [
+  "The independent DP3 port has no UFS dependency. It accepts only typed display grants and cannot reuse a storage controller aperture or storage ownership for display access.",
   "Preserve the temporary Data profile and existing storage inputs for the keyboard and rendering trial. Keep the overlay limit separate from graphics evidence.",
   "Page-local repeated lanes can reuse an exact match within one overlay page. Dense pages still need their full budget. Track write errors and pressure across a session before accepting the change.",
   "Snapshot 2970 reached the 2 GiB transient Data limit while the verified root reported zero failures. Keep this wired allocation cap and the 64 GiB logical seed. Store a page in one to three 1 KiB fragments for zero or repeating runs or four for dense bytes. Only a full seed match removes its override. The journal still sees original sector contents.",
