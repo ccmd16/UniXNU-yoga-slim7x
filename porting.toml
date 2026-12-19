@@ -184,6 +184,7 @@ inputs = ["UEFI GOP framebuffer for 14.5-inch 2944x1840 OLED eDP panel."]
 configuration = ["Stage 1 uses macos-verbose-text-console (vc-text=1) on DarwinBoot GOP PE_state.video; GopFramebuffer is enabled for the IOBSD transition."]
 procedure = ["Confirm vc-text=1 kernel console renders on panel during Stage 1 boot."]
 findings = [
+  "Keep the same XR10 clamped lookup and six IOSurface plane getters on the KEXT link retry. No scanout timing change.",
   "Match the b3a8 XR10 GOP conversion used by sqlsec/Snapdragon-Hackintosh b7eb8dd7 on the same board. Clamp black at 384 and white at 894. A 6 KiB constant table avoids per-channel divisions. Panel flashes and cadence remain unqualified.",
   "The first desktop trial used 11776 bytes per row, 389 CPU copies and no invalid plane reports. Distinguish time without new copies from scanout rate; no hardware latch evidence.",
   "The measured 2944x1840 timing allows near 60 and 90 Hz. A mode list does not establish active scanout, buffer ownership, vblank or flip latch. Retain the GOP fallback and measure XR10 copy time independently.",
@@ -378,6 +379,7 @@ inputs = ["Qualcomm Adreno X1-85 (chip_id 0x43050c01, A7xx architecture)."]
 configuration = ["Target UniXNU/Adreno740 + UniXNU/AdrenoMetal (ADRENO_7XX_GEN2 lineage) with live EL1 X1E GMU/SMMU/GX bring-up."]
 procedure = ["Keep X1-85 GPUCC/SMMU-CB1/GMU/HFI/OOB GX live from EL1, hand off to Adreno740 SMMU CB0 + NativeAdrenoRing + NativeAdrenoSubmit + native_adreno_publish + AGXAccelerator (IOAccelerator), and pair with macOS 27.3 AdrenoMetal/Turnip bundle."]
 findings = [
+  "Select the same retained display and graphics modules for the KEXT audit retry. No additional GPU interfaces.",
   "Only the packed XR10 shadow conversion changes. Retain submission and retirement counters separately from panel output. Confirm producer encoding on hardware.",
   "The paired build gates the CPU copy on the existing Adreno completion path. Sampled source changes can invalidate deltas but cannot establish GPU ownership or a panel latch.",
   "Route the CPU scanout consumer through the existing global GPU completion query. A global sequence does not prove a producer submitted the correct surface.",
@@ -658,6 +660,7 @@ inputs = ["GOP vc-text=1 framebuffer console and USB CDC serial logging."]
 configuration = ["Add vc-text=1 when on-screen kernel text and serial mirroring are needed."]
 procedure = ["Capture early DarwinBoot and XNU console output on screen and serial."]
 findings = [
+  "The LED trial keeps the sent, rejected, fault and deferral counters. The optimized logging fixture now exercises nonzero values for all four.",
   "Log aggregate LED send, rejection, error and deferral counts without keystrokes or LED values. Verify the event setter, mailbox and final vtable target.",
   "Report aggregate work loop polls as yinput_ticks. Compare with ykb_obs, ytp_obs and frame counts to distinguish timer starvation from idle lines. No input contents.",
   "Record aggregate keyboard and touchpad observations in the existing boot log. Accept prior records without the optional precision counters. Do not capture key values or contact coordinates.",
