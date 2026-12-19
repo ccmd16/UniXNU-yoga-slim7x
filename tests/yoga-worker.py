@@ -3,6 +3,7 @@
 """Exercise the real worker, mapping lifetime and log writer with mock IOKit and USB."""
 import os
 from pathlib import Path
+import platform
 import runpy
 import subprocess
 import tempfile
@@ -30,7 +31,9 @@ with tempfile.TemporaryDirectory() as temp:
     functions = display[display.index("void yoga_xr10_copy_observed("):
                         display.index("void native_legacy_retirement_observed(")]
     (work / "display-sample.cpp").write_text("""
+#include "../yoga-dpu/YogaDp3Monitor.h"
 namespace display_test {
+static unsigned yoga_scanout_generation() { return 2; }
 unsigned validated, retired, rejected, faults, vsyncs, missed;
 unsigned stripedCopies=1, unstableCopies=1, scanoutGeneration=2;
 unsigned fenceStats[3]={0,1,3}, planeBad;
@@ -49,6 +52,19 @@ using display_test::yoga_xr10_copy_observed;
     compile_host = [os.environ.get("CXX", "c++"), "-std=c++17", "-Wall", "-Werror",
                     "-I", str(work), "-I", str(usb), str(root / "tests/yoga-worker.cpp")]
     subprocess.run([*compile_host, "-o", str(test)], check=True)
+    subprocess.run([str(test), "--pending"], timeout=15, check=True)
+    bot = work / "bot"
+    sources = [usb / "usb_msc.c", usb / "xhci.c"]
+    if platform.machine().lower() not in ("arm64", "aarch64"):
+        # No hardware is present. Mask only the two ARM instruction strings.
+        for src in sources:
+            text = src.read_text().replace('"yield"', '""').replace('"dsb sy"', '""')
+            (work / src.name).write_text(text)
+        sources = [work / src.name for src in sources]
+    subprocess.run([os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Werror", "-I", str(usb),
+                    root / "tests/yoga-worker-bot.c", *sources, "-o", bot], check=True)
+    subprocess.run([bot], timeout=15, check=True)
+    print("PASS: BOT timeouts preserve pending TRBs, DMA, tags and cache hits across log and journal attempts")
     # Use a different translation unit, like the real native archive: actual
     # ld64 has to replace both weak definitions with their strong variants.
     override = work / "kbd-override.cpp"
@@ -89,7 +105,7 @@ extern "C" uint64_t yoga_key_hold_snapshot() {
     return 2ull|(480ull<<16)|(65535ull<<32)|(3ull<<48);
 }
 extern "C" uint64_t yoga_key_sync_snapshot() {return 6ull|(3ull<<16)|(1ull<<32)|(1ull<<48);}
-extern "C" uint64_t yoga_key_attention_snapshot() {return 1ull<<32;}
+extern "C" uint64_t yoga_key_attention_snapshot() {return (19ull<<48)|(1ull<<32);}
 extern "C" uint64_t yoga_data_health() { return (1ull << 32) | (3u<<24) | 42; }
 extern "C" uint64_t yoga_data_shape() {
     return getenv("YOGA_TEST_RETIRED") ? (1432100ull<<42) | (291123ull<<21) | 123456 :
@@ -101,6 +117,11 @@ extern "C" unsigned test_yoga_bootstrap_count() { return calls; }
     with_keyboard = work / "test-strong-kbd"
     subprocess.run([*compile_host, "-DVERIFY_STRONG_YOGA_KBD_HOOKS", str(override),
                     "-o", str(with_keyboard)], check=True)
+    for case in ("off","not-one","input","critical","bad-id","header","io-off",
+                 "io-first","io-second","crc","ok"):
+        out = subprocess.check_output([str(with_keyboard),"--boot",case],timeout=15)
+        assert (b"could not read snapshot payload" in out) == case.startswith("io-")
+    print("PASS: boot service gates, no extra probes without logs, unreadable snapshots inhibit writes, CRC peer recovery")
     strong_log = work / "kbd-snapshot.bin"
     subprocess.run([str(with_keyboard), str(strong_log), "0"], timeout=15, check=True,
                    capture_output=True)
@@ -123,7 +144,8 @@ extern "C" unsigned test_yoga_bootstrap_count() { return calls; }
         counts = [b"0/0"] * 5
         counts[index] = b"3/1"
         assert b" fb_keys=" + b"/".join(counts) + b" " in packet
-    assert b"ykb_cancel=1 ykb_empty=2 ykb_invalid=3 ykb_filtered=4 ykb_cancel_stage=0/0/1" in strong
+    assert b"ykb_cancel=1 ykb_empty=2 ykb_invalid=3 ykb_filtered=4 ykb_cancel_stage=0/0/1 ykb_tail=19 " in strong
+    assert b" fb_dp3=0/0/0/0/0 " in strong
     assert b"root_err=0 ram_err=0 isc_err=7" in strong
     assert b" data_pages=42 data_reason=3 data_short=1" in strong
     assert b" data_shape=9/7/45 " in strong

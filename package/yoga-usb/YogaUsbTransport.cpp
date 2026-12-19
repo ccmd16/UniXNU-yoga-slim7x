@@ -7,9 +7,11 @@
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
 #include <kern/task.h>
+#include <kern/thread.h>
 #include <pexpert/pexpert.h>
 
 extern "C" void yoga_bootlog_start(void);
+extern "C" bool yoga_bootlog_ready(void);
 extern "C" __attribute__((weak,noinline)) void yoga_qup0_bootstrap(void) {}
 extern "C" void yoga_display_report(void) __attribute__((weak));
 extern "C" void yoga_gpu_power_report(void);
@@ -18,6 +20,7 @@ extern "C" bool yoga_cdc_active(void);
 extern "C" bool yoga_safe_mmio_rd32(const volatile uint32_t *, uint32_t *, uint64_t *);
 
 namespace {
+void startBoardServices();
 constexpr IOPhysicalAddress kRightXhciBase = 0x0a000000;
 constexpr IOByteCount kRightXhciBytes = 0x8000;
 constexpr IOByteCount kArenaBytes = 1024 * 1024;
@@ -151,7 +154,7 @@ bool yogaUsbStart(const char **reason)
     storageReady = true;
     printf("Yoga USB: right xHCI ready, %u sectors, root [%llu, %llu)\n",
            storage.sectors, (unsigned long long)firstSector, (unsigned long long)endSector);
-    yoga_bootlog_start();
+    startBoardServices();
     return true;
 }
 
@@ -258,7 +261,7 @@ bool yogaUsbLogRead(uint32_t block, uint8_t *bytes, uint32_t count)
 bool yogaUsbLogWrite(uint32_t block, const uint8_t *bytes, uint32_t count)
 {
     if (!block || !count || block >= logBlocks || count > logBlocks - block ||
-        count > YOGA_USB_READ_BYTES / 4096) return false;
+        count > YOGA_USB_READ_BYTES / 4096 || !yoga_usb_msc_dma_idle(&storage)) return false;
     memcpy(storage.buffer, bytes, count * 4096);
     return yoga_usb_msc_write(&storage, static_cast<uint32_t>(logSector + block * kSectorsPerBlock),
                               count * kSectorsPerBlock) == 0;
@@ -320,9 +323,10 @@ bool yogaJournalIO(bool write, uint32_t block, uint8_t *data, uint32_t count)
     const auto lba = static_cast<uint32_t>(journalSector + block * kSectorsPerBlock);
     bool ok;
     if (write) {
-        memcpy(storage.buffer, data, count * 4096);
+        const bool idle = yoga_usb_msc_dma_idle(&storage);
+        if (idle) memcpy(storage.buffer, data, count * 4096);
         const auto start = xhci_now_us();
-        const int rc = yoga_usb_msc_write(&storage, lba, count * kSectorsPerBlock);
+        const int rc = idle ? yoga_usb_msc_write(&storage, lba, count * kSectorsPerBlock) : -1;
         const int sync = rc ? 0 : yoga_usb_msc_sync(&storage);
         ok = !rc && !sync;
         const auto elapsed = xhci_now_us() - start;
@@ -516,6 +520,39 @@ bool yogaBootFlag(const char *flag) {
     unsigned enabled = 0;
     return PE_parse_boot_argn(flag, &enabled, sizeof(enabled)) && enabled == 1;
 }
+
+// Keep the existing asynchronous third-report attach and subsequent registry
+// retries. The real owner repeats the opt-in, exact nub and lease checks.
+void serviceInput(uint64_t report)
+{
+    if (report >= 3 && !yogaCriticalPending() && yogaBootFlag("ykb"))
+        yoga_qup0_bootstrap();
+}
+
+void sampler(void *, wait_result_t)
+{
+    const bool diagnostics = yoga_bootlog_ready();
+    for (uint64_t report = 1; ; ++report) {
+        if (diagnostics) yogaSampleReport();
+        else serviceInput(report);
+        IOSleep(report < 46 ? 4000 : 20000);
+    }
+}
+
+// Called once by the root owner before publishing media. An unavailable
+// snapshot region must not activate probes or suppress opted-in input.
+void startBoardServices()
+{
+    yoga_bootlog_start();
+    if (!yoga_bootlog_ready() && !yogaBootFlag("ykb")) return;
+    thread_t thread;
+    if (kernel_thread_start(sampler, nullptr, &thread) == KERN_SUCCESS) {
+        thread_deallocate(thread);
+    } else {
+        printf("Yoga USB: could not start the board service thread\n");
+    }
+}
+
 void yogaPeripheralUsbPreflight(unsigned index) {
     if (index >= 2 || !yogaBootFlag(index ? "yoga-usb-ss1-probe" : "yoga-usb-ss0-probe")) return;
     static_assert(yoga::kUsbProbeResources[0].controller != kRightXhciBase &&
@@ -696,8 +733,7 @@ void yogaSampleReport()
         yogaPeripheralUsbPreflight(0);
         yogaPeripheralUsbPreflight(1);
     }
-    if (current >= 3 && !yogaCriticalPending())
-        yoga_qup0_bootstrap();
+    serviceInput(current);
     if ((reports >= 30 || reports % 10 == 0) && yoga_display_report)
         yoga_display_report();
     yogaSampleProgress(current, 3);

@@ -20,6 +20,16 @@ struct yoga_usb_msc {
     uint8_t *command, *status, *buffer;
 };
 
+/* Caller owns the bus. A polling timeout does not cancel a TRB. Both
+ * directions share the BOT buffers, even across different commands. */
+static inline int yoga_usb_msc_dma_idle(const struct yoga_usb_msc *m)
+{
+    const uint32_t input = m->in_endpoint, output = m->out_endpoint;
+    return input >= 3 && input < XHCI_MAX_DCI && (input & 1u) &&
+           output >= 2 && output < XHCI_MAX_DCI && !(output & 1u) &&
+           !m->device.pending[input] && !m->device.pending[output];
+}
+
 int yoga_usb_msc_start(struct yoga_usb_msc *msc, uintptr_t mmio, uint8_t *dma,
                        uint64_t dma_bus, uint64_t dma_size);
 int yoga_usb_msc_read(struct yoga_usb_msc *msc, uint32_t lba, uint32_t sectors);

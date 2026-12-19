@@ -148,20 +148,21 @@ bool save(bool panic, bool *acquired = nullptr, bool queue = false)
     return committed;
 }
 
-bool validSnapshot(uint32_t slot, const Snapshot &old)
+enum class SnapshotStatus { Valid, Invalid, ReadError };
+SnapshotStatus checkSnapshot(uint32_t slot, const Snapshot &old)
 {
     if (memcmp(old.magic, "YOGASNP1", 8) || !old.sequence || old.sequence == UINT64_MAX ||
         !old.bytes || old.bytes != (old.total>kLogBytes?kLogBytes:old.total) ||
-        old.panic>1 || old.reserved) return false;
+        old.panic>1 || old.reserved) return SnapshotStatus::Invalid;
     uint32_t crc = UINT32_MAX;
     for (uint32_t offset = 0; offset < old.bytes; offset += kChunkBytes) {
         const uint32_t bytes = old.bytes - offset < kChunkBytes ? old.bytes - offset : kChunkBytes;
         if (!yogaUsbLogRead(slot + 1 + offset / kBlockBytes, transfer, (bytes + kBlockBytes - 1) / kBlockBytes)) {
-            return false;
+            return SnapshotStatus::ReadError;
         }
         crc = crcUpdate(crc, transfer, bytes);
     }
-    return ~crc == old.crc;
+    return ~crc == old.crc ? SnapshotStatus::Valid : SnapshotStatus::Invalid;
 }
 
 // Only the sampler writes progress. A single word keeps report and phase
@@ -172,14 +173,6 @@ uint64_t criticalState;
 void writerStage(uint64_t tick, unsigned stage) {
     __atomic_store_n(&writerState, (tick << 8) | stage, __ATOMIC_RELEASE);
 }
-void sampler(void *, wait_result_t)
-{
-    for (uint64_t report = 1; ; ++report) {
-        yogaSampleReport();
-        IOSleep(report < 46 ? 4000 : 20000);
-    }
-}
-
 void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
 {
     // Single reservation. A console producer can interrupt this writer
@@ -266,6 +259,8 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
         literal(" fb_wash="); decimal(display.washSamples); literal("/"); decimal(display.washTop);
         literal("/"); decimal(display.washBody); literal("/"); decimal(display.washBoth);
         literal("/"); decimal(display.washReturns);
+        literal(" fb_dp3="); decimal(display.dp3[0]);
+        for(unsigned i=1;i<5;++i) {literal("/"); decimal(display.dp3[i]);}
         literal(" fb_keys=");
         for (unsigned i=0;i<yoga::WashInput::Count;i++) {
             if (i) literal("/");
@@ -350,6 +345,7 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
         if (at) {
             literal(" ykb_cancel_stage="); decimal(at&65535); literal("/");
             decimal((at>>16)&65535); literal("/"); decimal((at>>32)&65535);
+            literal(" ykb_tail="); decimal(at>>48);
         }
         const auto sync=yoga_key_sync_snapshot();
         if(sync) {
@@ -596,6 +592,7 @@ extern "C" void yoga_bootlog_start(void)
     }
     // Read the committed headers before writing a new generation.
     constexpr uint32_t slots[] = {1, 1 + kSlotBlocks};
+    uint64_t candidate = 1;
     for (uint32_t slot : slots) {
         if (!yogaUsbLogRead(slot, transfer, 1)) {
             printf("Yoga boot log: could not read the snapshot headers\n");
@@ -603,10 +600,17 @@ extern "C" void yoga_bootlog_start(void)
         }
         Snapshot old;
         memcpy(&old, transfer, sizeof(old));
-        if (old.sequence >= nextSequence && validSnapshot(slot, old)) {
-            nextSequence = old.sequence + 1;
+        if (old.sequence < candidate) continue;
+        // A bad CRC permits recovery from the peer. A failed read leaves
+        // the newest generation unknown: never overwrite either slot.
+        const auto status = checkSnapshot(slot, old);
+        if (status == SnapshotStatus::ReadError) {
+            printf("Yoga boot log: could not read snapshot payload at block %u, saving disabled\n", slot);
+            return;
         }
+        if (status == SnapshotStatus::Valid) candidate = old.sequence + 1;
     }
+    nextSequence = candidate;
     previousBoot=nextSequence>1;
     __atomic_store_n(&ready, true, __ATOMIC_RELEASE);
     printf("Yoga boot log: verified external log region\n");
@@ -615,11 +619,6 @@ extern "C" void yoga_bootlog_start(void)
         thread_deallocate(thread);
     } else {
         printf("Yoga boot log: could not start the snapshot worker\n");
-    }
-    if (kernel_thread_start(sampler, nullptr, &thread) == KERN_SUCCESS) {
-        thread_deallocate(thread);
-    } else {
-        printf("Yoga boot log: could not start the sampler\n");
     }
 }
 

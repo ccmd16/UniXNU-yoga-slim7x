@@ -98,9 +98,15 @@ struct IOBufferMemoryDescriptor {
     void *getBytesNoCopy() { return nullptr; }
 };
 inline IOLock *IOLockAlloc() { return nullptr; }
-inline void IOLockLock(IOLock *) { ++queued; }
-inline void IOLockUnlock(IOLock *) {}
-inline bool IOLockTryLock(IOLock *) { ++tries; return !deny; }
+static bool ioLocked;
+inline void IOLockLock(IOLock *) { assert(!ioLocked); ioLocked = true; ++queued; }
+inline void IOLockUnlock(IOLock *) { assert(ioLocked); ioLocked = false; }
+inline bool IOLockTryLock(IOLock *) {
+    ++tries;
+    if (deny || ioLocked) return false;
+    ioLocked = true;
+    return true;
+}
 inline void IODelay(unsigned us) {
     assert(us == 50);
     if (++pauses == unlockAt) unlockDMA();

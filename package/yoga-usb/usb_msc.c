@@ -42,6 +42,7 @@ static int bulk(struct yoga_usb_msc *m, uint32_t endpoint, uint8_t *data, uint32
 
 static int command(struct yoga_usb_msc *m, const uint8_t *cdb, uint8_t length, uint32_t bytes, int input)
 {
+    if (!yoga_usb_msc_dma_idle(m)) return -1;
     memset(m->command, 0, 31);
     put_le32(m->command, 0x43425355u);
     put_le32(m->command + 4, ++m->tag);

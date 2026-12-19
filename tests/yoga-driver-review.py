@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Run the independent Yoga driver suites on an AArch64 Linux build host."""
+import argparse
+import concurrent.futures
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+PY = [sys.executable, "-B"]
+
+
+def run_suite(label, commands):
+    for cmd in commands:
+        print(f"[{label}] {' '.join(map(str, cmd))}", flush=True)
+        # Keep diagnostic output together, even when multiple compilers run.
+        p = subprocess.run(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if p.returncode:
+            print(p.stdout, flush=True)
+            return False
+        print('\n'.join(line for line in p.stdout.splitlines() if
+                        line.startswith(("PASS", "test result:", "test-snap", "Yoga panel", "QEMU",
+                                         "Standalone", "arm64e", "XR10", "Release sweep"))), flush=True)
+    return True
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    for dep in ("framework", "snapintosh", "sql_display", "gop", "metal"):
+        cli.add_argument(dep, type=Path)
+    cli.add_argument("--layout-git", default="git", help="git.exe for a Windows worktree viewed from WSL")
+    args = cli.parse_args()
+    core, snap, sql, gop, metal = (p.resolve(strict=True) for p in
+                                   (args.framework, args.snapintosh, args.sql_display, args.gop, args.metal))
+    if sys.platform != "linux" or os.uname().machine != "aarch64" or not __debug__:
+        cli.error("Use AArch64 Linux with Python assertions enabled")
+    os.environ.update(CC="clang", CXX="clang++", PYTHONDONTWRITEBYTECODE="1",
+                      CARGO_NET_OFFLINE="true", SANITIZE="1")
+    os.environ.setdefault("LLVM_AR", "llvm-ar-18")
+    with tempfile.TemporaryDirectory(prefix="yoga-offline-") as temp:
+        d = Path(temp)
+        suites = {
+            "keyboard": [
+                [*PY, "tests/yoga-qup0-adt.py"],
+                [*PY, "tests/yoga-input-prefix-layout.py", snap, "--git", args.layout_git],
+                [*PY, "tools/test-yoga-snap-donor.py", snap, "--sweep-release",
+                 "--arm64e-objects", d/"keyboard.a"]],
+            "display": [
+                [*PY, "tests/yoga-xr10-upstream-fence.py", gop],
+                [*PY, "tests/yoga-present-90hz.py"],
+                [*PY, "tests/yoga-dpu-timing.py", gop, sql, "--qemu", "--link"],
+                [*PY, "tests/yoga-dpu-dp3.py", sql]],
+            "gpu": [
+                [*PY, "tests/yoga-metal-abi.py", metal, core/"drivers/Adreno740"],
+                [*PY, "tests/yoga-metal-heap.py", metal],
+                [*PY, "tests/yoga-pm4-sysmem.py", metal]],
+            "board": [
+                [*PY, "tests/yoga-peripherals.py"],
+                [*PY, "tests/yoga-launch-policy.py", core],
+                ["bash", "tests/yoga-114-host.sh", snap/"Snapintosh/drivers/snap-i2c-hid/src"]],
+        }
+        for name in ("yoga-xr10-dense-latency", "yoga-xr10-transfer", "yoga-flush-pool"):
+            build = ["clang++", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
+                     "-Ipackage/yoga-usb", f"tests/{name}.cpp", "-o", d/name]
+            suites["display"].extend([
+                [*build, "-fsanitize=address,undefined", "-fno-sanitize-recover=all"],
+                [d/name], [*build, "-static"], ["qemu-aarch64", d/name]])
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            jobs = {name: pool.submit(run_suite, name, suite) for name, suite in suites.items()}
+            failed = [name for name, job in jobs.items() if not job.result()]
+    if failed:
+        raise SystemExit("FAILED: " + ", ".join(failed))
+    print("PASS four offline suites. No full kernel link or hardware run.")
+
+
+if __name__ == "__main__":
+    main()

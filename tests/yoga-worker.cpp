@@ -39,8 +39,26 @@ volatile uint32_t armcpu_core_timer[12], armcpu_core_sgi[12], armcpu_cpu_init_co
 static uint8_t media[kFileBlocks * 4096], dma[kChunkBytes];
 static unsigned ticks, syncs, sampled;
 static bool fail;
+// Each boot case runs in a fresh process. Record the scheduled entries,
+// then drive the real service loop against only the synthetic media.
+static constexpr uint32_t logBase=8;
+static bool bootCase, logArgs;
+static unsigned inputFlag=1, mediaReads, mediaWrites, launches, releases;
+static uint32_t failedBlock=UINT32_MAX;
+using ThreadMain=void (*)(void *,int);
+static ThreadMain entries[2];
 void unlockDMA() { releaseBus(); }
 bool PE_parse_boot_argn(const char *name, void *value, unsigned size) {
+    if (!strcmp(name,"ykb")) {
+        assert(size==sizeof(inputFlag));
+        *static_cast<unsigned *>(value)=inputFlag;
+        return inputFlag!=0;
+    }
+    if (bootCase && logArgs && !strcmp(name,"yoga-usb-log-lba")) {
+        assert(size==sizeof(uint64_t));
+        *static_cast<uint64_t *>(value)=logBase;
+        return true;
+    }
     const bool enabled = (!strcmp(name, "yoga-hid-probe") && probeMode != ProbeMode::Off && probeMode != ProbeMode::LabOnly) ||
                          (!strcmp(name, "yoga-hid-lab-prereqs") && probeMode >= ProbeMode::LabReady) ||
                          (!strcmp(name, "yoga-usb-census") && censusEnabled);
@@ -49,12 +67,38 @@ bool PE_parse_boot_argn(const char *name, void *value, unsigned size) {
     *static_cast<unsigned *>(value) = 1;
     return true;
 }
-bool PE_parse_boot_arg_str(const char *, char *, unsigned) { return false; }
-int kernel_thread_start(void (*)(void *, int), void *, void **) { return 1; }
-void thread_deallocate(void *) { abort(); }
+bool PE_parse_boot_arg_str(const char *name, char *value, unsigned size) {
+    if (!bootCase || !logArgs || strcmp(name,"yoga-usb-log-id")) return false;
+    assert(size==33);
+    memset(value,'0',32); value[32]=0;
+    return true;
+}
+int kernel_thread_start(ThreadMain fn, void *arg, void **thread) {
+    assert(bootCase && !arg && launches<2);
+    entries[launches]=fn;
+    *thread=&entries[launches++];
+    return KERN_SUCCESS;
+}
+void thread_deallocate(void *thread) {
+    assert(releases<launches && thread==&entries[releases]);
+    ++releases;
+}
 int yoga_usb_msc_start(yoga_usb_msc *, uintptr_t, uint8_t *, uint64_t, uint64_t) { return 1; }
-int yoga_usb_msc_read(yoga_usb_msc *, uint32_t, uint32_t) { abort(); }
+int yoga_usb_msc_read(yoga_usb_msc *disk, uint32_t lba, uint32_t sectors) {
+    assert(bootCase && disk==&storage && storage.buffer==dma && lba>=logBase);
+    assert(!(lba%8) && sectors && !(sectors%8) && sectors<=128 &&
+           lba-logBase+sectors<=sizeof(media)/512);
+    ++mediaReads;
+    if ((lba-logBase)/8==failedBlock) return -1;
+    memcpy(dma,media+(lba-logBase)*512,sectors*512);
+    return 0;
+}
 int yoga_usb_msc_write(yoga_usb_msc *, uint32_t lba, uint32_t sectors) {
+    if (bootCase) {
+        assert(lba>=logBase);
+        lba-=logBase;
+        ++mediaWrites;
+    }
     assert(busy && lba >= 8 && sectors <= 128 && lba + sectors <= sizeof(media) / 512);
     if (fail) return 1;
     memcpy(media + lba * 512, dma, sectors * 512);
@@ -62,8 +106,50 @@ int yoga_usb_msc_write(yoga_usb_msc *, uint32_t lba, uint32_t sectors) {
 }
 int yoga_usb_msc_sync(yoga_usb_msc *) { ++syncs; return 0; }
 
+static int testPendingDMA() {
+    storageReady = true;
+    storage.buffer = dma;
+    firstSector = 8;
+    endSector = 16;
+    logSector = 16;
+    logBlocks = 3;
+    journalSector = 40;
+    readCache.data = media;
+    const unsigned slot = readCache.insert(1);
+    readCache.tags[slot] = 2;
+    memset(media + slot * 4096, 0x52, 4096);
+    uint8_t page[4096] = {}, saved[4096] = {};
+    memset(dma, 0xa5, sizeof(dma));
+    memcpy(saved, dma, sizeof(saved));
+    const uint32_t endpoints[] = {storage.in_endpoint, storage.out_endpoint};
+    for (auto ep : endpoints) {
+        storage.device.pending[ep] = 0x100;
+        // A cache hit owns a separate buffer and never posts a TRB.
+        assert(yogaUsbRead4k(0, 1, 1, page) == kIOReturnSuccess && page[0] == 0x52);
+        assert(yogaUsbLogLock(true));
+        assert(!yogaUsbLogWrite(1, page, 1));
+        yogaUsbLogUnlock(true);
+        assert(!yogaJournalIO(true, 1, page, 1));
+        assert(!busy && !ioLocked && !syncs && !pauses && !memcmp(dma, saved, sizeof(saved)));
+        assert(storage.device.pending[ep] == 0x100);
+        storage.device.pending[ep] = 0; // model a completed transfer
+    }
+    assert(yogaJournalIO(true, 1, page, 1) && syncs == 1 && !busy && !ioLocked);
+    assert(!memcmp(media + (journalSector + 8) * 512, page, sizeof(page)));
+    return 0;
+}
+
 struct Finished {};
 void IOSleep(unsigned ms) {
+    if (bootCase) {
+        assert(ms==4000 && !busy);
+        ++sampled;
+#ifdef VERIFY_STRONG_YOGA_KBD_HOOKS
+        if (sampled<=2) assert(test_yoga_bootstrap_count()==0);
+#endif
+        if (sampled==4) throw Finished{};
+        return;
+    }
     if (ms != 2000) {
         ++sampled;
         assert(ms == (sampled < 46 ? 4000u : 20000u));
@@ -90,8 +176,84 @@ void IOSleep(unsigned ms) {
     yoga_bootlog_putc('x');
 }
 
+#ifdef VERIFY_STRONG_YOGA_KBD_HOOKS
+static void prepareSnapshot(uint32_t slot,uint64_t seq) {
+    const uint32_t n=kChunkBytes+11;
+    auto *payload=media+(slot+1)*kBlockBytes;
+    memset(payload,static_cast<uint8_t>(seq),n);
+    Snapshot h={{'Y','O','G','A','S','N','P','1'},seq,n,n,~crcUpdate(UINT32_MAX,payload,n),0,0};
+    memcpy(media+slot*kBlockBytes,&h,sizeof(h));
+}
+
+static int testBoot(const char *which) {
+    bootCase=true;
+    auto is=[&](const char *s){return !strcmp(which,s);};
+    logArgs=!is("off") && !is("not-one") && !is("input") && !is("critical");
+    inputFlag=(is("off") || is("io-off")) ? 0 : is("not-one") ? 2 : 1;
+    storageReady=true;
+    storage.buffer=dma;
+    storage.sectors=logBase+kFileBlocks*8+16;
+    firstSector=storage.sectors-16;
+    endSector=storage.sectors;
+    const uint32_t blocks=kFileBlocks, a=1, b=1+kSlotBlocks;
+    memcpy(media,"YOGALOG1",8);
+    memcpy(media+24,&blocks,sizeof(blocks));
+    prepareSnapshot(a,101);
+    prepareSnapshot(b,is("io-second")?102:100);
+    if(is("bad-id")) media[8]=1;
+    if(is("header")) failedBlock=b;
+    if(is("io-first") || is("io-off")) failedBlock=a+1+kChunkBytes/kBlockBytes;
+    if(is("io-second")) failedBlock=b+1+kChunkBytes/kBlockBytes;
+    if(is("crc")) media[(a+1)*kBlockBytes+kChunkBytes]^=1;
+    if(is("critical")) yoga_critical_stage(173,1);
+    const bool logging=is("ok") || is("crc");
+    const unsigned expectedThreads=logging ? 2u : inputFlag==1 ? 1u : 0u;
+    startBoardServices();
+    assert(launches==expectedThreads && releases==launches);
+    assert(yoga_bootlog_ready()==logging && !mediaWrites && !syncs);
+    if(!logArgs) assert(!mediaReads);
+    if(is("io-first") || is("io-off")) assert(mediaReads==4);
+    if(is("io-second")) assert(mediaReads==7);
+    if(is("header")) assert(mediaReads==5);
+    if(logging) {
+        assert(entries[0]==worker && previousBoot);
+        assert(nextSequence==(is("crc")?101u:102u));
+        // Only the other slot may change when committing after recovery.
+        const uint32_t retained=is("crc") ? b : a;
+        const uint32_t oldCrc=crcUpdate(UINT32_MAX,media+retained*kBlockBytes,kSlotBlocks*kBlockBytes);
+        yoga_bootlog_putc('x');
+        assert(save(false) && syncs==2 && mediaWrites==2);
+        assert(oldCrc==crcUpdate(UINT32_MAX,media+retained*kBlockBytes,kSlotBlocks*kBlockBytes));
+    } else {
+        const unsigned prior=mediaReads;
+        assert(!previousBoot && nextSequence==1 && !yoga_bootlog_panic());
+        yoga_bootlog_critical();
+        assert(mediaReads==prior && !mediaWrites && !syncs);
+    }
+    if(launches) {
+        assert(entries[launches-1]==sampler);
+        try { entries[launches-1](nullptr,0); } catch(Finished &) {}
+        assert(sampled==4);
+    }
+    assert(test_yoga_bootstrap_count()==((inputFlag==1 && !is("critical"))?2u:0u));
+    if(!logging) {
+        assert(!maps && !reads && !probeMaps && !gateReads && !probeReads && !censusQueries);
+        assert(!displayReports && !powerReports && !pulses && !collecting && !progress);
+    } else assert(collecting && maps==4 && pulses==1);
+    if(transfer) IOFree(transfer,kChunkBytes);
+    if(captureTail) IOFree(captureTail,kLogBytes-kEarlyBytes);
+    return 0;
+}
+#endif
+
 int main(int argc, char **argv) {
+    storage.in_endpoint = 3;
+    storage.out_endpoint = 2;
+    if (argc == 2 && !strcmp(argv[1], "--pending")) return testPendingDMA();
     assert(argc == 3);
+#ifdef VERIFY_STRONG_YOGA_KBD_HOOKS
+    if(!strcmp(argv[1],"--boot")) return testBoot(argv[2]);
+#endif
     const int mode = atoi(argv[2]);
     probeMode = static_cast<ProbeMode>(mode);
     assert(yogaHidResult() == nullptr);
