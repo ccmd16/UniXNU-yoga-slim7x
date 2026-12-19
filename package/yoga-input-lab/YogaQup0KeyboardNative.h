@@ -73,7 +73,7 @@ struct NativeKeyboardTransport {
 #if defined(YOGA_RELATIVE_EVENT_TRIAL)
     yoga_pointer_worker pointer{};
     bool usePointer=false;
-    yoga_shared_poll pair{YOGA_SNAP_KEYBOARD, false, 0, 0, 0};
+    yoga_shared_poll pair{YOGA_SNAP_KEYBOARD, false, 0, 0, 0, 0, 0};
     // Preserve ytp_evt numbering. State 1 now waits for actual legacy
     // reports. State 4 was the old pre-SET GET_REPORT success.
     enum ModeStage : uint8_t { Legacy=0,AwaitMouse,Select,Check,Already,Verified,
@@ -130,7 +130,15 @@ struct NativeKeyboardTransport {
     static void pause(void *p,uint32_t us) {if(exclusive(p) && us<=100) IODelay(us);}
 
     static bool read(void *p,uint32_t off,uint32_t *v) {
-        if(!v || !exclusive(p)) return false;
+        return readChecked(p,off,v)==1;
+    }
+    static int readLive(const struct yoga_snap_lease *l,uint32_t off,uint32_t *v) {
+        if(!l || !l->owner || l!=&self(l->owner)->lease || l->read!=read ||
+           l->exclusive!=exclusive || l->irq_quiesced!=exclusive) return -1;
+        return readChecked(l->owner,off,v);
+    }
+    static int readChecked(void *p,uint32_t off,uint32_t *v) {
+        if(!v || !exclusive(p)) return -1;
         switch(off) {
         case GENI_STATUS: case GENI_SER_M_CLK_CFG: case GENI_IF_DISABLE_RO:
         case GENI_FW_REVISION_RO: case GENI_BYTE_GRAN: case GENI_DMA_MODE_EN:
@@ -153,7 +161,51 @@ struct NativeKeyboardTransport {
         if(writeChecked(p,GENI_M_CMD0,cmd,&withdrawn,mask)) return 1;
         return withdrawn ? 0 : -1;
     }
-    static bool writeChecked(void *p,uint32_t off,uint32_t value,bool *withdrawn,uint32_t mask) {
+    // As in SnapI2CHID step_running, use a single fresh attention sample
+    // to admit each read. Keep our additional independent pre-CMD0 check.
+    // Neither a previous tick nor a pulse which already ended can launch.
+    static scoped_geni_key_launch launchKeyboardRead(const yoga_snap_lease *l,
+            uint32_t cmd,uint32_t mask,uint32_t length) {
+        if(!l || !l->owner || l!=&self(l->owner)->lease || l->read!=read ||
+           l->write!=write || l->exclusive!=exclusive || l->irq_quiesced!=exclusive ||
+           l->clocks!=stableClock || l->attention!=attention)
+            return SCOPED_KEY_LAUNCH_FAULT;
+        auto *x=self(l->owner);
+        auto &s=x->worker.input;
+        auto fail=[&s](uint32_t cause) {
+            if(!s.first_denial) s.first_denial=cause;
+            return SCOPED_KEY_LAUNCH_FAULT;
+        };
+        if(!exclusive(x)) return fail(SCOPED_GENI_DENY_LEASE);
+        constexpr uint32_t readCmd=(GENI_I2C_OP_READ<<GENI_OPCODE_SHIFT)|
+                                   (YOGA_BOARD_KBD_ADDRESS<<GENI_I2C_ADDR_SHIFT);
+        if(!s.online || s.owner!=l || s.target!=YOGA_SNAP_KEYBOARD || !s.route.keyboard_ready ||
+           x->ledTail || x->controlWord || cmd!=readCmd || mask!=x->initialIrq ||
+           length!=s.report.descriptor.max_input || length<3 || length>I2C_HID_MAX_INPUT)
+            return fail(SCOPED_GENI_DENY_WRITE_POLICY);
+#if defined(YOGA_RELATIVE_EVENT_TRIAL)
+        if(x->pair.selected!=YOGA_SNAP_KEYBOARD || x->keyIO.id || x->modeIO.id)
+            return fail(SCOPED_GENI_DENY_WRITE_POLICY);
+#endif
+        ClockSnapshot before{};
+        if(!x->resource.sampleKeyboardClock(before,true))
+            return fail(SCOPED_GENI_DENY_CLOCK_SOURCE);
+        uint32_t irq=0;
+        if(!read(x,GENI_M_IRQ_EN,&irq) || irq!=mask) return fail(SCOPED_GENI_DENY_IRQ_CHANGED);
+        const int ready=attention(x,YOGA_SNAP_KEYBOARD);
+        if(!exclusive(x)) return fail(SCOPED_GENI_DENY_LEASE);
+        if(!ready) return SCOPED_KEY_QUIET;
+        if(ready!=1) return fail(SCOPED_GENI_DENY_INITIAL_GPIO);
+        if(!write(x,GENI_I2C_RX_TRANS_LEN,length)) return fail(SCOPED_GENI_DENY_ARM_READ_LENGTH);
+        const int status=readChecked(x,GENI_M_IRQ_EN,&irq);
+        if(status!=1) return fail(status<0 ? SCOPED_GENI_DENY_LEASE : SCOPED_GENI_DENY_READ_CALLBACK);
+        if(irq!=mask) return fail(SCOPED_GENI_DENY_IRQ_CHANGED);
+        bool withdrawn=false;
+        if(writeChecked(x,GENI_M_CMD0,cmd,&withdrawn,mask,&before)) return SCOPED_KEY_LAUNCHED;
+        return withdrawn ? SCOPED_KEY_WITHDRAWN : SCOPED_KEY_LAUNCH_FAULT;
+    }
+    static bool writeChecked(void *p,uint32_t off,uint32_t value,bool *withdrawn,uint32_t mask,
+                             const ClockSnapshot *before=nullptr) {
         if(!exclusive(p)) return false;
         auto *x=self(p);
         if(withdrawn) {
@@ -207,11 +259,13 @@ struct NativeKeyboardTransport {
         } else
 #endif
         switch(off) {
-        case GENI_M_CMD0:
+        case GENI_M_CMD0: {
             // This final board check runs after the shared transport has
             // armed RX. Preserve its cause before the generic write callback
             // can only report false. Do not re-read hardware to diagnose it.
-            if(!stableClock(p)) {
+            ClockSnapshot after{};
+            if(before ? (!withdrawn || !x->resource.sampleKeyboardClock(after,false) ||
+                          !same(*before,after)) : !stableClock(p)) {
                 auto &input=x->currentInput();
                 if(input.attempted && !input.first_denial)
                     input.first_denial=SCOPED_GENI_DENY_CLOCK_SOURCE;
@@ -233,6 +287,7 @@ struct NativeKeyboardTransport {
                 value!=((GENI_I2C_OP_WRITE<<GENI_OPCODE_SHIFT)|dev|GENI_I2C_STOP_STRETCH)))
                 return false;
             break;
+        }
         case GENI_M_IRQ_CLEAR:
             if(!value || (value & ~GENI_IRQ_EVENTS)) return false;
             break;
@@ -261,8 +316,8 @@ struct NativeKeyboardTransport {
         default:return false;
         }
         if(withdrawn) {
-            // stableClock() above samples sixteen registers. Check the
-            // mask and GPIO here, not before that window. A definite high
+            // The second clock sample is complete. Check the mask and
+            // GPIO here, not before that window. A definite high
             // level permits RX-length rollback only; a fault must retire.
             auto &input=x->worker.input;
             uint32_t irq=0;
@@ -282,6 +337,7 @@ struct NativeKeyboardTransport {
                 return false;
             }
         }
+        if(!withdrawn && off==GENI_M_CMD0 && !exclusive(p)) return false;
         if(!x->writeView->getVirtualAddress() || off>0xffc || (off&3u)) return false;
         auto *r=reinterpret_cast<volatile uint32_t *>(x->writeView->getVirtualAddress()+off);
         uint64_t esr=0;
@@ -343,7 +399,7 @@ struct NativeKeyboardTransport {
             stopSerialized();return YOGA_SNAP_UNREADY;
         }
         lease={this,ResourceClaim::QupAddress,exclusive,read,write,micros,pause,stableClock,
-               exclusive,attention,commitKeyboardRead};
+               exclusive,attention,commitKeyboardRead,launchKeyboardRead,readLive};
         yoga_keyboard_publisher pub{ioserviceOwner,attachOutput,deliverOutput,detachOutput};
 #if defined(YOGA_RELATIVE_EVENT_TRIAL)
         if(usePointer) pub={ioserviceOwner,yoga_event_keyboard_start,
@@ -402,7 +458,7 @@ struct NativeKeyboardTransport {
 #if defined(YOGA_RELATIVE_EVENT_TRIAL)
     // A vanished IRQ may have been a release. A timer can schedule a
     // query, but neither silence nor a timeout can release a key.
-    bool checkHeld(uint32_t lostBeforePoll) {
+    bool checkHeld() {
         auto &k=worker.input;
         if(queryDisabled || initStep!=6) return true;
         bool any=false;
@@ -410,9 +466,7 @@ struct NativeKeyboardTransport {
         const uint64_t now=micros(this);
         if(!any || k.route.keys.modifiers || k.route.keys.consumer || pair.key_published) {
             lastKeyAt=now;
-            // A withdrawal ends this FIFO pass, so any one observed during
-            // a publishing pass happened after its final accepted report.
-            beforeLost=pair.key_published?lostBeforePoll:k.withdrawn;
+            beforeLost=pair.key_published?pair.withdrawn_at_frame:k.withdrawn;
             queryAttempts=0;
             quietProof=false;
             return true;
@@ -521,8 +575,7 @@ struct NativeKeyboardTransport {
             modeStage=Select;
         }
         const bool set=modeStage==Select;
-        bool held=k.route.keys.modifiers || k.route.keys.consumer;
-        for(auto usage:k.route.keys.keys) held|=usage!=0;
+        const bool held=yoga_key_held(&k.route.keys);
         if(modeAttention || pair.key_published || s.route.pointer.buttons ||
            pointer.buttons || held) {
             modeIdleSince=0;
@@ -636,9 +689,8 @@ struct NativeKeyboardTransport {
 #if defined(YOGA_RELATIVE_EVENT_TRIAL)
         if(usePointer) {
             modeAttention=false;
-            const auto lostBeforePoll=worker.input.withdrawn;
             result=yoga_poll_pair(&pair,&worker,&pointer,wire,sizeof(wire));
-            if(result!=YOGA_INPUT_RETIRED && initStep>=4 && (!pumpMode() || !checkHeld(lostBeforePoll))) {
+            if(result!=YOGA_INPUT_RETIRED && initStep>=4 && (!pumpMode() || !checkHeld())) {
                 pair.retired=true;
                 result=YOGA_INPUT_RETIRED;
             }

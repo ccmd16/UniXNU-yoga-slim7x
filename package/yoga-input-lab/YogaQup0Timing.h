@@ -42,11 +42,8 @@ template <class Read> constexpr bool sample(Read &read, ClockSnapshot &x) {
     return offset && read(GccBase+offset,x.cfg) && read(GeniBase+GeniSelect,x.selected) &&
            read(GeniBase+GeniDivider,x.divider) && read(GeniBase+GeniScl,x.scl);
 }
-template <class Read> constexpr Timing timing(Read &read, bool provenSelect, uint32_t selection) {
-    if(!provenSelect) return Timing::ClockSelectionUnproven;
-    ClockSnapshot first{}, second{};
-    if(!sample(read,first) || !sample(read,second)) return Timing::Unreadable;
-    if(!same(first,second) || (first.root & 0xf1u)) return Timing::Changing; // update or dirty fields
+constexpr Timing qualify(const ClockSnapshot &first, uint32_t selection) {
+    if(first.root & 0xf1u) return Timing::Changing; // update or dirty fields
     if((first.branch | first.root) & (1u<<31)) return Timing::Halted;
     if(!rcgHasMatchingXo(first.cfg)) return Timing::ParentUnknown;
     if(first.selected!=selection) return Timing::ClockSelectionUnproven;
@@ -54,6 +51,13 @@ template <class Read> constexpr Timing timing(Read &read, bool provenSelect, uin
     // does not claim measured pulse widths or substitute the Linux timing tuple.
     if(first.divider!=YOGA_BOARD_GENI_DIVIDER || first.scl!=YOGA_BOARD_COMMON_IRQ_SCL) return Timing::TimingNotQualified;
     return Timing::Good;
+}
+template <class Read> constexpr Timing timing(Read &read, bool provenSelect, uint32_t selection) {
+    if(!provenSelect) return Timing::ClockSelectionUnproven;
+    ClockSnapshot first{}, second{};
+    if(!sample(read,first) || !sample(read,second)) return Timing::Unreadable;
+    if(!same(first,second)) return Timing::Changing;
+    return qualify(first,selection);
 }
 
 /* Low level is device attention, not an IRQ claim. Evaluate only after the

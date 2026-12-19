@@ -213,14 +213,15 @@ class YogaQup0KeyboardOwner final : public IOService {
             auto sat=[](uint32_t n)->uint64_t {return n>65535?65535:n;};
             __atomic_store_n(&gYogaKeyPoll,sat(k.withdrawn)|(sat(k.empty)<<16)|
                 (sat(k.malformed)<<32)|(sat(k.ignored)<<48),__ATOMIC_RELEASE);
-            __atomic_store_n(&gYogaKeyAttention,sat(k.withdrawn_at_start)|
-                (sat(k.withdrawn_before_length)<<16)|(sat(k.withdrawn_restored_length)<<32),__ATOMIC_RELEASE);
+            uint64_t attention=sat(k.withdrawn_at_start)|
+                (sat(k.withdrawn_before_length)<<16)|(sat(k.withdrawn_restored_length)<<32);
             unsigned frames=result==YOGA_INPUT_FRAME?1u:0u;
             bool pointerReport=false;
             auto issue=YOGA_QUERY_NONE;
 #if defined(YOGA_RELATIVE_EVENT_TRIAL)
             if(owner->device.usePointer) {
                 const auto &pair=owner->device.pair;
+                attention|=uint64_t(pair.key_tail_frames)<<48;
                 issue=dev.lastBadReply;
                 __atomic_store_n(&gYogaKeySync,sat(dev.queries)|(sat(dev.queryHeld)<<16)|
                     (sat(dev.queryInvalid)<<32)|(sat(dev.queryReleased)<<48),__ATOMIC_RELEASE);
@@ -233,6 +234,7 @@ class YogaQup0KeyboardOwner final : public IOService {
                     __atomic_store_n(&gYogaRetiredEndpoint,uint32_t(pair.selected),__ATOMIC_RELEASE);
             }
 #endif
+            __atomic_store_n(&gYogaKeyAttention,attention,__ATOMIC_RELEASE);
             owner->recordKeyFrames(frames);
             __atomic_store_n(&keyHold,owner->held.observe(k.route.keys,finish,issue),__ATOMIC_RELEASE);
             if(result==YOGA_INPUT_RETIRED) {

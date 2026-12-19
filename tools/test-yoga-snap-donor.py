@@ -20,6 +20,8 @@ def git(repo, *args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('snapintosh', type=Path, help='local donor git checkout; no download or checkout change')
+    parser.add_argument('--sweep-release', action='store_true',
+                        help='inject a refusal at each owner check and MMIO read of a paired keyboard release')
     parser.add_argument('--arm64e-objects', type=Path,
                         help='new path for an opt-in, freestanding ARM64e iOS 27.0 compile-only archive')
     args = parser.parse_args()
@@ -124,10 +126,12 @@ def main():
                            check=True, timeout=60)
             subprocess.run([str(probe)], check=True, timeout=120)
             if flags:
+                if args.sweep_release:
+                    subprocess.run([str(probe),'sweep-release'],check=True,timeout=120)
                 for name in ('ok','empty','alias','active','ignored','nack','loss'):
                     subprocess.run([str(probe),'mode-'+name],check=True,timeout=20)
                 for name in ('ok','held','last','empty','wrong','length','reserved','interrupted',
-                             'queue','denied','burst','budget','sametick'):
+                             'queue','denied','burst','budget','sametick','tail','tail-fault','continuous'):
                     subprocess.run([str(probe),'sync-'+name],check=True,timeout=20)
                 print("PASS keyboard current-state confirmation, held keys, queued input, invalid replies and refusal")
                 for name in ('foreign','alias','denied','timeout','early','empty','preserve'):

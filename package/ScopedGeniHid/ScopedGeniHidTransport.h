@@ -13,6 +13,11 @@ enum scoped_geni_hid_role {
     SCOPED_GENI_KEYBOARD=1,
     SCOPED_GENI_TOUCHPAD=2
 };
+/* Only WITHDRAWN permits physical RX length rollback.
+ * A fault never authorizes a retry, cleanup or release. */
+enum scoped_geni_key_launch {
+    SCOPED_KEY_LAUNCH_FAULT=-1, SCOPED_KEY_QUIET, SCOPED_KEY_LAUNCHED, SCOPED_KEY_WITHDRAWN
+};
 struct scoped_geni_hid_lease {
     void *owner;
     uint64_t controller_phys;
@@ -35,11 +40,18 @@ struct scoped_geni_hid_lease {
     /* Provider's verified per-endpoint attention line sampler: 1
      * asserted, 0 inactive, negative unavailable. No GPIO writes. */
     int (*attention)(void *owner, enum scoped_geni_hid_role target);
-    /* Optional board boundary for an already validated keyboard READ only.
-     * Apply the same CMD0 policy as write(), check the IRQ mask and sample
-     * the pin *after* any additional board clock checks. Return 1 on store,
-     * 0 only for a deassertion with no store, negative for any failure. */
+    /* Split predicates retain the original, already staged CMD0 gate. */
     int (*commit_keyboard_read)(void *owner, uint32_t cmd, uint32_t irq_mask);
+    /* Optional synchronous board boundary for one already validated READ.
+     * Inline both the RX length and CMD0 under the same policy as write().
+     * Sample readiness before staging and again after clock and mask checks.
+     * QUIET has no writes. WITHDRAWN permits only verified length rollback. */
+    enum scoped_geni_key_launch (*launch_keyboard_read)(const struct scoped_geni_hid_lease *,
+        uint32_t cmd,uint32_t irq_mask,uint32_t rx_length);
+    /* Optional indivisible software path. Require a fresh exclusive
+     * check and the ordinary register whitelist on every invocation.
+     * 1 success, 0 refused MMIO, negative for revoked ownership. */
+    int (*read_live)(const struct scoped_geni_hid_lease *,uint32_t offset,uint32_t *out);
 };
 
 enum scoped_geni_hid_result {

@@ -14,6 +14,12 @@ struct yoga_shared_poll {
     uint8_t key_published;
     uint16_t ready_polls;
     uint32_t pointer_frames;
+    /* yoga_key_attention_snapshot bits 48..63, saturating. Count only
+     * published keyboard frames read after a pointer transfer. */
+    uint16_t key_tail_frames;
+    /* Mark which withdrawals happened after the last valid state.
+     * A later report in the same callback supersedes prior losses. */
+    uint32_t withdrawn_at_frame;
 };
 
 /* Fast idle path. Transfer admission samples the same line again under
@@ -33,6 +39,46 @@ static inline int yoga_poll_attention(struct yoga_input_session *input)
     return -1;
 }
 
+static inline bool yoga_key_held(const struct hid_kbd_state *state)
+{
+    if(state->modifiers || state->consumer) return true;
+    for(unsigned i=0;i<sizeof(state->keys)/sizeof(state->keys[0]);++i)
+        if(state->keys[i]) return true;
+    return false;
+}
+
+/* One stack-local transaction per opportunity. No pending bus state or
+ * authorization survives this call. An idle prepared poll cannot count
+ * as a lost edge unless a real low was followed by a verified high. */
+static inline enum yoga_input_poll yoga_service_keyboard(
+    struct yoga_shared_poll *pair,struct yoga_keyboard_worker *keyboard,
+    uint8_t *wire,uint32_t capacity,bool prepare)
+{
+    struct yoga_input_session *k=&keyboard->input;
+    pair->selected=YOGA_SNAP_KEYBOARD;
+    if(!prepare) {
+        const int ready=yoga_poll_attention(k);
+        if(ready!=1) return ready<0 ? YOGA_INPUT_RETIRED : YOGA_INPUT_IDLE;
+    }
+    const uint32_t lost=k->withdrawn;
+    k->keyboard_ready_poll=prepare;
+    const enum yoga_input_poll key=yoga_keyboard_worker_poll(keyboard,wire,capacity);
+    k->keyboard_ready_poll=false;
+    if(key==YOGA_INPUT_IDLE && lost!=k->withdrawn) pair->ready_polls=8;
+    if(key==YOGA_INPUT_FRAME) {
+        ++pair->key_published;
+        pair->withdrawn_at_frame=k->withdrawn;
+        pair->ready_polls=0;
+    }
+    return key;
+}
+
+static inline void yoga_note_typing(struct yoga_pointer_worker *pointer)
+{
+    const struct yoga_snap_lease *l=pointer->input.owner;
+    if(pointer->input.contacts && l && l->micros) pointer->last_key_us=l->micros(l->owner);
+}
+
 static inline enum yoga_input_poll yoga_poll_pair(
     struct yoga_shared_poll *pair, struct yoga_keyboard_worker *keyboard,
     struct yoga_pointer_worker *pointer, uint8_t *wire, uint32_t capacity)
@@ -41,10 +87,11 @@ static inline enum yoga_input_poll yoga_poll_pair(
     pair->key_published = 0;
     pair->selected = YOGA_SNAP_KEYBOARD;
     enum yoga_input_poll key = YOGA_INPUT_RETIRED;
+    bool tail=false;
     if (keyboard->input.owner && keyboard->input.owner == pointer->input.owner &&
         keyboard->input.online && pointer->input.online) {
         const struct yoga_snap_lease *lease=keyboard->input.owner;
-        uint64_t began=0;
+        const uint64_t began=lease->micros ? lease->micros(lease->owner) : 0;
         const bool recent=pair->ready_polls!=0;
         if(recent) --pair->ready_polls;
         for(unsigned i=0;i<4;++i) {
@@ -59,32 +106,20 @@ static inline enum yoga_input_poll yoga_poll_pair(
                 if(pending) break;
             }
             const uint32_t empty = keyboard->input.empty, malformed = keyboard->input.malformed;
-            /* Cold idle must not hit the controller. After a withdrawal,
-             * or while draining the device FIFO, qualify the bus first:
-             * the transport samples the GPIO immediately before arming.
-             * Neither branch ever launches from a cached assertion. */
-            const bool prepare=recent || i!=0;
-            const uint32_t lost=keyboard->input.withdrawn;
-            const int ready=prepare ? 1 : yoga_poll_attention(&keyboard->input);
-            if(!i && ready==1 && lease->micros) began=lease->micros(lease->owner);
-            keyboard->input.keyboard_ready_poll=prepare;
-            key=ready<0 ? YOGA_INPUT_RETIRED : ready==0 ? YOGA_INPUT_IDLE :
-                yoga_keyboard_worker_poll(keyboard,wire,capacity);
-            keyboard->input.keyboard_ready_poll=false;
-            // Limit the additional read-only work. A one-sample glitch
-            // buys eight future ticks. A verified make gives the physical
-            // break up to 256 ticks, ending promptly on a real all-up.
-            if(key==YOGA_INPUT_IDLE && lost!=keyboard->input.withdrawn &&
-               pair->ready_polls<8) pair->ready_polls=8;
-            if(key==YOGA_INPUT_FRAME) {
-                ++pair->key_published;
-                const struct hid_kbd_state *state=&keyboard->input.route.keys;
-                bool down=state->modifiers || state->consumer;
-                for(unsigned j=0;j<sizeof(state->keys)/sizeof(state->keys[0]);++j)
-                    down=down || state->keys[j]!=0;
-                pair->ready_polls=down ? 256 : 0;
-            } else if(key!=YOGA_INPUT_FILTERED || keyboard->input.empty!=empty ||
-                      keyboard->input.malformed!=malformed) {
+            /* Cold idle skips GENI. Keep admission prepared for the full
+             * physical hold, including long modifiers and overlapping keys.
+             * Only a real new state ends that lifecycle. */
+            const bool prepare=recent || i!=0 || yoga_key_held(&keyboard->input.route.keys);
+            key=yoga_service_keyboard(pair,keyboard,wire,capacity,prepare);
+            if(key==YOGA_INPUT_IDLE) {
+                // An unused one of the two reserved keyboard slots may
+                // follow a real pointer transfer. No retry after a fault,
+                // malformed report, empty frame or exhausted burst.
+                tail=i<2;
+                break;
+            }
+            if(key!=YOGA_INPUT_FRAME && (key!=YOGA_INPUT_FILTERED ||
+               keyboard->input.empty!=empty || keyboard->input.malformed!=malformed)) {
                 break;
             }
             // A transport-valid filtered report still drains one queued
@@ -97,19 +132,25 @@ static inline enum yoga_input_poll yoga_poll_pair(
     }
     if (key != YOGA_INPUT_RETIRED) {
         pair->selected = YOGA_SNAP_TOUCHPAD;
-        if(pair->key_published && pointer->input.contacts && pointer->input.owner &&
-           pointer->input.owner->micros) {
-            const struct yoga_snap_lease *l=pointer->input.owner;
-            // Suppress taps around actual typing. No key information is
-            // exposed to the gesture engine, and buttons still work.
-            pointer->last_key_us=l->micros(l->owner);
-        }
+        if(pair->key_published) yoga_note_typing(pointer);
         pointer->precision_packet=false;
         const int ready = yoga_poll_attention(&pointer->input);
         const enum yoga_input_poll touch = ready < 0 ? YOGA_INPUT_RETIRED : ready==0 ? YOGA_INPUT_IDLE :
             yoga_pointer_worker_poll(pointer, wire, capacity);
         if (touch != YOGA_INPUT_RETIRED && yoga_pointer_tick(pointer)) {
             if (touch == YOGA_INPUT_FRAME) ++pair->pointer_frames;
+            // A pointer read can spend a full wire time on QUP0. Check
+            // for input that arrived in that interval before mode/LED
+            // work or yielding the owner. Revalidate the lease and sample.
+            if(tail && (touch==YOGA_INPUT_FRAME || touch==YOGA_INPUT_FILTERED)) {
+                const enum yoga_input_poll late=yoga_service_keyboard(pair,keyboard,wire,capacity,true);
+                if(late==YOGA_INPUT_RETIRED) goto retire;
+                if(late==YOGA_INPUT_FRAME) {
+                    yoga_note_typing(pointer);
+                    if(pair->key_tail_frames<UINT16_MAX) ++pair->key_tail_frames;
+                    key=YOGA_INPUT_FRAME;
+                }
+            }
             return key; /* preserve keyboard-only frame accounting */
         }
     }

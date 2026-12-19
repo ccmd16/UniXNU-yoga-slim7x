@@ -140,6 +140,18 @@ struct ResourceClaim {
         auto read=[this](uint64_t a,uint32_t &v){return cpuRead(a,v);};
         return keylease::attention(read,KbdPin);
     }
+    // Use one full sample on each side of the keyboard length store.
+    // Every register still needs its own live provider and IRQ proof.
+    // A sample is local to one synchronous commit, never a bus lease.
+    bool sampleKeyboardClock(ClockSnapshot &s,bool before) const {
+        auto read=[this](uint64_t a,uint32_t &v){return cpuRead(a,v);};
+        uint32_t dfs=0;
+        if(before && !read(GccBase+GccDfs,dfs)) return false;
+        if(!sample(read,s)) return false;
+        if(!before && !read(GccBase+GccDfs,dfs)) return false;
+        const uint32_t level=(dfs>>1)&15;
+        return (dfs&1u) && level<8 && s.dfs==dfs && qualify(s,level)==Timing::Good;
+    }
     Timing liveTiming() const {
         auto read=[this](uint64_t a,uint32_t &v){return cpuRead(a,v);};
         uint32_t state=0;

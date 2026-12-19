@@ -53,6 +53,16 @@ static bool tool_owns(struct guarded_bus *b) {
     return true;
 }
 static bool checked_read(struct guarded_bus *b, uint32_t reg, uint32_t *value) {
+    /* Preserve independent interrupt predicates and the generic
+     * path. No ownership result is reused for a later access. */
+    if (!b->denied && b->lease->read_live &&
+        b->lease->irq_quiesced==b->lease->exclusive &&
+        reg<GENI_WINDOW_BYTES && !(reg&3u) && (reg!=GENI_RX_FIFO || b->reading)) {
+        const int status=b->lease->read_live(b->lease,reg,value);
+        if (status==1) return true;
+        deny(b,status<0 ? SCOPED_GENI_DENY_LEASE : SCOPED_GENI_DENY_READ_CALLBACK);
+        return false;
+    }
     if (!tool_owns(b) || reg >= GENI_WINDOW_BYTES || (reg & 3u) ||
         (reg == GENI_RX_FIFO && !b->reading)) {
         deny(b,SCOPED_GENI_DENY_GUARD_READ);
@@ -181,6 +191,35 @@ static void donor_write(void *ctx,uint32_t reg,uint32_t value) {
             }
         }
         if (b->input_only) {
+            /* On the native owner there is no separate interrupt predicate.
+             * Let its single board operation bracket the RX store with two
+             * qualified clock snapshots and two independent GPIO samples.
+             * The donor still owns the command, FIFO, timeout and unwind. */
+            if (b->target==SCOPED_GENI_KEYBOARD && b->lease->launch_keyboard_read &&
+                b->lease->irq_quiesced==b->lease->exclusive) {
+                if (!b->pending_rx || b->attempted_write || !tool_owns(b)) {
+                    deny(b,SCOPED_GENI_DENY_WRITE_POLICY);
+                    return;
+                }
+                const enum scoped_geni_key_launch rc=b->lease->launch_keyboard_read(
+                    b->lease,value,b->expected_irq,b->expected_rx);
+                if (rc==SCOPED_KEY_QUIET) {
+                    b->quiet=true;
+                    b->first_denial=NULL;
+                    b->denied=true;
+                    return;
+                }
+                b->attempted_write=true;
+                if (rc!=SCOPED_KEY_LAUNCHED) {
+                    b->cancelled_rx=rc==SCOPED_KEY_WITHDRAWN;
+                    deny(b,b->cancelled_rx ? SCOPED_GENI_DENY_POST_ARM_GPIO : SCOPED_GENI_DENY_WRITE_CALLBACK);
+                    return;
+                }
+                ++b->commands;
+                b->pending_rx=false;
+                b->reading=true;
+                return;
+            }
             /* Prepare the keyboard controller *before* looking for a short
              * active-low interval. The masked donor start and proposed RX
              * length above are virtual. No physical write on a quiet line.

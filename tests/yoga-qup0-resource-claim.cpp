@@ -8,6 +8,7 @@
 #include <vector>
 #include <map>
 #include <string>
+#include <utility>
 using IOOptionBits=unsigned;
 static constexpr IOOptionBits kIOMapAnywhere=1,kIOMapInhibitCache=2,kIOMapReadOnly=4;
 struct OSObject { virtual ~OSObject()=default; };
@@ -100,12 +101,31 @@ static Fault fault=Fault::None;
 static bool armed=false;
 static IOService *testNub=nullptr;
 static unsigned writes=0, keys=0, pointers=0, stops=0, maskedChecks=0;
+// Measure just the release poll. Each modeled access needs a fresh lease,
+// and the first refusal must be the last access, even during teardown.
+static struct ReleaseSweep {
+  bool active=false, blocked=false;
+  unsigned failCheck=0, failRead=0, previousCheck=0, publishedAtFailure=0;
+  void beforeAccess() {
+    if(!active) return;
+    assert(!blocked && maskedChecks>previousCheck);
+    previousCheck=maskedChecks;
+  }
+  bool refuse() {
+    assert(active && !blocked);
+    publishedAtFailure=keys;
+    blocked=true;
+    return false;
+  }
+} sweep;
 #endif
 extern "C" bool yoga_safe_mmio_rd32(const volatile uint32_t *v,uint32_t *out,uint64_t*){
   assert(currentlyOwned);
   ++mmioReads;assert(mmioReads<2000000);
 #ifdef YOGA_NATIVE_TRANSPORT_TEST
   if(sim) {
+    sweep.beforeAccess();
+    if(sweep.active && mmioReads==sweep.failRead) return sweep.refuse();
     assert(!refusedProbe);
     const auto addr=reinterpret_cast<uint64_t>(v);
     if(addr==0xf103004 || addr==0xf143004) {
@@ -163,6 +183,7 @@ extern "C" bool yoga_safe_mmio_wr32(volatile uint32_t *p,uint32_t v,uint64_t*) {
   const auto addr=reinterpret_cast<uint64_t>(p);
   assert(sim && currentlyOwned && addr>=0xb80000 && addr<0xb84000);
   assert(!refusedProbe);
+  sweep.beforeAccess();
   ++writes;
   const auto off=addr-0xb80000;
   if(off==GENI_M_CMD0 && pulseLimit) {
@@ -187,7 +208,7 @@ extern "C" bool yoga_safe_mmio_wr32(volatile uint32_t *p,uint32_t v,uint64_t*) {
   return true;
 }
 void IODelay(unsigned us) {
-  assert(us && us<=100 && currentlyOwned);
+  assert(us && us<=100 && currentlyOwned && !sweep.blocked);
   waitedUs+=us;
   fixture_delay(us);
   if(armed && (fault==Fault::WaitLease || fault==Fault::WaitOverrun)) {
@@ -202,7 +223,12 @@ void absolutetime_to_nanoseconds(uint64_t t,uint64_t *ns) {*ns=t;}
 static int domain;
 void *armcpu_yoga_kbd_irq_domain() {return &domain;}
 bool armcpu_yoga_kbd_irq_reserve(void*d,IOService*c,uint32_t n){return reserve(d,c,n);}
-bool armcpu_yoga_kbd_irq_owned(void*d,IOService*c,uint32_t n){++maskedChecks;return owns(d,c,n);}
+bool armcpu_yoga_kbd_irq_owned(void*d,IOService*c,uint32_t n){
+  ++maskedChecks;
+  if(sweep.blocked) return false;
+  if(sweep.active && maskedChecks==sweep.failCheck) return sweep.refuse();
+  return owns(d,c,n);
+}
 void armcpu_yoga_kbd_irq_release(void*d,IOService*c,uint32_t n){release(d,c,n);}
 IOService *yoga_native_keyboard_start(IOService *p,const yoga_input_session *s) {
   assert(s->prepared && s->route.keyboard_ready);return p;
@@ -221,6 +247,7 @@ bool yoga_native_keyboard_deliver(IOService*,const yoga_input_session *s) {
 void yoga_native_keyboard_stop(IOService*) {++stops;}
 #ifdef YOGA_RELATIVE_EVENT_TRIAL
 constexpr bool paired=true;
+static int queueAfterPointer=-1;
 static uint32_t fixedMoves=0, fixedButtons=0, fixedScroll=0, fixedEnd=0, unbuttonedMoves=0;
 static uint32_t fixedBegin=0, fixedUpdate=0;
 static int32_t lastVertical=0, lastHorizontal=0;
@@ -244,6 +271,10 @@ void *yoga_event_pointer_start(void *p,const yoga_input_session *s) {
   assert(s->prepared && s->route.pointer_ready);return p;
 }
 bool yoga_event_pointer_deliver(void*,const yoga_legacy_pointer_report *r) {
+  if(queueAfterPointer>=0) {
+    fixture_queue(queueAfterPointer,0);
+    queueAfterPointer=-1;
+  }
   if(unbuttonedMoves) {
     assert(!r->bytes[0] && r->bytes[1]==4 && !r->bytes[2] && !r->bytes[3]);
     --unbuttonedMoves;++pointers;return true;
@@ -254,6 +285,59 @@ bool yoga_event_pointer_deliver(void*,const yoga_legacy_pointer_report *r) {
   ++pointers;return true;
 }
 void yoga_event_pointer_stop(void*) {++stops;}
+
+static void sweepRelease(const IOPlatformDevice &board) {
+  // Recreate the paired controller, client and reservation for every trial.
+  // A quarantined board cannot legally be reused by another owner.
+  auto run=[&](unsigned failCheck,unsigned failRead) {
+    assert(!liveMaps);
+    IOPlatformDevice nub=board;
+    IOService client;client.parent=&nub;
+    currentlyOwned=false;
+    sweep={};
+    keys=pointers=stops=mmioReads=0;
+    fixture_reset();
+    yoga::keylease::NativeKeyboardTransport live;
+    unsigned wait=0;
+    assert(live.startSerialized(&nub,&client)==YOGA_SNAP_OK && live.usePointer);
+    assert(live.initializeKeys(wait,true)==YOGA_SNAP_OK && !wait);
+    fixture_queue(1,0);
+    fixture_delay(1000);
+    assert(live.pollSerialized()==YOGA_INPUT_FRAME && keys==1 &&
+           yoga_key_held(&live.worker.input.route.keys));
+    fixture_queue(0,0);
+    fixture_delay(1000);
+    maskedChecks=mmioReads=0;
+    sweep.active=true;
+    sweep.failCheck=failCheck;
+    sweep.failRead=failRead;
+    const auto result=live.pollSerialized();
+    const auto checks=maskedChecks,reads=mmioReads;
+    assert(!live.queries && !pointers);
+    if(!failCheck && !failRead) {
+      assert(result==YOGA_INPUT_FRAME && keys==2 && !sweep.blocked);
+      assert(!yoga_key_held(&live.worker.input.route.keys) && checks && reads);
+      sweep.active=false;
+      live.stopSerialized();
+      assert(!currentlyOwned && !nub.isOpen(&client));
+    } else {
+      assert(sweep.blocked && result==YOGA_INPUT_RETIRED && live.retired);
+      assert(live.resource.quarantined && currentlyOwned && nub.isOpen(&client));
+      assert(live.pollSerialized()==YOGA_INPUT_RETIRED);
+      live.stopSerialized();
+      // A late refusal can be after a valid break was already published.
+      assert(keys==sweep.publishedAtFailure && !pointers);
+      assert(maskedChecks==checks && mmioReads==reads);
+    }
+    assert(!liveMaps && stops==2);
+    return std::make_pair(checks,reads);
+  };
+  const auto [checks,reads]=run(0,0);
+  for(unsigned i=1;i<=checks;++i) run(i,0);
+  for(unsigned i=1;i<=reads;++i) run(0,i);
+  printf("PASS physical release sweep: %u owner checks + %u MMIO reads = %u refusals, no subsequent access\n",
+         checks,reads,checks+reads);
+}
 #else
 constexpr bool paired=false;
 #endif
@@ -334,6 +418,12 @@ int main() {
  if(argc==2 && !strcmp(argv[1],"sync-burst")) fixture_compact_keyboard();
 #endif
  pointerOpt=paired;
+#ifdef YOGA_RELATIVE_EVENT_TRIAL
+ if(argc==2 && !strcmp(argv[1],"sweep-release")) {
+    sweepRelease(nub);
+    return 0;
+ }
+#endif
  yoga::keylease::NativeKeyboardTransport live;
  const auto prior=reserves;
  if(argc==3 && !strcmp(argv[1],"probe")) {
@@ -371,6 +461,53 @@ int main() {
     assert(live.initializeKeys(startupWait,true)==YOGA_SNAP_OK && !startupWait);
     auto cycle=[&](unsigned us) {fixture_delay(us);return live.pollSerialized();};
     auto &k=live.worker.input;
+    if(!strcmp(test,"tail") || !strcmp(test,"tail-fault")) {
+        // An earlier low disappeared. The next real input arrives during
+        // pointer dispatch. The stale low must not become GET_REPORT credit.
+        transientKey=true;
+        queueAfterPointer=1;
+        fixture_queue(1,2);
+        assert(cycle(0)==YOGA_INPUT_FRAME && queueAfterPointer==-1 && keys==1 && pointers==1);
+        assert(k.withdrawn==1 && live.beforeLost==1 && live.pair.key_tail_frames==1);
+        assert(cycle(500000)==YOGA_INPUT_IDLE && keys==1 && !live.queries);
+        queueAfterPointer=0;
+        fixture_queue(0,2);
+        if(!strcmp(test,"tail-fault")) {
+            failCommand=2; // complete touch, then refuse keyboard CMD0
+            assert(cycle(0)==YOGA_INPUT_RETIRED && refusedProbe && live.resource.quarantined);
+            assert(live.pair.selected==YOGA_SNAP_KEYBOARD && k.first_denial==SCOPED_GENI_DENY_WRITE_CALLBACK);
+            const auto reads=mmioReads,stored=writes;
+            assert(cycle(0)==YOGA_INPUT_RETIRED && reads==mmioReads && stored==writes);
+            assert(keys==1 && pointers==2 && live.pair.key_tail_frames==1);
+            puts("PASS pointer completion followed by keyboard refusal, no subsequent access");
+            return 0;
+        }
+        assert(cycle(0)==YOGA_INPUT_FRAME && keys==2 && pointers==2 && live.pair.key_tail_frames==2);
+        assert(!yoga_key_held(&k.route.keys) && !live.queryReleased && !live.queries);
+        live.stopSerialized();
+        puts("PASS make and break arriving during touch, same callback, no stale query");
+        return 0;
+    }
+    if(!strcmp(test,"continuous")) {
+        fixture_queue(1,0);
+        assert(cycle(0)==YOGA_INPUT_FRAME && keys==1);
+        const auto before=writes;
+        for(unsigned i=0;i<4300;++i)
+            assert(cycle(10000)==YOGA_INPUT_IDLE && keys==1 && !k.withdrawn);
+        assert(!live.pair.ready_polls && !live.queries && before==writes &&
+               yoga_key_held(&k.route.keys));
+        // One real break after a long hold, with no future reassertion.
+        // The #130 cold path and its 26-read warm window both miss it.
+        pulseLimit=16; pulseStart=0;
+        fixture_queue(0,0);
+        assert(cycle(1000)==YOGA_INPUT_FRAME && pulseToCommand && !pulseLimit);
+        assert(keys==2 && !yoga_key_held(&k.route.keys) && !live.queries);
+        const auto cold=mmioReads;
+        assert(cycle(1000)==YOGA_INPUT_IDLE && mmioReads-cold==6);
+        live.stopSerialized();
+        printf("PASS sustained hold 43s, no idle writes, first physical release to CMD0 %u reads\n",pulseToCommand);
+        return 0;
+    }
     if(!strcmp(test,"sametick")) {
         withdrawAfterSend=true;
         fixture_queue(1,0);
@@ -415,6 +552,10 @@ int main() {
         // combined callback must reduce GIC leases without losing any
         // controller or GPIO samples, or changing command traffic.
         const auto combined=live.lease.irq_quiesced;
+        // Isolate the lease change from native keyboard launch, which
+        // requires identical predicates and has a different GPIO count.
+        const auto launch=live.lease.launch_keyboard_read;
+        live.lease.launch_keyboard_read=nullptr;
         // Compare the same prepared path for both lease callbacks.
         live.pair.ready_polls=256;
         live.lease.irq_quiesced=[](void *p) {return NativeKeyboardTransport::exclusive(p);};
@@ -427,6 +568,7 @@ int main() {
         assert(cycle(0)==YOGA_INPUT_FRAME && keys==12);
         assert(mmioReads-r1==r1-r0 && writes-w1==w1-w0);
         assert(maskedChecks-c1>0 && maskedChecks-c1<c1-c0);
+        live.lease.launch_keyboard_read=launch;
         printf("PASS combined lock checks %u -> %u, same %u reads and %u writes\n",
                c1-c0,maskedChecks-c1,r1-r0,w1-w0);
         const auto w=writes;
@@ -456,12 +598,12 @@ int main() {
         // live GCC state. The final sample must stop the read, restoring
         // the RX length. Never turn this deassertion into a release.
         const auto restored=k.withdrawn_restored_length;
-        pulseStart=pulseToCommand=0; pulseLimit=18;
+        pulseStart=pulseToCommand=0; pulseLimit=8;
         fixture_queue(0,0);
         assert(cycle(1000)==YOGA_INPUT_IDLE && keys==13 && !pulseToCommand && !fixture_line(0));
         assert(k.withdrawn_restored_length==restored+1 && waitedUs==armedWaits);
         assert(fixture_read(GENI_I2C_RX_TRANS_LEN)==live.origRx && !k.first_denial);
-        pulseStart=0; pulseLimit=32;
+        pulseStart=0; pulseLimit=16;
         assert(cycle(1000)==YOGA_INPUT_FRAME && keys==14 && pulseToCommand && !pulseLimit);
         assert(!k.route.keys.keys[0] && !live.queryReleased && !live.pair.ready_polls);
         printf("PASS bounded GPIO pulse cold gap %u, make/break to CMD0 %u/%u, warm quiet %u reads no waits or writes\n",
