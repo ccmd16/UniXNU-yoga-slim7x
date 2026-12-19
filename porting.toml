@@ -10,11 +10,12 @@ summary = "Lenovo Yoga Slim 7x (X1E-78-100, Adreno X1-85): Stage 1 Format 2 macO
 id = "configuration"
 status = "planned"
 components = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot"]
-paths = ["patches/xnu/series", "patches/xnu/yoga-macos-startup.patch", "board.toml", "feeds.toml", "configs/**", ".github/**", ".gitignore", "scripts/build-yoga-stage1-stubs.py", "patches/xnu/macos-4k-stack-alignment.patch"]
+paths = ["package/yoga-camera/**", "tests/yoga-camera-*", "patches/xnu/series", "patches/xnu/yoga-macos-startup.patch", "board.toml", "feeds.toml", "configs/**", ".github/**", ".gitignore", "scripts/build-yoga-stage1-stubs.py", "patches/xnu/macos-4k-stack-alignment.patch"]
 inputs = ["Lenovo Yoga Slim 7x (Qualcomm Snapdragon X Elite X1E-78-100, 12x Oryon, Adreno X1-85 0x43050c01, 32 GiB RAM, stock ARM64 UEFI + GOP)."]
 configuration = ["Format 2 board.toml targets macos-27.3-26C5035r with yoga_slim7x_macos_defconfig and the verified source storage runtime."]
 procedure = ["Validate configuration with ./unixnu defconfig yoga_slim7x_macos_defconfig -D ../UniXNU-yoga-slim7x and porting-record.py check."]
 findings = [
+  "The optional front-camera user-space adapter converts shutter-approved RAW10 frames using the pinned sqlsec b7eb8dd7 ISP. Host coverage uses synthetic frames. The sensor model, camera power resources, stream and CMIO provider are unverified.",
   "The paired RAM lab now requests an 8 GiB 4 KiB bootstrap window with the real firmware ranges. CI checks the selected tree and generated bootstrap table size. The data overlay budget is independent of physical memory.",
   "Use the #126 1000-byte paired desktop configuration on an independent interaction branch. The active paths are the shared physical QUP0 owner and XR10 firmware raster. No additional device ranges, power changes or boot arguments.",
   "Use a fresh XR colour KEXT trial branch for the corrected event interface audit. Preserve the same source and recipient pins.",
@@ -136,6 +137,7 @@ inputs = ["Yoga firmware MADT: 12 Oryon v1 cores in three four-core clusters, GI
 configuration = ["ArmCpu and ArmDTPlatform with the SM8750 Oryon fragment, Hamoa affinity support, timebase-hz=19200000, smp=1 and armcpu-self-ipi=1."]
 procedure = ["Verify single-core and SMP bring-up at EL1 with native 4 KiB translation tables."]
 findings = [
+  "Rebudget bootstrap tables for both native mappings as the physical window grows. Keep the 12-core configuration and timer frequency unchanged.",
   "The display pool on this 12-core board uses up to five helpers and the caller, with the existing join and serial fallback. The input owner requests 1 ms after activity and 4 ms at idle. Hardware wake accuracy is unmeasured.",
   "The optional Yoga input driver reserves only the existing nonsecure masked, level INTID 405 with the native registration lock. No GIC writes or global interrupt ownership change.",
   "The lab board adds only read-only SS0 and GENI enable flags. CPU topology, clock rates, scheduler policy and CPU driver are unchanged; device evidence is pending.",
@@ -605,11 +607,12 @@ evidence = [
 id = "network"
 status = "planned"
 components = []
-paths = ["tools/qca-bt/**", "package/*Wifi*", "package/*Bluetooth*"]
+paths = ["package/yoga-wifi/**", "tests/yoga-wifi-*", "tools/qca-bt/**", "package/*Wifi*", "package/*Bluetooth*"]
 inputs = ["Qualcomm WCN7850 Wi-Fi 7 (17cb:1107) and Bluetooth."]
 configuration = ["Target UniXNU/Ath12kWifi and UniXNU/QcaBluetooth in Stage 4."]
 procedure = ["Bring up X1E PCIe + SMMU, then integrate Ath12kWifi and QcaBluetooth."]
 findings = [
+  "Check 83ED WCN7850 PCI identity and address bounds against the real Ath12kWifi nw_pci.c interface. Host PCI snapshots show 128-byte MRRS at 61c3fac and 512 at a1f9737. PCI ownership, DMA translation, MSI, firmware and association still need hardware validation.",
   "The QCA UART clock plan is an offline arithmetic check only. No controller access, power transition or Bluetooth attachment.","Upstream UniXNU already ships Ath12kWifi and QcaBluetooth for WCN7850."]
 completion = ["Native macOS Wi-Fi 7 and Bluetooth working."]
 limits = ["Deferred to Stage 4."]
@@ -639,6 +642,7 @@ inputs = ["Qualcomm PMIC / ADSP GLINK battery and thermal telemetry."]
 configuration = ["CPU observability only. Temporary CX voting does not establish GPU ownership."]
 procedure = ["Integrate battery telemetry and CPU DVFS/thermal limits."]
 findings = [
+  "Do not alter clock, regulator or thermal policy for this latency trial. Keyboard LED results are tracked independently of input service latency.",
   "USB host census only reads port status through the existing controller owner. No new power, reset or clock writes.",
   "Use existing census schedule and power transitions. No clock, voltage or GPIO ownership changes.",
   "The normal post-start worker falls back to a no-op keyboard callback and does not claim clocks, pins or interrupts.",
