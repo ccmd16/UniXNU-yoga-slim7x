@@ -4,10 +4,12 @@
 read-only adapter for the existing `package/yoga-dpu/YogaPanelClock.h`.
 [YogaHamoaMdss](../package/yoga-dpu/YogaHamoaMdss.h) supplies that read
 service and, with a separate exclusive grant, the actual dual-pipe submit
-and latch backend. The hardware status is **NOT RUN**. No current Yoga
-platform service has demonstrated the required live grant. Without that
-owner the session is absent, no display registers are touched and the
-firmware framebuffer remains the presentation path.
+and latch backend. The hardware status is **NOT RUN**.
+[YogaDisplay](../package/yoga-usb/YogaDisplay.cpp) now passes the retained
+console mapping from the successful primary framebuffer start to
+[YogaMdssPlatform](../package/yoga-dpu/YogaMdssPlatform.h) on its workloop.
+The firmware framebuffer remains the initial presentation path. A missing
+board provider keeps that path and prevents all display MMIO.
 
 ## Present boundary
 
@@ -17,8 +19,9 @@ firmware framebuffer remains the presentation path.
   passes six video words for base, display, row bytes, width, height and
   depth. There are no MDP or DP3 resource leases in those fields.
 * [ArmDTPlatform](https://github.com/UniXNU/ArmDTPlatform/blob/e8bd8d5de395c6cbc00d762c1bef57dbd15a448d/ArmDTPlatform.cpp#L164)
-  publishes actual arm-io children. The active Yoga DTS supplies no MDSS
-  child, and `YogaDisplay.cpp` currently assigns one GOP memory descriptor.
+  publishes actual arm-io children. The optional `--mdss` board description
+  adds `yoga-mdss` under that bus with exact named resource lists. The GOP
+  nub keeps its own single memory descriptor.
   [ArmCpu::mapGic](https://github.com/UniXNU/ArmCpu/blob/7620b6517dd101e13467d1bf7eb27602ea6b2d2a/ArmCpu.cpp#L411)
   requires the existing single 24-byte range. Preserve this tuple, as the
   board's `tools/prepare-yoga-qup0-resource-adt.py` also requires.
@@ -50,9 +53,66 @@ aperture. The read port rejects AUX, P0/P1, status/clear, the other interfaces,
 unaligned offsets and every other address. The owner must additionally enforce
 its own permissions on every individual access.
 
+## Firmware boot mode
+
+The driver accepts one published `IOPlatformDevice` on the correct DT bus.
+It checks each named board property and opens the nub exclusively. It also
+requires the existing sleep-disabled board policy, the active framebuffer
+power state and an active [idle sleep assertion](https://github.com/apple-oss-distributions/xnu/blob/ac9718fb1af618d5ce8678d0dc6e8a58f252216f/iokit/IOKit/pwr_mgt/IOPM.h#L328-L333).
+It checks [MDSS GDSC and display clock branches](https://github.com/torvalds/linux/blob/master/drivers/clk/qcom/dispcc-x1e80100.c)
+and [GCC DISP HF AXI](https://github.com/torvalds/linux/blob/master/drivers/clk/qcom/gcc-x1e80100.c)
+through read-only mappings before each operation. `BootTiming` and
+`BootPresent` rely on the continuing firmware power and bandwidth setup.
+The kernel issues no new PHY, RPMh, MMCX or interconnect votes. The assumption
+that the firmware keeps these resources stable still needs physical testing.
+
+`BootTiming` has read-only MDP access. An asynchronous 1020 ms observation
+requires advancing frame counters at the rate indicated by both timing
+engines. A frozen counter prevents the driver from even opening the DMA
+domain. A valid clock sample permits examination of the existing dual VIG
+configuration. A dedicated openable IOMapper must belong to that provider.
+On a board with no mapper property, [YogaHamoaDma](../package/yoga-dpu/YogaHamoaDma.h)
+can instead check the existing firmware identity context through its three
+fixed read-only windows. Translated or ambiguous contexts stay on GOP.
+The MMU-500 check accepts matching SIDs 0x1c00 and 0x1c02 in a stage-1
+context with translation disabled, both routed through CB4. A different
+context bank, a translation-enabled stream, ambiguous matches and an S2CR
+bypass are all distinct refusals. The driver does not write the SMMU.
+
+The extended VM aperture can already be occupied by the high memory bank.
+In that case [the early XNU reservation](../patches/xnu/yoga-8g-bootstrap.patch)
+selects three disjoint runs of 21,667,840 bytes from the loader's otherwise
+unused conventional low RAM. The explicit `outside-bs=0` and
+`outside-splash-tail=0` controls, display geometry, both exclusion lists,
+loader inputs and the console aperture are checked first. Every slot must
+fit one accepted run below 4 GiB. A partial set is unusable. These pages
+remain outside the general VM allocator and are never donated on teardown.
+[YogaMdssBuffers](../package/yoga-dpu/YogaMdssBuffers.h) prepares three
+kernel-owned descriptors, verifies every 4 KiB translation and cleans completed
+CPU conversions before submission. Only `BootPresent` can write the VIG
+addresses and CTL flush in this profile. XR10 still incurs a CPU conversion
+to BGRA. No refresh-rate switch or direct IOSurface DMA is implemented.
+
+Sleep uses a deferred acknowledgement. Power-off and restart use a bounded
+wait outside the display workloop because [the halt notifications](https://github.com/apple-oss-distributions/xnu/blob/ac9718fb1af618d5ce8678d0dc6e8a58f252216f/iokit/Kernel/IOPMrootDomain.cpp#L6111-L6129)
+are synchronous. An uncertain latch leaves the mappings and wired buffers held.
+`yoga_mdss_status()` exports the current Resource in bits 0–7, the last
+refusal in bits 8–15, DMA reason in bits 16–23 and buffer reason in
+bits 24–31. Phase 17 is timing only.
+Phase 18 means the channel attached. The separate queue and confirmation
+counters distinguish submitted frames from verified panel latches.
+
+A logical display blank parks the session only after a confirmed firmware
+latch. Logical wake must still belong to the same primary console and pass
+the acquisition, timing and memory checks in a new epoch. A machine halt,
+uncertain latch or owner withdrawal cannot use this path to reopen the
+display. The software display timer retains its configured rate. Observing
+a 90 Hz counter does not change the panel mode or compositor cadence.
+
 ## Platform and board responsibilities
 
-A native platform driver must already own active MDSS power and interconnects,
+The separate fully managed `TimingOnly` / `Present` profile requires a
+platform driver that owns active MDSS power and interconnects,
 the MMCX power vote, display interface and MDP clocks, and the DP3 link, PHY
 and pixel clock. It must be able to bind the current GOP consumer to that panel
 and invalidate access atomically with power, remap, mode or route transitions.
@@ -130,5 +190,11 @@ backend runs against memory-backed map objects. Its checks cover all
 45 authorization positions during submit and 41 during latch, rollover,
 cross-frame refusal, map and IOVA rejection, quarantine, and a return
 to GOP. A freestanding arm64e link includes the provider and the extracted
-production observation call. These tests cannot establish the firmware
+production observation call. The separate `-fapple-kext` build checks
+external references to the state owned by `YogaDisplay.cpp`. That compiler
+mode internalizes inline variables and would split the producer and consumer.
+The platform fixture also runs real board admission, the MMU-500 verifier,
+buffer mapping, clock checks, a frozen counter, clock loss and PM recovery
+against test doubles for IOKit and the registers.
+These tests cannot establish the firmware
 layout, IOKit runtime, SMMU ownership, actual latch or panel frame rate.

@@ -1,12 +1,12 @@
 # Yoga 83ED 内置键盘、图形渲染与屏幕输出
 
-代码基线为 `lab/yoga-driver-review` 的 `a7198e2a56a35f90ba1828376c41e796fcb6b312`。最近的实机证据仍为 [#130](yoga-130-review.md)。**Hardware: NOT RUN**。本次没有生成启动包，也没有改启动盘、引导参数或设备树授权。
+最近的实机证据为 [#130](yoga-130-review.md)。以下内容针对独立分支 `codex/yoga-83ed-gpio67-mdss` 的源码与离线测试。**Hardware: NOT RUN**。该分支只生成编译和链接证据，未更新启动介质。
 
 | 部分 | 原机已知现象 | 本次进入实际代码的改动 | 还缺哪一步 |
 | --- | --- | --- | --- |
-| 键盘 | 18 个报告，6 按 5 放，最后一次保持 42,961 ms | 共享 QUP 工作循环接入电平中断，松键后留 32 ms 快速读取窗口 | 平台持有并交接 GPIO67，确认实际按下与释放 |
+| 键盘 | 18 个报告，6 按 5 放，最后一次保持 42,961 ms | GPIO67 经 PDC88 唤醒 QUP0 工作循环，松键后留 32 ms 快速读取窗口 | 确认中断能收到实际的按下和释放报告 |
 | 图形 | 2,002 个原始影子样本有 12 次亮度升高 | 双平面导入、单队列进度、CPU 读取时机 | 用相同窗口操作区分正常动画、源图异常和面板撕裂 |
-| 内屏 | 2,003 次 XR10 复制，缺少面板锁存证据 | Hamoa DP3 双管线换帧、三缓冲、超时恢复与会话撤销 | 平台取得 MDSS 和显示 SMMU，确认引导模式与 VIG 布局 |
+| 内屏 | 2,003 次 XR10 复制，缺少面板锁存证据 | 从启动显示接管 DP3，处理三缓冲、双管线地址、换帧确认与超时恢复 | 核对固件实际 SMMU 模式，确认面板在原生缓冲间切换 |
 
 ## 键盘
 
@@ -14,7 +14,8 @@
 
 - 复用了 [国光同型号驱动](https://github.com/sqlsec/Snapdragon-Hackintosh/tree/b7eb8dd7dd46efda09a0c7af4ad4fec116ba17b6/tools/stage1-kc/native-input) 的低电平唤醒与漏中断回退思路。已有 Snapintosh 固定版本继续承担真实 HID 解析。
 - [sheng](https://github.com/UniXNU/UniXNU-sheng/blob/c47c499ceeb150dc9306ece997b72ccffcb27d51/package/KeyboardProbe.cpp#L402-L421) 共享 SPI，国光会自行配 TLMM。当前 Yoga 的 GPIO 映射是只读的。[Linux 引脚表](https://github.com/torvalds/linux/blob/master/drivers/pinctrl/qcom/pinctrl-x1e80100.c#L1778) 和 [父中断域选择](https://github.com/torvalds/linux/blob/master/drivers/pinctrl/qcom/pinctrl-msm.c#L1471-L1487) 允许两种路线。TLMM 汇总线为 SPI 208 / INTID 240，PDC 输入 88 对应 SPI 563 / INTID 595。QUP 本体的 INTID 405 保持独立。
-- [ArmCpu](https://github.com/UniXNU/ArmCpu/blob/7620b6517dd101e13467d1bf7eb27602ea6b2d2a/ArmCpu.cpp#L1341-L1387) 缺少可按客户端卸载的外设路由。SoC 所有者须先注册中断域，确保 open 期间域有效，再把专属 GPIO67 的 IOService 放到已打开的 QUP 提供者上，属性为 `yoga-keyboard-irq-service`。只在完成解复用和独占打开后启用索引 0。撤销先屏蔽并排空，再移除服务。不能填一个控制器名字代替注册，[XNU 查找](https://github.com/apple-oss-distributions/xnu/blob/main/iokit/Kernel/IOPlatformExpert.cpp#L446-L463) 可能一直等待。
+- 在固定的 [ArmCpu](https://github.com/UniXNU/ArmCpu/blob/7620b6517dd101e13467d1bf7eb27602ea6b2d2a/ArmCpu.cpp) 上依次复现 Hamoa、QUP0、[专用中断补丁](../patches/armcpu/yoga-tlmm-gpio67.patch)。[GIC 层](../package/yoga-input-lab/YogaArmCpuDomain.h) 保留一个不复用的入口，回调对象可撤销。只有独占 QUP0 且未被占用的低电平输入才允许接入。硬中断屏蔽 INTID 595 并用 [IOInterruptEventSource](https://github.com/apple-oss-distributions/xnu/blob/ac9718fb1af618d5ce8678d0dc6e8a58f252216f/iokit/Kernel/IOInterruptEventSource.cpp#L507-L516) 唤醒工作循环。撤销先封住新回调，排空在途回调，再断开事件源。
+- [PDC 层](../package/yoga-input-lab/YogaGpio67Domain.h) 依据 [Hamoa 中断范围](https://github.com/torvalds/linux/blob/master/arch/arm64/boot/dts/qcom/hamoa.dtsi) 和 [PDC 驱动](https://github.com/torvalds/linux/blob/master/drivers/irqchip/qcom-pdc.c) 校验版本与引脚范围。AP 侧 v3.0 的 bank 2 读偏移为 `0x18`，写别名为 `0x10`。v3.2 使用本线使能位。只处理本线且保留其它位。不会写 TLMM、切换 PDC 全局模式或清除其它设备的 pending。无法确认归属或恢复时放弃这条中断。
 - 无交接时继续轮询。实测驱动夹具的冷路径从首次确认低电平到 CMD0 有 90 次读操作，预备状态为 14 次。提前准备把工作移到采样之前，不能捕获完全落在调度间隙的短脉冲。32 ms 只由真实报告更新，空闲轮询和触板活动不会永久延长该窗口。
 
 ## GPU 完成与颜色
@@ -25,7 +26,9 @@
 
 ## 显示资源与回退
 
-[板级约束](yoga-dpu-dp3.md) 说明所需的电源、时钟、eDP、CTL0、双 VIG 与显示域映射。[PanelSession](../package/yoga-display/YogaPanelSession.h) 只接收实际资源所有者的交接。当前没有已取得上述权限并调用 `bindPanel` 的服务，现有系统会留在 GOP。单纯启用编译开关不能获得这些资源。
+[板级资源层](../package/yoga-dpu/YogaMdssPlatform.h) 在主屏启动后使用同一工作循环接管 `/arm-io/yoga-mdss`。独占打开、供电、显示时钟以及 DP3 和 INTF5 双计数验证后，才能申请显示 DMA 资源。[板级约束](yoga-dpu-dp3.md) 列出固定窗口、实际访问和恢复流程。该实现沿用固件的 eDP 模式，保留 GOP 作为开机和异常恢复路径。
+
+高内存布局排除了低端 DMA32 页，普通内核分配可能无法得到可用显存。[XNU 早期预留](../patches/xnu/yoga-8g-bootstrap.patch) 只接受已由 DarwinBoot 交接、未被普通 VM 采用的低端连续内存。排除固件缓冲、加载输入和保留区。启动配置强制 `outside-bs=0 outside-splash-tail=0`，不额外追加同名参数。为满足 1,023 字节上限，该配置省去两个只读 USB 诊断开关，保留 USB 根存储与输入。已有配置保持原样。
 
 具备交接后，[提交队列](../package/yoga-display/YogaScanoutRing.h) 在三个 21,667,840 字节的私有缓冲中排除当前和上一帧，将已同步的 XR10 转成线性 BGRA8888。共需约 62 MiB 的独立像素存储，另保留固件缓冲。每次换帧只改两个源地址并提交 CTL0，等待帧号前进、刷新完成和两个地址一致。[完成处理](../package/yoga-display/YogaNativeFlip.inc) 绑定请求序号、注册代次及电源代次。50 ms 进入排空，100 ms 截止或授权失效时保留仍可能被扫描的缓冲。只有固件缓冲再次锁存才能重试 GOP。没有直接扫描 IOSurface、改变刷新率或启用 90 Hz。
 
@@ -34,26 +37,33 @@
 使用 AArch64 Linux、Clang、LLVM、QEMU 用户态及已缓存的 Rust 依赖。沿用 [固定源版本](yoga-130-review.md) 的 `S`（Snapintosh 源根）、`U`（国光 native-display）、`G`（GopFramebuffer Git 检出）和 `n`（NativeMetal 源根）。`m/gpu-review-kits` 包含 AdrenoPM4 `282606b528b2595bc4274ea7490b62b323f35a5f` 与 ArmSmmu4K `83969cd874503e65997ff7639f7dcf3d0a92cd17`。若框架已备齐两个 kit，可省略 `--kits`。
 
 ```sh
-python3 -B tests/yoga-driver-review.py ../../UniXNU "$S" "$U" "$G" "$n" --layout-git git.exe --kits "$m/gpu-review-kits"
+python3 -B tests/yoga-driver-review.py ../../UniXNU "$S" "$U" "$G" "$n" \
+  --layout-git git.exe --kits "$m/gpu-review-kits" \
+  --arm-vm-init "$D/mdss-reservation/xnu/osfmk/arm64/arm_vm_init.c" \
+  --owned-armcpu "$D/gpio-gic/yoga-qup0-irq-lease.cpp"
 SANITIZE=1 python3 -B tests/yoga-adreno-retire.py ../../UniXNU --kits "$m/gpu-review-kits" --original
 SANITIZE=1 python3 -B tests/yoga-adreno-retire.py ../../UniXNU --kits "$m/gpu-review-kits"
 ```
+
+`D` 是独立验证目录。传入未打补丁的 xnu-12377.121.6 `arm_vm_init.c` 和固定版 ArmCpu 仅应用 `hamoa-12-cpu.patch`、`yoga-qup0-irq-lease.patch` 后的中间文件。脚本校验两者摘要。需要 `dtc`。在原生 Linux 使用 Git 检出时省去 `--layout-git git.exe`。
 
 第一条跑四组功能检查。后两条是保留的严格泄漏检查，测试程序退出时两边均返回失败。原版和修改版各报告 644 笔、2,621,832 字节仍分配，按类型、字节数、数量和分配栈前三帧分组得到相同的 62 组。主矩阵中的 `--compare-fixture` 验证相同的已知结果并单列 `KNOWN LEAK`，任何新增、消失或改变的分组都会让对照失败。该结果尚不能确定实机的内存生命周期。
 
 - 键盘通过 1,248 项供体检查、17 个 owner 场景和 553 处拒绝后无继续访问验证。传输对象已按 arm64e 编译。IOKit 事件源的测试使用主机替身。
 - 显示通过 45 处提交和 41 处锁存时撤销的检查。普通内存上的双 VIG、两轮三缓冲、计时器失败、旧回调、同地址新请求、休眠、时钟冻结及恢复顺序在 ASan/UBSan 和 QEMU 用户态校验。arm64e 独立链接确认注册状态与换帧队列各只有一份。
 - GPU 运行固定提交的真实任务队列、PM4 发包、两个 IOSurface 导入片段和 29 个筛选的 Rust 测试。54 个 SYSMEM 和 9 个 GMEM 组合通过，覆盖 X1-85、A740、A750 及三种屏障设置。QEMU 重放使用 AArch64 用户态和替身硬件。独立扩展测试里 [上轮的两处上游断言](yoga-130-review.md) 仍需单独处理。
-- 未触发 Actions。完整 macOS IOKit、内核与插件的目标编译、链接、包内来源和加载检查还没有做。配对构建才使用新的显示读取门槛，普通配置没有新增该导入。
+- ArmCpu 分发代码在 ASan/UBSan 和 AArch64 QEMU 用户态各完成 8,192 次中断、96 次重接及并发撤销。显示域测试覆盖 117 个流匹配项、252 个故障读取点和 30 项映射失败。设备树测试用实际转换器生成 18,212 字节 ADT，计入最长 USB 后缀的参数为 1,006 字节。
+- 真实 macOS 编译和链接使用原 [stage1-kernel 工作流](../.github/workflows/stage1-kernel.yml)。只有 `driver-link.json` 与 `link-report.json` 由同轮结果生成、摘要及 ABI 一致，才记录链接通过。平台归属、实机延迟和画面质量单独验收。
 
 ## 下一次硬件验收前
 
-1. 在真实 SoC 资源服务中核实 GPIO67 路由与显示域所有权。预期当前配置 `ykb_irq=0/0/0/0`、`fb_flip=0/0/0/0/0`，此时不能拿轮询和 GOP 结果验收原生路径。
-2. 在正式构建中检查 `yoga_adreno_retirement` 定义和调用配对、`YogaB3A8.h` 进入插件构建、IOKit 新导入解析与原 ABI 检查。构建成功后再安排真机。
+1. 使用 `python3 tools/yoga-native-io-summary.py --snapshot <已复制的本轮日志>` 核对校验、序列与计数。加 `--previous` 可查看上个有效快照。摘要不输出按键内容。未知字段留空，超长记录显式标记 `record_omitted=1`，不拼接缺失的区间。
+2. 检查 GPIO67 进入活跃状态且计数增长。显示先看 `fb_mdss`，再看同一代次内 `fb_flip` 的第三项是否随提交增长。GOP 恢复和固件委托失败各自记录。
 3. 同一轮依次测试无按键下的窗口出现与消失、单击方向键后松开、连续输入、长按与松开、触板滚动中松键、拖动窗口。按区间对照下表的增量，保留键盘、显示、GPU 各自的结果。不得从单个计数推断刷新率或判定闪白消失。
 
 | 字段 | 顺序和判据 |
 | --- | --- |
-| `ykb_irq` | 状态 / 唤醒 / 中断处理中收到的报告 / 回退。0 轮询，1 活跃，2 注册失败，3 撤销，4 空唤醒过多，5 漏唤醒，6 停止。结合 `ykb_down`、`ykb_up` 和 `ykb_hold` 核对释放 |
+| `ykb_irq` | 状态 / 唤醒 / 消费报告 / 回退次数。状态 1 只说明已启动，须看实际报告增量。7–14 包括引脚、PDC、父域与回读失败，15 为等待电源通知，16 为等待排空。结合 `ykb_down`、`ykb_up` 和 `ykb_hold` 核对释放 |
+| `fb_mdss` | 状态 / 最近拒绝 / DMA 原因 / 缓冲原因。17 仅有计时，18 已连接原生通道。DMA 8 表示存在地址翻译，14 表示上下文不匹配，15 表示旁路配置。保留固件原有映射 |
 | `gpu_sw` | 查询不可用 / 硬件先完成 / 恢复或故障代次变化。前两项为查询次数，不能当作损坏帧数 |
 | `fb_flip` | 原生队列安装 / 提交 / 锁存确认 / 恢复 GOP / 受阻。结合 `fb_dp3` 的真实硬件采样、`fb_wash` 与原始影子变化，分别判断画面、输出路径与频率 |
