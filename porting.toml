@@ -306,6 +306,7 @@ inputs = ["Yoga right-side USB 1 SS2, the 26C5035r IPSW System and cryptex volum
 configuration = ["Use the right xHCI controller with 512-byte logical USB sectors, the verified System and cryptex windows, and a packed APFS Data seed held in RAM."]
 procedure = ["Build and verify the root windows, confirm the physical external USB sector ranges, and publish the System and Data devices from the native USB transport."]
 findings = [
+  "The frame copies introduced by the driver review are short-lived kernel-memory buffers. They require no Data backing, external root changes, storage driver changes or additional boot arguments. The scoped workflow exits before media preparation.",
   "The driver-only CI path stops before any RAM Data, account, EFI or media preparation. The existing external-root configuration remains the control.",
   "New board code under package consumes the existing aggregate log writer. The firmware boot media, RAM Data, USB controller and recovery policies are unchanged.",
   "Keep both pending USB endpoint transfers quarantined on timeout. Refuse to recycle DMA storage for a new command, snapshot or journal transfer until safe. An unreadable slot inhibits writing.",
