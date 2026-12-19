@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Compare #129 and guarded X1-85 heap layouts with the pinned PM4 calculators, no GPU."""
+"""Run the patched NativeMetal planner/heap/manifest regressions with its Linux mock transport."""
 from pathlib import Path
 import os
 import runpy
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -10,164 +11,151 @@ import tempfile
 builder = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'tools/build-yoga-gpu-addon-ci.py'))
 if len(sys.argv) != 2:
     raise SystemExit(f"usage: {sys.argv[0]} <NativeMetal {builder['NATIVEMETAL_PIN']['commit']}>")
-root = Path(sys.argv[1]).resolve()
-pm = root / 'cpp/pm4-a740'
-pin = (root / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm').read_text(encoding='utf-8')
+source = Path(sys.argv[1]).resolve()
+objc = Path('objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm')
+ffi = Path('rust/native-metal-v2-ffi/src/lib.rs')
+transport = Path('rust/backend-xnu-adreno/src/transport.rs')
 
 
-def section(text, start, end):
-    idx = text.index(start)
-    return text[idx:text.index(end, idx)]
-
-
-def selector(text):
-    # Use a POD object on the host in place of ObjC property access.
-    body = section(text, 'static inline uint16_t nm_v2_heap_color_layout_for_desc(',
-                   '- (id<MTLTexture>)_newHeapTextureWithDescriptor:')
-    return body.replace('MTLTextureDescriptor *desc', 'const MTLTextureDescriptor &desc')
-
-
-fixture = r'''
-#include "pm4_a740/ubwc_a740.h"
+def check_patches(root):
+    patch = builder['patch_nativemetal_for_x185']
+    patch(root)
+    patched = (root/objc).read_text()
+    patch(root)
+    assert (root/objc).read_text() == patched
+    # Keep the upstream system logger. No per-error file writes on the render thread.
+    assert 'nmv2-err.log' not in patched
+    assert 'os_log(nm_v2_os_log(), "nmv2-err #' in patched
+    assert patched.count('nm_v2_init_ca_pacing_from_bootargs(') == 1
+    assert '[[maybe_unused]] static void nm_v2_init_ca_pacing_from_bootargs(' in patched
+    assert 'nm_v2_dpu_ubwc_scanout_mode(void) {\n    return 0;' in patched
+    assert 'if (geomUbwcScanoutEligible && nm_v2_dpu_ubwc_scanout_mode() != 0 &&' in patched
+    assert patched.count('if (yoga_has_mobile_dpu_layout(iosurface)) return nil;') == 3
+    begin = patched.index('static inline bool yoga_has_mobile_dpu_layout(')
+    guard = patched[begin:patched.index('\n}', begin)+2]
+    (root/'tags.cpp').write_text('''
 #include <cassert>
-#include <cstdlib>
-#include <cstdio>
 #include <cstring>
-#include <initializer_list>
-using BOOL = bool;
-using NSUInteger = uint64_t;
-using MTLTextureUsage = unsigned;
-constexpr bool YES = true, NO = false;
-enum { MTLTextureType2D, MTLTextureType2DMultisample, MTLTextureType2DArray,
-       MTLTextureType2DMultisampleArray, MTLStorageModePrivate, MTLStorageModeShared,
-       MTLStorageModeMemoryless };
-enum { MTLTextureUsageUnknown=0, MTLTextureUsageShaderRead=1, MTLTextureUsageShaderWrite=2,
-       MTLTextureUsageRenderTarget=4 };
-struct MTLTextureDescriptor {
-    NSUInteger width, height;
-    unsigned usage=5, textureType=MTLTextureType2D, storageMode=MTLStorageModePrivate;
-};
-bool nm_v2_is_bc_format(uint16_t fmt) { return fmt==NM_FMT_BC1_RGBA; }
-/*shared*/
-/*before*/
-/*flag_free*/
-/*after*/
-struct MTLSizeAndAlign { uint64_t size, align; };
-static MTLSizeAndAlign sizeFor(MTLTextureDescriptor desc, uint16_t fmt, uint16_t heapColorLayout) {
-    /*query*/
-    std::abort();
+using IOSurfaceRef = unsigned;
+using CFTypeRef = const char *;
+#define CFSTR(x) x
+unsigned releases = 0, errors = 0;
+CFTypeRef IOSurfaceCopyValue(unsigned tags, const char *key) {
+    if (!std::strcmp(key, "Opd2404UbwcSurfId")) return (tags & 1) ? key : nullptr;
+    assert(!std::strcmp(key, "Opd2404Ubwc4"));
+    return (tags & 2) ? key : nullptr;
 }
-static uint64_t checkLayout(MTLTextureDescriptor desc, uint16_t fmt, uint16_t heapColorLayout) {
-    uint16_t layout=0;
-    uint32_t pitch=0, layerSizeBytes=0;
-    uint64_t totalBytes=0, align=0;
-    /*allocate*/
-    auto query = sizeFor(desc, fmt, heapColorLayout);
-    assert(layout==heapColorLayout && pitch && align==4096 && align==query.align);
-    assert(totalBytes==query.size && totalBytes==layerSizeBytes);
-    auto validate=[&](uint64_t size) {
-        if(layout==NM_LAYOUT_UBWC_4) {
-            NmA740Ubwc4Layout ubwc{};
-            return nm_a740_validate_ubwc4_surface(4096,size,1,desc.width,desc.height,pitch,fmt,1,1,1,&ubwc);
-        }
-        NmA740Tiled63Layout tiled{};
-        return nm_a740_validate_tiled63_surface(4096,size,1,desc.width,desc.height,pitch,fmt,1,1,&tiled);
-    };
-    assert(validate(totalBytes)==NM_EMIT_OK && validate(totalBytes-1)==NM_EMIT_ERR_BOUNDS_OVERFLOW);
-    return totalBytes;
-}
+void CFRelease(CFTypeRef ref) { assert(ref); ++releases; }
+void nm_v2_oslog_err(const char *) { ++errors; }
+''' + guard + '''
 int main() {
-    unsigned changed=0, same=0, linear=0, tiled=0, otherUbwc=0;
-    uint64_t saved=0;
-    const bool disabled=std::getenv("NATIVE_METAL_DISABLE_HEAP_UBWC") ||
-                        std::getenv("NATIVE_METAL_DISABLE_UBWC") ||
-                        std::getenv("NATIVE_METAL_DISABLE_HEAP_TILED");
-    for (uint32_t chip:{NM_ADRENO_X185_CHIP_ID,NM_ADRENO740_CHIP_ID,NM_ADRENO750_CHIP_ID}) {
-        for (auto fmt:{NM_FMT_R8_UNORM,NM_FMT_BGRA8_UNORM,NM_FMT_RGBA8_UNORM,NM_FMT_RGBA16_FLOAT,
-                       NM_FMT_BGR10A2_UNORM,NM_FMT_BC1_RGBA}) {
-            for (MTLTextureDescriptor desc: {
-                MTLTextureDescriptor{40,44}, {170,54}, {128,255}, {128,256}, {128,257}, {16,2047},
-                {16,2048}, {15,24}, {2944,1840}, {64,64,7}, {64,64,1}, {64,64,3},
-                {64,64,5,MTLTextureType2D,MTLStorageModeShared},
-                {64,64,5,MTLTextureType2D,MTLStorageModeMemoryless}, {64,64,5,MTLTextureType2DArray},
-                {2944,1840,7}, {2944,1840,3}, {1537,977}, {2048,2048}, {2944,1840,0},
-                {128,128,5,MTLTextureType2DMultisample}, {128,128,5,MTLTextureType2DMultisampleArray}
-            }) for (int variant=0;variant<5;++variant) {
-                unsigned samples=variant==1?2:1, mips=variant==2?2:1, slices=variant==3?2:1;
-                const bool is3D=variant==4;
-                auto before=prior(desc,fmt,samples,mips,is3D,slices,chip);
-                auto after=nm_v2_heap_color_layout_for_desc(desc,fmt,samples,mips,is3D,slices,chip);
-                if (chip==NM_ADRENO_X185_CHIP_ID) {
-                    assert(after==flagFree(desc,fmt,samples,mips,is3D,slices,chip));
-                    assert(after!=NM_LAYOUT_UBWC_4);
-                    if (after==NM_LAYOUT_LINEAR) ++linear;
-                    if (after==NM_LAYOUT_TILED_6_3) ++tiled;
-                    if (!disabled && !variant && fmt==NM_FMT_BGRA8_UNORM && desc.width==2944 &&
-                        desc.height==1840 && desc.usage==5) {
-                        assert(before==NM_LAYOUT_UBWC_4 && after==NM_LAYOUT_TILED_6_3);
-                    }
-                } else {
-                    assert(before==after);
-                    otherUbwc += after==NM_LAYOUT_UBWC_4;
-                }
-                if (before==after) {
-                    ++same;
-                    continue;
-                }
-                assert(!disabled && !variant && chip==NM_ADRENO_X185_CHIP_ID && (desc.usage&6));
-                assert(before==NM_LAYOUT_UBWC_4 && after==NM_LAYOUT_TILED_6_3);
-                auto oldSize=checkLayout(desc,fmt,before), newSize=checkLayout(desc,fmt,after);
-                assert(oldSize>=newSize+4096);
-                saved+=oldSize-newSize;
-                ++changed;
-            }
-        }
+    for (unsigned tags=0; tags<4; ++tags) {
+        assert(yoga_has_mobile_dpu_layout(tags) == (tags != 0));
+        assert(releases == tags && errors == tags);
     }
-    assert(changed+same==1980 && linear);
-    assert(disabled ? !changed : changed && tiled && otherUbwc);
-    std::printf("heap UBWC disabled=%d, changed=%u, unchanged=%u, X185 linear=%u tiled=%u, fixture bytes saved=%llu\n",
-                disabled,changed,same,linear,tiled,(unsigned long long)saved);
 }
-'''
-with tempfile.TemporaryDirectory() as td:
-    work = Path(td)
-    objc = work/'NativeAdrenoMetalV2.mm'
-    legacy = work/'prior.mm'
-    legacy.write_text(pin, encoding='utf-8')
-    builder['patch_heap_and_submit'](legacy, protect_heap_aliases=False)
-    previous = legacy.read_text(encoding='utf-8')
-    objc.write_text(pin, encoding='utf-8')
-    builder['patch_heap_and_submit'](objc)
-    patched = objc.read_text(encoding='utf-8')
-    builder['patch_heap_and_submit'](objc)
-    assert patched == objc.read_text(encoding='utf-8')
-    query = section(patched[patched.index('- (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:'):],
-                    'if (heapColorLayout == NM_LAYOUT_UBWC_4)', 'if (sampleCount == 1 && !is3D && (mips > 1')
-    alloc = section(patched, 'if (heapColorLayout == NM_LAYOUT_UBWC_4)', ' else if (sampleCount == 1 && !is3D')
-    name = 'nm_v2_heap_color_layout_for_desc'
-    start = 'static inline uint16_t '+name
+''')
+    subprocess.run([os.environ.get('CXX', 'clang++'), '-std=c++20', '-Wall', '-Wextra', '-Werror',
+                    'tags.cpp', '-o', 'tags'], cwd=root, check=True)
+    subprocess.run([root/'tags'], check=True)
+    assert 'NMV2DeviceState *commitSt = cb->_deviceState ?: nm_v2_state(_device);' in patched
+    assert 'isWs && !sWsInlineCommit && hasExtIosWrite && !wsAsyncOk' in patched
+    assert 'nm_v2_map_mtl_pixel_format(10u)' in patched
+    # Sizing, placement and GPU-ordered alias init must stay on the same upstream
+    # implementation. In particular, no return to a blanket heap UBWC override.
+    for rel in ('rust/metal-plan/src/batch_builder.rs', 'rust/metal-plan/src/resource.rs',
+                'rust/backend-xnu-adreno/src/lib.rs'):
+        assert (root/rel).read_bytes() == (source/rel).read_bytes()
+    assert patched.count('nm_v2_heap_color_layout_for_desc(') == 3
+    selector = 'static inline uint16_t nm_v2_heap_color_layout_for_desc('
     end = '- (id<MTLTexture>)_newHeapTextureWithDescriptor:'
-    # No changes relative to #129 in non-heap allocation, IOSurface import,
-    # command submission, or either size / allocation caller.
-    assert previous.replace(section(previous, start, end), section(patched, start, end)) == patched
-    shared = section(pin, 'static inline BOOL nm_v2_shared_rt_ubwc_allowed(', '#if NM_V2_HAS_AIR_REFLECTION_TYPES')
-    code = fixture.replace('/*shared*/', shared).replace('/*before*/', selector(previous).replace(name, 'prior'))
-    # The pin's own heap-UBWC-off path is the reference for every X1 case.
-    off = selector(pin).replace(name, 'flagFree').replace('!sDisableHeapUbwc &&', 'false && !sDisableHeapUbwc &&')
-    code = code.replace('/*flag_free*/', off)
-    code = code.replace('/*after*/', selector(patched)).replace('/*query*/', query)
-    code = code.replace('/*allocate*/', alloc.replace('return nil;', 'std::abort();'))
-    test = work/'case.cpp'
-    test.write_text(code, encoding='utf-8')
-    exe = work/('case.exe' if os.name == 'nt' else 'case')
-    flags = ['-std=c++20', '-O2', '-Wall', '-Wextra', '-Werror', '-Wno-missing-field-initializers',
-             '-DNM_ADRENO_X185_CHIP_ID=0x43050c01u',
-             '-I'+str(root/'schema/include'), '-I'+str(pm/'include'), '-I'+str(pm/'third_party/mesa-registers/generated')]
-    if os.environ.get('SANITIZE'):
-        flags += ['-fsanitize=address,undefined', '-fno-sanitize-recover=all']
-    subprocess.run([os.environ.get('CXX', 'clang++'), *flags, pm/'src/ubwc_a740.cpp', test, '-o', exe], check=True)
-    env = {k: v for k, v in os.environ.items() if not k.startswith('NATIVE_METAL_')}
-    for controls in ({}, {'HEAP_UBWC':'1'}, {'UBWC':'1'}, {'HEAP_TILED':'1'}, {'SHARED_RT_UBWC':'0'},
-                     {'HEAP_STORAGE_UBWC':'1'}, {'HEAP_CS_ONLY_UBWC':'1'}):
-        options = {'NATIVE_METAL_DISABLE_'+key: value for key,value in controls.items()}
-        subprocess.run([exe], env={**env, **options}, check=True)
+    upstream = (source/objc).read_text()
+    assert patched[patched.index(selector):patched.index(end, patched.index(selector))] == \
+        upstream[upstream.index(selector):upstream.index(end, upstream.index(selector))]
+
+
+def exercise_x185(root):
+    # Change only the mock GPU's reported ID in the scratch tree. The schema's
+    # gen2 GMEM, swizzle, bank-bit and macrotile values match gYogaDeviceInfo.
+    replace = builder['replace_once']
+    replace(root/transport, 'chip_id: ADRENO740_CHIP_ID,',
+            'chip_id: native_metal_schema::ADRENO_X185_CHIP_ID,')
+    replace(root/transport, '    ADRENO740_CHIP_ID, ADRENO740_GMEM_BASE,', '    ADRENO740_GMEM_BASE,')
+    # Also exercise the live alias / idle reuse checks with the full UI size.
+    original = (root/ffi).read_text()
+    test = 'heap_ubwc_alloc_inits_flags_when_unaliased_and_preserves_live_overlap'
+    start = original.index('    fn ' + test)
+    case = original[start:original.index('\n    }', start)+6]
+    large = case.replace(test, 'yoga_large_heap').replace('128, 128,', '2944, 1840,')
+    assert large.count('                128,\n                128,') == 3
+    large = large.replace('                128,\n                128,', '                2944,\n                1840,')
+    replace(root/ffi, case, case + '\n\n    #[test]\n' + large)
+    with (root/ffi).open('a') as out:
+        out.write(r"""
+#[test]
+fn yoga_device_and_xr_compat() {
+    let mut dev = core::ptr::null_mut();
+    assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+    let mut info = NmV2DeviceInfo::default();
+    assert_eq!(nm_v2_device_get_info(dev, &mut info), NM_V2_OK);
+    assert_eq!(info.chip_id, 0x43050c01);
+    assert!(!native_metal_schema::is_supported_adreno_chip(0));
+    for fmt in [550, 551, 554, 555] {
+        assert_eq!(nm_v2_map_mtl_pixel_format(fmt), PixelFormat::Bgr10A2Unorm as u16);
+        assert_eq!(nm_v2_required_linear_bytes_per_row(nm_v2_map_mtl_pixel_format(fmt), 2944), 11776);
+    }
+    for fmt in [552, 553] {
+        assert_eq!(nm_v2_required_linear_bytes_per_row(nm_v2_map_mtl_pixel_format(fmt), 2944), 23552);
+    }
+    // Owned R8 allocations use a 256-byte pitch alignment. The b3a8 fallback
+    // for imported IOSurfaces is only 64-byte aligned. Test both real views.
+    let alpha = nm_v2_map_mtl_pixel_format(10);
+    assert_eq!(nm_v2_required_linear_bytes_per_row(alpha, 2944), 3072);
+    let mut backing = vec![0u8; 27086848 + 4095];
+    let base = (backing.as_mut_ptr() as u64 + 4095) & !4095;
+    let kind = ResourceKind::ExternalIoSurface as u16;
+    let color = nm_v2_map_mtl_pixel_format(550);
+    let mut surface = NmV2ResourceInfo::default();
+    let mut access = 3;
+    assert_eq!(nm_v2_resource_alloc_ex(dev, kind, 27086848, 4096, color, ImageLayout::Linear as u16,
+        2944, 1840, 11776, base, access, &mut access, &mut surface), NM_V2_OK);
+    for (offset, pitch, format) in [(0, 11776u32, color), (11776 * 1840, 2944u32, alpha)] {
+        let mut view = NmV2ResourceInfo::default();
+        assert_eq!(nm_v2_resource_create_view(dev, surface.token_id, surface.token_generation,
+            surface.token_kind, surface.token_flags, kind, offset, u64::from(pitch) * 1840,
+            format, 2944, 1840, pitch, &mut view), NM_V2_OK);
+        assert_eq!(view.gpu_va, surface.gpu_va + offset);
+        assert_eq!(nm_v2_resource_destroy(dev, view.token_id, view.token_generation,
+            view.token_kind, view.token_flags), NM_V2_OK);
+    }
+    assert_eq!(nm_v2_resource_destroy(dev, surface.token_id, surface.token_generation,
+        surface.token_kind, surface.token_flags), NM_V2_OK);
+    nm_v2_device_destroy(dev);
+}
+""")
+    required = ('yoga_large_heap', 'yoga_device_and_xr_compat', test,
+                'v417_lazy_gpu_ubwc_flag_init_for_aliased_heap_textures',
+                'rule1_3_5_heap_aliasing_inserts_barrier_and_retains_parent_heap',
+                'xnu_backend_method19_submit_manifest_seed_and_legacy',
+                'method21_flex_manifest_carries_up_to_160_accesses_and_falls_back_to_method19')
+    env = {k:v for k,v in os.environ.items() if not k.startswith(('NATIVE_METAL_', 'NM_V2_'))}
+    result = subprocess.run(['cargo', 'test', '--locked', '--offline', '--lib',
+                             '-p', 'backend-xnu-adreno', '-p', 'metal-plan', '-p', 'native-metal-v2-ffi',
+                             '--', 'yoga_', 'ubwc', 'heap', 'manifest'], env=env, cwd=root,
+                            stdout=subprocess.PIPE, text=True)
+    print(result.stdout)
+    result.check_returncode()
+    for name in required:
+        assert name + ' ... ok' in result.stdout, name
+
+
+with tempfile.TemporaryDirectory() as temp:
+    root = Path(temp)
+    for sub in ('schema', 'rust', 'cpp/air-to-nir/include'):
+        shutil.copytree(source/sub, root/sub)
+    for rel in (objc, 'Cargo.toml', 'Cargo.lock', 'cpp/air-to-nir/src/air_to_nir_cabi.cpp',
+                'cpp/pm4-a740/src/emitter.cpp'):
+        (root/rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source/rel, root/rel)
+    check_patches(root)
+    exercise_x185(root)

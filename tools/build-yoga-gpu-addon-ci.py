@@ -22,16 +22,10 @@ BASE_TRUST_SHA256 = '002db2e6ee9000c891bad43247bfa9c55ad6d3b2ee62e6c0b9e1965e789
 # Pinned standalone UniXNU/NativeMetal (zero metal2vulkan, zero Vulkan/Turnip runtime, zero libLLVM).
 NATIVEMETAL_PIN = {
     'repository': 'https://github.com/UniXNU/NativeMetal.git',
-    'commit': 'aaaa1f9b3eea57bfb38d30433fcd37c8b524a5e9',
+    'commit': '82c2454f2289ec37954a408a5d9f8cbb690046c2',
 }
-# Only the in-pass SYSMEM dispatch hunk, not the later fast-chain or MRT changes.
-SYSMEM_BARRIER_BACKPORT = '4e2c112afc2ea641b53ea24004e624b22f7c7294'
-SMALL_HEAP_BACKPORT = '3706d81e18c8f2231a36df77ab2efbd7463b0d53'
-COMMIT_STATE_BACKPORT = '9c6b4ee1a9205860037ab8a02e19c4bdc86687ee'
-# Reference for the alias lifetime bug. This pin lacks that revision's
-# ResourceRegistry + batch planner support for GPU-ordered UBWC flag init.
-HEAP_ALIAS_REFERENCE = '76d563d0354f72b1336e67c52d507fd36b90513a'
-
+# This revision includes upstream's SYSMEM barriers, small-heap TILE6_3 policy,
+# deferred UBWC flag initialization and command-buffer state reuse together.
 PM4_SOURCES = (
     'src/ib_writer.cpp',
     'src/emitter.cpp',
@@ -104,60 +98,40 @@ def replace_once(path: Path, old: str, new: str) -> None:
     path.write_text(text.replace(old, new, 1))
 
 
-def patch_legacy_small_heap(objc: Path) -> None:
-    """Reproduce #129 for comparisons against an unmodified checkout."""
-    # NativeMetal #75 (BSD-2-Clause-Patent): use TILE6_3 for small UI targets.
-    # This pin initializes heap UBWC metadata via CPU. Only switch if both
-    # layouts validate and the tiled allocation saves space at the same pitch.
-    # Leave shared resources, imported IOSurfaces and non-heap textures alone.
-    before = '''        if (nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height,
-                                         fmt, 1u, 1u, 1u, &ubwc) == NM_EMIT_OK) {
-            return NM_LAYOUT_UBWC_4;'''
-    replace_once(objc, before, before.replace('            return NM_LAYOUT_UBWC_4;', '''
-            if (chipId == NM_ADRENO_X185_CHIP_ID && isRt &&
-                desc.storageMode == MTLStorageModePrivate && desc.textureType == MTLTextureType2D &&
-                desc.width < 2048u && desc.height < 2048u && desc.width * desc.height < 32768u) {
-                NmA740Tiled63Layout small{};
-                if (nm_a740_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height,
-                                                  fmt, 1u, 1u, &small) == NM_EMIT_OK &&
-                    small.pixel_pitch == ubwc.pixel_pitch && small.total_bo_bytes < ubwc.total_bo_bytes) {
-                    return NM_LAYOUT_TILED_6_3;
-                }
-            }
-            return NM_LAYOUT_UBWC_4;'''))
-
-
-def patch_heap_and_submit(objc: Path, *, protect_heap_aliases: bool = True) -> None:
-    """Apply the X1-85 heap policy and the separate command buffer state fix."""
+def patch_yoga_presentation(objc: Path) -> None:
+    """Keep the Yoga GOP path independent of other boards' CA and DPU timing."""
+    # No CAWindowServerDisplay method replacements. With both hook flags false,
+    # upstream commit waits for scheduling of direct external IOSurface writes.
+    replace_once(objc, '__attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void) {',
+                 '[[maybe_unused]] static void nm_v2_init_ca_pacing_from_bootargs(void) {')
+    # Yoga scanout is a checked linear copy to GOP. Never negotiate mobile DPU
+    # companion surfaces on a device without a native DPU controller.
+    start = 'static inline int nm_v2_dpu_ubwc_scanout_mode(void) {'
     text = objc.read_text()
-    # Size queries and allocation must both reach the same layout selector.
-    if (text.count('nm_v2_heap_color_layout_for_desc(') != 3 or
-            text.count('nm_v2_heap_color_layout_for_desc(desc, fmt, sampleCount, mips, is3D, slices, chipId);') != 2 or
-            text.count('cb->_deviceState = st;') != 1):
-        raise SystemExit('Unexpected NativeMetal heap or command buffer contract')
-    if protect_heap_aliases:
-        # At allocation a previous view can be gone while the GPU still uses
-        # its range. A CPU write to the next view's flag plane can then alter
-        # the in-flight image. The size query has no allocation history, so
-        # choose the same flag-free policy for every reusable X1-85 heap.
-        # Keep NativeMetal's own TILE6_3 validation and linear fallback, plus
-        # the original non-heap, depth/stencil and IOSurface paths.
-        replace_once(objc, '    const BOOL wantUbwc =\n        !sDisableHeapUbwc &&',
-                     '    const BOOL wantUbwc =\n'
-                     '        chipId != NM_ADRENO_X185_CHIP_ID && !sDisableHeapUbwc &&')
-        print(f'NativeMetal X1-85 heap colors: flag-free layouts (issue {HEAP_ALIAS_REFERENCE})', flush=True)
-    else:
-        patch_legacy_small_heap(objc)
-        print(f'NativeMetal small private RT: {SMALL_HEAP_BACKPORT}', flush=True)
-    # NativeMetal #80: use the state retained at command buffer creation.
-    # Keep the existing lookup for buffers without that reference.
-    replace_once(objc, '    NMV2DeviceState *commitSt = nm_v2_state(_device);',
-                 '    NMV2DeviceState *commitSt = cb->_deviceState ? cb->_deviceState : nm_v2_state(_device);')
-    replace_once(objc, '    if (runInline) {\n        NMV2DeviceState *st = nm_v2_state(_device);',
-                 '    if (runInline) {\n        NMV2DeviceState *st = commitSt;')
-    replace_once(objc, '    BOOL hasShadowedPresent = NO;\n    NMV2DeviceState *st = nm_v2_state(_device);',
-                 '    BOOL hasShadowedPresent = NO;\n    NMV2DeviceState *st = _deviceState ? _deviceState : nm_v2_state(_device);')
-    print(f'NativeMetal commit state: {COMMIT_STATE_BACKPORT}', flush=True)
+    if text.count(start) != 1:
+        raise SystemExit('Unexpected NativeMetal DPU negotiation function')
+    begin = text.index(start)
+    end = text.index('\n}', begin) + 2
+    replace_once(objc, text[begin:end], start + '''
+    return 0; // Yoga GOP
+}
+
+static inline bool yoga_has_mobile_dpu_layout(IOSurfaceRef surface) {
+    CFTypeRef tag = IOSurfaceCopyValue(surface, CFSTR("Opd2404UbwcSurfId"));
+    if (!tag) tag = IOSurfaceCopyValue(surface, CFSTR("Opd2404Ubwc4"));
+    if (!tag) return false;
+    CFRelease(tag);
+    nm_v2_oslog_err("iosurface_unsupported_mobile_dpu_layout");
+    return true;
+}''')
+    # Mode 0 still allows readers to follow old mobile DPU tags and writers
+    # to discard them. Reject such surfaces before either import or mapping.
+    for anchor in ('    if (!st || !st->_dev || !iosurface) return nil;',
+                   '    const OSType surfFourCC = IOSurfaceGetPixelFormat(iosurface);',
+                   '    if ((planeCount == 0 && plane != 0) || (planeCount > 0 && plane >= planeCount)) return nil;'):
+        replace_once(objc, anchor, anchor + '\n    if (yoga_has_mobile_dpu_layout(iosurface)) return nil;')
+    replace_once(objc, '        if (geomUbwcScanoutEligible &&\n',
+                 '        if (geomUbwcScanoutEligible && nm_v2_dpu_ubwc_scanout_mode() != 0 &&\n')
 
 
 def patch_nativemetal_for_x185(nm: Path) -> None:
@@ -218,10 +192,8 @@ def patch_nativemetal_for_x185(nm: Path) -> None:
     )
     replace_once(
         nm / 'cpp/air-to-nir/src/air_to_nir_cabi.cpp',
-        '    if (chip_id == NM_AIR_CHIP_ADRENO_750 ||\n'
-        '        (chip_id == NM_AIR_CHIP_ADRENO_740 && !a740_early_preamble_enabled())) {',
-        '    if (chip_id == NM_AIR_CHIP_ADRENO_750 ||\n'
-        '        (is_a740_gen2 && !a740_early_preamble_enabled())) {',
+        '    } else if (chip_id == NM_AIR_CHIP_ADRENO_740 &&',
+        '    } else if (is_a740_gen2 &&',
     )
     replace_once(
         nm / 'cpp/air-to-nir/src/air_to_nir_cabi.cpp',
@@ -239,49 +211,12 @@ def patch_nativemetal_for_x185(nm: Path) -> None:
     em_new = '(limits.chip_id == NM_ADRENO740_CHIP_ID || limits.chip_id == NM_ADRENO_X185_CHIP_ID)'
     if em_new not in em_text:
         em_count = em_text.count(em_old)
-        if em_count < 8:
-            raise SystemExit(f'Expected >=8 chip_id checks in {emitter_path}, found {em_count}')
+        if em_count != 10:
+            raise SystemExit(f'Expected 10 chip_id checks in {emitter_path}, found {em_count}')
         emitter_path.write_text(em_text.replace(em_old, em_new))
         print(f'Patched {em_count} A740_GEN2 chip_id checks in emitter.cpp', flush=True)
-    # UniXNU/NativeMetal (BSD-2-Clause-Patent), cpp/pm4-a740/src/emitter.cpp.
-    # The pinned inner handler already distinguishes framebuffer fetch from
-    # scoped barriers and drains color and resolve writes before invalidation.
-    # Preserve this pin's profiling API and the planner outside render passes.
-    replace_once(
-        emitter_path,
-        '            case NM_CMD_BARRIER: {\n'
-        '                BarrierOriginScope origin(writer, NmBarrierOrigin::Planner);\n'
-        '                if (t_prof.armed) t_prof.cur_barriers++;\n',
-        '            case NM_CMD_BARRIER: {\n'
-        '                if (t_prof.armed) t_prof.cur_barriers++;\n'
-        '                if (writer.in_pass()) {\n'
-        '                    st = emit_render_pass_inner_cmd(writer, ci, false, cur_pass_state);\n'
-        '                    if (st != NM_EMIT_OK) return st;\n'
-        '                    break;\n'
-        '                }\n'
-        '                BarrierOriginScope origin(writer, NmBarrierOrigin::Planner);\n',
-    )
-    print(f'NativeMetal SYSMEM in-pass barrier dispatch: {SYSMEM_BARRIER_BACKPORT}', flush=True)
-    patch_heap_and_submit(nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm')
-    # 6. Mirror nm_v2_oslog_err into plain ASCII inside the sandbox-writable shader cache dir so host analysis sees exact Metal errors without tracev3 LZBITMAP decoding.
-    replace_once(
-        nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm',
-        '    // Driver messages carry formats, sizes, selectors and error text only, so they are public.\n'
-        '    os_log(nm_v2_os_log(), "nmv2-err #%u: %{public}s", seq, msg);\n'
-        '}',
-        '    // Driver messages carry formats, sizes, selectors and error text only, so they are public.\n'
-        '    os_log(nm_v2_os_log(), "nmv2-err #%u: %{public}s", seq, msg);\n'
-        '    (void)mkdir("/private/var/tmp/NativeAdrenoMetal.cache", 0777);\n'
-        '    int fd = open("/private/var/tmp/NativeAdrenoMetal.cache/nmv2-err.log", O_WRONLY | O_CREAT | O_APPEND, 0666);\n'
-        '    if (fd >= 0) {\n'
-        '        char line[640];\n'
-        '        int ln = snprintf(line, sizeof(line), "NMV2ERR pid=%d seq=%u: %s\\n", (int)getpid(), seq, msg);\n'
-        '        if (ln > 0) { ssize_t nw = write(fd, line, (size_t)(ln < (int)sizeof(line) ? ln : (int)sizeof(line) - 1)); (void)nw; }\n'
-        '        close(fd);\n'
-        '    }\n'
-        '}',
-    )
-    # 7. Withhold 10-bit/XR10 capabilities matching AdrenoMetal NativeMetalCapabilities.rs so macOS 27.3
+    patch_yoga_presentation(nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm')
+    # 6. Withhold 10-bit/XR10 capabilities matching AdrenoMetal NativeMetalCapabilities.rs so macOS 27.3
     # WindowServer prefers 8-bit BGRA scanout, and ALSO map XR10 pixel formats (550..555) in
     # nm_v2_map_mtl_pixel_format() + plane-1 R8Unorm so if SkyLight still wraps an XR10 / 'b3a8'
     # composite destination IOSurface, it never receives nil / SIGABRT.
@@ -438,8 +373,11 @@ def main():
             raise SystemExit(f'Missing Mesa compiler archive: {lib}')
 
     # 2. Checkout pinned UniXNU/NativeMetal & apply Adreno X1-85 (0x43050c01) support.
-    nm_src = tree / '.cache/gpu-reference/NativeMetal'
+    nm_src = tree / '.cache/gpu-reference' / ('NativeMetal-' + NATIVEMETAL_PIN['commit'])
     checkout(nm_src, NATIVEMETAL_PIN)
+    mesa_pin = json.loads((nm_src / 'manifests/mesa_pin.json').read_text())
+    if mesa_pin['mesa_commit'] != pins['mesa']['commit'] or mesa_pin['mesa_tree'] != pins['mesa']['tree']:
+        raise SystemExit('NativeMetal and UniXNU require different Mesa sources')
     patch_nativemetal_for_x185(nm_src)
 
     # 3. Build Rust native-metal-v2-ffi for arm64e-apple-darwin (zero Vulkan/Turnip).
@@ -568,10 +506,8 @@ def main():
     (resources / 'gpu-build.json').write_text(json.dumps({
         'driver': 'UniXNU/NativeMetal (NativeAdrenoMetalV2)',
         'nativemetal_commit': NATIVEMETAL_PIN['commit'],
-        'sysmem_barrier_backport': SYSMEM_BARRIER_BACKPORT,
-        'heap_color_policy': 'x185-flag-free-tiled-or-linear',
-        'heap_alias_reference': HEAP_ALIAS_REFERENCE,
-        'commit_state_backport': COMMIT_STATE_BACKPORT,
+        'heap_color_policy': 'upstream-gpu-ordered-alias-init',
+        'presentation': 'yoga-gop-linear-no-ca-hooks',
         'mesa_compiler_commit': pins['mesa']['commit'],
         'chip_id': '0x43050c01',
         'target': 'macos27',

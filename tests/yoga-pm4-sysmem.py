@@ -46,11 +46,21 @@ with tempfile.TemporaryDirectory() as temp:
     case = case.replace('as_gen, nullptr, &res', 'as_gen, &cfg, &res')
     case = case.replace('nm_pm4_a740_result_free(&res);', '''
         assert(res.segment_count == 1 && res.bo_ref_count == 3 && !res.reloc_count);
-        std::vector<unsigned> events, want{CCU_CLEAN_COLOR, CCU_RESOLVE_CLEAN};
-        if (chip == NM_ADRENO750_CHIP_ID) want.push_back(CACHE_CLEAN);
-        // This pin drains before invalidation and waits again afterwards.
+        // Check upstream's dirty-domain FastSync and its full conservative path.
         constexpr unsigned writes = 256, idle = 257;
-        want.insert(want.end(), {writes, idle, CCU_INVALIDATE_COLOR, CACHE_INVALIDATE7, idle});
+        std::vector<unsigned> events, want{CCU_CLEAN_COLOR};
+        if (std::getenv("NATIVE_METAL_DISABLE_FAST_SYNC")) {
+            if (!fetch) want.push_back(CCU_CLEAN_DEPTH);
+            want.push_back(CCU_RESOLVE_CLEAN);
+            if (chip == NM_ADRENO750_CHIP_ID) want.push_back(CACHE_CLEAN);
+            else if (!fetch) want.push_back(CACHE_FLUSH7);
+            want.insert(want.end(), {writes, idle, CCU_INVALIDATE_COLOR});
+            if (!fetch) want.push_back(CCU_INVALIDATE_DEPTH);
+            want.insert(want.end(), {CACHE_INVALIDATE7, idle});
+        } else {
+            if (!fetch) want.insert(want.end(), {CCU_INVALIDATE_COLOR, CCU_INVALIDATE_DEPTH});
+            want.insert(want.end(), {CACHE_INVALIDATE7, writes, idle});
+        }
         unsigned draws = 0;
         for (unsigned i = 0; i < res.word_count;) {
             const unsigned header = res.words[i++], type = header >> 28;
@@ -65,23 +75,39 @@ with tempfile.TemporaryDirectory() as temp:
             }
             i += count;
         }
-        assert(draws == 2 && (events == want) == fetch);
+        assert(draws == 2 && events == want);
         nm_pm4_a740_result_free(&res);''')
+    # The Yoga desktop uses a linear b3a8 primary plane. Reuse the draw and
+    # pipeline fixture independently of the upstream compressed array case.
+    linear = (case[:case.index('    const uint32_t W =')] + '''
+    const uint32_t W = 2944, H = 1840;
+    const uint32_t linear_pitch = W * H * 4;
+''' + case[case.index('    // 2. End to end:'):])
+    linear = linear.replace('check_barrier(', 'check_b3a8(').replace('NM_FMT_BGRA8_UNORM', 'NM_FMT_BGR10A2_UNORM')
+    linear = linear.replace('u.total_bo_bytes', 'linear_pitch').replace('u.pixel_pitch', 'W * 4')
+    linear = linear.replace('NM_LAYOUT_UBWC_4', 'NM_LAYOUT_LINEAR')
     check = root/'check.cpp'
     check.write_text('#define main upstream_main\n#include "pm4_a740_test.cpp"\n'
-                     + '#undef main\n' + case + '''
+                     + '#undef main\n' + case + '\n' + linear + '''
 int main(int argc, char **argv) {
     for (auto chip : {NM_ADRENO_X185_CHIP_ID, NM_ADRENO740_CHIP_ID, NM_ADRENO750_CHIP_ID})
-        for (bool fetch : {false, true}) check_barrier(chip, fetch);
+        for (bool fetch : {false, true}) {
+            check_barrier(chip, fetch);
+            check_b3a8(chip, fetch);
+        }
     return upstream_main(argc, argv);
 }
 ''')
     cxx = [os.environ.get('CXX', 'clang++'), '-std=c++20', '-O2', '-Wall', '-Wextra',
            '-Wno-missing-field-initializers', '-Ischema/include', '-Icpp/air-to-nir/include',
            '-Icpp/pm4-a740/include', '-Icpp/pm4-a740/third_party/mesa-registers/generated']
+    if os.environ.get('SANITIZE'):
+        cxx += ['-fsanitize=address,undefined', '-fno-sanitize-recover=all']
     sources = [pm/path for path in builder['PM4_SOURCES']]
     subprocess.run([*cxx, '-DNDEBUG', '-Werror', '-c', *sources], cwd=root, check=True)
     subprocess.run([*cxx, '-Icpp/pm4-a740/tests', check, *root.glob('*.o'), '-pthread',
                     '-o', 'check'], cwd=root, check=True)
-    subprocess.run([root/'check'], cwd=root, check=True)
-    print('PASS: X1-85/A740/A750 SYSMEM fetch vs ordinary barrier and upstream PM4 suite')
+    env = {k:v for k,v in os.environ.items() if not k.startswith('NATIVE_METAL_')}
+    for controls in ({}, {'NATIVE_METAL_DISABLE_FAST_SYNC':'1'}):
+        subprocess.run([root/'check'], cwd=root, env={**env, **controls}, check=True)
+    print('PASS: 24 X1-85/A740/A750 SYSMEM cases, compressed BGRA8 and linear BGR10A2, both PM4 modes')
