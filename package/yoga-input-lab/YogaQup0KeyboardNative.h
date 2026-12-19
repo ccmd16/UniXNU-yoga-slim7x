@@ -32,6 +32,11 @@ struct NativeKeyboardTransport {
     yoga_pointer_worker pointer{};
     bool usePointer=false;
     yoga_shared_poll pair{YOGA_SNAP_KEYBOARD, false, false, 0};
+    enum ModeStage : uint8_t { Legacy=0,Query,Select,Check,Already,Verified,
+                               Unsupported,Refused,Busy,Fault,Streaming };
+    ModeStage modeStage=Legacy;
+    uint8_t modeDefers=0;
+    scoped_geni_mode_gate modeIO{};
 #endif
     struct yoga_snap_lease lease{};
     bool everWrote=false, retired=false;
@@ -92,6 +97,23 @@ struct NativeKeyboardTransport {
                            <<GENI_I2C_ADDR_SHIFT;
 #else
         constexpr uint32_t dev=YOGA_BOARD_KBD_ADDRESS<<GENI_I2C_ADDR_SHIFT;
+#endif
+#if defined(YOGA_RELATIVE_EVENT_TRIAL)
+        if(x->modeIO.id) {
+            if(!touch || x->ledTail || x->controlWord || x->modeIO.id!=4 ||
+               !x->pointer.input.online) return false;
+            if(off==GENI_M_IRQ_CLEAR) {
+                if(!value || (value & ~GENI_IRQ_EVENTS) || x->modeIO.phase<2 ||
+                   x->modeIO.phase>6) return false;
+            } else {
+                if(off==GENI_M_CMD0 && !stableClock(p)) {
+                    x->pointer.input.first_denial=SCOPED_GENI_DENY_CLOCK_SOURCE;
+                    return false;
+                }
+                if(!scoped_geni_mode_step(&x->modeIO,off,value,dev,x->origTx,x->origRx))
+                    return false;
+            }
+        } else
 #endif
         switch(off) {
         case GENI_M_CMD0:
@@ -221,6 +243,8 @@ struct NativeKeyboardTransport {
             const yoga_pointer_publisher events{ioserviceOwner,yoga_event_pointer_start,
                                                  yoga_event_pointer_deliver,yoga_event_pointer_stop};
             result=yoga_pointer_worker_start(&pointer,&lease,&events,descriptor,sizeof(descriptor));
+            if(result==YOGA_SNAP_OK && yoga_pointer_arm(&pointer,yoga_event_gesture))
+                modeStage=Query;
         }
 #endif
         if(result!=YOGA_SNAP_OK) stopSerialized(false);
@@ -261,9 +285,50 @@ struct NativeKeyboardTransport {
 #endif
         return worker.input;
     }
-    // Paired startup only. The two devices have already passed the full
-    // descriptor checks, but no input has been delivered. Leave the pointer
-    // in firmware mode. The owner timer supplies all long delays.
+#if defined(YOGA_RELATIVE_EVENT_TRIAL)
+    // At most one standard feature transaction per owner callback. Both
+    // physical endpoints get first use of the wire. Read-before-write and
+    // readback are separate states. No retry after transfer failure.
+    bool pumpMode() {
+        if(modeStage!=Query && modeStage!=Select && modeStage!=Check) return true;
+        auto &s=pointer.input;
+        pair.selected=YOGA_SNAP_TOUCHPAD;
+        if(pointer.in_precision && modeStage!=Check) {
+            modeStage=Streaming;
+            return true;
+        }
+        if(retired || !usePointer || pair.retired || !worker.input.online || !s.online ||
+           s.owner!=&lease || !s.contacts || !exclusive(this) || modeIO.id || ledTail ||
+           controlWord || initStep<4) {
+            modeStage=Fault;
+            s.retire_reason=YOGA_IR_LEASE;
+            return false;
+        }
+        uint8_t mode=0xff;
+        const bool set=modeStage==Select;
+        const auto &d=s.report.descriptor;
+        modeIO={d.command_register,d.data_register,4,0,set};
+        auto rc=yoga_snap_input_mode(&lease,&s.report,&s.precision,set,&mode,&s.first_denial);
+        if(rc==YOGA_SNAP_OK && modeIO.phase!=8) rc=YOGA_SNAP_FAILED_TRANSFER;
+        modeIO={};
+        if(rc==YOGA_SNAP_MODE_DEFERRED) {
+            if(++modeDefers==32) modeStage=Busy;
+            return true;
+        }
+        if(rc==YOGA_SNAP_INVALID_DESC) {modeStage=Unsupported;return true;}
+        if(rc!=YOGA_SNAP_OK) {
+            modeStage=Fault;
+            s.retire_reason=uint32_t(YOGA_IR_TRANSPORT)+uint32_t(rc);
+            return false;
+        }
+        if(set) modeStage=Check;
+        else if(modeStage==Check) modeStage=mode==3?Verified:Refused;
+        else modeStage=mode==3?Already:mode==0?Select:Unsupported;
+        return true;
+    }
+#endif
+    // Paired startup only. Both endpoints already passed descriptor
+    // checks. This function only handles keyboard initialization.
     enum yoga_snap_result initializeKeys(unsigned &delayMs, bool preserveFirmware=false) {
         (void)preserveFirmware;
         delayMs=0;initPublished=false;
@@ -324,6 +389,10 @@ struct NativeKeyboardTransport {
 #if defined(YOGA_RELATIVE_EVENT_TRIAL)
         if(usePointer) {
             result=yoga_poll_pair(&pair,&worker,&pointer,wire,sizeof(wire));
+            if(result!=YOGA_INPUT_RETIRED && initStep>=4 && !pumpMode()) {
+                pair.retired=true;
+                result=YOGA_INPUT_RETIRED;
+            }
         } else
 #endif
         {

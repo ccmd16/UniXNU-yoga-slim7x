@@ -134,6 +134,14 @@ int main(int argc, char **argv) {
     display_test::faults = 2;
     display_test::vsyncs = 60;
     display_test::missed = 5;
+    const auto savedUs=mockNowUs;
+    mockNowUs=1000;
+    display_test::yoga_xr10_presented(10,9000,0);
+    mockNowUs+=17400;
+    display_test::yoga_xr10_presented(9700,16100,2);
+    mockNowUs+=34100;
+    display_test::yoga_xr10_presented(20999,33334,0);
+    mockNowUs=savedUs;
     storage.buffer = dma;
     logBlocks = kFileBlocks;
     ready = true;

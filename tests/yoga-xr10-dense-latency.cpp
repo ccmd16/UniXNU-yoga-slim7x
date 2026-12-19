@@ -22,7 +22,7 @@ void validateSmall()
         for(unsigned frame=0;frame<110;++frame) {
             for(unsigned i=0;i<pitch*h;++i) {
                 const auto r=rand32(seed);
-                if(frame%4==0 || r%4) in[i]^=frame%7==0 ? 0xc0100401u : r;
+                if(frame%4==0 || r%4) in[i]^=frame%7==0 ? 0xc0300c03u : r;
             }
             const bool valid=frame%19!=0;
             auto a=yoga::copyXr10RawShadowImpl<false>(out[0],sizeof(out[0]),pitch*4,

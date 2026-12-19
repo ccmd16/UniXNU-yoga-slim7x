@@ -21,6 +21,7 @@ struct guarded_bus {
     /* Nonzero only on a numbered 6-byte LED transaction. */
     uint16_t led_tail;
     bool led_armed, led_sent;
+    struct scoped_geni_mode_gate mode;
     uint64_t start, last;
     bool denied;
     uint32_t *first_denial;
@@ -62,7 +63,11 @@ static uint32_t donor_read(void *ctx, uint32_t reg) {
     uint32_t value;
     return checked_read(ctx, reg, &value) ? value : UINT32_MAX;
 }
-static bool whitelist_write(const struct guarded_bus *b, uint32_t reg, uint32_t value) {
+static bool whitelist_write(struct guarded_bus *b, uint32_t reg, uint32_t value) {
+    if(b->mode.id && reg!=GENI_M_IRQ_EN && reg!=GENI_M_IRQ_CLEAR)
+        return b->target==SCOPED_GENI_TOUCHPAD &&
+            scoped_geni_mode_step(&b->mode,reg,value,(uint32_t)b->address<<GENI_I2C_ADDR_SHIFT,
+                                  b->saved_tx,b->saved_rx);
     switch(reg) {
         case GENI_M_IRQ_EN: return value==0 || value==b->expected_irq; /* virtual only */
         case GENI_M_IRQ_CLEAR: return b->commands && value && !(value & ~GENI_IRQ_EVENTS);
@@ -357,6 +362,81 @@ scoped_geni_keyboard_leds(const struct scoped_geni_hid_config *config,
     if(failure!=GENI_I2C_OK || guard.commands!=1 || !guard.control_sent || !guard.led_sent)
         return SCOPED_GENI_FAILED_TRANSFER;
     return end_transfer(&guard,&engine);
+}
+
+/* Invoked only by the compiled board adapter below the descriptor gate.
+ * A GET has one repeated start. A SET writes exactly one byte, 03.
+ * Never touch the output register, firmware, power state or vendor features.
+ * No follow-up GET, reinitialization or cleanup transfer after a bus fault. */
+static inline enum scoped_geni_hid_result
+scoped_geni_touchpad_mode(const struct scoped_geni_hid_config *config,
+        const struct scoped_geni_hid_lease *lease,const struct scoped_geni_hid_report *report,
+        uint8_t id,bool set,uint8_t *mode,uint32_t *first_denial) {
+    if(first_denial) *first_denial=0;
+    if(!config || !report || !id || id>=15 || !mode) return SCOPED_GENI_INVALID_DESC;
+    const struct i2c_hid_desc *d=&report->descriptor;
+    const struct hid_rdesc_info *l=&report->layout;
+    const uint16_t regs[]={d->command_register,d->data_register};
+    for(unsigned i=0;i<2;++i)
+        if(!regs[i] || regs[i]==UINT16_MAX || regs[i]==config->relative.hid_descriptor ||
+           regs[i]==d->rdesc_register || regs[i]==d->input_register || regs[i]==d->output_register)
+            return SCOPED_GENI_INVALID_DESC;
+    if(regs[0]==regs[1] || !l->numbered || l->napps>HID_RDESC_MAX_APPS ||
+       l->nreports>HID_RDESC_MAX_REPORTS ||
+       hid_rdesc_report_bytes(l,HID_REPORT_FEATURE,id)!=2) return SCOPED_GENI_INVALID_DESC;
+    bool ptp=false, cfg=false, feature=false;
+    for(uint32_t i=0;i<l->napps;++i) if(l->apps[i].page==13) {
+        ptp|=l->apps[i].usage==5;
+        cfg|=l->apps[i].usage==14;
+    }
+    for(uint32_t i=0;i<l->nreports;++i) {
+        const struct hid_report_shape *s=&l->reports[i];
+        if(s->type==HID_REPORT_FEATURE && s->id==id) {
+            if(feature || s->bits!=8) return SCOPED_GENI_INVALID_DESC;
+            feature=true;
+        }
+    }
+    if(!ptp || !cfg || !feature) return SCOPED_GENI_INVALID_DESC;
+    uint8_t packet[10]={0}, response[4]={0};
+    const uint8_t touch=3;
+    const uint32_t n=set ?
+        i2c_hid_encode_set_report(d,I2C_HID_TYPE_FEATURE,id,&touch,1,packet,sizeof(packet)):
+        i2c_hid_encode_get_report(d,I2C_HID_TYPE_FEATURE,id,packet,sizeof(packet));
+    if(n!=(set?10u:6u)) return SCOPED_GENI_INVALID_DESC;
+    struct guarded_bus g;
+    struct geni_i2c bus;
+    uint32_t failure=0;
+    enum scoped_geni_hid_result r=start_transfer(config,lease,SCOPED_GENI_TOUCHPAD,
+                                                &g,&bus,false,4,&failure,first_denial);
+    if(r!=SCOPED_GENI_OK) return r;
+    if(!tool_owns(&g)) return SCOPED_GENI_REFUSED_IO;
+    const int a=lease->attention ? lease->attention(lease->owner,g.target):-1;
+    if(!tool_owns(&g)) return SCOPED_GENI_REFUSED_IO;
+    if(a==1) return SCOPED_GENI_MODE_DEFERRED;
+    if(a!=0) {
+        deny(&g,SCOPED_GENI_DENY_INITIAL_GPIO);
+        return SCOPED_GENI_REFUSED_IO;
+    }
+    if(bus.tx_fifo_words<(n+3u)/4u) return SCOPED_GENI_UNREADY;
+    g.mode=(struct scoped_geni_mode_gate){regs[0],regs[1],id,0,set};
+    failure=geni_i2c_write(&bus,g.address,packet,n,!set);
+    if(g.denied) return SCOPED_GENI_REFUSED_IO;
+    if(failure!=GENI_I2C_OK || g.commands!=1 || g.mode.phase!=(set?6:4))
+        return SCOPED_GENI_FAILED_TRANSFER;
+    if(!set) {
+        failure=geni_i2c_read(&bus,g.address,response,sizeof(response));
+        if(g.denied) return SCOPED_GENI_REFUSED_IO;
+        if(failure!=GENI_I2C_OK || g.commands!=2 || g.mode.phase!=6)
+            return SCOPED_GENI_FAILED_TRANSFER;
+    }
+    r=end_transfer(&g,&bus);
+    if(r!=SCOPED_GENI_OK) return r;
+    if(g.mode.phase!=8) return SCOPED_GENI_FAILED_TRANSFER;
+    // A complete but unexpected reply cannot authorize a SET. Only
+    // descriptor-valid mouse (0) / precision (3) values are actionable.
+    if(!set) *mode=response[0]==4 && !response[1] && response[2]==id ?
+                   response[3]:UINT8_MAX;
+    return SCOPED_GENI_OK;
 }
 
 // HID-over-I2C, SET_POWER(ON) or logical RESET only. Both use a

@@ -16,6 +16,9 @@ struct Model {
     uint64_t clock=0;
     bool allowStart=true, delayed=true, suppress=false;
     bool initialLED=false;
+    unsigned modifiers=0;
+    unsigned scrollResolution=0;
+    bool denyModifiers=false;
     unsigned forwarded=0;
     bool *revokeOnStart=nullptr;
     ModelEvent events[16]{};
@@ -68,6 +71,18 @@ public:
 };
 class IOHIDEventService : public IOService {
 protected:
+    bool setProperty(const char *name,UInt32 bits,unsigned width) {
+        if(!__builtin_strcmp(name,"HIDScrollResolution")) {
+            assert(getPrimaryUsage()==2 && width==32);
+            model.scrollResolution=bits;
+            return true;
+        }
+        assert(!__builtin_strcmp(name,"HIDKeyboardSupportedModifiers") && width==32);
+        assert(getPrimaryUsage()==6);
+        if(model.denyModifiers) return false;
+        model.modifiers=bits;
+        return true;
+    }
     virtual bool handleStart(IOService *) {return model.allowStart;}
     virtual OSString *getTransport() {return nullptr;}
     virtual OSString *getProduct() {return nullptr;}
@@ -87,6 +102,9 @@ protected:
     void dispatchScrollWheelEvent(uint64_t t,SInt32 axis1,SInt32 axis2,SInt32 axis3,IOOptionBits opts) {
         assert(!opts && !axis2 && !axis3 && model.n<16);model.events[model.n++]={1,t,axis1,0,0};
     }
+    void dispatchScrollWheelEventWithFixed(uint64_t t,SInt32 v,SInt32 h,SInt32 z,IOOptionBits phase) {
+        assert(phase && !z && model.n<16);model.events[model.n++]={2,t,v,h,phase};
+    }
 public:
     virtual IOReturn setElementValue(UInt32,UInt32,UInt32) {
         ++model.forwarded;
@@ -95,12 +113,13 @@ public:
     bool init(OSDictionary *properties) {return properties;}
     bool start(IOService *p) override {
         assert(getWorkLoop() && (getPrimaryUsage()==2 || getPrimaryUsage()==6) && getPrimaryUsagePage()==1 &&
-               getReportInterval()==8000 && getTransport() && getProduct());
+               getReportInterval()==4000 && getTransport() && getProduct());
         if(!handleStart(p)) return false;
         // The pinned EventService base requests asynchronous registration.
         // The registered state may be observable only after start returns.
         if(!model.suppress) registerService();
-        if(model.initialLED) assert(setElementValue(8,2,1)==kIOReturnSuccess);
+        if(model.initialLED && (model.modifiers&0x01000000u))
+            assert(setElementValue(8,2,1)==kIOReturnSuccess);
         if(model.revokeOnStart) *model.revokeOnStart=false;
         ++model.starts;return true;
     }

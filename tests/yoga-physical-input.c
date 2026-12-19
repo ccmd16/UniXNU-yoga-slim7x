@@ -79,6 +79,12 @@ static void full_83ed_precision_shape(void) {
     assert(layout.scan_time.offset==120 && layout.scan_time.max==65535);
     assert(layout.buttons==1 && layout.button[0].offset==144);
     assert(layout.input_mode.report_id==4 && layout.contact_max.report_id==2);
+    assert(yoga_ptp_83ed(&layout));
+    struct hid_ptp_layout bad=layout;
+    bad.input_mode.field.offset=1; assert(!yoga_ptp_83ed(&bad));
+    bad=layout;bad.input_mode.report_id=5; assert(!yoga_ptp_83ed(&bad));
+    bad=layout;bad.finger[2].id.size=2; assert(!yoga_ptp_83ed(&bad));
+    bad=layout;bad.surface_switch.report_id=4; assert(!yoga_ptp_83ed(&bad));
     for(unsigned i=0;i<3;++i) {
         const struct hid_ptp_finger *f=&layout.finger[i];
         assert(f->confidence.offset==40*i && f->tip.offset==40*i+1 &&

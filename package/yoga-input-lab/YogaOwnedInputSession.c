@@ -8,6 +8,7 @@ static void wipe(uint8_t *p,uint32_t n) {
 void yoga_input_stop(struct yoga_input_session *s) {
     if(!s) return;
     s->keyboard_leds=false;
+    s->contacts=0;
     s->precision=(struct hid_ptp_layout){0};
     if(!s->online) return;
     s->online=false;
@@ -39,7 +40,8 @@ enum yoga_snap_result yoga_input_prepare(struct yoga_input_session *s,
             yoga_physical_bind_pointer(&s->route,work,s->report.descriptor.rdesc_length);
         if(!bound) status=YOGA_SNAP_INVALID_DESC;
         else if(target==YOGA_SNAP_TOUCHPAD) {
-            /* Recognition only, before the existing descriptor wipe. */
+            /* Parse now, before wiping the descriptor. No feature traffic
+             * is permitted until both actual endpoint publishers are live. */
             (void)yoga_ptp_bind(&s->precision,work,s->report.descriptor.rdesc_length);
         }
     }
@@ -112,7 +114,9 @@ enum yoga_input_poll yoga_input_poll_marker(struct yoga_input_session *s,uint8_t
                 if(r==HID_KBD_EVENTS) verdict=YOGA_INPUT_FRAME;
                 else ++s->ignored;
             } else {
-                switch(yoga_ptp_check(&s->precision,frame.report,frame.report_bytes)) {
+                const enum yoga_precision_report kind=
+                    yoga_ptp_check(&s->precision,frame.report,frame.report_bytes);
+                switch(kind) {
                 case YOGA_PTP_CHECKED: yoga_input_bump(&s->precision_checked); break;
                 case YOGA_PTP_REJECTED: yoga_input_bump(&s->precision_rejected); break;
                 case YOGA_PTP_UNQUALIFIED: yoga_input_bump(&s->precision_unqualified); break;
@@ -123,6 +127,15 @@ enum yoga_input_poll yoga_input_poll_marker(struct yoga_input_session *s,uint8_t
                     if(r==HID_POINTER_EVENTS) verdict=YOGA_INPUT_FRAME;
                     break;
                 }
+                }
+                if(s->contacts && (kind==YOGA_PTP_CHECKED || kind==YOGA_PTP_HYBRID_HEAD ||
+                                   kind==YOGA_PTP_ZERO_COUNT)) {
+                    if(s->contacts(s->sink.context,frame.report,frame.report_bytes))
+                        verdict=YOGA_INPUT_FRAME;
+                    else {
+                        if(!s->retire_reason) s->retire_reason=YOGA_IR_PUBLISH;
+                        verdict=YOGA_INPUT_RETIRED;
+                    }
                 }
             }
         }

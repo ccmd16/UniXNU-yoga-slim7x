@@ -8,6 +8,9 @@ namespace yoga {
 struct FlushPool {
     using Flush = void (*)(uintptr_t,unsigned);
     static constexpr unsigned stripe=2944u*4*80, bytes=stripe*23;
+    // Include the caller. Leave at least half the 12-core Yoga untouched
+    // by this pool even when every stripe is dirty.
+    static constexpr unsigned helpers=5;
     static_assert(stripe%4096==0 && bytes==2944u*4*1840);
     IOLock *lock;
     unsigned workers, next, busy;
@@ -46,7 +49,7 @@ struct FlushPool {
     void start() {
         lock=IOLockAlloc();
         if(!lock) return;
-        for(unsigned i=0;i<3;++i) {
+        for(unsigned i=0;i<helpers;++i) {
             thread_t thread;
             if(kernel_thread_start(worker,this,&thread)!=KERN_SUCCESS) break;
             thread_deallocate(thread);

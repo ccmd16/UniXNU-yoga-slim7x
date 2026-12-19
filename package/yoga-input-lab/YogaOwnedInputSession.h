@@ -44,6 +44,9 @@ struct yoga_input_session {
     bool keyboard_leds;
     uint16_t precision_checked, precision_rejected, precision_unqualified;
     uint16_t precision_hybrid_head, precision_zero_count;
+    /* Installed only by a retained paired pointer worker. The callback
+     * must consume the checked packet before the transport scratch wipe. */
+    bool (*contacts)(void *,const uint8_t *,uint32_t);
 };
 enum yoga_input_retire {
     YOGA_IR_NONE=0, YOGA_IR_BUFFER=1, YOGA_IR_SINK, YOGA_IR_LEASE,

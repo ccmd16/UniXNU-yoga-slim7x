@@ -9,6 +9,7 @@
 
 Model model;
 extern "C" uint64_t yoga_key_edges();
+extern "C" uint32_t yoga_keyboard_capabilities();
 bool owns(void *p) {return p && *static_cast<bool *>(p);}
 
 static IOHIDEventService *event(void *device) {
@@ -27,7 +28,15 @@ static void testLeds(IOService &owner,yoga_input_session &s) {
     yoga_event_keyboard_stop(other);
     model.initialLED=true;
     s.report.descriptor.product_id=0x8987;
+    s.keyboard_leds=true;
+    model.modifiers=0;
+    model.denyModifiers=true;
+    auto *without=yoga_event_keyboard_start(&owner,&s);
+    assert(without && yoga_keyboard_capabilities()==3 && !yoga_take_pending_leds(without,&bits));
+    yoga_event_keyboard_stop(without);
+    model.denyModifiers=false;
     auto *d=yoga_event_keyboard_start(&owner,&s);
+    assert(model.modifiers==0x011e20ffu && yoga_keyboard_capabilities()==31);
     auto *kbd=event(d);
     assert(d && !yoga_take_pending_leds(nullptr,&bits) && !yoga_take_pending_leds(&owner,&bits));
     assert(!yoga_take_pending_leds(d,nullptr) && yoga_take_pending_leds(d,&bits) && bits==2);
@@ -65,7 +74,7 @@ static void testLeds(IOService &owner,yoga_input_session &s) {
     writer.join();
     assert(kbd->setElementValue(8,2,1)==kIOReturnNotReady && !yoga_take_pending_leds(d,&bits));
     kbd->release();
-    assert(!model.n && !model.attach && model.stops==2);
+    assert(!model.n && !model.attach && model.stops==3);
 }
 
 int main()
@@ -142,6 +151,28 @@ int main()
     assert(!model.attach && model.stops==1 && model.n==5 && model.events[4].kind==0 &&
            !model.events[4].buttons && !model.events[4].x && !model.events[4].y);
     model=Model{};
+    s.precision.report_id=1;
+    s.precision.report_bytes=20;
+    s.precision.input_mode.report_id=4;
+    auto *pad=yoga_event_pointer_start(&owner,&s);
+    assert(model.scrollResolution==(400u<<16));
+    s.precision={};
+    yoga_precision_event motion={32768,-32768,0,0};
+    assert(pad && !model.modifiers && yoga_event_gesture(pad,&motion) && !model.n);
+    assert(yoga_event_gesture(pad,&motion) && model.n==1);
+    assert(model.events[0].x==1 && model.events[0].y==-1);
+    motion={0,0,2,0};
+    assert(yoga_event_gesture(pad,&motion) && model.events[1].buttons==2);
+    motion={0,0,0,0};
+    assert(yoga_event_gesture(pad,&motion) && model.events[2].buttons==0);
+    motion={12345,-56789,0,HID_PTP_SCROLL_PHASE_BEGAN};
+    assert(yoga_event_gesture(pad,&motion) && model.n==4 && model.events[3].kind==2);
+    assert(model.events[3].x==12345 && model.events[3].y==-56789);
+    motion.phase=3;
+    assert(!yoga_event_gesture(pad,&motion) && model.n==4);
+    yoga_event_pointer_stop(pad);
+    assert(model.n==5 && model.events[4].buttons==HID_PTP_SCROLL_PHASE_ENDED);
+    model=Model{};
     model.suppress=true;
     auto *suppressed=yoga_event_pointer_start(&owner,&s);
     assert(suppressed && !model.reg);
@@ -154,6 +185,7 @@ int main()
     s.route.keyboard_ready=true;
     auto *keyboard=yoga_event_keyboard_start(&owner,&s);
     assert(keyboard && model.reg==1 && !model.n);
+    assert(!yoga_event_gesture(keyboard,&motion));
     assert(!yoga_event_pointer_deliver(keyboard,&r));
     s.online=true;
     auto &keys=s.route.keys;

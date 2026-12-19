@@ -19,6 +19,9 @@ extern "C" __attribute__((weak,noinline)) uint64_t yoga_input_stage_snapshot(uns
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_ptp_stage_snapshot() { return 0; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_key_edges() { return UINT64_MAX; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_led_snapshot() { return 0; }
+extern "C" __attribute__((weak,noinline)) uint32_t yoga_keyboard_capabilities() { return 0; }
+extern "C" __attribute__((weak,noinline)) uint64_t yoga_gesture_snapshot() { return 0; }
+extern "C" __attribute__((weak,noinline)) uint64_t yoga_poll_timing() { return 0; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_key_poll_snapshot() { return 0; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_key_attention_snapshot() { return 0; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_data_health() { return UINT64_MAX; }
@@ -234,6 +237,13 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
         literal(" gpu_wait="); decimal(display.waits);
         literal(" gpu_ready="); decimal(display.ready);
         literal(" gpu_na="); decimal(display.unavailable);
+        literal(" gpu_us="); decimal(display.fenceUs); literal("/"); decimal(display.fenceMax);
+        literal("/"); decimal(display.fenceLong);
+        literal(" fb_us="); decimal(display.submitUs); literal("/"); decimal(display.submitLong);
+        literal(" fb_clk="); decimal(display.clockHz); literal("/"); decimal(display.clockFlags);
+        literal(" fb_gap="); decimal(display.intervals[0]);
+        for(unsigned i=1;i<4;++i) {literal("/"); decimal(display.intervals[i]);}
+        literal(" fb_pulse="); decimal(display.brightRises); literal("/"); decimal(display.shortPulses);
     }
     if (const YogaHidProbe *hid = yogaHidResult()) {
         if (hid->status == YogaHidProbe::Ready) {
@@ -293,6 +303,13 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
         literal(" ykb_led="); decimal(leds&65535); literal("/");
         decimal((leds>>16)&65535); literal("/"); decimal((leds>>32)&65535);
         literal("/"); decimal(leds>>48);
+        literal(" ykb_caps="); decimal(yoga_keyboard_capabilities());
+        const uint64_t timing=yoga_poll_timing();
+        literal(" ypoll_us=");decimal(timing&0xffffffu);literal("/");
+        decimal((timing>>24)&0xffffffu);literal("/");decimal(timing>>48);
+        const uint64_t motion=yoga_gesture_snapshot();
+        literal(" ytp_evt=");decimal(motion&255u);literal("/");decimal((motion>>8)&255u);
+        for(unsigned shift=16;shift<64;shift+=16) {literal("/");decimal((motion>>shift)&65535u);}
         const auto edges=yoga_key_edges();
         const auto drops=yoga_key_poll_snapshot();
         literal(" ykb_cancel="); decimal(drops&65535);

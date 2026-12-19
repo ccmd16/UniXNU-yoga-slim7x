@@ -8,12 +8,23 @@ namespace yoga {
 // Observe only visible bits. The raw shadow is tightly packed, even if the
 // IOSurface has padded rows. A mismatch invalidates the next delta copy.
 // A match cannot prove producer completion or hardware presentation.
-inline bool xr10SamplesMatch(const volatile uint32_t *pixels,uint64_t pitch,const uint32_t *prior) {
+inline bool xr10SamplesMatch(const volatile uint32_t *pixels,uint64_t pitch,const uint32_t *prior,
+                             int *level=nullptr) {
+    if(level) *level=-1;
     if(!pixels || !prior || pitch<2944*4 || pitch>UINT32_MAX || (pitch&3)) return false;
+    unsigned bright=0;
     for(unsigned i=0;i<23;++i) {
         const unsigned y=i*80+40;
-        if((pixels[y*(pitch/4)+1472]^prior[y*2944+1472])&0x3feffbfeu) return false;
+        for(unsigned k=1;k<=7;++k) {
+            const unsigned x=k*368;
+            const uint32_t shadow=prior[y*2944+x];
+            if((pixels[y*(pitch/4)+x]^shadow)&0x3fcff3fcu) return false;
+            // Classify only, never retain a pixel or suppress a frame.
+            constexpr uint32_t white=(0x3c0u<<20)|(0x3c0u<<10)|0x3c0u;
+            bright+=(shadow&white)==white;
+        }
     }
+    if(level) *level=bright>=153?2:bright<=80?0:1;
     return true;
 }
 

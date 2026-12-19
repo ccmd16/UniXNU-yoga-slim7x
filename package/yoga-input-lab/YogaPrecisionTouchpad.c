@@ -1,9 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 /* Copyright (c) 2026 The Snapintosh contributors.
  * See LICENSE.snapintosh-input. The pinned Snapintosh a33e9de layout parser
- * and the decode_frame section of hid-ptp/engine.c are identical Git blobs
- * to sqlsec/Snapdragon-Hackintosh b7eb8dd's native-input copies.
- * Compile only layout and frame decoding, not switch.c or the gesture engine. */
+ * and pointer/tap/scroll engine match the Yoga upstream native-input
+ * sources. Use our guarded Input Mode transaction, not donor bus I/O. */
 #include "YogaPrecisionTouchpad.h"
 #include "i2c-hid.h"
 #include <string.h>
@@ -21,39 +20,44 @@ uint32_t yoga_donor_ptp_get(const uint8_t *, uint32_t, const struct hid_ptp_fiel
 void yoga_donor_ptp_put(uint8_t *, uint32_t, const struct hid_ptp_field *, uint32_t);
 #include "hid-ptp/layout.c"
 
-static int decode_frame(const struct hid_ptp_layout *l, const uint8_t *report, uint32_t len,
-                   struct hid_ptp_frame *f)
-{
-    const uint8_t *body;
-    uint32_t bytes;
-    if (!l || !report || !len || !f)
-        return HID_PTP_BAD_LENGTH;
-    if (report[0] != l->report_id)
-        return HID_PTP_OTHER_REPORT;
-    if (len != l->report_bytes)
-        return HID_PTP_BAD_LENGTH;
-    body = report + 1;
-    bytes = len - 1u;
-    memset(f, 0, sizeof(*f));
-    f->slots = l->fingers;
-    for (uint32_t i = 0; i < l->fingers; i++) {
-        const struct hid_ptp_finger *fi = &l->finger[i];
-        struct hid_ptp_contact *c = &f->c[i];
-        c->tip = hid_ptp_get(body, bytes, &fi->tip) != 0;
-        c->confident = l->has_confidence ? hid_ptp_get(body, bytes, &fi->confidence) != 0 : 1;
-        c->id = fi->id.size ? hid_ptp_get(body, bytes, &fi->id) : i;
-        c->x = sget(body, bytes, &fi->x);
-        c->y = sget(body, bytes, &fi->y);
-    }
-    f->count = hid_ptp_get(body, bytes, &l->contact_count);
-    f->scan = hid_ptp_get(body, bytes, &l->scan_time);
-    for (uint32_t b = 0; b < l->buttons && b < HID_PTP_MAX_BUTTONS; b++)
-        if (l->button[b].size && hid_ptp_get(body, bytes, &l->button[b]))
-            f->buttons |= 1u << b;
-    return HID_PTP_FRAME;
-}
+// Same bounded, allocation-free physical motion engine as the donor.
+// Its public entry points are namespaced to coexist with donor host tests.
+#define hid_ptp_decode yoga_contact_decode
+#define hid_ptp_engine_init yoga_contact_init
+#define hid_ptp_engine_report yoga_contact_report
+#define hid_ptp_engine_tick yoga_contact_tick
+#define hid_ptp_engine_busy yoga_contact_busy
+#define hid_ptp_engine_reset yoga_contact_reset
+int yoga_contact_decode(const struct hid_ptp_layout *,const uint8_t *,uint32_t,struct hid_ptp_frame *);
+#include "hid-ptp/engine.c"
 
 enum { YOGA_PTP_ID = 0x01 };
+
+// Shape from this board's HID capability metadata. The actual descriptor
+// must match at attach, including the isolated Input Mode feature. Do not
+// infer permission to write a report from a vendor ID or a report ID alone.
+bool yoga_ptp_83ed(const struct hid_ptp_layout *l) {
+    if(!l || l->report_id!=1 || l->report_bytes!=20 || l->fingers!=3 ||
+       !l->has_confidence || l->buttons!=1 || l->button[0].offset!=144 ||
+       l->button[0].size!=1 || l->contact_count.offset!=136 ||
+       l->contact_count.size!=8 || l->contact_count.min!=0 || l->contact_count.max!=5 ||
+       l->scan_time.offset!=120 || l->scan_time.size!=16 ||
+       l->width_um!=133000 || l->height_um!=78000 ||
+       l->input_mode.report_id!=4 || l->input_mode.report_bytes!=2 ||
+       l->input_mode.field.offset || l->input_mode.field.size!=8 ||
+       l->input_mode.field.min || l->input_mode.field.max!=10 ||
+       l->surface_switch.report_id==4 || l->button_switch.report_id==4) return false;
+    for(unsigned i=0;i<3;++i) {
+        const struct hid_ptp_finger *f=&l->finger[i];
+        const uint32_t off=i*40;
+        if(f->confidence.offset!=off || f->confidence.size!=1 ||
+           f->tip.offset!=off+1 || f->tip.size!=1 ||
+           f->id.offset!=off+2 || f->id.size!=3 || f->id.min || f->id.max!=5 ||
+           f->x.offset!=off+8 || f->x.size!=16 || f->x.min || f->x.max!=3141 ||
+           f->y.offset!=off+24 || f->y.size!=16 || f->y.min || f->y.max!=1842) return false;
+    }
+    return true;
+}
 
 bool yoga_ptp_bind(struct hid_ptp_layout *layout,const uint8_t *descriptor,uint32_t bytes)
 {
@@ -79,7 +83,7 @@ enum yoga_precision_report yoga_ptp_check(const struct hid_ptp_layout *layout,
        !layout->fingers || layout->fingers>HID_PTP_MAX_FINGERS) return YOGA_PTP_REJECTED;
 
     struct hid_ptp_frame frame;
-    if(decode_frame(layout,report,bytes,&frame)!=HID_PTP_FRAME ||
+    if(yoga_contact_decode(layout,report,bytes,&frame)!=HID_PTP_FRAME ||
        frame.count>HID_PTP_MAX_CONTACTS ||
        (layout->contact_count.size &&
         (layout->contact_count.min<0 || layout->contact_count.max<0 ||

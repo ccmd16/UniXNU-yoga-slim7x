@@ -75,6 +75,11 @@ def _inspect_event(obj,witness,receipt,profile_name):
 
 def verify(obj,witness,receipt,profile_name):
     actual, own, result = _inspect_event(obj,witness,receipt,profile_name)
+    fixed="__ZN17IOHIDEventService33dispatchScrollWheelEventWithFixedEyiiij"
+    slots=[i for i,(name,_) in enumerate(actual) if name==fixed]
+    ABI["require"](len(slots)==1 and slots[0] not in own,
+                   "missing or ambiguous native fixed-point scroll dispatch")
+    result["fixed_scroll_slot"]=slots[0]
     ABI["require"](len(own)==16 and actual[285]==("__ZN22YogaNativeEventPointer15setElementValueEjjj",0xe604)
                    and actual[286]==("__ZN17IOHIDEventService15getElementValueEjj",0x8660),
                    "wrong keyboard LED hook or inherited query")

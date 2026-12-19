@@ -2,7 +2,7 @@ name: Yoga Slim 7x (macOS 27.3 USB root ESP)
 
 on:
   push:
-    branches: [codex/yoga-83ed-xr-colour-kext, main, codex/yoga-xr10-resume, codex/yoga-input-next, lab/yoga-internal-input-2424, lab/yoga-native-keyboard-source, lab/yoga-shared-legacy-pointer]
+    branches: [codex/yoga-83ed-interaction, main, codex/yoga-xr10-resume, codex/yoga-input-next, lab/yoga-internal-input-2424, lab/yoga-native-keyboard-source, lab/yoga-shared-legacy-pointer]
   workflow_dispatch:
     inputs:
       boot_profile:
@@ -32,15 +32,15 @@ permissions:
   contents: read
 
 env:
-  YOGA_KEYBOARD_SOURCE_AUDIT: ${{ (github.event_name == 'workflow_dispatch' && inputs.keyboard_source_audit) || (github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == 'd095a02e7f1ee73b279bda03bc4eeea0cebb0ccd' && !github.event.deleted) || (github.event_name == 'push' && github.ref == 'refs/heads/codex/yoga-83ed-xr-colour-kext' && github.event.created && !github.event.deleted && !github.event.forced && github.event.before == '0000000000000000000000000000000000000000') }}
-  YOGA_KEYBOARD_OWNED_LINK: ${{ github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == 'd095a02e7f1ee73b279bda03bc4eeea0cebb0ccd' && !github.event.deleted || (github.event_name == 'push' && github.ref == 'refs/heads/codex/yoga-83ed-xr-colour-kext' && github.event.created && !github.event.deleted && !github.event.forced && github.event.before == '0000000000000000000000000000000000000000') }}
+  YOGA_KEYBOARD_SOURCE_AUDIT: ${{ (github.event_name == 'workflow_dispatch' && inputs.keyboard_source_audit) || (github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == 'd095a02e7f1ee73b279bda03bc4eeea0cebb0ccd' && !github.event.deleted) || (github.event_name == 'push' && github.ref == 'refs/heads/codex/yoga-83ed-interaction' && github.event.created && !github.event.deleted && !github.event.forced && github.event.before == '0000000000000000000000000000000000000000') }}
+  YOGA_KEYBOARD_OWNED_LINK: ${{ github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == 'd095a02e7f1ee73b279bda03bc4eeea0cebb0ccd' && !github.event.deleted || (github.event_name == 'push' && github.ref == 'refs/heads/codex/yoga-83ed-interaction' && github.event.created && !github.event.deleted && !github.event.forced && github.event.before == '0000000000000000000000000000000000000000') }}
   HOMEBREW_NO_AUTO_UPDATE: 1
   HOMEBREW_NO_INSTALL_CLEANUP: 1
   HOMEBREW_NO_ENV_HINTS: 1
 
 jobs:
   build-stage1-esp:
-    if: ${{ github.ref != 'refs/heads/lab/yoga-shared-legacy-pointer' && (inputs.pointer_audit == '' || inputs.pointer_audit == 'off') && (github.event_name != 'push' || github.ref != 'refs/heads/lab/yoga-native-keyboard-source' || (github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == 'd095a02e7f1ee73b279bda03bc4eeea0cebb0ccd' && !github.event.deleted)) && (github.ref != 'refs/heads/codex/yoga-83ed-xr-colour-kext' || (github.event_name == 'push' && github.ref == 'refs/heads/codex/yoga-83ed-xr-colour-kext' && github.event.created && !github.event.deleted && !github.event.forced && github.event.before == '0000000000000000000000000000000000000000')) }}
+    if: ${{ github.ref != 'refs/heads/lab/yoga-shared-legacy-pointer' && (inputs.pointer_audit == '' || inputs.pointer_audit == 'off') && (github.event_name != 'push' || github.ref != 'refs/heads/lab/yoga-native-keyboard-source' || (github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == 'd095a02e7f1ee73b279bda03bc4eeea0cebb0ccd' && !github.event.deleted)) && (github.ref != 'refs/heads/codex/yoga-83ed-interaction' || (github.event_name == 'push' && github.ref == 'refs/heads/codex/yoga-83ed-interaction' && github.event.created && !github.event.deleted && !github.event.forced && github.event.before == '0000000000000000000000000000000000000000')) }}
     runs-on: macos-26
     timeout-minutes: 240
     steps:
@@ -246,11 +246,11 @@ jobs:
             --unixnu-root UniXNU --tree "$UNIXNU_OUT_DIR/tree" \
             --donor yoga-keyboard-donor --out "$RUNNER_TEMP/yoga-keyboard-source-audit" --registrar-source-audit \
             --hid-slot-fixture "$GITHUB_WORKSPACE/display-reference/scripts/hid-device-26C5035r.json"
-          if [[ "$YOGA_KEYBOARD_OWNED_LINK" == true && "$GITHUB_REF" != "refs/heads/codex/yoga-83ed-xr-colour-kext" ]]; then set -- "$@" --owned-provider; fi
+          if [[ "$YOGA_KEYBOARD_OWNED_LINK" == true && "$GITHUB_REF" != "refs/heads/codex/yoga-83ed-interaction" ]]; then set -- "$@" --owned-provider; fi
           "$@"
 
       - name: Compile shared owner and both publishers against the same XNU objects
-        if: github.ref == 'refs/heads/codex/yoga-83ed-xr-colour-kext'
+        if: github.ref == 'refs/heads/codex/yoga-83ed-interaction'
         run: |
           set -euo pipefail
           python3 UniXNU-yoga-slim7x/tools/build-yoga-hid-profile-object.py \
@@ -437,9 +437,9 @@ jobs:
           find UniXNU/out -path '*/logs/*.log' -exec cp {} stage1-out/logs/ \; || true
 
       - name: Seal temporary account image for its local recipient
-        if: github.ref == 'refs/heads/codex/yoga-83ed-xr-colour-kext'
+        if: github.ref == 'refs/heads/codex/yoga-83ed-interaction'
         env:
-          YOGA_RECIPIENT: ${{ vars.YOGA_EPHEMERAL_CFA1F467337A }}
+          YOGA_RECIPIENT: ${{ vars.YOGA_EPHEMERAL_08CA04E21988 }}
         run: |
           set -euo pipefail
           python3 -m venv "$RUNNER_TEMP/seal-env"
@@ -452,7 +452,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: yoga-slim7x-usb-root-esp
-          path: ${{ github.ref == 'refs/heads/codex/yoga-83ed-xr-colour-kext' && 'stage1-out/yoga-slim7x-usb-root-esp.sealed' || 'stage1-out/yoga-slim7x-usb-root-esp.zip' }}
+          path: ${{ github.ref == 'refs/heads/codex/yoga-83ed-interaction' && 'stage1-out/yoga-slim7x-usb-root-esp.sealed' || 'stage1-out/yoga-slim7x-usb-root-esp.zip' }}
           if-no-files-found: error
           compression-level: 0
           retention-days: 7

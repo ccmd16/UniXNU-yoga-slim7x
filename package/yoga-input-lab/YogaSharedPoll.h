@@ -61,11 +61,18 @@ static inline enum yoga_input_poll yoga_poll_pair(
     }
     if (key != YOGA_INPUT_RETIRED) {
         pair->selected = YOGA_SNAP_TOUCHPAD;
+        if(pair->key_published && pointer->input.contacts && pointer->input.owner &&
+           pointer->input.owner->micros) {
+            const struct yoga_snap_lease *l=pointer->input.owner;
+            // Suppress taps around actual typing. No key information is
+            // exposed to the gesture engine, and buttons still work.
+            pointer->last_key_us=l->micros(l->owner);
+        }
+        pointer->precision_packet=false;
         const int ready = yoga_poll_attention(&pointer->input);
-        if (ready == 0) return key;
-        const enum yoga_input_poll touch = ready < 0 ? YOGA_INPUT_RETIRED :
+        const enum yoga_input_poll touch = ready < 0 ? YOGA_INPUT_RETIRED : ready==0 ? YOGA_INPUT_IDLE :
             yoga_pointer_worker_poll(pointer, wire, capacity);
-        if (touch != YOGA_INPUT_RETIRED) {
+        if (touch != YOGA_INPUT_RETIRED && yoga_pointer_tick(pointer)) {
             if (touch == YOGA_INPUT_FRAME) ++pair->pointer_frames;
             return key; /* preserve keyboard-only frame accounting */
         }

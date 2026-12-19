@@ -47,12 +47,8 @@ static void parity()
                     state = state * 1664525u + 1013904223u;
                     if (!pass || ((state >> 16) % 7) < pass) src[i] = state;
                     const uint32_t pixel = src[i];
-                    const auto ref8=[](unsigned v) {
-                        int c=int((v&1023u)/2)-192;
-                        return unsigned(c<0 ? 0 : c>255 ? 255 : c);
-                    };
-                    const uint32_t color=0xff000000u|ref8(pixel)|
-                        (ref8(pixel>>10)<<8)|(ref8(pixel>>20)<<16);
+                    const uint32_t color = 0xff000000u | ((pixel >> 2) & 255u) |
+                        (((pixel >> 12) & 255u) << 8) | (((pixel >> 22) & 255u) << 16);
                     if (!pass || ref[i] != color) ++stores;
                     ref[i] = color;
                 }
@@ -87,7 +83,7 @@ int main()
     parity();
     panelMode();
     uint32_t src[] = {0x3ffu, 0x3ffu << 10, 0x3ffu << 20, 0,
-                      0xffffffffu, 0, (386u<<20)|(388u<<10)|386u, 0};
+                      0xffffffffu, 0, 0x40402004u, 0};
     uint32_t dst[] = {0, 0, 0, 1, 1, 0, 0, 0, 1, 1};
     uint32_t shadow[6] = {};
     auto copy = [&](bool valid) {

@@ -23,6 +23,11 @@ struct yoga_pointer_worker {
     int32_t dx,dy,wheel;
     uint32_t buttons;
     bool attempted,retired,invalid_delta;
+    struct hid_ptp_engine gestures;
+    yoga_precision_emit emit;
+    uint64_t last_key_us, partial_us;
+    uint32_t dispatched, wheel_events, max_contacts, secondary_taps;
+    bool precision_packet, in_precision;
 };
 
 /* All calls must be on the existing QUP0 owner's gate; never call from a
@@ -34,6 +39,8 @@ enum yoga_snap_result yoga_pointer_worker_start(
     const struct yoga_pointer_publisher *, uint8_t *, uint32_t);
 enum yoga_input_poll yoga_pointer_worker_poll(struct yoga_pointer_worker *,uint8_t *,uint32_t);
 void yoga_pointer_worker_stop(struct yoga_pointer_worker *);
+bool yoga_pointer_arm(struct yoga_pointer_worker *,yoga_precision_emit);
+bool yoga_pointer_tick(struct yoga_pointer_worker *);
 
 #ifdef __cplusplus
 }

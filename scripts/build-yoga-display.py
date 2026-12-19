@@ -48,7 +48,7 @@ def once(source, old, new):
 # 33e1ccbdc01a468db634ec8f6241743b627ede19 to a private copy.
 # The pinned ABI and Yoga CPU-copy completion contract remain unchanged.
 source_text = gop.read_text()
-if os.environ.get("GITHUB_REF") == "refs/heads/codex/yoga-83ed-xr-colour-kext":
+if os.environ.get("GITHUB_REF") == "refs/heads/codex/yoga-83ed-interaction":
     import subprocess
     import tempfile
     with tempfile.TemporaryDirectory() as scratch:
@@ -219,12 +219,15 @@ body = once(body,
                 reinterpret_cast<const uint32_t *>(baseVA),
                 mappedBytes-skip,sourceStride,width,height,
                 canShadow?static_cast<uint32_t *>(shadow):nullptr,priorValid); };
+            // The whole colour plane must still be flushed and compared for
+            // cursor-only damage. Reuse the joined pool for that scan too.
             const bool parallel=useRaw && flushBytes<mappedBytes &&
-                video.v_rowBytes==2944*4 && sourceStride==2944*4 &&
-                (!priorValid || xr10Dense || yoga::xr10LooksDense(
-                    reinterpret_cast<const uint32_t *>(baseVA),static_cast<const uint32_t *>(shadow)));
-            const uint64_t stored=parallel?applyCopy([](auto... a) {
-                return yoga::copyDenseXr10(a...,yoga_copy_stripes);
+                video.v_rowBytes==2944*4 && sourceStride==2944*4;
+            const bool dense=parallel && (!priorValid || xr10Dense || yoga::xr10LooksDense(
+                reinterpret_cast<const uint32_t *>(baseVA),static_cast<const uint32_t *>(shadow)));
+            const uint64_t stored=parallel?applyCopy([&](auto... a) {
+                return dense?yoga::copyDenseXr10<true>(a...,yoga_copy_stripes):
+                    yoga::copyDenseXr10<false>(a...,yoga_copy_stripes);
             }):useRaw?applyCopy(yoga::copyXr10RawShadow):applyCopy(yoga::copyXr10Rows);
             if(stored==UINT64_MAX) {
                 shadowValid=false;
@@ -232,9 +235,10 @@ body = once(body,
             }
             __asm__ volatile("dsb sy" ::: "memory");
             // Compare visible bits after the join. Never log pixels.
+            int band=-1;
             const bool stable=!useRaw || yoga::xr10SamplesMatch(
                 reinterpret_cast<const volatile uint32_t *>(baseVA),sourceStride,
-                static_cast<const uint32_t *>(shadow));
+                static_cast<const uint32_t *>(shadow),&band);
             if(!stable) yoga_xr10_unstable();
             yoga_xr10_copy_observed(yogaXrTicks()-copyStart,stored,mapEnd-mapStart,flushEnd-flushStart,
                                     mappedBytes-flushBytes,useRaw);
@@ -242,6 +246,8 @@ body = once(body,
             xr10Dense=useRaw && stored>2944ull*1840;
             shadowGeneration=generation;
             shadowValid=canShadow && stable && generation==yoga_scanout_generation();
+            yoga_xr10_presented(traceGpuComplete?lastFenceWaitUs:0,sinceValidated(request),
+                                priorValid && shadowValid?band:-1);
             OSSafeReleaseNULL(source);transferred=true;countFormat(9);
             obsPath(5);
             native_legacy_transfer_observed(kIOReturnSuccess,request,length);
@@ -273,6 +279,7 @@ extern "C" unsigned yoga_scanout_generation();
 extern "C" void yoga_gop_mapped(bool);
 extern "C" void yoga_xr10_unstable();
 extern "C" void yoga_xr10_fence(unsigned);
+extern "C" void yoga_xr10_presented(unsigned,uint64_t,int);
 extern "C" void yoga_xr10_copy_observed(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, bool);
 static inline uint64_t yogaXrTicks() {
     uint64_t ticks;
@@ -280,7 +287,7 @@ static inline uint64_t yogaXrTicks() {
     return ticks;
 }
 ''' + body
-if os.environ.get('YOGA_OWNED_QUP0_BUILD') == '1' and os.environ.get('GITHUB_REF') == 'refs/heads/codex/yoga-83ed-xr-colour-kext':
+if os.environ.get('YOGA_OWNED_QUP0_BUILD') == '1' and os.environ.get('GITHUB_REF') == 'refs/heads/codex/yoga-83ed-interaction':
     body = '#define YOGA_IOSURFACE_PROVIDER 1\n' + body
 staged.write_text(body)
 script = once(driver.read_text(), 'from kernel_target import',
@@ -469,7 +476,7 @@ print(f'Yoga Ethernet: {len(eth_used)} original bindings, {eth_vt} matches {len(
 keyboard_audit = os.environ.get('YOGA_INERT_KEYBOARD_AUDIT')
 if keyboard_audit:
     require(os.environ.get('GITHUB_ACTIONS') == 'true' and
-            os.environ.get('GITHUB_REF') in ('refs/heads/lab/yoga-native-keyboard-source', 'refs/heads/codex/yoga-83ed-xr-colour-kext'),
+            os.environ.get('GITHUB_REF') in ('refs/heads/lab/yoga-native-keyboard-source', 'refs/heads/codex/yoga-83ed-interaction'),
             'keyboard prelink witness only in isolated CI')
     from runpy import run_path
     auditor = device / 'tools/qualify-yoga-hid-inert-link.py'
@@ -485,7 +492,7 @@ if keyboard_audit:
             'inert keyboard plan provenance and original kernelcache')
     hid_plan['check_no_mod_init'](obj.read_bytes(), True)
     late = folder / 'YogaNativeKeyboard.late.o'
-    paired = os.environ.get('GITHUB_REF') == 'refs/heads/codex/yoga-83ed-xr-colour-kext'
+    paired = os.environ.get('GITHUB_REF') == 'refs/heads/codex/yoga-83ed-interaction'
     if paired:
         pair_tool = device / 'tools/yoga-paired-link.py'
         late, pointer, owned_dir, native = run_path(str(pair_tool))['objects'](

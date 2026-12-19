@@ -15,6 +15,38 @@ void fixture_reset(void) {
     dev_init(&KBD,0x3a,kd,qtec_kbd,sizeof(qtec_kbd));
     KBD.powered=1;KBD.reg_desc=1;
 }
+void fixture_ptp(const char *option) {
+    static uint8_t mixed[sizeof(qtec_mouse)+sizeof(qtec_ptp_shape_83ed)];
+    memcpy(mixed,qtec_mouse,sizeof(qtec_mouse));
+    memcpy(mixed+sizeof(qtec_mouse),qtec_ptp_shape_83ed,sizeof(qtec_ptp_shape_83ed));
+    md[4]=(uint8_t)sizeof(mixed); md[5]=(uint8_t)(sizeof(mixed)>>8);
+    md[10]=22;md[11]=0;
+    dev_init(&TPAD,0x2c,md,mixed,sizeof(mixed));
+    TPAD.powered=1;TPAD.reg_desc=0x20;TPAD.features=1;
+    TPAD.mode_id=4;TPAD.feat_len[4]=2;TPAD.feat[4][0]=4;
+    TPAD.mode=TPAD.feat[4][1]=!strcmp(option,"active")?3:0;
+    TPAD.ignore_mode=!strcmp(option,"ignored");
+    TPAD.no_get=!strcmp(option,"empty");
+    TPAD.nack_set_id=!strcmp(option,"nack")?4:-1;
+}
+void fixture_ptp_verify(unsigned gets,unsigned sets,unsigned mode) {
+    CHECK(TPAD.feature_gets[4]==gets && TPAD.feature_sets[4]==sets && TPAD.mode==mode);
+    CHECK(TPAD.nreq==gets+sets && !TPAD.resets && !TPAD.power_on && !TPAD.outputs);
+    CHECK(!KBD.resets && !KBD.outputs && !KBD.power_on);
+    CHECK(!M.active && !M.txn && !M.rxn && M.irq_en==0x33c0007e);
+}
+void fixture_contacts(unsigned n,unsigned x,unsigned y,unsigned button,unsigned scan) {
+    uint8_t b[20]={1};
+    for(unsigned i=0;i<n && i<3;++i) {
+        const unsigned k=i*5+1,h=x+200*i;
+        b[k]=(uint8_t)(3u|(i<<2));
+        b[k+1]=(uint8_t)h;b[k+2]=(uint8_t)(h>>8);
+        b[k+3]=(uint8_t)y;b[k+4]=(uint8_t)(y>>8);
+    }
+    b[16]=(uint8_t)scan;b[17]=(uint8_t)(scan>>8);
+    b[18]=(uint8_t)n;b[19]=(uint8_t)button;
+    dev_push(&TPAD,b,sizeof(b));
+}
 void fixture_queue(int down,int paired) {
     const uint8_t key[]={0x32,0,0,down?0x2b:0,0,0,0,0,0};
     const uint8_t mouse[]={0x06,down?1:0,down?5:0,down?0xf9:0,0};

@@ -36,6 +36,10 @@ uint64_t xr10TotalTicks, xr10Changed, xr10Slow, xr10MapTicks, xr10FlushTicks;
 uint64_t xr10PathSlow, xr10SparedBytes, xr10RawCopies;
 unsigned gopWcRequested;
 uint64_t largeCopies, largeTicks, largeBytes;
+uint64_t fenceUs, submitUs;
+unsigned fenceMax, fenceLong, submitLong, clockFlags, clockHz;
+unsigned intervals[4], brightRises, shortPulses;
+yoga::Xr10Pulse pulse{};
 bool valid(const PE_Video &v) {
     return v.v_baseAddr && v.v_width && v.v_height && v.v_depth == 32 &&
            !v.v_rotate && v.v_width <= 16384 && v.v_height <= 16384 &&
@@ -251,6 +255,23 @@ void yoga_xr10_unstable() {
 void yoga_xr10_fence(unsigned index) {
     if(index<3) __atomic_add_fetch(&fenceStats[index],1u,__ATOMIC_RELAXED);
 }
+// The sole GOP copy writer runs under the upstream command gate. Completion
+// measures source validation through the memory store, inclusive of GPU wait.
+void yoga_xr10_presented(unsigned waitUs,uint64_t validatedUs,int band) {
+    __atomic_add_fetch(&fenceUs,waitUs,__ATOMIC_RELAXED);
+    __atomic_add_fetch(&submitUs,validatedUs,__ATOMIC_RELAXED);
+    if(waitUs>sample(fenceMax)) __atomic_store_n(&fenceMax,waitUs,__ATOMIC_RELAXED);
+    if(waitUs>=16000) count(fenceLong);
+    if(validatedUs>=33334) count(submitLong);
+    const auto now=xhci_now_us();
+    if(pulse.previous && now>pulse.previous) {
+        const auto gap=now-pulse.previous;
+        count(intervals[gap<=20000?0:gap<=40000?1:gap<=120000?2:3]);
+    }
+    const auto event=pulse.next(now,band);
+    if(event==yoga::Xr10Pulse::Rise) count(brightRises);
+    if(event==yoga::Xr10Pulse::Pulse) count(shortPulses);
+}
 void yoga_colour_observed(uint64_t base,uint64_t offset,uint64_t pitch,uint64_t element,bool ok) {
     __atomic_store_n(&planeBase,base,__ATOMIC_RELAXED);
     __atomic_store_n(&planeOffset,offset,__ATOMIC_RELAXED);
@@ -293,10 +314,22 @@ void yoga_display_sample(yoga::DisplaySample *out)
     out->faults = sample(faults);
     out->vsyncs = sample(vsyncs);
     out->late = sample(missed);
+    out->fenceUs=__atomic_load_n(&fenceUs,__ATOMIC_RELAXED);
+    out->submitUs=__atomic_load_n(&submitUs,__ATOMIC_RELAXED);
+    out->fenceMax=sample(fenceMax);
+    out->fenceLong=sample(fenceLong);
+    out->submitLong=sample(submitLong);
+    out->clockFlags=sample(clockFlags);
+    out->clockHz=sample(clockHz);
+    for(unsigned i=0;i<4;++i) out->intervals[i]=sample(intervals[i]);
+    out->brightRises=sample(brightRises);
+    out->shortPulses=sample(shortPulses);
 }
 void native_legacy_retirement_observed(IOService *) { count(retired); }
 void native_legacy_gpu_fallback_observed(int) { count(faults); }
 void native_legacy_vsync_observed(unsigned event,unsigned hz) {
+    if(event<=5) __atomic_fetch_or(&clockFlags,1u<<event,__ATOMIC_RELAXED);
+    __atomic_store_n(&clockHz,hz,__ATOMIC_RELAXED);
     if (event == 1) count(vsyncs);
     if (event == 3) count(missed);
     __atomic_store_n(&lastHz,hz,__ATOMIC_RELAXED);

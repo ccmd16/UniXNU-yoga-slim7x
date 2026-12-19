@@ -184,6 +184,11 @@ def verify(data, record, audit, plan):
     need(report.get("event_led_callback")==led and led in report["owner_imports"]
          and set(led_targets)=={led,method} and all(v[1]==b"__TEXT_EXEC" for v in led_targets.values())
          and event in plan["event_bindings"], "LED callbacks or base fallback missing")
+    gesture="_yoga_event_gesture"
+    need(report.get("event_gesture_callback")==gesture and gesture in report["owner_imports"]
+         and symbols(data,kernel,{gesture})[gesture][1]==b"__TEXT_EXEC"
+         and "__ZN17IOHIDEventService33dispatchScrollWheelEventWithFixedEyiiij" in plan["event_bindings"],
+         "contact event callback or fixed-point scroll dispatch missing")
     callbacks = {n for row in report["paired_callbacks"].values() for n in row.values()}
     need(len(callbacks) == 6 and symbols(data,kernel,callbacks).keys() == callbacks, "missing paired callbacks")
     origin = next(unpack_from("<Q", raw, 24)[0] for cmd, raw in mach["commands"](data, 0)
@@ -218,4 +223,5 @@ def verify(data, record, audit, plan):
                 need((child ^ inherited) & 0x3fffffff == 0, f"{name} inherited {i}: {n}")
         print(f"Verified {name}: {count} slots, including native Dispatch at 16")
     return dict(paired_dispatch_verified=True, paired_callbacks=6, event_keyboard_callbacks=3, event_slots=326,
+                event_gesture_callback=gesture, event_fixed_scroll_slot=report["event_class"]["fixed_scroll_slot"],
                 event_led_slot=285, event_parent_setter_verified=True, event_branches=len(event_code), plane_getters=len(PLANE), runtime_qualified=False)

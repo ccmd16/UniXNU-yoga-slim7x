@@ -69,10 +69,10 @@ static void dense() {
 int main() {
     pool.start();
     assert(!pool.run(4096,Pool::bytes,op));
-    pool.workers=3;
+    pool.workers=Pool::helpers;
     assert(!pool.run(4097,Pool::bytes,op));
     assert(!pool.run(4096,Pool::bytes+4096,op));
-    std::thread workers[3];
+    std::thread workers[Pool::helpers];
     for(auto &t:workers) t=std::thread([] {
         IOLockLock(&lock);
         while(!done) {

@@ -63,6 +63,10 @@ extern "C" uint64_t yoga_input_pair_snapshot() {
 }
 extern "C" uint32_t yoga_input_first_denial() { return 13; }
 extern "C" uint64_t yoga_input_ticks() {return 65000;}
+extern "C" uint64_t yoga_led_snapshot() {return 0x4000300020001ull;}
+extern "C" uint32_t yoga_keyboard_capabilities() {return 31;}
+extern "C" uint64_t yoga_poll_timing() {return (9ull<<48)|(533ull<<24)|23000;}
+extern "C" uint64_t yoga_gesture_snapshot() {return (8ull<<48)|(33ull<<32)|(717ull<<16)|(3ull<<8)|5;}
 extern "C" uint64_t yoga_keyboard_handshake() {return (2ull<<32)|0x104u;}
 extern "C" uint64_t yoga_input_stage_snapshot(unsigned endpoint) {
  if(endpoint) return 0;
@@ -90,6 +94,7 @@ extern "C" unsigned test_yoga_bootstrap_count() { return calls; }
     assert b" ykb_state=32 ykb_frames=3" in strong and b" ykb_why=" not in strong
     assert b" ykb_down=3 ykb_up=2" in strong
     assert b"yinput_ticks=65000" in strong
+    assert b"ykb_led=1/2/3/4 ykb_caps=31 ypoll_us=23000/533/9 ytp_evt=5/3/717/33/8 " in strong
     assert b"ykb_init=4 ykb_ack=1 ykb_init_rc=0 ykb_open=2" in strong
     assert b" ykb_obs=4/3/2/1/3/4 " in strong and b"ytp_obs=" not in strong
     assert b"ytp_ptp=" not in strong
@@ -144,6 +149,7 @@ extern "C" unsigned test_yoga_bootstrap_count() { return calls; }
         assert b"fb_valid=4 fb_retired=3 fb_rejected=1 fb_faults=2 fb_vsync=60 fb_late=5" in early
         assert b"xr10_striped=1 xr10_unstable=1 p0_base=32 p0_offset=4096 p0_pitch=12288 p0_elem=4 p0_bad=1 fb_gen=2" in early
         assert b"gpu_wait=1 gpu_ready=3 gpu_na=0" in early
+        assert b"gpu_us=30709/20999/1 fb_us=58434/1 fb_clk=0/0 fb_gap=1/1/0/0 fb_pulse=1/1" in early
     data = bytearray(log.read_bytes())
     seq, panic, text = read_log(data)
     assert (seq, panic) == (146, 1) and b"Yoga first panic: host sample" in text

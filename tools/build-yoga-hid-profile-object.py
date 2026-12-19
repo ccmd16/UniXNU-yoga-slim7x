@@ -239,6 +239,10 @@ def compile_owned_yoga(core, tree, donor, out, target, helpers, upstream, workdi
         need(led in names(own_out,"-u") and led in names(event_obj,"-gU"),
              "missing LED mailbox owner/publisher edge")
         report["event_led_callback"]=led
+        gesture="_yoga_event_gesture"
+        need(gesture in names(own_out,"-u") and gesture in names(event_obj,"-gU"),
+             "missing physical contact owner/publisher edge")
+        report["event_gesture_callback"]=gesture
         report["event_keyboard_callbacks"]=sorted(keys)
         report["pointer_imports"]=names(event_obj,"-u")
         report["owner_imports"]=names(own_out,"-u")
@@ -336,7 +340,7 @@ def main():
     donorheaders=includes/"snap-donor"
     donorheaders.mkdir()
     for name in ("geni-i2c.h","hid-rdesc.h","i2c-hid.h","hid-keyboard.h","hid-pointer.h",
-                 "hid-ptp.h","hid-ptp/layout.c"):
+                 "hid-ptp.h","hid-ptp/layout.c","hid-ptp/engine.c"):
         dest=donorheaders/name
         dest.parent.mkdir(parents=True,exist_ok=True)
         dest.write_bytes(subprocess.check_output(

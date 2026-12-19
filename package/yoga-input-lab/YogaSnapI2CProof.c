@@ -1,11 +1,24 @@
 /* SPDX-License-Identifier: MIT */
 #include "YogaSnapI2CProof.h"
 #include "YogaQupBoardConfig.h"
+#include "YogaPrecisionTouchpad.h"
 #include <stddef.h>
 
 /* Build the shared gated algorithm once in this profile translation unit.
  * Existing packaging continues compiling this board glue, not a second copy. */
 #include "../ScopedGeniHid/ScopedGeniHidTransport.c"
+
+enum yoga_snap_result yoga_snap_input_mode(const struct yoga_snap_lease *lease,
+        const struct yoga_snap_report *r,const struct hid_ptp_layout *l,
+        bool set,uint8_t *mode,uint32_t *denial) {
+    if(!yoga_ptp_83ed(l) || !r || r->descriptor.max_input<22 ||
+       r->descriptor.max_input>I2C_HID_MAX_INPUT ||
+       r->layout.nreports>HID_RDESC_MAX_REPORTS ||
+       hid_rdesc_report_bytes(&r->layout,HID_REPORT_INPUT,1)!=20 ||
+       hid_rdesc_report_bytes(&r->layout,HID_REPORT_INPUT,6)!=5)
+        return YOGA_SNAP_INVALID_DESC;
+    return scoped_geni_touchpad_mode(&yoga_qup_board_config,lease,r,4,set,mode,denial);
+}
 
 enum yoga_snap_result
 yoga_snap_write_leds(const struct yoga_snap_lease *lease,const struct yoga_snap_report *report,

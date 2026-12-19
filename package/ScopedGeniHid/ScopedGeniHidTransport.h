@@ -39,7 +39,7 @@ enum scoped_geni_hid_result {
     SCOPED_GENI_OK=0, SCOPED_GENI_UNOWNED, SCOPED_GENI_UNREADY,
     SCOPED_GENI_FAILED_TRANSFER, SCOPED_GENI_INVALID_DESC, SCOPED_GENI_REFUSED_IO,
     SCOPED_GENI_NOT_QUIESCENT, SCOPED_GENI_ALREADY_ATTEMPTED, SCOPED_GENI_NO_ATTENTION,
-    SCOPED_GENI_LED_DEFERRED
+    SCOPED_GENI_LED_DEFERRED, SCOPED_GENI_MODE_DEFERRED
 };
 /* Successful idle outcomes have no refusal; report where GPIO went inactive. */
 enum scoped_geni_hid_idle {
@@ -51,6 +51,54 @@ struct scoped_geni_hid_report {
     struct hid_rdesc_info layout;
     uint32_t donor_failure;
 };
+/* Standard I2C-HID Input Mode. A gate belongs to ONE previously parsed
+ * touchpad feature transaction. No other feature, value, bus, or register
+ * can be selected by the command stream. The native boundary uses its own
+ * gate with the descriptor and lengths it retained at acquisition. */
+struct scoped_geni_mode_gate {
+    uint16_t command, data;
+    uint8_t id, phase;
+    bool set;
+};
+static inline bool scoped_geni_mode_step(struct scoped_geni_mode_gate *g,
+        uint32_t reg,uint32_t value,uint32_t dev,uint32_t tx,uint32_t rx) {
+    if(!g || !g->id || g->id>=15 || !g->command || !g->data || g->data==g->command)
+        return false;
+    const bool set=g->set;
+    switch(g->phase) {
+    case 0:
+        if(reg!=GENI_I2C_TX_TRANS_LEN || value!=(set?10u:6u)) return false;
+        break;
+    case 1:
+        if(reg!=GENI_M_CMD0 || value!=((GENI_I2C_OP_WRITE<<GENI_OPCODE_SHIFT)|
+              dev|(set?0u:GENI_I2C_STOP_STRETCH))) return false;
+        break;
+    case 2:
+        if(reg!=GENI_TX_FIFO || value!=((set?0x03300000u:0x02300000u)|
+              ((uint32_t)g->id<<16)|g->command)) return false;
+        break;
+    case 3:
+        if(reg!=GENI_TX_FIFO || value!=((set?0x00040000u:0u)|g->data)) return false;
+        break;
+    case 4:
+        if(set) {
+            if(reg!=GENI_TX_FIFO || value!=(0x300u|g->id)) return false;
+            g->phase=6;
+            return true;
+        }
+        if(reg!=GENI_I2C_RX_TRANS_LEN || value!=4) return false;
+        break;
+    case 5:
+        if(set || reg!=GENI_M_CMD0 || value!=((GENI_I2C_OP_READ<<GENI_OPCODE_SHIFT)|dev))
+            return false;
+        break;
+    case 6: if(reg!=GENI_I2C_TX_TRANS_LEN || value!=tx) return false; break;
+    case 7: if(reg!=GENI_I2C_RX_TRANS_LEN || value!=rx) return false; break;
+    default: return false;
+    }
+    ++g->phase;
+    return true;
+}
 /* A separate one-command transaction; no arbitrary bytes or target. */
 enum scoped_geni_hid_result
 scoped_geni_keyboard_control(const struct scoped_geni_hid_config *,const struct scoped_geni_hid_lease *,

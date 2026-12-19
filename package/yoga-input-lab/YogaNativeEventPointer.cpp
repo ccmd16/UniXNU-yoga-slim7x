@@ -4,7 +4,7 @@
  *
  * Adapted to the existing one-owner Yoga worker and ordinary IOHIDEventService
  * lifecycle. No service catalogue injection, raw HID compatibility shim,
- * boot switch, bus access, gestures, or Automatic/MultiTouch impersonation.
+ * boot switch, bus access or Automatic/MultiTouch impersonation.
  */
 #include <IOKit/IOService.h>
 #include <IOKit/IOWorkLoop.h>
@@ -24,11 +24,28 @@
 #include "YogaNativeEventPointer.h"
 
 static uint32_t keyDownCount, keyUpCount;
+// Aggregate capability/route flags only. No LED state or key identities.
+static uint32_t keyboardCaps;
+extern "C" uint32_t yoga_keyboard_capabilities() {
+    return __atomic_load_n(&keyboardCaps,__ATOMIC_ACQUIRE);
+}
+static void noteKeyboardCaps(uint32_t bits) {
+    __atomic_fetch_or(&keyboardCaps,bits,__ATOMIC_RELEASE);
+}
 extern "C" uint64_t yoga_key_edges() {
     return uint64_t(__atomic_load_n(&keyUpCount,__ATOMIC_RELAXED))<<32 |
            __atomic_load_n(&keyDownCount,__ATOMIC_RELAXED);
 }
 namespace {
+#if !defined(YOGA_RELATIVE_EVENT_HOST_MODEL)
+static_assert(HID_PTP_SCROLL_PHASE_BEGAN==kHIDDispatchOptionPhaseBegan &&
+              HID_PTP_SCROLL_PHASE_CHANGED==kHIDDispatchOptionPhaseChanged &&
+              HID_PTP_SCROLL_PHASE_ENDED==kHIDDispatchOptionPhaseEnded &&
+              HID_PTP_SCROLL_MOMENTUM_START==kHIDDispatchOptionScrollMomentumStart &&
+              HID_PTP_SCROLL_MOMENTUM_CONTINUE==kHIDDispatchOptionScrollMomentumContinue &&
+              HID_PTP_SCROLL_MOMENTUM_END==kHIDDispatchOptionScrollMomentumEnd,
+              "scroll dispatch flags differ from the selected SDK");
+#endif
 bool admitted(IOService *provider,const yoga_input_session *s,bool keyboard)
 {
     return provider && !provider->isInactive() && provider->getWorkLoop() &&
@@ -51,8 +68,10 @@ class YogaNativeEventPointer final : public IOHIDEventService {
     OSDeclareDefaultStructors(YogaNativeEventPointer)
     IOService *physicalOwner=nullptr;
     uint32_t heldButtons=0, vendor=0, product=0, version=0;
+    int32_t subX=0,subY=0;
+    uint32_t scrollEnd=0;
     // Separate event services share the audited class and its pinned ABI.
-    bool online=false, keyboard=false;
+    bool online=false, keyboard=false, contactScroll=false;
     uint8_t held[8]{};
 
     // IOHIDKeyboard can issue LED updates from a callout thread. Keep the
@@ -87,7 +106,24 @@ class YogaNativeEventPointer final : public IOHIDEventService {
 
 protected:
     bool handleStart(IOService *p) override {
-        return p==physicalOwner && IOHIDEventService::handleStart(p);
+        if(p!=physicalOwner || !IOHIDEventService::handleStart(p)) return false;
+        if(keyboard) {
+            // This EventService publishes decoded events, so there are no
+            // IOHIDElements for the base to enumerate. The physical bind
+            // checked E0..E7 and a key array reaching (at least) usage 65h.
+            // Match IOHIDFamily's IOHIDEventService::parseSupportedElements
+            // and IOLLEvent.h. The keyboard filter gates host LED feedback
+            // on NX_ALPHASHIFT_STATELESS_MASK. Never infer it from key edges.
+            constexpr uint32_t mods=0x001e0000u | 0x0000207fu; // both sides
+            constexpr uint32_t caps=0x01000000u | 0x00000080u;
+            if(setProperty("HIDKeyboardSupportedModifiers",mods|caps,32))
+                noteKeyboardCaps(4);
+        } else if(contactScroll) {
+            // SnapI2CHID/pointer.cpp reports Q16 scroll travel at the
+            // engine's physical resolution. Leave acceleration to macOS.
+            setProperty("HIDScrollResolution",HID_PTP_UNITS_PER_INCH<<16,32);
+        }
+        return true;
     }
     OSString *getTransport() override {return OSString::withCString("I2C");}
     OSString *getProduct() override {return OSString::withCString(keyboard ? "Yoga Slim 7x Keyboard" : "Yoga Slim 7x Touchpad");}
@@ -96,7 +132,7 @@ protected:
     UInt32 getVersion() override {return version;}
     UInt32 getPrimaryUsagePage() override {return 1;} /* Generic Desktop */
     UInt32 getPrimaryUsage() override {return keyboard ? 6 : 2;}
-    UInt32 getReportInterval() override {return 8000;}
+    UInt32 getReportInterval() override {return 4000;}
 
 public:
     IOReturn setElementValue(UInt32 page,UInt32 usage,UInt32 value) override;
@@ -113,6 +149,8 @@ public:
     }
     bool initialize(IOService *owner,const yoga_input_session &s) {
         keyboard=s.target==YOGA_SNAP_KEYBOARD;
+        contactScroll=!keyboard && s.precision.report_id==1 &&
+            s.precision.report_bytes==20 && s.precision.input_mode.report_id==4;
         auto *props=OSDictionary::withCapacity(keyboard ? 2 : 1);
         if(!props) return false;
         props->setObject(kIOHIDBuiltInKey,kOSBooleanTrue);
@@ -129,6 +167,9 @@ public:
         vendor=s.report.descriptor.vendor_id;
         product=s.report.descriptor.product_id;
         version=s.report.descriptor.device_version;
+        if(keyboard) __atomic_store_n(&keyboardCaps,
+            (vendor==0x048d && product==0x8987 ? 1u:0u) | (s.keyboard_leds ? 2u:0u),
+            __ATOMIC_RELEASE);
         return true;
     }
     IOWorkLoop *getWorkLoop() const override {
@@ -156,6 +197,7 @@ public:
         if(keyboard || !online || isInactive() || (b[0]&0xf8u) || b[1]==0x80 || b[2]==0x80 || b[3]==0x80)
             return false;
         const uint64_t timestamp=mach_absolute_time();
+        subX=subY=0;
         const int32_t x=delta(b[1]), y=delta(b[2]), wheel=delta(b[3]);
         if(x || y || b[0]!=heldButtons) {
             heldButtons=b[0];
@@ -163,6 +205,35 @@ public:
         }
         if(wheel && online && !isInactive())
             dispatchScrollWheelEvent(timestamp,wheel,0,0,0);
+        return online && !isInactive();
+    }
+    bool gesture(const yoga_precision_event &e) {
+        if(keyboard || !online || isInactive() || e.buttons>7) return false;
+        const uint64_t now=mach_absolute_time();
+        if(e.phase) {
+            if(e.buttons) return false;
+            switch(e.phase) {
+            case HID_PTP_SCROLL_PHASE_BEGAN:
+            case HID_PTP_SCROLL_PHASE_CHANGED: scrollEnd=HID_PTP_SCROLL_PHASE_ENDED;break;
+            case HID_PTP_SCROLL_MOMENTUM_START:
+            case HID_PTP_SCROLL_MOMENTUM_CONTINUE: scrollEnd=HID_PTP_SCROLL_MOMENTUM_END;break;
+            case HID_PTP_SCROLL_PHASE_ENDED:
+            case HID_PTP_SCROLL_MOMENTUM_END: scrollEnd=0;break;
+            default: return false;
+            }
+            dispatchScrollWheelEventWithFixed(now,e.x,e.y,0,e.phase);
+        } else {
+            // Use the verified relative slot and carry signed fractions.
+            // Saturation is not needed for physically plausible motion.
+            const int64_t x=int64_t(e.x)+subX, y=int64_t(e.y)+subY;
+            const int32_t dx=int32_t(x/65536),dy=int32_t(y/65536);
+            if(dx>32767 || dx< -32767 || dy>32767 || dy< -32767) return false;
+            subX=int32_t(x%65536);subY=int32_t(y%65536);
+            if(dx || dy || heldButtons!=e.buttons) {
+                heldButtons=e.buttons;
+                dispatchRelativePointerEvent(now,dx,dy,heldButtons,0);
+            }
+        }
         return online && !isInactive();
     }
     bool sendKeys(const yoga_input_session *s) {
@@ -180,6 +251,11 @@ public:
             transition(empty);
             return;
         }
+        if(online && scrollEnd) {
+            const auto end=scrollEnd;
+            scrollEnd=0;
+            dispatchScrollWheelEventWithFixed(mach_absolute_time(),0,0,0,end);
+        }
         if(!online || !heldButtons) return;
         heldButtons=0;
         dispatchRelativePointerEvent(mach_absolute_time(),0,0,0,0);
@@ -189,6 +265,7 @@ OSDefineMetaClassAndStructors(YogaNativeEventPointer,IOHIDEventService)
 
 IOReturn YogaNativeEventPointer::setElementValue(UInt32 page,UInt32 usage,UInt32 value) {
     if(page!=8) return IOHIDEventService::setElementValue(page,usage,value);
+    if(keyboard) noteKeyboardCaps(8);
     if(!keyboard || vendor!=0x048d || product!=0x8987) return kIOReturnUnsupported;
     if(usage<1 || usage>5 || value>1) return kIOReturnBadArgument;
     if(isInactive()) return kIOReturnNotReady;
@@ -197,8 +274,10 @@ IOReturn YogaNativeEventPointer::setElementValue(UInt32 page,UInt32 usage,UInt32
     while(old&LedOpen) {
         const uint32_t next=(old&~mask) | (value?mask:0u) | LedPending;
         if(__atomic_compare_exchange_n(&ledMailbox,&old,next,false,
-                                        __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))
+                                        __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
+            noteKeyboardCaps(16);
             return kIOReturnSuccess; // queued, not confirmation from the EC
+        }
     }
     return kIOReturnNotReady;
 }
@@ -238,6 +317,10 @@ bool yoga_take_pending_leds(void *d,uint8_t *bits) {
     return device && device->takeLeds(bits);
 }
 void yoga_event_keyboard_stop(void *d) {yoga_event_pointer_stop(d);}
+bool yoga_event_gesture(void *d,const yoga_precision_event *e) {
+    auto *device=OSDynamicCast(YogaNativeEventPointer,static_cast<IOService *>(d));
+    return device && e && device->gesture(*e);
+}
 bool yoga_event_pointer_deliver(void *d,const yoga_legacy_pointer_report *r)
 {
     auto *device=OSDynamicCast(YogaNativeEventPointer,static_cast<IOService *>(d));
