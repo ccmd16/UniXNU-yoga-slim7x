@@ -25,6 +25,8 @@ LATE = "__GLOBAL__sub_I_YogaNativeKeyboard.cpp"
 OWNED_ENTRY = {"_yoga_qup0_bootstrap","_yoga_qup0_attach_keyboard_owner","_yoga_kbd_snapshot",
                "_armcpu_yoga_kbd_irq_domain","_armcpu_yoga_kbd_irq_reserve",
                "_armcpu_yoga_kbd_irq_owned","_armcpu_yoga_kbd_irq_release",
+               "_armcpu_yoga_gpio67_claim","_armcpu_yoga_gpio67_owned",
+               "_armcpu_yoga_gpio67_rearm","_armcpu_yoga_gpio67_quiesce","_armcpu_yoga_gpio67_release",
                "_yoga_keyboard_worker_start","_yoga_input_prepare","_yoga_snap_probe_one"}
 OWN = {0, 1, 7, 190, 191, 275, 277, 284}
 PATCH_BLOB = "48ca709e0d4ee10c3cc411f727a794d5ee4829ea"
@@ -45,7 +47,7 @@ def json_write(path, value):
     temporary.replace(path)
 
 
-def macho_names(data, offset, names):
+def macho_names(data, offset, names, *, strong=False):
     tables, sections = [], []
     for kind, cmd in MACH["commands"](data, offset):
         if kind == 2:
@@ -64,13 +66,15 @@ def macho_names(data, offset, names):
     st = data[strings:strings+size]
     wanted = {s.encode(): s for s in names}
     found = {}
-    for pos, typ, sec, _, address in iter_unpack("<IBBHQ", data[sym:sym+16*count]):
+    for pos, typ, sec, desc, address in iter_unpack("<IBBHQ", data[sym:sym+16*count]):
         if typ & 0xef != 0x0f or not 0 < sec <= len(sections) or not 0 < pos < len(st):
             continue
         key = st[pos:st.index(0, pos)]
         name = wanted.get(key)
         if name is None:
             continue
+        if strong:
+            REQUIRE(not (desc&0x80), f"weak driver entry: {name}")
         segment, section, begin, length = sections[sec-1]
         REQUIRE(begin <= address < begin+length, f"invalid definition: {name}")
         found.setdefault(name, set()).add((address, segment, section))
@@ -199,9 +203,9 @@ def main():
     p.add_argument("--owned", action="store_true", help="require actual native provider and IRQ symbols")
     a = p.parse_args()
     REQUIRE(os.environ.get("GITHUB_ACTIONS") == "true" and
-            os.environ.get("GITHUB_REF") in ("refs/heads/lab/yoga-native-keyboard-source", "refs/heads/codex/yoga-83ed-input-lifecycle"),
+            os.environ.get("GITHUB_REF") in ("refs/heads/lab/yoga-native-keyboard-source", "refs/heads/codex/yoga-83ed-input-lifecycle", "refs/heads/codex/yoga-83ed-gpio67-mdss"),
             "inert prelink allowed only in isolated CI")
-    paired = os.environ.get("GITHUB_REF") == "refs/heads/codex/yoga-83ed-input-lifecycle"
+    paired = os.environ.get("GITHUB_REF") in ("refs/heads/codex/yoga-83ed-input-lifecycle", "refs/heads/codex/yoga-83ed-gpio67-mdss")
     if paired:
         pair = run_path(str(TERM / "yoga-paired-link.py"))
     audit = a.audit.resolve()

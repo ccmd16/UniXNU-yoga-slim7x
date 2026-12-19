@@ -70,6 +70,8 @@ struct Rig {
     Binding b{42,epoch,Present,522540000,{gop,kBytes},
               {{slot,kBytes},{slot+0x2000000,kBytes},{slot+0x4000000,kBytes}}};
     Provider provider{};
+    unsigned stores{},failStore{};
+    bool afterStore{};
     unsigned checks{},denyAt{},pins{},unpins{},advanceAt{};
     uint64_t time = 1;
     bool live{},revoked{},deny{},fetchedStopped{},badRelease{},reenter{};
@@ -134,7 +136,15 @@ struct Rig {
         r.live = false;
         return !r.badRelease && !r.revoked;
     },[](void *ctx) { return get(ctx).time; },
-    [](void *ctx,uint64_t) { return get(ctx).fetchedStopped; }};
+    [](void *ctx,uint64_t) { return get(ctx).fetchedStopped; },nullptr,
+    [](void *ctx,volatile uint32_t *word,uint32_t value) {
+        auto &r=get(ctx);
+        assert(r.live && !r.revoked);
+        assert(word==r.mdp+first || word==r.mdp+second || (word==r.mdp+flush && value==3));
+        const bool fail=++r.stores==r.failStore;
+        if(!fail || r.afterStore) *word=value;
+        return !fail;
+    }};
     bool open() { return start(provider,b,platform,maps,&task,flags); }
     Flip submit() { checks = 0; return issue(provider,epoch,slot,kPitch); }
     Flip latch() { checks = 0; return verify(provider,epoch,slot); }
@@ -180,6 +190,10 @@ void malformed() {
         r.b.held = Present ^ bit;
         assert(!r.open());
     }
+    r.b.held=BootPresent;
+    assert(!r.open()); // no guarded reader
+    r.b.held=BootPresent & ~MeasuredCadence;
+    assert(!r.open());
     r.b = initial;
     r.b.slot[1].iova = gop + 4096; assert(!r.open());
     r.b.slot[1].iova = slot + kBytes - 4096; assert(!r.open());
@@ -302,6 +316,23 @@ void revoke(bool latch,unsigned pos) {
 } // namespace
 
 int hamoaChecks() {
+    {
+        Rig r;
+        r.platform.store=nullptr;
+        assert(!r.open() && !r.pins);
+    }
+    for(bool late : {false,true}) for(unsigned at=1;at<=3;++at) {
+        Rig r;
+        r.failStore=at;
+        r.afterStore=late;
+        assert(r.open() && r.submit()==Flip::Lost);
+        assert(r.stores==at && r.mdp[first]==(at>1||late ? slot:gop));
+        assert(r.mdp[second]==(at>2||(at==2&&late) ? slot:gop));
+        assert(r.mdp[flush]==(at==3&&late ? 3u:0u));
+        r.quarantined();
+        assert(r.stores==at);
+    }
+    std::puts("PASS guarded dual VIG and CTL stores: six early/late failure stops");
     observeOnly();
     malformed();
     crossFrame();

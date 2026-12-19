@@ -279,8 +279,8 @@ static void exerciseGpio67(const IOPlatformDevice &board) {
         if(what==PdcMap) failMap=0xb220000;
         if(what==PdcInfo) failMap=0xb221000;
         if(what==PdcBank) tlmm.pdcBank|=1u<<24;
-        if(what==PdcMode) tlmm.pdcConfig|=4;
-        if(what==PdcType) tlmm.pdcConfig|=2;
+        if(what==PdcMode) tlmm.pdcConfig|=32;
+        if(what==PdcType) tlmm.pdcConfig|=1;
         if(what==PdcPending) tlmm.pdcConfig|=16;
         if(what==PdcVersion) tlmm.revision=0;
         if(what==Pdc32Busy || what==V32) {
@@ -473,6 +473,94 @@ static void exerciseGpio67(const IOPlatformDevice &board) {
             assert(tlmm.pdcBank==(what==SiblingChanged?(bank^(1u<<10)):bank));
         }
     }
+    unsigned triggerCases=0;
+    auto trigger=[&](uint32_t rev,unsigned type,bool masked,Gpio67Registers::TypeTest effect) {
+        using Model=Gpio67Registers;
+        ++triggerCases;
+        fixture_reset();
+        keys=stops=pointers=mmioReads=0;
+        tlmm=Model{};
+        tlmm.board=pm.ready=true;
+        pm.deny=false;
+        yogaKernelPageSize=4096;
+        IOPlatformDevice nub=board;
+        nub.put(Domain::property,Domain::topology);
+        nub.put("yoga-keyboard-pdc-ap",Domain::pdcWindow);
+        nub.put("yoga-keyboard-pdc-owner",Domain::apOwner);
+        tlmm.revision=rev;
+        tlmm.typeTest=effect;
+        if(effect==Model::WriteFailed) tlmm.failWrite=1;
+        if(effect==Model::ArmFailed) tlmm.armFailure=true;
+        const auto original=type|(masked?(tlmm.separate()?8u:16u):0u);
+        const auto bank=tlmm.pdcBank;
+        tlmm.pdcConfig=original;
+        YogaQup0KeyboardOwner owner;owner.parent=&nub;
+        assert(owner.start(&nub));
+        auto *wl=owner.getWorkLoop();
+        wl->timer->tick();
+        wl->timer->tick();
+        const auto status=[](){return unsigned(yoga_key_irq_snapshot()&65535u);};
+        const bool invalid=type==1 || type==3 || type==5;
+        if(invalid || effect==Model::IgnoreType || effect==Model::BadTypeReadback ||
+           effect==Model::PendingBeforeType || effect==Model::KeyBeforeType ||
+           effect==Model::ArmFailed || effect==Model::WriteFailed) {
+            assert(!tlmm.enabled() && !wl->irq && !tlmm.client && !tlmm.acks);
+            assert(!keys || (effect==Model::KeyBeforeType && keys==1));
+            assert(status()==(invalid?Domain::PdcBusy:effect==Model::ArmFailed?
+                               Domain::ArmFailed:Domain::Unrestored));
+            if(invalid) assert(!tlmm.claims && !tlmm.changes && tlmm.pdcConfig==original);
+            if(effect==Model::KeyBeforeType) assert(!tlmm.changes && tlmm.pdcConfig==original);
+            if(effect==Model::WriteFailed) assert(tlmm.changes==1 && tlmm.pdcConfig==original);
+            if(effect==Model::PendingBeforeType)
+                assert(!tlmm.changes && tlmm.pdcConfig==(original|tlmm.pending()));
+            const auto writesBefore=tlmm.changes;
+            if(effect!=Model::KeyBeforeType) fixture_queue(1,0);
+            wl->timer->tick();
+            fixture_queue(0,0);wl->timer->tick();
+            assert(keys==2 && tlmm.changes==writesBefore);
+        } else {
+            assert(wl->irq && !tlmm.masked && tlmm.enabled() && status()==Irq::Active);
+            assert(tlmm.typeWrites==unsigned(type!=0) && !(tlmm.pdcConfig&7u));
+            if(effect==Model::KeyOnChange || effect==Model::Phantom) {
+                assert((tlmm.pdcConfig&tlmm.pending()) && !tlmm.acks);
+                // The timer can win the race. Only a real queued report
+                // produces a key. A polarity artifact never synthesizes one.
+                tlmm.signal(false);wl->irq->deliver();
+                assert(keys==unsigned(effect==Model::KeyOnChange) && tlmm.acks==1);
+            }
+            for(unsigned i=keys;i<2;++i) {
+                fixture_queue(1-i,0);tlmm.signal();wl->irq->deliver();
+                assert(keys==i+1 && !tlmm.masked && status()==Irq::Active);
+            }
+        }
+        if(effect==Model::KeyBeforeRestore) fixture_queue(1,0);
+        owner.stop(&nub);owner.free();
+        assert(!currentlyOwned && !tlmm.client && !liveMaps && tlmm.masked &&
+               !tlmm.enabled() && tlmm.pdcBank==bank && tlmm.releases==tlmm.claims);
+        if(effect==Model::KeyBeforeRestore) {
+            assert(!tlmm.clean && status()==Domain::Unrestored && tlmm.typeWrites==1 &&
+                   !(tlmm.pdcConfig&7) && !fixture_line(0));
+        } else if(effect==Model::ArmFailed) {
+            assert(tlmm.clean && tlmm.typeWrites==2 && tlmm.pdcConfig==original);
+        } else if(effect==Model::BadRestore || effect==Model::PendingOnRestore) {
+            assert(!tlmm.clean && status()==Domain::Unrestored && tlmm.typeWrites==2);
+            if(effect==Model::PendingOnRestore) assert(tlmm.pdcConfig==(original|tlmm.pending()));
+        } else if(!invalid && (effect==Model::Normal || effect==Model::KeyOnChange ||
+                              effect==Model::Phantom)) {
+            assert(status()==Irq::Stopped && tlmm.clean && tlmm.pdcConfig==original &&
+                   tlmm.typeWrites==(type?2u:0u));
+        } else assert(invalid || (!tlmm.clean && status()==Domain::Unrestored));
+    };
+    for(uint32_t rev:{0x30000u,0x30105u,0x30200u}) {
+        for(unsigned type=0;type<8;++type)
+            for(bool masked:{false,true}) trigger(rev,type,masked,Gpio67Registers::Normal);
+        for(auto test:{Gpio67Registers::KeyOnChange,Gpio67Registers::Phantom,Gpio67Registers::IgnoreType,
+                       Gpio67Registers::BadTypeReadback,Gpio67Registers::BadRestore,
+                       Gpio67Registers::PendingOnRestore,Gpio67Registers::PendingBeforeType,
+                       Gpio67Registers::KeyBeforeType,Gpio67Registers::KeyBeforeRestore,
+                       Gpio67Registers::ArmFailed,Gpio67Registers::WriteFailed})
+            trigger(rev,4,true,test);
+    }
     tlmm=Gpio67Registers{};
-    printf("PASS owner GPIO67: %d routes, read-only TLMM, PDC88 bank2/alias, drain, revoke and stop\n",Count);
+    printf("PASS owner GPIO67: %d routes, %u PDC type cases, read-only TLMM, PDC88 bank2/alias, drain, revoke and stop\n",Count,triggerCases);
 }

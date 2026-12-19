@@ -5,7 +5,13 @@
 #pragma once
 #include "YogaDp3Monitor.h"
 
+class IOService;
+class IOMemoryMap;
 namespace yoga::dpu::hamoa {
+// Lifecycle entry points in YogaDisplay.cpp, called on the display gate.
+bool modeHeld();
+void relinquishMode(IOService *);
+void logicalPower(IOService *,IOMemoryMap *,bool);
 enum class Flip : uint8_t { Refused, Pending, Latched, Lost };
 enum class Use : uint8_t { Observe, Inspect, Program, Verify };
 constexpr uint32_t kPitch = 2944 * 4, kBytes = kPitch * 1840;
@@ -20,8 +26,15 @@ enum : uint32_t {
     ExclusiveCtl0Vig01 = 256, DisplaySmmu = 512, LinearBgra = 1024,
     TimingOnly = PanelLen8ac2 | Dp3OnIntf5 | LinkPhy | LinkPixelClocks |
                  MdpClocks | MdssPower | Mmcx | Interconnects,
-    Present = TimingOnly | ExclusiveCtl0Vig01 | DisplaySmmu | LinearBgra
+    Present = TimingOnly | ExclusiveCtl0Vig01 | DisplaySmmu | LinearBgra,
+    // Firmware continues to own PHY/MMCX/interconnect votes. This profile
+    // may only use the unchanged boot configuration while it remains live.
+    FirmwareMode = 2048, ExclusiveBoot = 4096, AwakePanel = 8192, MeasuredCadence = 16384,
+    BootTiming = FirmwareMode | ExclusiveBoot | AwakePanel | Dp3OnIntf5 |
+                 LinkPixelClocks | MdpClocks | MdssPower,
+    BootPresent = BootTiming | MeasuredCadence | ExclusiveCtl0Vig01 | DisplaySmmu | LinearBgra
 };
+inline constexpr bool canPresent(uint32_t state) {return state==Present || state==BootPresent;}
 struct Surface {
     uint32_t iova, length;
 };
@@ -43,6 +56,8 @@ struct Platform {
     bool (*unpin)(void *,uint64_t epoch);
     uint64_t (*nowNs)(void *);
     bool (*fetchStopped)(void *,uint64_t epoch);
+    bool (*load)(const volatile uint32_t *,uint32_t &)=nullptr;
+    bool (*store)(void *,volatile uint32_t *,uint32_t)=nullptr;
 };
 
 // SDK constants are supplied by the IOKit caller. The three IOMemoryMaps
@@ -73,11 +88,11 @@ class Provider final {
 
     static bool valid(const Binding &b) {
         if (!b.display || !b.epoch || b.pixelHz != 522540000) return false;
-        if (b.held != TimingOnly && b.held != Present) return false;
+        if (b.held != TimingOnly && b.held != BootTiming && !canPresent(b.held)) return false;
         const Surface planes[] = {b.boot,b.slot[0],b.slot[1],b.slot[2]};
         for (unsigned i = 0; i < 4; ++i) {
             const auto &s = planes[i];
-            if (b.held == TimingOnly) {
+            if (!canPresent(b.held)) {
                 if (s.iova || s.length) return false;
                 continue;
             }
@@ -134,6 +149,7 @@ class Provider final {
         const auto *base = w.region == dp3::Region::Mdp0 ? p.view.mdp :
                            w.region == dp3::Region::Dp3Ahb0 ? p.view.ahb : p.view.link;
         // Only dp3::decode feeds this private callback.
+        if(p.owner.load) return p.owner.load(base+w.byte/4,*out);
         *out = base[w.byte / 4];
         return true;
     }
@@ -171,6 +187,7 @@ class Provider final {
     }
     bool read(uint32_t off,uint32_t &out) const {
         if (!current()) return false;
+        if (owner.load) return owner.load(view.mdp+off/4,out);
         out = view.mdp[off / 4];
         return true;
     }
@@ -199,7 +216,7 @@ class Provider final {
 
     Flip program(uint64_t generation,uint32_t address) {
         if (lost) return Flip::Lost;
-        if (!registration || board.held != Present) return Flip::Refused;
+        if (!registration || !canPresent(board.held)) return Flip::Refused;
         if (generation != board.epoch) return fail();
         if (pending || address == active) return Flip::Refused;
         const auto state = enter(Use::Program,address);
@@ -220,17 +237,19 @@ class Provider final {
         // Once either pipe has changed, only a confirmed latch or a stopped
         // fetch can release the backing stores. Never try a blind rollback.
         pending = address;
-        view.mdp[(kLeft+kAddress)/4] = address;
-        bool ok = current();
+        // A bus error may arrive after a store has reached the controller.
+        // Never write another word or release a possible fetch on failure.
+        bool ok = owner.store(owner.ctx,view.mdp+(kLeft+kAddress)/4,address);
+        if (ok) ok = current();
         if (ok) {
-            view.mdp[(kRight+kAddress)/4] = address;
+            ok = owner.store(owner.ctx,view.mdp+(kRight+kAddress)/4,address);
             barrier();
-            if ((ok = current())) {
-                view.mdp[kCtlFlush/4] = kPipes;
+            if (ok && (ok = current())) {
+                ok = owner.store(owner.ctx,view.mdp+kCtlFlush/4,kPipes);
                 barrier();
                 // Never infer success from seeing zero after an ignored
                 // write. Even a missed fast latch has to be quarantined.
-                ok = is(kCtlFlush,kPipes) && read(kFrame,postFrame);
+                ok = ok && is(kCtlFlush,kPipes) && read(kFrame,postFrame);
             }
         }
         if (ok) {
@@ -255,7 +274,8 @@ public:
         if (registration || b.epoch <= board.epoch || !valid(b) ||
             !(__atomic_load_n(&panel::choice,__ATOMIC_ACQUIRE) & panel::kBound) ||
             !p.ctx || !p.pin || !p.current || !p.unpin || !p.nowNs ||
-            (b.held == Present && !p.fetchStopped) ||
+            (canPresent(b.held) && (!p.fetchStopped || !p.store)) ||
+            ((b.held & FirmwareMode) && !p.load) ||
             !options.inhibitCache || !options.readOnly ||
             (options.cacheMask & options.inhibitCache) != options.inhibitCache ||
             (options.cacheMask & options.readOnly)) return false;
@@ -265,7 +285,7 @@ public:
         owner = p;
         bool accepted = false;
         if (enter(Use::Inspect,b.boot.iova) == Enter::Held) {
-            const bool flip = b.held == Present;
+            const bool flip = canPresent(b.held);
             if (current()) view.mdp = check(mdp,kernelTask,options,kMdp,kMdpBytes,flip);
             if (view.mdp && current()) view.ahb = check(ahb,kernelTask,options,kAhb,kAhbBytes,false);
             if (view.ahb && current()) view.link = check(link,kernelTask,options,kLink,kLinkBytes,false);
@@ -308,7 +328,7 @@ public:
     }
     Flip restore(uint64_t generation) {
         if (lost) return Flip::Lost;
-        if (!registration || board.held != Present) return Flip::Refused;
+        if (!registration || !canPresent(board.held)) return Flip::Refused;
         if (generation != board.epoch) return fail();
         if (pending) return Flip::Refused;
         if (active != bootIova()) return program(generation,bootIova());
@@ -354,7 +374,7 @@ public:
     // that can still be fetched. The platform must positively prove quiescence.
     bool detach(uint64_t generation) {
         if (!registration || generation != board.epoch) return false;
-        if (board.held == Present && (pending || active != bootIova() || lost) &&
+        if (canPresent(board.held) && (pending || active != bootIova() || lost) &&
             !owner.fetchStopped(owner.ctx,generation)) return false;
         if (!dp3::detach(registration)) return false;
         registration = 0;

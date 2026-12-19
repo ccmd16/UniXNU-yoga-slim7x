@@ -175,6 +175,18 @@ def verify(data, record, audit, plan):
     keys={"_yoga_event_keyboard_"+op for op in ("start","deliver","stop")}
     need(report.get("event_keyboard_callbacks")==sorted(keys) and
          symbols(data,kernel,keys).keys()==keys, "missing event keyboard callbacks")
+    irq={"_armcpu_yoga_gpio67_"+op for op in ("claim","owned","rearm","quiesce","release")}
+    need(report.get("gpio67_imports")==sorted(irq) and irq<=set(report["owner_imports"]),
+         "missing GPIO67 owner imports")
+    owner={"_yoga_qup0_bootstrap","_yoga_kbd_snapshot","_yoga_key_irq_snapshot"}
+    need(report.get("gpio67_owner_entries")==sorted(owner), "missing strong compiled keyboard owner")
+    owner_sha=report["owned_provider_compile"]["objects"]["YogaQup0KeyboardOwner.o"]
+    need(sha((pa/"owned-input"/"YogaQup0KeyboardOwner.o").read_bytes())==owner_sha, "stale keyboard owner")
+    production=irq|owner|{"_yoga_mdss_status","_yoga_mdss_reserved_slots","_yoga_safe_mmio_rd32",
+                          "_yoga_safe_mmio_wr32","_native_legacy_display_late_probe"}
+    compiled=link["macho_names"](data,mach["select"](data,kernel),production,strong=True)
+    need(set(compiled)==production and all(v[1]==b"__TEXT_EXEC" for v in compiled.values()),
+         "GPIO67 or native display implementation missing in linked kernel")
     led="_yoga_take_pending_leds"
     method="__ZN22YogaNativeEventPointer15setElementValueEjjj"
     event_code = {n for n in plan["event_bindings"] if link["code_target"](n)}
@@ -223,5 +235,6 @@ def verify(data, record, audit, plan):
                 need((child ^ inherited) & 0x3fffffff == 0, f"{name} inherited {i}: {n}")
         print(f"Verified {name}: {count} slots, including native Dispatch at 16")
     return dict(paired_dispatch_verified=True, paired_callbacks=6, event_keyboard_callbacks=3, event_slots=326,
+                gpio67_imports=sorted(irq), native_driver_entries=sorted(production), owner_sha256=owner_sha,
                 event_gesture_callback=gesture, event_fixed_scroll_slot=report["event_class"]["fixed_scroll_slot"],
                 event_led_slot=285, event_parent_setter_verified=True, event_branches=len(event_code), plane_getters=len(PLANE), runtime_qualified=False)

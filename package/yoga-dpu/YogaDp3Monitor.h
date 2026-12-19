@@ -67,10 +67,17 @@ struct History {
 // pin/read/unpin sequence. No spinning, blocking, allocation or timer here.
 // A logger or reentrant callback cannot see a partially updated report.
 enum : uint32_t { Empty, Active, Held };
+#if defined(KERNEL) || defined(YOGA_DISPLAY_LINK)
+extern uint32_t state;
+extern Service service;
+extern uint64_t displayId, serial;
+extern History history;
+#else
 inline uint32_t state;
 inline Service service;
 inline uint64_t displayId, serial;
 inline History history;
+#endif
 
 inline bool enter(uint32_t &expected) {
     const auto observed = __atomic_load_n(&state, __ATOMIC_RELAXED);
@@ -122,6 +129,19 @@ inline bool detach(uint64_t ticket) {
     monitor::displayId = 0;
     monitor::leave(monitor::Empty);
     return true;
+}
+
+// Borrow the registered read port under its existing lock. Do not consume
+// the presenter's history or change the frozen startup refresh setting.
+inline Status sampleTiming(uint64_t epoch,Beam &out) {
+    uint32_t expected=monitor::Active;
+    out={};
+    if(!epoch || !monitor::enter(expected)) return Status::Busy;
+    const auto status=ReadPort(monitor::service,monitor::displayId).beam(out);
+    monitor::leave(monitor::Active);
+    if(status!=Status::Ready || out.generation==epoch) return status;
+    out={};
+    return Status::Revoked;
 }
 
 // Called by the serialized presenter after the copy barrier. Sampling is

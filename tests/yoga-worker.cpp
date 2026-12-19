@@ -4,6 +4,7 @@
 static uint64_t mockNowUs = 1;
 #include "transport.cpp"
 extern "C" unsigned yoga_paced_opens(void) { return 23; }
+extern "C" uint32_t yoga_mdss_status(void) { return 17u|(14u<<8)|(8u<<16); }
 #include "YogaBootLog.cpp"
 #include "display-sample.cpp"
 #ifdef VERIFY_STRONG_YOGA_KBD_HOOKS
@@ -246,10 +247,56 @@ static int testBoot(const char *which) {
 }
 #endif
 
+#ifdef VERIFY_STRONG_YOGA_KBD_HOOKS
+static int testLineBudget() {
+    // Exercise the production formatter with long counters and both USB
+    // preflights, without reading, writing or allocating a storage device.
+    using namespace display_test;
+    mockNowUs=UINT64_MAX;
+    progress=criticalState=UINT64_MAX;
+    xr10Copies=xr10Ticks=xr10StoredBytes=xr10TotalTicks=xr10Changed=UINT64_MAX;
+    xr10Slow=xr10MapTicks=xr10FlushTicks=xr10PathSlow=xr10SparedBytes=xr10RawCopies=UINT64_MAX;
+    largeCopies=largeTicks=largeBytes=fenceUs=submitUs=UINT64_MAX;
+    for(auto &n:washInput) n=UINT64_MAX;
+    for(auto &n:fenceStats) n=UINT32_MAX;
+    for(auto &n:wakeStats) n=UINT32_MAX;
+    for(auto &n:intervals) n=UINT32_MAX;
+    for(auto &n:yoga::scanout::counters) n=UINT32_MAX;
+    hidProbe.status=YogaHidProbe::Ready;
+    hidProbe.readiness={"fifo_disabled",100,UINT32_MAX};
+    hidProbe.trial={"profile_changed",UINT32_MAX,UINT32_MAX,3,0,true};
+    hidPublished=usbCensusPublished=true;
+    usbCensus=UINT64_MAX;
+    mediaCensus=UINT64_MAX-1;
+    for(unsigned i=0;i<2;i++) {
+        peripheralUsb[i]={yoga::UsbPortState::Running,16,16,16,0,16};
+        peripheralUsbPublished[i]=true;
+    }
+    checkpointBusy=1;
+    checkpoint(55,0,0);
+    assert(!total && checkpointBusy);
+    checkpointBusy=0;
+    checkpoint(60,UINT32_MAX,UINT64_MAX);
+    assert(total>2048 && total<4096 && !checkpointBusy);
+    static char overflow[5000];
+    memset(overflow,'x',sizeof(overflow)-1);
+    hidProbe.readiness.check=overflow;
+    checkpoint(61,0,0);
+    hidProbe.readiness.check="idle";
+    checkpoint(62,0,0);
+    assert(!checkpointBusy && total<sizeof(earlyCapture));
+    assert(fwrite(earlyCapture,1,total,stdout)==total);
+    return 0;
+}
+#endif
+
 int main(int argc, char **argv) {
     storage.in_endpoint = 3;
     storage.out_endpoint = 2;
     if (argc == 2 && !strcmp(argv[1], "--pending")) return testPendingDMA();
+#ifdef VERIFY_STRONG_YOGA_KBD_HOOKS
+    if (argc == 2 && !strcmp(argv[1], "--budget")) return testLineBudget();
+#endif
     assert(argc == 3);
 #ifdef VERIFY_STRONG_YOGA_KBD_HOOKS
     if(!strcmp(argv[1],"--boot")) return testBoot(argv[2]);

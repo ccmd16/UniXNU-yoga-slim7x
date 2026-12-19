@@ -43,10 +43,15 @@ struct Beam {
 namespace panel {
 constexpr uint32_t kStarted = 1u << 31, kBound = 1u << 30;
 constexpr uint64_t kSecond = 1000000000ull;
-// Inline storage makes the board hook and a separate owner translation unit
-// share exactly one lifecycle. No constructors or dynamic allocation.
+// Kext builds need a single external owner. Inline variables are private
+// to each translation unit with -fapple-kext.
+#if defined(KERNEL) || defined(YOGA_DISPLAY_LINK)
+extern uint32_t choice;
+extern Beam first;
+#else
 inline uint32_t choice;
 inline Beam first;
+#endif
 
 inline bool valid(const Grant &g) {
     return g.generation && g.len8ac2 && g.linkActive && g.clocksHeld &&

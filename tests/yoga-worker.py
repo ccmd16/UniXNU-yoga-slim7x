@@ -119,6 +119,17 @@ extern "C" unsigned test_yoga_bootstrap_count() { return calls; }
     with_keyboard = work / "test-strong-kbd"
     subprocess.run([*compile_host, "-DVERIFY_STRONG_YOGA_KBD_HOOKS", str(override),
                     "-o", str(with_keyboard)], check=True)
+    lines = subprocess.check_output([str(with_keyboard), "--budget"], timeout=15,
+                                    env={**os.environ, "YOGA_TEST_RETIRED": "1"})
+    wide, overflow, recovered = [line for line in lines.splitlines() if line]
+    assert len(wide) > 2046 and b"ykb_irq=1/10/5/3" in wide and b"ykb_up=2 " in wide
+    assert wide.endswith(b" usb_ss1_ped=16") and recovered.endswith(b" usb_ss1_ped=16")
+    assert overflow.endswith(b" tick=61 record_omitted=1") and b"report=" not in overflow
+    summarize = runpy.run_path(str(root / "tools/yoga-native-io-summary.py"))["summarize"]
+    assert summarize(wide+b"\n")["keyboard"]["up"] == 2
+    assert summarize(wide+b"\n"+overflow+b"\n")["keyboard"]["up"] is None
+    assert summarize(lines)["display"]["mdss"]["names"]["dma"] == "NotIdentity"
+    print(f"PASS: {len(wide)+2}-byte heartbeat with complete tail, reentry, overflow and recovery")
     for case in ("off","not-one","input","critical","bad-id","header","io-off",
                  "io-first","io-second","crc","ok"):
         out = subprocess.check_output([str(with_keyboard),"--boot",case],timeout=15)
@@ -151,6 +162,7 @@ extern "C" unsigned test_yoga_bootstrap_count() { return calls; }
     assert b" gpu_sw=9/4/1 " in strong
     assert b" ykb_irq=1/10/5/3 " in strong
     assert b" fb_dp3=0/0/0/0/0 " in strong
+    assert b" fb_mdss=17/14/8/0 " in strong
     assert b"root_err=0 ram_err=0 isc_err=7" in strong
     assert b" data_pages=42 data_reason=3 data_short=1" in strong
     assert b" data_shape=9/7/45 " in strong

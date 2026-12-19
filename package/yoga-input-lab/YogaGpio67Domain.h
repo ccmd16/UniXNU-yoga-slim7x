@@ -102,6 +102,17 @@ private:
     uint32_t mask() const {return banked()?8u:16u;}
     uint32_t status() const {return mask()<<1;}
     uint32_t online() const {return banked()?0u:8u;}
+    static constexpr uint32_t typeMask=7;
+    uint32_t dormant() const {return baseline&mask();}
+    bool knownDisabled(uint32_t cfg) const {
+        // qcom-pdc.c enum pdc_irq_config_bits. No reserved bits, no
+        // pre-existing GPIO_STATUS or v3.2 IRQ_ENABLE are admitted.
+        if(cfg&~(mask()|typeMask)) return false;
+        switch(cfg&typeMask) {
+            case 0: case 2: case 4: case 6: case 7: return true;
+            default: return false;
+        }
+    }
     bool identify(bool initial) {
         uint32_t rev=0,param=0;
         if(!read(info,0,rev) ||
@@ -149,12 +160,29 @@ private:
         enabled=on;
         return state(cfg,after) && after==next;
     }
-    // Only the requested pin's IRQ_ENABLE/GPIO_MASK and STATUS (W0C)
-    // are writable. Preserve the firmware trigger and require LEVEL_LOW.
-    // Neither the global PDC mode nor a secure firmware call is needed.
+    // GPIO67 is active low. Change IRQ_CFG[88].TYPE only in the disabled
+    // state, with our exclusive parent masked. Preserve the original MASK.
+    // Changing polarity can itself produce a wake (qcom-pdc.c set_type).
+    // Never clear parent pending bits or consume an arriving key here.
+    bool trigger(bool restore) {
+        uint32_t cfg=0,bank=0;
+        const auto from=restore?dormant():baseline;
+        const auto to=restore?baseline:dormant();
+        if(enabled || current!=from || !knownDisabled(baseline) || !authorized() ||
+           claim->attentionLevel()!=0 || !sample(cfg,bank) || cfg!=from ||
+           claim->attentionLevel()!=0)
+            return false;
+        if(!store(cfgOffset,to)) return false;
+        current=to;
+        // A fresh status on admission goes to the ordinary work loop.
+        // On release a new latch prevents a clean handoff. Leave it alone.
+        return sample(cfg,bank) && (!restore || cfg==baseline);
+    }
+    // Normal enable, mask and W0C updates cannot change TYPE.
     bool setConfig(uint32_t next,bool ack=false) {
         uint32_t cfg=0,bank=0;
-        if((next!=online() && next!=baseline) || !sample(cfg,bank)) return false;
+        if((current&typeMask) || (next!=online() && next!=dormant()) ||
+           (ack && next!=current) || !sample(cfg,bank)) return false;
         if(ack && !(cfg&status())) return true;
         if(!ack && current==next) return true;
         if(!store(cfgOffset,next|(ack?0u:cfg&status()))) return false;
@@ -199,7 +227,7 @@ public:
         config=ResourceClaim::mapPrivate(pdcWindow[0],4096,ro);
         uint32_t bank=0;
         if(!view(config,pdcWindow[0],false) || !read(config,cfgOffset,baseline) ||
-           (baseline&~mask()) || (banked() && (!read(config,bankRead,bank) || (bank&bankBit))))
+           !knownDisabled(baseline) || (banked() && (!read(config,bankRead,bank) || (bank&bankBit))))
             return PdcBusy;
         current=baseline;
         config->release();
@@ -212,7 +240,8 @@ public:
         if(!view(config,pdcWindow[0],true) || !authorized() || !pinReady(false) ||
            !identify(false) || !state(cfg,bank) || cfg!=baseline || r.attentionLevel()!=0)
             return PdcBusy;
-        if((banked() && !setBank(true)) || !setConfig(online())) {
+        if(((baseline&typeMask) && !trigger(false)) ||
+           (banked() && !setBank(true)) || !setConfig(online())) {
             uncertain=true;
             return CommitFailed;
         }
@@ -229,12 +258,14 @@ public:
     bool close() {
         const bool quiet=!reserved || armcpu_yoga_gpio67_quiesce(owner);
         bool restored=quiet && !uncertain;
-        if(restored && enabled) {
+        if(restored && reserved && (enabled || current!=baseline)) {
             uint32_t cfg=0,bank=0;
-            restored=(!banked() || setBank(false)) && setConfig(baseline) && sample(cfg,bank);
+            restored=(!banked() || !enabled || setBank(false)) &&
+                     setConfig(dormant()) && sample(cfg,bank);
             if(restored && (cfg&status()))
-                restored=claim->attentionLevel()==0 && setConfig(baseline,true) && sample(cfg,bank);
-            restored=restored && !enabled && cfg==baseline;
+                restored=claim->attentionLevel()==0 && setConfig(dormant(),true) && sample(cfg,bank);
+            restored=restored && !enabled && cfg==dormant();
+            if(restored && (baseline&typeMask)) restored=trigger(true);
         }
         // Release always runs to retire callback pointers, including when
         // the child is quarantined. A failed parent restore is sticky too.

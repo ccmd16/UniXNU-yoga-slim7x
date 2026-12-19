@@ -63,6 +63,10 @@ void yogaCancelFlip() {
         yogaAbandoned=!valid || yogaPaused || yogaStopping ||
             PanelQueue::restore(ticket)!=PanelStep::Firmware;
     }
+    if(primary && (yogaStopping || yogaPaused) && yoga::dpu::hamoa::modeHeld()) {
+        if(yogaStopping || !valid) yoga::dpu::hamoa::relinquishMode(this);
+        else yoga::dpu::hamoa::logicalPower(this,bootMapping,false);
+    }
 }
 
 void yogaPower(bool on) {
@@ -73,6 +77,9 @@ void yogaPower(bool on) {
         yogaCancelFlip();
         yogaGopRetry=fallback;
     } else if(yogaPaused) {
+        if(primary && logicalPM && bootMapping)
+            yoga::dpu::hamoa::logicalPower(this,bootMapping,true);
+        else yoga::dpu::hamoa::relinquishMode(this);
         __atomic_store_n(&yogaPaused,false,__ATOMIC_RELEASE);
         if(primary && logicalPM && bootMapping && !transferred) kickSwapQueue();
     }

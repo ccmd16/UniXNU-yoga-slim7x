@@ -33,6 +33,8 @@ def main():
         cli.add_argument(dep, type=Path)
     cli.add_argument("--layout-git", default="git", help="git.exe for a Windows worktree viewed from WSL")
     cli.add_argument("--kits", type=Path, help="Pinned AdrenoPM4 and ArmSmmu4K checkout parent")
+    cli.add_argument("--owned-armcpu", type=Path, help="ArmCpu.cpp after Hamoa + QUP lease, before GPIO67")
+    cli.add_argument("--arm-vm-init", type=Path, help="Pristine xnu-12377.121.6 arm_vm_init.c")
     args = cli.parse_args()
     core, snap, sql, gop, metal = (p.resolve(strict=True) for p in
                                    (args.framework, args.snapintosh, args.sql_display, args.gop, args.metal))
@@ -63,11 +65,21 @@ def main():
                 [*PY, "tests/yoga-metal-heap.py", metal],
                 [*PY, "tests/yoga-pm4-sysmem.py", metal]],
             "board": [
+                [*PY, "tests/yoga-native-link.py", "--self-test"],
+                [*PY, "tests/yoga-native-io-summary.py"],
+                [*PY, "tests/yoga-stock-pointer-workflow.py"],
                 [*PY, "tests/yoga-peripherals.py"],
                 [*PY, "tests/yoga-launch-policy.py", core],
                 ["bash", "tests/yoga-114-host.sh", snap/"Snapintosh/drivers/snap-i2c-hid/src"]],
         }
-        for name in ("yoga-xr10-dense-latency", "yoga-xr10-transfer", "yoga-flush-pool",
+        if args.owned_armcpu:
+            suites["keyboard"].append([*PY, "tests/yoga-tlmm-pinned.py",
+                                       args.owned_armcpu.resolve(strict=True), "--sanitize", "--qemu"])
+        if args.arm_vm_init:
+            suites["board"].extend([
+                [*PY, "tests/yoga-native-adt.py", core],
+                [*PY, "tests/yoga-memory-window.py", core, "--arm-vm-init", args.arm_vm_init.resolve(strict=True)]])
+        for name in ("yoga-mdss-dma", "yoga-xr10-dense-latency", "yoga-xr10-transfer", "yoga-flush-pool",
                      "yoga-colour-plane", "yoga-scanout"):
             build = ["clang++", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
                      "-Ipackage/yoga-usb", "-Ipackage/yoga-dpu", "-I", sql, f"tests/{name}.cpp", "-o", d/name]

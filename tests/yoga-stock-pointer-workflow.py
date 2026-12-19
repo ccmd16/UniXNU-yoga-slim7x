@@ -8,6 +8,7 @@ import re
 
 FLOW = (Path(__file__).resolve().parents[1] / ".github/workflows/stage1-kernel.yml").read_text()
 POINTER = "refs/heads/lab/yoga-shared-legacy-pointer"
+NATIVE = "refs/heads/codex/yoga-83ed-gpio67-mdss"
 BASE = "9da5cfcaedfc886fd39e04721829919ad803f701"
 STOCK, LINK, ESP = "pointer-stock", "pointer-link-contract", "build-stage1-esp"
 
@@ -40,7 +41,7 @@ def parse_guard(job):
 guards = {job: parse_guard(job) for job in (STOCK, LINK, ESP)}
 count = 0
 for ref, event, before, created, deleted, forced, mode, keyboard, profile, eligible in product(
-        (POINTER, "refs/heads/main", "refs/heads/lab/unrelated"),
+        (POINTER, NATIVE, "refs/heads/main", "refs/heads/lab/unrelated"),
         ("push", "workflow_dispatch", "pull_request"),
         (BASE, "7444b6dc53c23932370f5369631f7144fd2ae24e", "0"*40, "f"*40), (False, True), (False, True), (False, True),
         ("", "off", "stock-only", "link-contract"), (False, True), ("default", "input-display-2424"),
@@ -55,5 +56,8 @@ for ref, event, before, created, deleted, forced, mode, keyboard, profile, eligi
     assert guards[LINK](env) == (manual and mode == "link-contract" and eligible == "true"), env
     if ref == POINTER:
         assert not guards[ESP](env), env
+    if ref == NATIVE:
+        first = event == "push" and before == "0"*40 and created and not deleted and not forced
+        assert guards[ESP](env) == (first and mode in {"", "off"}), env
     count += 1
 print(f"PASS: {count} event/input combinations for actual stock, inert link and ESP job guards")

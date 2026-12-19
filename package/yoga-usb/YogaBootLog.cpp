@@ -9,6 +9,7 @@
 
 extern "C" void yoga_bootlog_putc(char);
 extern "C" unsigned yoga_paced_opens(void);
+extern "C" uint32_t yoga_mdss_status(void);
 // An actual definition is required for Darwin's host tests and/or a baseline
 // kernel without the optional owner; the owned archive supplies the strong one.
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_kbd_snapshot() { return 0; }
@@ -174,13 +175,18 @@ uint64_t criticalState;
 void writerStage(uint64_t tick, unsigned stage) {
     __atomic_store_n(&writerState, (tick << 8) | stage, __ATOMIC_RELEASE);
 }
+// Only the log worker formats a checkpoint. Keep the expanded line off the
+// kernel stack. A reentrant writer skips a heartbeat instead of waiting for
+// itself or corrupting the shared scratch. Panic/console paths never use it.
+uint32_t checkpointBusy;
 void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
 {
+    if (__atomic_exchange_n(&checkpointBusy, 1u, __ATOMIC_ACQUIRE)) return;
     // Single reservation. A console producer can interrupt this writer
     // without splitting a heartbeat or disturbing the console timestamp.
-    char line[2048];
+    static char line[4096];
     unsigned used = 0;
-    // Retain a line ending even when every optional diagnostic is present.
+    // Leave room for LF. Saturation discards this record's entire body.
     auto literal = [&](const char *s) { while (*s && used + 1 < sizeof(line)) line[used++] = *s++; };
     auto decimal = [&](uint64_t v) {
         char digits[20];
@@ -193,6 +199,7 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
     const uint64_t origin = __atomic_load_n(&firstUs, __ATOMIC_RELAXED);
     literal("\n["); decimal(now >= origin ? now - origin : 0);
     literal("us] Yoga writer: tick="); decimal(tick);
+    const unsigned header = used;
     literal(" report="); decimal(state >> 8);
     literal(" phase="); decimal(state & 255);
     literal(" aks_paced="); decimal(yoga_paced_opens());
@@ -264,6 +271,11 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
         for(unsigned i=1;i<5;++i) {literal("/"); decimal(display.flips[i]);}
         literal(" fb_dp3="); decimal(display.dp3[0]);
         for(unsigned i=1;i<5;++i) {literal("/"); decimal(display.dp3[i]);}
+        const uint32_t mdss=yoga_mdss_status();
+        literal(" fb_mdss=");decimal(mdss&255u);
+        literal("/");decimal((mdss>>8)&255u);
+        literal("/");decimal((mdss>>16)&255u);
+        literal("/");decimal(mdss>>24);
         literal(" fb_keys=");
         for (unsigned i=0;i<yoga::WashInput::Count;i++) {
             if (i) literal("/");
@@ -432,9 +444,16 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
             literal(i ? " usb_ss1_ped=" : " usb_ss0_ped="); decimal(port->enabled);
         }
     }
+    if (used + 1 == sizeof(line)) {
+        // A truncated decimal can look valid. Keep just the timestamp and
+        // tick, so interval readers see a gap instead of joining its peers.
+        used = header;
+        literal(" record_omitted=1");
+    }
     line[used++] = '\n';
     const uint64_t pos = __atomic_fetch_add(&total, used, __ATOMIC_RELAXED);
     for (unsigned i = 0; i < used; ++i) storeByte(pos + i, line[i]);
+    __atomic_store_n(&checkpointBusy, 0u, __ATOMIC_RELEASE);
 }
 
 void worker(void *, wait_result_t)

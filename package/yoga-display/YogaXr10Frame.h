@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
-#include "YogaXr10Scanout.h"
-#include "YogaColourPlane.h"
+#include "../yoga-usb/YogaXr10Scanout.h"
+#include "../yoga-usb/YogaColourPlane.h"
 
 // One serialized work-loop owner. Workers can only see the source, normal
 // memory and their own damage words. No worker receives a scanout address.

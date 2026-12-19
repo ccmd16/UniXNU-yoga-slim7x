@@ -19,7 +19,7 @@ public:
                  Map *mdp,Map *ahb,Map *link,Task task,dpu::hamoa::MapOptions options,
                  uint64_t console,const Backing *backing) {
         if(device.epoch() || !console || (console&4095u) ||
-           (binding.held==dpu::hamoa::Present)!=bool(backing) ||
+           dpu::hamoa::canPresent(binding.held)!=bool(backing) ||
            (backing && backing->consolePa!=console)) return false;
         if(!device.acquire(binding,platform,mdp,ahb,link,task,options)) return false;
         if(!backing) return true;

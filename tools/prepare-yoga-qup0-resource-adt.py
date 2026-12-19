@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Isolated opt-in Yoga QUP0 keyboard provider ADT transformation.
+"""Opt-in Yoga QUP0, TLMM and MDSS board resources for the native profile.
 
 Building this blob does not install, boot or access hardware. A proper provider
 must additionally claim its native nub and GIC domain and verify live rail,
@@ -27,6 +27,32 @@ SPI=BOARD["QUP_SPI"]
 ENDIAN32 = b"\x02\0\0\0"
 ORIGINAL_SOC_MAP = (0, 0x17000000, 0x1000000)
 LAYOUT_CONTRACT = BOARD["RESOURCE_VERSION"]
+
+# Linux hamoa.dtsi, pinctrl-x1e80100.c, qcom-pdc.c and the Yoga 83ED DTS.
+# (version, child, level low, TLMM summary SPI, PDC hwirq, PDC parent SPI).
+# Never conflate the PDC parent, the TLMM summary and the QUP controller.
+KEYBOARD_DOMAIN = (2, BOARD["KBD_GPIO"], 8, 208, 88, 563)
+PDC_AP = (0x0b220000, 0x2000)
+MDSS_NAME = b"yoga-mdss\0"
+MDSS_COMPAT = b"lenovo,yoga-slim7x-mdss\0"
+MDSS_VIEWS = ((0x0ae01000, 0x8f000), (0x0aea0000, 0x200), (0x0aea0400, 0xc00))
+CLOCK_RO = ((0x0af08000, 0x2000), (0x00127000, 0x1000))
+# Read only GR0, GR1 and the firmware display context. The bank is accepted
+# only after the live stream selectors match. No SMMU writes or page walks.
+SMMU_RO = ((0x15000000, 0x1000), (0x15001000, 0x1000), (0x15084000, 0x1000))
+MDSS_TOPOLOGY = (1, 3, 5, 0, 1)
+MDSS_STREAM = (0x1c00, 2)
+
+def pairs(windows):
+    return b"".join(pack("<2Q", *w) for w in windows)
+
+def display_properties():
+    return [
+        ("name", MDSS_NAME), ("compatible", MDSS_COMPAT), ("device_type", b"yoga-mdss\0"),
+        ("yoga-mdss-mmio", pairs(MDSS_VIEWS)), ("mdss-clock-ro", pairs(CLOCK_RO)),
+        ("mdss-smmu-ro", pairs(SMMU_RO)), ("mdss-stream", pack("<2I", *MDSS_STREAM)),
+        ("dpu-topology", pack("<5I", *MDSS_TOPOLOGY)),
+    ]
 
 def need(ok, msg):
     if not ok:
@@ -99,7 +125,7 @@ def entries(root):
     for child in root.children:
         yield from entries(child)
 
-def plan(data, *, relative_pointer=False):
+def plan(data, *, relative_pointer=False, mdss=False, native_irq=False):
     root = parse(data)
     need(root.end == len(data) and root.props["name"].data == b"device-tree\0", "not a complete ADT")
     need(b"lenovo,yoga-slim7x" in root.props["compatible"].data.split(b"\0")
@@ -115,20 +141,34 @@ def plan(data, *, relative_pointer=False):
     need(all(n.props["name"].data != NAME and
              (n.props.get("compatible") is None or COMPAT.rstrip(b"\0") not in n.props["compatible"].data.split(b"\0"))
              for n in arm.children), "provider already present")
+    if mdss:
+        need(all(n.props["name"].data != MDSS_NAME and
+                 ("compatible" not in n.props or not set(n.props["compatible"].data.split(b"\0")).intersection(
+                     {MDSS_COMPAT[:-1], b"qcom,x1e80100-mdss", b"qcom,x1e80100-dpu"}))
+                 for n in entries(root)), "existing display provider")
     gic = unique(n for n in arm.children
                  if n.props.get("compatible") and b"arm,gic-v3" in n.props["compatible"].data.split(b"\0")
                  and "interrupt-controller" in n.props)
     handle = gic.props["AAPL,phandle"].data
     need(len(handle)==4 and unpack_from("<I",handle)[0] != 0
          and gic.props["#interrupt-cells"].data == pack("<I",3), "GIC interrupt provider mismatch")
+    reserved_spis = (SPI, KEYBOARD_DOMAIN[5]) if native_irq else (SPI,)
     for existing_nub in entries(root):
         p=existing_nub.props
+        need("yoga-keyboard-pdc-owner" not in p and "yoga-keyboard-irq-domain" not in p,
+             "duplicate PDC owner or keyboard interrupt domain")
+        if "compatible" in p:
+            need(not set(p["compatible"].data.split(b"\0")).intersection(
+                {b"qcom,pdc", b"qcom,x1e80100-pdc", b"qcom,x1e80100-tlmm"}),
+                "AP interrupt controller already has a platform owner")
         # Reuse of the SPI by any declared platform client is a hard conflict.
-        if "interrupts" in p and p.get("interrupt-parent") is not None and p["interrupt-parent"].data == handle:
+        if "interrupts" in p and ("interrupt-parent" not in p or p["interrupt-parent"].data == handle):
             raw=p["interrupts"].data
             need(len(raw)%12 == 0, "unknown GIC interrupt format on baseline")
-            need(all(unpack_from("<2I",raw,i)!=(0,SPI) for i in range(0,len(raw),12)),
-                 "existing client claims the keyboard SPI")
+            for i in range(0,len(raw),12):
+                kind, number, _ = unpack_from("<3I",raw,i)
+                need(kind in (0,1) and not (kind == 0 and number in reserved_spis),
+                     "unknown IRQ or existing client claims a keyboard parent SPI")
         need("interrupts-extended" not in p, "baseline needs an extended-IRQ conflict audit")
     # Verify both original GIC windows still resolve under the unmodified
     # singleton range; the source ArmCpu boot implementation rejects any
@@ -137,7 +177,20 @@ def plan(data, *, relative_pointer=False):
     need(len(raw_gic)==32, "unexpected ArmCpu GIC register shape")
     for address,length in (unpack_from("<QQ",raw_gic,0),unpack_from("<QQ",raw_gic,16)):
         resolve(existing,address,length)
-    apertures = (GENI, ATTN_GPIO67) + ((ATTN_GPIO3,) if relative_pointer else ())
+    apertures = (GENI, ATTN_GPIO67) + ((PDC_AP,) if native_irq else ()) + ((ATTN_GPIO3,) if relative_pointer else ())
+    if mdss:
+        apertures += MDSS_VIEWS + CLOCK_RO + SMMU_RO
+    # A second board-private mapping must not alias these resources.
+    for n in arm.children:
+        for key in ("yoga-kbd-mmio", "yoga-keyboard-pdc-ap", "yoga-keyboard-pdc-ro", "yoga-legacy-pointer-gpio-ro",
+                    "yoga-mdss-mmio", "mdss-clock-ro", "mdss-smmu-ro"):
+            if key not in n.props:
+                continue
+            raw = n.props[key].data
+            need(raw and len(raw)%16 == 0, "invalid private aperture list")
+            for i in range(0,len(raw),16):
+                address,size = unpack_from("<QQ",raw,i)
+                need(all(not overlaps(address,size,a,z) for a,z in apertures), "occupied private aperture")
     for i,(target,length) in enumerate(apertures):
         need(all(not overlaps(target,length,p,n) for p,n in apertures[:i]),
              "private apertures overlap")
@@ -154,28 +207,37 @@ def plan(data, *, relative_pointer=False):
         ("hid-descriptor-register", pack("<I",BOARD["KBD_HID_DESC"])), ("hid-attention-gpio", pack("<I",BOARD["KBD_GPIO"])),
         ("ownership-policy-version", pack("<I",LAYOUT_CONTRACT)),
     ]
+    if native_irq:
+        properties.extend((
+            ("yoga-keyboard-irq-domain", pack("<6I", *KEYBOARD_DOMAIN)),
+            ("yoga-keyboard-pdc-ap", pack("<2Q", *PDC_AP)),
+            ("yoga-keyboard-pdc-owner", pack("<3I",88,2,24)),
+        ))
     if relative_pointer:
         # Append only private metadata to the SAME owner: Linux Yoga I2C0,
         # QTEC touchpad 0x2c/0x20, GPIO3. No secondary IRQ claim or reg range.
         properties.extend((("yoga-legacy-pointer-hid",pack("<3I",BOARD["PTR_ADDRESS"],BOARD["PTR_HID_DESC"],BOARD["PTR_GPIO"])),
                            ("yoga-legacy-pointer-gpio-ro",pack("<2Q",*ATTN_GPIO3))))
-    blob = plist(properties)
-    out = (data[:arm.start+4] + pack("<I",len(arm.children)+1) +
+    blob = plist(properties) + (plist(display_properties()) if mdss else b"")
+    out = (data[:arm.start+4] + pack("<I",len(arm.children)+1+int(mdss)) +
            data[arm.start+8:arm.end] + blob + data[arm.end:])
     transformed = parse(out)
     mod = transformed.child(b"arm-io")
     need(transformed.end == len(out), "trailing data in new ADT")
     need(mod.props["ranges"].data == old.data and len(old.data)==24,
          "shared ArmCpu singleton range ABI changed")
-    need(len(mod.children) == len(arm.children)+1, "unplanned provider count")
-    new_nub = mod.children[-1]
+    need(len(mod.children) == len(arm.children)+1+int(mdss), "unplanned provider count")
+    if mdss:
+        display = mod.child(MDSS_NAME[:-1])
+        need(out[display.start:display.end] == plist(display_properties()), "MDSS shape drift")
+    new_nub = mod.child(NAME[:-1])
     need("reg" not in new_nub.props and "ranges" not in new_nub.props and
          new_nub.props["yoga-kbd-mmio"].data == pack("<4Q",*GENI,*ATTN_GPIO67),
          "private resource became ordinary bus space or changed physical geometry")
     # Exact byte reversibility is stronger than subtree property comparison:
-    # only the arm-io child count and one private leaf may have changed.
+    # only the arm-io child count and appended private leaves may change.
     original = (out[:mod.start+4]+pack("<I",len(arm.children))+
-                out[mod.start+8:new_nub.start]+out[new_nub.end:])
+                out[mod.start+8:new_nub.start]+out[mod.end:])
     need(original == data, "transformation touched pre-existing ADT bytes")
     return out
 
@@ -185,11 +247,12 @@ def main():
     p.add_argument("--base-sha256", required=True)
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--relative-pointer",action="store_true",help="append private GPIO3/endpoint metadata; never deploy")
+    p.add_argument("--mdss",action="store_true",help="include the DP3 board resources")
     a = p.parse_args()
     data = a.source.read_bytes()
     need(a.source.resolve() != a.out.resolve() and not a.out.exists(), "source and output must be distinct")
     need(sha256(data).hexdigest() == a.base_sha256.lower(), "ADT does not match the selected build")
-    result = plan(data,relative_pointer=a.relative_pointer)
+    result = plan(data,relative_pointer=a.relative_pointer,mdss=a.mdss)
     with a.out.open("xb") as output:
         output.write(result)
     print("Verified opt-in ADT resource only:", sha256(result).hexdigest())

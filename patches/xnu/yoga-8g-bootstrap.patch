@@ -84,7 +84,167 @@ reservation. The extra physical aperture already costs two GiB of VA.
  #if XNU_TARGET_OS_WATCH
 --- a/osfmk/arm64/arm_vm_init.c
 +++ b/osfmk/arm64/arm_vm_init.c
-@@ -674,30 +674,61 @@ arm_vm_outside_init(void)
+@@ -654,5 +654,158 @@ arm_vm_outside_add(uint64_t base, uint64_t end, const uint8_t *reserved, unsigned int reserved_size, unsigned int from)
+ }
++
++/*
++ * The two-bank aperture cannot represent both the 30 GiB high bank and
++ * DMA32 memory. Only when the high bank was selected, hold three otherwise
++ * unadopted ranges exclusively for this board's physical display backend.
++ * No physical access, zeroing, VM page donation, or address translation here.
++ */
++#define YOGA_MDSS_SLOT_BYTES (11776ULL * 1840)
++SECURITY_READ_ONLY_LATE(static uint64_t) yoga_mdss_slots[3];
++
++bool yoga_mdss_reserved_slots(uint64_t out[3], uint64_t slot_bytes);
++bool
++yoga_mdss_reserved_slots(uint64_t out[3], uint64_t slot_bytes)
++{
++	if (!out) {
++		return false;
++	}
++	if (slot_bytes != YOGA_MDSS_SLOT_BYTES || !yoga_mdss_slots[2]) {
++		out[0] = out[1] = out[2] = 0;
++		return false;
++	}
++	memcpy(out, yoga_mdss_slots, sizeof(yoga_mdss_slots));
++	return true;
++}
++
++/* Match DarwinBoot 59fcf5d4 LoaderInputs.h:297 exactly, including its
++ * whitespace rules. The normal XNU integer parser would accept e.g. 00,
++ * which does NOT disable the loader's Boot Services recovery. Reject
++ * duplicate, malformed and conflicting controls even when one is valid. */
++static bool
++yoga_mdss_policy(const boot_args *boot)
++{
++	const char *names[] = {"outside-bs", "outside-splash-tail", "outside-unused-pil"};
++	const unsigned int lengths[] = {sizeof("outside-bs") - 1, sizeof("outside-splash-tail") - 1,
++	    sizeof("outside-unused-pil") - 1};
++	const char *args = boot->CommandLine;
++	unsigned int seen = 0;
++	for (unsigned int i = 0; i < sizeof(boot->CommandLine);) {
++		if (!args[i]) {
++			return (seen & 3u) == 3u;
++		}
++		if (args[i] == ' ' || args[i] == '\t') {
++			i++;
++			continue;
++		}
++		const unsigned int start = i;
++		while (i < sizeof(boot->CommandLine) && args[i] && args[i] != ' ' && args[i] != '\t') {
++			i++;
++		}
++		for (unsigned int n = 0; n < 3; n++) {
++			const unsigned int len = lengths[n];
++			if (i - start < len || memcmp(args + start, names[n], len)) {
++				continue;
++			}
++			if ((seen & (1u << n)) || i - start != len + 2 ||
++			    args[start + len] != '=' || args[start + len + 1] != '0') {
++				return false;
++			}
++			seen |= 1u << n;
++		}
++	}
++	return false;
++}
++
++static void
++yoga_mdss_reserve(DTEntry chosen, const uint8_t *pairs, unsigned int size,
++    const uint8_t *kept, unsigned int kept_size)
++{
++	const boot_args *boot = PE_state.bootArgs;
++	const uint8_t *inputs = NULL, *excluded = NULL, *model = NULL;
++	unsigned int in_bytes = 0, ex_bytes = 0, model_bytes = 0;
++	const char kind[] = "lenovo,yoga-slim7x-mdss";
++	DTEntry mdss;
++	if (!boot || PAGE_MASK != 4095 || arm_vm_outside_base < 0x880000000ULL ||
++	    gDramBase != 0x80000000ULL || boot->physBase != gPhysBase ||
++	    boot->memSize != (8ULL << 30) || !yoga_mdss_policy(boot) ||
++	    boot->Video.v_width != 2944 || boot->Video.v_height != 1840 ||
++	    boot->Video.v_rowBytes != 11776 || boot->Video.v_depth != 32 ||
++	    !boot->Video.v_baseAddr || (boot->Video.v_baseAddr & PAGE_MASK) ||
++	    SecureDTLookupEntry(NULL, "/arm-io/yoga-mdss", &mdss) != kSuccess ||
++	    SecureDTGetProperty(mdss, "compatible", (void const **)&model, &model_bytes) != kSuccess ||
++	    !model || model_bytes != sizeof(kind) || memcmp(model, kind, sizeof(kind)) ||
++	    SecureDTGetProperty(chosen, "darwinboot-loader-inputs", (void const **)&inputs, &in_bytes) != kSuccess ||
++	    !inputs || in_bytes != 64 || size != 64 * 16 ||
++	    SecureDTGetProperty(chosen, "darwinboot-memory-excluded", (void const **)&excluded, &ex_bytes) != kSuccess ||
++	    !excluded || ex_bytes != 64 * 16) {
++		return;
++	}
++
++	/* OutsideRangesEx only offers EfiConventionalMemory with this policy.
++	 * Exclude BOTH loader inputs even if the loader released the payload
++	 * disk as synthetic conventional memory. Reject unbounded records. */
++	uint64_t fixed[3][2] = {{boot->Video.v_baseAddr, YOGA_MDSS_SLOT_BYTES}};
++	for (unsigned int n = 0; n < 2; n++) {
++		const uint8_t *input = inputs + n * 32;
++		uint32_t flags;
++		uint64_t usable;
++		memcpy(fixed[n + 1], input, 16);
++		memcpy(&flags, input + 20, 4);
++		memcpy(&usable, input + 24, 8);
++		if ((flags & ~31u) || (fixed[n + 1][1] ? (!(flags & 1u) || !fixed[n + 1][0]) :
++		    (flags || fixed[n + 1][0])) || usable > fixed[n + 1][1]) {
++			return;
++		}
++	}
++	const struct {
++		const uint8_t *data;
++		unsigned int bytes;
++	} denied[] = {{kept, kept_size}, {excluded, ex_bytes}, {(const uint8_t *)fixed, sizeof(fixed)}};
++
++	/* Bounds only, never ownership. Avoid every fixed carveout in Linux
++	 * hamoa.dtsi reserved-memory (including AOP, Adreno and secure firmware).
++	 * Each slot must fit a single offered run, never bridge holes. */
++	const uint64_t limits[][2] = {{0x91400000, 0xd8000000}, {0xe3700000, 0xff800000}};
++	uint64_t slots[3], base, end;
++	unsigned int found = 0;
++	for (unsigned int i = 0; arm_vm_outside_pair(pairs, size, i, &base, &end); i++) {
++		if (end <= base || base < gDramBase || end - gDramBase > gDramSize ||
++		    end > gPhysBase || ((base | end) & 0xffffu)) {
++			continue;
++		}
++		for (unsigned int b = 0; b < 2; b++) {
++			uint64_t at = MAX(base, limits[b][0]);
++			const uint64_t limit = MIN(end, limits[b][1]);
++			while (at < limit && limit - at >= YOGA_MDSS_SLOT_BYTES) {
++				uint64_t next = at, lo, hi;
++				for (unsigned int d = 0; d < 3; d++) {
++					for (unsigned int j = 0; arm_vm_outside_pair(denied[d].data, denied[d].bytes, j, &lo, &hi); j++) {
++						if (hi < lo) {
++							return;
++						}
++						if (lo < hi && hi > at && lo < at + YOGA_MDSS_SLOT_BYTES) {
++							next = MAX(next, hi);
++						}
++					}
++				}
++				if (next >= limit) {
++					break;
++				}
++				if (next != at) {
++					at = (next + PAGE_MASK) & ~(uint64_t)PAGE_MASK;
++					continue;
++				}
++				slots[found++] = at;
++				if (found == 3) {
++					memcpy(yoga_mdss_slots, slots, sizeof(slots));
++					return;
++				}
++				at += YOGA_MDSS_SLOT_BYTES;
++			}
++		}
++	}
++}
+-
++
+ /*
+  * Read the loader's runs of free memory outside the span. Only memory below the span and inside the DRAM the
+  * device tree names counts: the page numbers of such pages lie between pmap_first_pnum and the page array.
+@@ -679,30 +832,62 @@ arm_vm_outside_init(void)
 -	for (unsigned int i = 0; arm_vm_outside_pair(pairs, pairs_size, i, &base, &end); i++) {
 -		if (end <= base || base < gDramBase || end > gPhysBase || end - gDramBase > gDramSize) {
 -			continue;
@@ -166,6 +326,7 @@ reservation. The extra physical aperture already costs two GiB of VA.
 +	}
 +	arm_vm_outside_base = low;
 +	arm_vm_outside_end = high;
++	yoga_mdss_reserve(chosen, pairs, pairs_size, reserved, reserved_size);
  }
 
  /* The runs of memory outside the span, in the order the loader listed them; false past the last. */

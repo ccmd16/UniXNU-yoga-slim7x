@@ -391,9 +391,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--tree', required=True, type=Path, help='Resolved UniXNU tree directory')
     parser.add_argument('--base-trust', required=True, type=Path, help='Verified 3-module 26C5035r trustcache')
-    parser.add_argument('--gpu-addon', required=True, type=Path, help='Output NGPUADD2 gpuaddon path')
-    parser.add_argument('--out-trust', required=True, type=Path, help='Output 4-module extended trustcache path')
+    parser.add_argument('--link-only', action='store_true',
+                        help='Stop immediately after the real arm64e bundle link, before signing or packaging')
+    parser.add_argument('--gpu-addon', type=Path, help='Output NGPUADD2 gpuaddon path')
+    parser.add_argument('--out-trust', type=Path, help='Output 4-module extended trustcache path')
     args = parser.parse_args()
+    if args.link_only and (args.gpu_addon or args.out_trust):
+        parser.error("link-only does not write addon or trust outputs")
+    if not args.link_only and (not args.gpu_addon or not args.out_trust):
+        parser.error("both addon and output trust paths are required")
+    if os.environ.get("GITHUB_REF") == "refs/heads/codex/yoga-83ed-gpio67-mdss" and not args.link_only:
+        parser.error("the GPIO67/MDSS build is link-only")
 
     tree = args.tree.resolve()
     base_trust_bytes = args.base_trust.read_bytes()
@@ -542,6 +550,25 @@ def main():
         '-F', f'{sdk}/System/Library/PrivateFrameworks', '-framework', 'IOGPU',
         '-o', exe,
     )
+
+    if args.link_only:
+        run('xcrun', 'lipo', exe, '-verify_arch', 'arm64e')
+        if not exe.stat().st_size or not link_map.stat().st_size:
+            raise SystemExit("missing NativeMetal link products")
+        lm = link_map.read_text(errors='replace')
+        expected = [mm_obj.name, pac_obj.name, 'pm4_sysmem_3d.o', 'air_ir3_pipeline.o', ffi_pac.name]
+        if any(name not in lm for name in expected):
+            raise SystemExit("Missing NativeMetal component in linker map: " +
+                             ", ".join(name for name in expected if name not in lm))
+        receipt = dict(revision=os.environ.get('GITHUB_SHA'), source=NATIVEMETAL_PIN["commit"],
+                       arch='arm64e', components=['air','metal','pm4','rust'], packaged=False,
+                       bytes=exe.stat().st_size, sha256=hashlib.sha256(exe.read_bytes()).hexdigest(),
+                       map_sha256=hashlib.sha256(link_map.read_bytes()).hexdigest())
+        if os.environ.get('YOGA_NATIVE_LINK_ONLY') == 'true':
+            with (Path(os.environ['RUNNER_TEMP']) / 'yoga-keyboard-source-audit' / 'metal.json').open('x') as stream:
+                json.dump(receipt, stream, indent=2)
+        print('PASS NativeMetal arm64e bundle link (not packaged)', json.dumps(receipt))
+        return
 
     # 6. Apply arm64e PAC indirect-branch rewrite for Rust objects (including UniXNU#361 x0-x28 outlined tail-calls).
     pac_rewrite = tree / 'scripts/rust-pac-rewrite.py'

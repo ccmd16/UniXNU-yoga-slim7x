@@ -181,6 +181,25 @@ def yoga_watchdog_policy(volume, verify):
     return str(target)
 
 
+NATIVE_LINK_REF = "refs/heads/codex/yoga-83ed-gpio67-mdss"
+
+
+def driver_link_scope(env):
+    if env.get("GITHUB_REF") != NATIVE_LINK_REF:
+        return False
+    if (env.get("GITHUB_ACTIONS") != "true" or env.get("GITHUB_EVENT_NAME") != "push" or
+            env.get("YOGA_NATIVE_LINK_ONLY") != "true" or env.get("YOGA_KEYBOARD_OWNED_LINK") != "true" or
+            env.get("YOGA_KEYBOARD_SOURCE_AUDIT") != "true" or env.get("YOGA_VERIFY_STOCK_HID") != "1"):
+        raise ValueError("Driver-only build requires an isolated, paired CI push")
+    event = json.loads(Path(env["GITHUB_EVENT_PATH"]).read_text())
+    if (event.get("created") is not True or event.get("deleted") is not False or
+            event.get("forced") is not False or event.get("before") != "0"*40 or
+            event.get("ref") != NATIVE_LINK_REF or not env.get("GITHUB_SHA") or
+            event.get("after") != env["GITHUB_SHA"]):
+        raise ValueError("Expected first push of the exact driver branch")
+    return True
+
+
 def stock_hid_scan_scope(env):
     inspect_hid = env.get("YOGA_VERIFY_STOCK_HID") == "1"
     inspect_pointer = env.get("YOGA_VERIFY_STOCK_LEGACY_POINTER") == "1"
@@ -188,7 +207,7 @@ def stock_hid_scan_scope(env):
     pointer_lane = ref == "refs/heads/lab/yoga-shared-legacy-pointer"
     if inspect_pointer and not pointer_lane:
         raise ValueError("stock pointer evidence is only generated in the isolated pointer CI branch")
-    if inspect_hid and ref not in ("refs/heads/lab/yoga-native-keyboard-source", "refs/heads/codex/yoga-83ed-input-lifecycle") and not (pointer_lane and inspect_pointer):
+    if inspect_hid and ref not in ("refs/heads/lab/yoga-native-keyboard-source", "refs/heads/codex/yoga-83ed-input-lifecycle") and not (pointer_lane and inspect_pointer) and not driver_link_scope(env):
         raise ValueError("stock HID evidence is only generated in an isolated HID CI branch")
     return inspect_hid, inspect_pointer
 
@@ -222,6 +241,8 @@ def collect_pointer_stock_only(work):
 
 
 def main(tree, work, *, policies_only=False):
+    if driver_link_scope(os.environ) and not policies_only:
+        raise ValueError("A driver-only build cannot create Data")
     inspect_hid, inspect_pointer = stock_hid_scan_scope(os.environ)
     sys.path.insert(0, str(Path.cwd() / 'scripts'))
     from unixnu.ipsw import decrypt_aea
@@ -271,6 +292,10 @@ if __name__ == '__main__':
     argv=sys.argv[1:]
     if len(argv)==2 and argv[0]=="--stock-pointer-only":
         collect_pointer_stock_only(Path(argv[1]).resolve())
+    elif len(argv)==3 and argv[0]=="--driver-link-inputs":
+        if not driver_link_scope(os.environ):
+            raise SystemExit("Driver inputs require the exact isolated build")
+        main(*(Path(path).resolve() for path in argv[1:]),policies_only=True)
     elif len(argv)==3 and argv[0]=="--policies-only":
         stock_hid_scan_scope({**os.environ,"YOGA_VERIFY_STOCK_LEGACY_POINTER":"1"})
         main(*(Path(path).resolve() for path in argv[1:]),policies_only=True)

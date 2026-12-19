@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Board lifecycle for UniXNU GopFramebuffer on macOS 26C5035r.
 // Based on UniXNU-sheng LegacyDisplayProbe.cpp, without the SM8550 DPU.
+#define YOGA_DISPLAY_LINK 1
 #include "YogaXr10Scanout.h"
 #include "../yoga-dpu/YogaDp3Monitor.h"
 #include "../yoga-display/YogaPanelSession.h"
+#include "../yoga-display/YogaDisplayState.inc"
 #include <IOKit/IOMemoryDescriptor.h>
 #include <kern/task.h>
 #include <IOKit/IOPlatformExpert.h>
@@ -23,10 +25,13 @@
 #include <kern/thread.h>
 #include <IOKit/IOLocks.h>
 #include "YogaFlushPool.h"
+#include "../yoga-dpu/YogaMdssPlatform.h"
 
 namespace {
 yoga::FlushPool stripes{};
 IOService *pending;
+IOService *starting;
+IOMemoryMap *bootConsole;
 bool initialized;
 PE_Video panel;
 unsigned offered, retired, copied, rejected, faults, clients, stage, lastHz;
@@ -61,23 +66,35 @@ unsigned sample(const unsigned &counter) { return __atomic_load_n(&counter, __AT
 // Native platform handoff only. The owner must already hold the route,
 // kernel mappings and power references. Neither the IOCatalogue nor GOP
 // geometry alone authorizes these operations.
+namespace yoga::dpu::hamoa {
+bool firmwareCurrent(uint64_t address) {
+    PE_Video v{};
+    return address==::panel.v_baseAddr && !PE_current_console(&v) && valid(v) &&
+           v.v_baseAddr==address && v.v_width==xr10::width && v.v_height==xr10::height &&
+           v.v_rowBytes==xr10::pitch && v.v_display==1;
+}
+}
 namespace yoga::scanout {
 static PanelSession session;
 bool bindPanel(const dpu::hamoa::Binding &binding,const dpu::hamoa::Platform &platform,
                IOMemoryMap *mdp,IOMemoryMap *ahb,IOMemoryMap *link,const Backing *backing) {
-    PE_Video v{};
-    if(PE_current_console(&v) || !valid(v) || v.v_baseAddr!=panel.v_baseAddr ||
-       v.v_width!=xr10::width || v.v_height!=xr10::height || v.v_rowBytes!=xr10::pitch ||
-       v.v_display!=1) return false;
+    if(!dpu::hamoa::firmwareCurrent(binding.display)) return false;
     const dpu::hamoa::MapOptions options{uint32_t(kIOMapCacheMask),uint32_t(kIOMapInhibitCache),
         uint32_t(kIOMapReadOnly),uint32_t(kIOMemoryMapperNone)};
-    return session.connect(binding,platform,mdp,ahb,link,kernel_task,options,v.v_baseAddr,backing);
+    return session.connect(binding,platform,mdp,ahb,link,kernel_task,options,binding.display,backing);
 }
 uint64_t boundEpoch() {return session.epoch();}
 bool unbindPanel(uint64_t epoch) {return session.disconnect(epoch);}
 } // namespace yoga::scanout
 
+namespace yoga::dpu::hamoa {
+bool modeHeld() {return bootPanel.active() || bootPanel.parked();}
+void relinquishMode(IOService *owner) {bootPanel.stop(owner);}
+void logicalPower(IOService *owner,IOMemoryMap *view,bool on) {bootPanel.logicalPower(owner,view,on);}
+}
+
 extern "C" {
+uint32_t yoga_mdss_status(void) {return yoga::dpu::hamoa::bootPanel.status();}
 bool yoga_flush_stripes(uintptr_t address,uint64_t bytes,yoga::FlushPool::Flush op) {
     return stripes.run(address,bytes,op);
 }
@@ -177,11 +194,23 @@ void native_legacy_display_late_probe(void) {
             linked = matched && display->attach(nub);
         }
     }
+    starting=linked?display:nullptr;
     bool started = linked && display->start(nub);
+    starting=nullptr;
     if (started) {
+        if(bootConsole && v.v_display==1 && v.v_width==yoga::xr10::width &&
+           v.v_height==yoga::xr10::height && v.v_rowBytes==yoga::xr10::pitch) {
+            auto adopt=[](OSObject *owner,void *arg,void *,void *,void *)->IOReturn {
+                yoga::dpu::hamoa::bootPanel.start(static_cast<IOService *>(owner),panel.v_baseAddr,
+                                                   static_cast<IOMemoryMap *>(arg));
+                return kIOReturnSuccess;
+            };
+            if(auto *loop=display->getWorkLoop()) loop->runAction(adopt,display,bootConsole);
+        }
         // Publish the fully attached DT provider for catalogue matching.
         nub->registerService();
     }
+    if(bootConsole) {bootConsole->release();bootConsole=nullptr;}
     IOLog("Yoga FB: IOSurface ready nub=%u dt=%u match=%u start=%u\n",
           unsigned(running), unsigned(dt), unsigned(matched), unsigned(started));
     if (!started) {
@@ -201,10 +230,16 @@ void native_legacy_display_late_probe(void) {
     yoga_ethernet_probe();
 }
 
-bool native_legacy_gop_mapping_observed(IOService *, IOMemoryMap *map, uint32_t w, uint32_t h) {
-    return map && w == panel.v_width && h == panel.v_height &&
+bool native_legacy_gop_mapping_observed(IOService *fb, IOMemoryMap *map, uint32_t w, uint32_t h) {
+    const bool validMap=map && w == panel.v_width && h == panel.v_height &&
         map->getPhysicalAddress() == panel.v_baseAddr && map->getVirtualAddress() &&
         map->getLength() == uint64_t(panel.v_rowBytes) * h;
+    if(validMap && fb && fb==starting) {
+        map->retain();
+        if(bootConsole) bootConsole->release();
+        bootConsole=map;
+    }
+    return validMap;
 }
 bool native_legacy_prepare_scanout(void) {
     return !ml_at_interrupt_context() && ml_get_interrupts_enabled();

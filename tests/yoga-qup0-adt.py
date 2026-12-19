@@ -33,7 +33,7 @@ def fixture(ranges=pack("<3Q", *m.ORIGINAL_SOC_MAP), spi=57, gic_reg=None):
 
 def rejected(d):
     try:
-        m.plan(d)
+        m.plan(d,native_irq=True)
     except ValueError:
         return
     raise AssertionError("invalid resource overlay accepted")
@@ -60,7 +60,9 @@ expanded = fixture(pack("<9Q", *m.ORIGINAL_SOC_MAP, 0x1000000, *m.GENI,
 assert armcpu_gic_geometry(expanded) is None
 assert armcpu_gic_geometry(original) == [(0x17000000,0x10000),(0x17080000,0x300000)]
 rejected(expanded)
-isolated = m.plan(original)
+legacy=m.parse(m.plan(original)).child(b"arm-io").child(b"yoga-kbd-qup0")
+assert not any(k.startswith("yoga-keyboard-") for k in legacy.props)
+isolated = m.plan(original,native_irq=True)
 assert armcpu_gic_geometry(isolated) == armcpu_gic_geometry(original)
 o, f = m.parse(original).child(b"arm-io"), m.parse(isolated).child(b"arm-io")
 private = f.child(b"yoga-kbd-qup0")
@@ -72,7 +74,7 @@ assert private.props["ownership-policy-version"].data == pack("<I", 2)
 assert "reg" not in private.props and "ranges" not in private.props
 assert isolated[:f.start+4] + pack("<I",len(o.children)) + isolated[f.start+8:private.start] + isolated[private.end:] == original
 assert "yoga-legacy-pointer-hid" not in private.props
-ptr_adt=m.plan(original,relative_pointer=True)
+ptr_adt=m.plan(original,native_irq=True,relative_pointer=True)
 ptr_owner=m.parse(ptr_adt).child(b"arm-io").child(b"yoga-kbd-qup0")
 assert armcpu_gic_geometry(ptr_adt)==armcpu_gic_geometry(original)
 assert ptr_owner.props["yoga-legacy-pointer-hid"].data==pack("<3I",0x2c,0x20,3)
@@ -85,7 +87,41 @@ pointer_only_suffix=ptr_owner.props["yoga-legacy-pointer-hid"].start
 # Remove exactly those two appended private fields; output reverts byte for
 # byte to the original keyboard-generated overlay for unmodified profiles.
 assert ptr_adt[:ptr_owner.start]+pack("<I",before)+ptr_adt[ptr_owner.start+4:pointer_only_suffix]+ptr_adt[ptr_owner.end:]==isolated
-rejected(fixture(spi=373))
+assert private.props["yoga-keyboard-irq-domain"].data == pack("<6I",2,67,8,208,88,563)
+assert private.props["yoga-keyboard-pdc-ap"].data == pack("<2Q",0x0b220000,0x2000)
+assert private.props["yoga-keyboard-pdc-owner"].data == pack("<3I",88,2,24)
+m.plan(fixture(spi=208),native_irq=True) # Never reserve the shared TLMM summary for this device.
+for spi in (373,563):
+    rejected(fixture(spi=spi))
+for pointer in (False,True):
+    joined = m.plan(original,native_irq=True, relative_pointer=pointer,mdss=True)
+    rows = m.parse(joined).child(b"arm-io")
+    display = rows.child(b"yoga-mdss")
+    assert rows.children[-1] is display and armcpu_gic_geometry(joined)==armcpu_gic_geometry(original)
+    assert "reg" not in display.props and "ranges" not in display.props
+    assert display.props["yoga-mdss-mmio"].data==pack("<6Q",0xae01000,0x8f000,0xaea0000,0x200,0xaea0400,0xc00)
+    assert display.props["mdss-stream"].data==pack("<2I",0x1c00,2)
+    assert display.props["dpu-topology"].data==pack("<5I",1,3,5,0,1)
+    assert display.props["mdss-clock-ro"].data==pack("<4Q",0xaf08000,0x2000,0x127000,0x1000)
+    assert display.props["mdss-smmu-ro"].data==pack("<6Q",0x15000000,4096,0x15001000,4096,0x15084000,4096)
+    assert joined[:rows.start+4]+pack("<I",len(rows.children)-1)+joined[rows.start+8:display.start]+joined[display.end:]==(ptr_adt if pointer else isolated)
+    rejected(joined)
+
+def occupied(extra):
+    data=original[:o.start+4]+pack("<I",len(o.children)+1)+original[o.start+8:o.end]+extra+original[o.end:]
+    try:
+        m.plan(data,mdss=True,native_irq=True)
+    except ValueError:
+        return
+    raise AssertionError("accepted conflicting device")
+occupied(node([("name", b"yoga-mdss\0")]))
+occupied(node([("name", b"other\0"),("compatible",b"qcom,x1e80100-mdss\0")]))
+occupied(node([("name", b"other\0"),("interrupts",pack("<3I",0,563,4))]))
+occupied(node([("name", b"other\0"),("mdss-clock-ro",pack("<2Q",0xaf09000,0x100))]))
+occupied(node([("name", b"other\0"),("yoga-keyboard-pdc-owner",pack("<3I",88,2,24))]))
+occupied(node([("name", b"other\0"),("yoga-keyboard-pdc-ro",pack("<2Q",0xb220000,4096))]))
+occupied(node([("name", b"other\0"),("compatible",b"qcom,x1e80100-pdc\0")]))
+print("PASS GPIO67/TLMM/PDC+DP3: exact windows, paired/unpaired, shadow/alias/duplicate provider refusal")
 rejected(fixture(gic_reg=pack("<4Q",0,0x10000,0x1000000,0x300000)))
 rejected(isolated)
 rejected(original[:-1])

@@ -22,6 +22,7 @@ for name, wanted in pinned.items():
         raise SystemExit("Unexpected donor header " + name)
 src = HERE / "yoga-dpu-dp3.cpp"
 hamoa = HERE / "yoga-dpu-hamoa.cpp"
+platform = HERE / "yoga-dpu-platform.cpp"
 usb = board / "package/yoga-usb"
 base = ["clang++", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
         "-I", board / "package/yoga-dpu", "-I", usb]
@@ -67,7 +68,7 @@ with tempfile.TemporaryDirectory(prefix="yoga-dp3-") as temp:
     app = build / "fixture"
     consumer = build / "display.cpp"
     consumer.write_text(consumer_source())
-    for path in (src, hamoa):
+    for path in (src, hamoa, platform):
         run(*test, path, consumer, "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-o", app)
         run(app)
         run(*test, path, consumer, "--target=aarch64-linux-gnu", "-static", "-o", app)
@@ -117,3 +118,37 @@ Step reset() { return Queue::restore(); }
             if symbols.count("yoga::scanout::Channel<yoga::dpu::hamoa::Provider>::" + name) != 1:
                 raise SystemExit("Expected one shared scanout channel member " + name)
         print("PASS standalone arm64e link with one shared DP3 registration and slot channel")
+    # -fapple-kext internalizes C++ inline data. Repeat with the production
+    # definitions and assert the presenter still reads the external ticket.
+    owner = build / "board-owner.cpp"
+    owner.write_text(interface + '#include "../yoga-display/YogaDisplayState.inc"\n')
+    presenter = build / "presenter.cpp"
+    presenter.write_text(interface + """
+uint64_t requestTicket() { return Queue::ticket(); }
+unsigned requestCounter() { return yoga::scanout::read(Confirmed); }
+unsigned timingBound() { return yoga::dpu::panel::choice; }
+void sample(unsigned (*generation)()) { yoga::dpu::dp3::observe(generation); }
+""")
+    all_objects = []
+    for path in (owner, presenter, attach, queue, hamoa):
+        obj = build / (path.stem + "-kext.o")
+        run(*base, path, "-target", "arm64e-apple-ios27.0", "-ffreestanding", "-fno-exceptions",
+            "-fapple-kext", "-DYOGA_DISPLAY_LINK=1", "-fno-rtti", "-nostdinc++",
+            "-mgeneral-regs-only", "-c", "-o", obj)
+        all_objects.append(obj)
+    defined = subprocess.check_output([nm, "-C", "--defined-only", "--extern-only", all_objects[0]], text=True)
+    used = subprocess.check_output([nm, "-C", "-u", all_objects[1]], text=True)
+    for field in ("yoga::scanout::Channel<yoga::dpu::hamoa::Provider>::registered",
+                  "yoga::scanout::counters", "yoga::dpu::panel::choice",
+                  "yoga::dpu::dp3::monitor::state"):
+        if field not in used or field not in defined:
+            raise SystemExit("Lost external reference to " + field + "\n" + used + defined)
+    if ld:
+        kext_image = build / "kext-link.dylib"
+        run(ld, "-arch", "arm64e", "-platform_version", "ios", "27.0", "27.0",
+            "-dylib", "-o", kext_image, *all_objects)
+        symbols = subprocess.check_output([nm, "-C", kext_image], text=True)
+        for name in ("ring", "busy", "registered", "serial", "awaiting"):
+            if symbols.count("yoga::scanout::Channel<yoga::dpu::hamoa::Provider>::" + name) != 1:
+                raise SystemExit("Kext link did not share " + name)
+        print("PASS -fapple-kext external ticket, counters, timing and linked single board owner")

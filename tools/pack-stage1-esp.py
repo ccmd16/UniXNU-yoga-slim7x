@@ -176,7 +176,7 @@ def checked_boot_args(args, suffix=""):
                          f"selected arguments plus reserved USB suffix occupy {len(complete)}")
     return complete
 
-def paired_args(args):
+def paired_args(args, *, native=False):
     tokens = args.split()
     keys = [t.lstrip("-").split("=", 1)[0] for t in tokens]
     if (tokens.count("fb-xr10-diff=1") != 1 or "fb-xr10-raw-shadow" in keys
@@ -184,6 +184,14 @@ def paired_args(args):
         raise ValueError("paired display requires a single XR10 diff profile")
     # Reuse only previously checked numeric shorthand for the USB suffix budget.
     compact = [t[:-2] if t.endswith("=1") and t[:-2] in LAB_COMPACT else t for t in tokens]
+    if native:
+        # Only conventional RAM may feed the optional physical scanout pool.
+        # Keep the storage controller and HID path; omit the unrelated,
+        # read-only alternate-port census and probe to fit DarwinBoot limits.
+        if any(k in keys for k in ("outside-bs", "outside-splash-tail", "outside-unused-pil")):
+            raise ValueError("outside memory selectors must be supplied by the board profile")
+        compact = [v for v in compact if v not in ("yoga-usb-ss0-probe", "yoga-usb-census")]
+        compact.extend(("outside-bs=0", "outside-splash-tail=0"))
     result = " ".join(compact + ["ytp=1", "fb-xr10-raw-shadow=1"])
     checked_boot_args(result, MAX_USB_RAM_SUFFIX)
     return result
@@ -224,6 +232,21 @@ def compose_kernel_args(payload, usb_root, profile):
 
 
 
+def native_driver_receipt(linked):
+    """Never select the board overlay from partial or unrelated driver evidence."""
+    if "native_driver_entries" not in linked and "gpio67_imports" not in linked:
+        return False
+    irq = {"_armcpu_yoga_gpio67_" + op for op in ("claim", "owned", "rearm", "quiesce", "release")}
+    drivers = irq | {"_yoga_safe_mmio_rd32", "_yoga_safe_mmio_wr32", "_yoga_kbd_snapshot",
+                     "_yoga_key_irq_snapshot", "_yoga_qup0_bootstrap", "_yoga_mdss_status",
+                     "_yoga_mdss_reserved_slots", "_native_legacy_display_late_probe"}
+    if (linked.get("paired_dispatch_verified") is not True or
+            linked.get("gpio67_imports") != sorted(irq) or
+            linked.get("native_driver_entries") != sorted(drivers)):
+        raise ValueError("missing linked GPIO67 domain or native MDSS implementation")
+    return True
+
+
 def keyboard_lab_receipt(args,usb_root):
     if args.boot_profile != KEYBOARD_LAB_PROFILE:
         if args.kbd_stock_receipt or args.kbd_link_receipt:
@@ -256,7 +279,8 @@ def keyboard_lab_receipt(args,usb_root):
         raise SystemExit("Missing linked paired LED slot proof")
     if paired and (linked.get("event_slots"),linked.get("paired_callbacks"),linked.get("event_branches"),linked.get("event_keyboard_callbacks")) != (326,6,57,3):
         raise ValueError("incomplete paired event receipt")
-    return {"paired": paired, "stock_system_image_sha256":exact_os,"matching_candidates":candidates,
+    native = native_driver_receipt(linked)
+    return {"paired": paired, "native": native, "stock_system_image_sha256":exact_os,"matching_candidates":candidates,
             "original_fileset_sha256":actual_sha,"runtime_qualified":False,
             "persistence":"ram-only","no_endpoint_power_or_reset":True}
 
@@ -315,7 +339,7 @@ def main():
         kernel_args = compose_kernel_args(payload_cfg, usb_root, args.boot_profile)
         keyboard_lab = keyboard_lab_receipt(args, usb_root)
         if keyboard_lab and keyboard_lab.get("paired"):
-            kernel_args = paired_args(kernel_args)
+            kernel_args = paired_args(kernel_args,native=keyboard_lab["native"])
             checked_boot_args(kernel_args, MAX_USB_RAM_SUFFIX)
     except ValueError as exc:
         parser.error(str(exc))
@@ -347,7 +371,8 @@ def main():
     if keyboard_lab is not None:
         from runpy import run_path
         overlay = args.device_root / "tools/prepare-yoga-qup0-resource-adt.py"
-        adt_bytes = run_path(str(overlay))["plan"](adt_bytes, relative_pointer=keyboard_lab.get("paired", False))
+        paired = keyboard_lab.get("paired", False)
+        adt_bytes = run_path(str(overlay))["plan"](adt_bytes, relative_pointer=paired, mdss=keyboard_lab["native"], native_irq=keyboard_lab["native"])
 
     shutil.copy2(args.unixnu_efi, boot_dir / 'BOOTAA64.EFI')
     shutil.copy2(args.darwinboot_efi, payloads_dir / 'DarwinBoot.efi')

@@ -2,7 +2,7 @@ name: Yoga Slim 7x (macOS 27.3 USB root ESP)
 
 on:
   push:
-    branches: [codex/yoga-83ed-input-lifecycle, main, codex/yoga-xr10-resume, codex/yoga-input-next, lab/yoga-internal-input-2424, lab/yoga-native-keyboard-source, lab/yoga-shared-legacy-pointer]
+    branches: [codex/yoga-83ed-gpio67-mdss, codex/yoga-83ed-input-lifecycle, main, codex/yoga-xr10-resume, codex/yoga-input-next, lab/yoga-internal-input-2424, lab/yoga-native-keyboard-source, lab/yoga-shared-legacy-pointer]
   workflow_dispatch:
     inputs:
       boot_profile:
@@ -32,15 +32,18 @@ permissions:
   contents: read
 
 env:
-  YOGA_KEYBOARD_SOURCE_AUDIT: ${{ (github.event_name == 'workflow_dispatch' && inputs.keyboard_source_audit) || (github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == 'd095a02e7f1ee73b279bda03bc4eeea0cebb0ccd' && !github.event.deleted) || (github.event_name == 'push' && github.ref == 'refs/heads/codex/yoga-83ed-input-lifecycle' && github.event.created && !github.event.deleted && !github.event.forced && github.event.before == '0000000000000000000000000000000000000000') }}
-  YOGA_KEYBOARD_OWNED_LINK: ${{ github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == 'd095a02e7f1ee73b279bda03bc4eeea0cebb0ccd' && !github.event.deleted || (github.event_name == 'push' && github.ref == 'refs/heads/codex/yoga-83ed-input-lifecycle' && github.event.created && !github.event.deleted && !github.event.forced && github.event.before == '0000000000000000000000000000000000000000') }}
+  # The same first-push gate as the paired owner. This branch stops after
+  # the fileset and NativeMetal links. No Data, account, ESP or kernel upload.
+  YOGA_NATIVE_LINK_ONLY: ${{ github.ref == 'refs/heads/codex/yoga-83ed-gpio67-mdss' }}
+  YOGA_KEYBOARD_SOURCE_AUDIT: ${{ (github.event_name == 'workflow_dispatch' && inputs.keyboard_source_audit) || (github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == 'd095a02e7f1ee73b279bda03bc4eeea0cebb0ccd' && !github.event.deleted) || (github.event_name == 'push' && (github.ref == 'refs/heads/codex/yoga-83ed-input-lifecycle' || github.ref == 'refs/heads/codex/yoga-83ed-gpio67-mdss') && github.event.created && !github.event.deleted && !github.event.forced && github.event.before == '0000000000000000000000000000000000000000') }}
+  YOGA_KEYBOARD_OWNED_LINK: ${{ github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == 'd095a02e7f1ee73b279bda03bc4eeea0cebb0ccd' && !github.event.deleted || (github.event_name == 'push' && (github.ref == 'refs/heads/codex/yoga-83ed-input-lifecycle' || github.ref == 'refs/heads/codex/yoga-83ed-gpio67-mdss') && github.event.created && !github.event.deleted && !github.event.forced && github.event.before == '0000000000000000000000000000000000000000') }}
   HOMEBREW_NO_AUTO_UPDATE: 1
   HOMEBREW_NO_INSTALL_CLEANUP: 1
   HOMEBREW_NO_ENV_HINTS: 1
 
 jobs:
   build-stage1-esp:
-    if: ${{ github.ref != 'refs/heads/lab/yoga-shared-legacy-pointer' && (inputs.pointer_audit == '' || inputs.pointer_audit == 'off') && (github.event_name != 'push' || github.ref != 'refs/heads/lab/yoga-native-keyboard-source' || (github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == 'd095a02e7f1ee73b279bda03bc4eeea0cebb0ccd' && !github.event.deleted)) && (github.ref != 'refs/heads/codex/yoga-83ed-input-lifecycle' || (github.event_name == 'push' && github.ref == 'refs/heads/codex/yoga-83ed-input-lifecycle' && github.event.created && !github.event.deleted && !github.event.forced && github.event.before == '0000000000000000000000000000000000000000')) }}
+    if: ${{ github.ref != 'refs/heads/lab/yoga-shared-legacy-pointer' && (inputs.pointer_audit == '' || inputs.pointer_audit == 'off') && (github.event_name != 'push' || github.ref != 'refs/heads/lab/yoga-native-keyboard-source' || (github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == 'd095a02e7f1ee73b279bda03bc4eeea0cebb0ccd' && !github.event.deleted)) && ((github.ref != 'refs/heads/codex/yoga-83ed-input-lifecycle' && github.ref != 'refs/heads/codex/yoga-83ed-gpio67-mdss') || (github.event_name == 'push' && (github.ref == 'refs/heads/codex/yoga-83ed-input-lifecycle' || github.ref == 'refs/heads/codex/yoga-83ed-gpio67-mdss') && github.event.created && !github.event.deleted && !github.event.forced && github.event.before == '0000000000000000000000000000000000000000')) }}
     runs-on: macos-26
     timeout-minutes: 240
     steps:
@@ -124,6 +127,10 @@ jobs:
         working-directory: UniXNU-yoga-slim7x
         run: |
           python3 tests/yoga-qup0-adt.py
+          python3 tests/yoga-native-adt.py ../UniXNU
+          python3 tests/yoga-native-link.py --self-test
+          clang++ -std=c++17 -O2 -Wall -Wextra -Werror tests/yoga-mdss-dma.cpp -o "$RUNNER_TEMP/check-boot-dma"
+          "$RUNNER_TEMP/check-boot-dma"
           clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Ipackage/yoga-input-lab \
             tests/yoga-qup0-resource-claim.cpp -o "$RUNNER_TEMP/test-yoga-qup0-claim"
           "$RUNNER_TEMP/test-yoga-qup0-claim"
@@ -180,7 +187,7 @@ jobs:
           python3 UniXNU-yoga-slim7x/tools/fetch-yoga-gpu-fw.py "$RUNNER_TEMP/YogaGen70500Fw.h"
           echo "YOGA_GPU_FW_HEADER=$RUNNER_TEMP/YogaGen70500Fw.h" >> "$GITHUB_ENV"
 
-      - name: Bundle original IPSW trust caches, verify APFS windows and generate Data
+      - name: Validate pinned trust inputs and APFS windows for the selected build
         working-directory: UniXNU
         env:
           YOGA_VERIFY_STOCK_HID: ${{ env.YOGA_KEYBOARD_OWNED_LINK == 'true' && '1' || '0' }}
@@ -191,7 +198,12 @@ jobs:
           echo "YOGA_DISPLAY_REFERENCE=$GITHUB_WORKSPACE/display-reference" >> "$GITHUB_ENV"
           echo "YOGA_STORAGE_REFERENCE=$GITHUB_WORKSPACE/storage-reference" >> "$GITHUB_ENV"
           echo "YOGA_ROOT_POLICIES=$RUNNER_TEMP/yoga-root-policies" >> "$GITHUB_ENV"
-          python3 ../UniXNU-yoga-slim7x/tools/prepare-usb-root-ci.py "$OUT_DIR/tree" "$RUNNER_TEMP"
+          if [[ "$YOGA_NATIVE_LINK_ONLY" == true ]]; then
+            python3 ../UniXNU-yoga-slim7x/tools/prepare-usb-root-ci.py --driver-link-inputs "$OUT_DIR/tree" "$RUNNER_TEMP"
+            test ! -e "$RUNNER_TEMP/yoga-data.dbr"
+          else
+            python3 ../UniXNU-yoga-slim7x/tools/prepare-usb-root-ci.py "$OUT_DIR/tree" "$RUNNER_TEMP"
+          fi
 
       - name: Restore XNU object and fakeroot cache
         if: ${{ env.YOGA_KEYBOARD_OWNED_LINK != 'true' }}
@@ -248,11 +260,11 @@ jobs:
             --unixnu-root UniXNU --tree "$UNIXNU_OUT_DIR/tree" \
             --donor yoga-keyboard-donor --out "$RUNNER_TEMP/yoga-keyboard-source-audit" --registrar-source-audit \
             --hid-slot-fixture "$GITHUB_WORKSPACE/display-reference/scripts/hid-device-26C5035r.json"
-          if [[ "$YOGA_KEYBOARD_OWNED_LINK" == true && "$GITHUB_REF" != "refs/heads/codex/yoga-83ed-input-lifecycle" ]]; then set -- "$@" --owned-provider; fi
+          if [[ "$YOGA_KEYBOARD_OWNED_LINK" == true && "$GITHUB_REF" != "refs/heads/codex/yoga-83ed-input-lifecycle" && "$GITHUB_REF" != "refs/heads/codex/yoga-83ed-gpio67-mdss" ]]; then set -- "$@" --owned-provider; fi
           "$@"
 
       - name: Compile shared owner and both publishers against the same XNU objects
-        if: github.ref == 'refs/heads/codex/yoga-83ed-input-lifecycle'
+        if: (github.ref == 'refs/heads/codex/yoga-83ed-input-lifecycle' || github.ref == 'refs/heads/codex/yoga-83ed-gpio67-mdss')
         run: |
           set -euo pipefail
           python3 UniXNU-yoga-slim7x/tools/build-yoga-hid-profile-object.py \
@@ -300,13 +312,26 @@ jobs:
           git -C "$arm" apply "$patchdir/yoga-qup0-irq-lease.patch"
           report_sha owned-checkout "$arm/ArmCpu.cpp" 2cd25309c342db1f2a09d04e9981b02d95b94bd35d9e691ab89c1fef12bbb56a
           cmp "$shadow/ArmCpu.cpp" "$arm/ArmCpu.cpp"
+          board="$GITHUB_WORKSPACE/UniXNU-yoga-slim7x"
+          python3 "$board/tests/yoga-tlmm-pinned.py" "$shadow/ArmCpu.cpp"
+          report_sha domain-header "$board/package/yoga-input-lab/YogaArmCpuDomain.h" 942fc808d8d3aa7ad2b4aa27d8795cd1ceedb0ce3e9d13e157e55d370e1b1dcb
+          git -C "$shadow" apply --no-index --check "$patchdir/yoga-tlmm-gpio67.patch"
+          git -C "$shadow" apply --no-index "$patchdir/yoga-tlmm-gpio67.patch"
+          report_sha gpio67-replay "$shadow/ArmCpu.cpp" 5400b5198e4fd72d6b3b0e9cf87a008b151176b80480308cadeb7585c10dea0e
+          git -C "$arm" apply --check "$patchdir/yoga-tlmm-gpio67.patch"
+          git -C "$arm" apply "$patchdir/yoga-tlmm-gpio67.patch"
+          test ! -e "$arm/YogaArmCpuDomain.h"
+          cp "$board/package/yoga-input-lab/YogaArmCpuDomain.h" "$arm/"
+          report_sha gpio67-header "$arm/YogaArmCpuDomain.h" 942fc808d8d3aa7ad2b4aa27d8795cd1ceedb0ce3e9d13e157e55d370e1b1dcb
+          report_sha gpio67-checkout "$arm/ArmCpu.cpp" 5400b5198e4fd72d6b3b0e9cf87a008b151176b80480308cadeb7585c10dea0e
+          cmp "$shadow/ArmCpu.cpp" "$arm/ArmCpu.cpp"
           YOGA_OWNED_QUP0_BUILD=1 YOGA_INERT_KEYBOARD_AUDIT="$audit" ./unixnu build kernel --skip-prelink
           ./unixnu build prelink
           python3 ../UniXNU-yoga-slim7x/tools/check-yoga-root-alignment.py "$fileset"
           python3 "$tool" verify --owned --audit "$audit" --fixture "$fixture" --fileset "$fileset"
 
       - name: Retain keyboard compile receipt and sanitized diagnostics
-        if: ${{ always() && env.YOGA_KEYBOARD_SOURCE_AUDIT == 'true' }}
+        if: ${{ always() && env.YOGA_NATIVE_LINK_ONLY != 'true' && env.YOGA_KEYBOARD_SOURCE_AUDIT == 'true' }}
         uses: actions/upload-artifact@v4
         with:
           name: yoga-keyboard-source-audit
@@ -354,7 +379,7 @@ jobs:
           shasum -a 256 kernel.prelinked.macho > SHA256SUMS
 
       - name: Build UniXNU.efi and EL2-capable DarwinBoot.efi
-        if: ${{ (env.YOGA_KEYBOARD_SOURCE_AUDIT != 'true' || env.YOGA_KEYBOARD_OWNED_LINK == 'true') }}
+        if: ${{ env.YOGA_NATIVE_LINK_ONLY != 'true' && (env.YOGA_KEYBOARD_SOURCE_AUDIT != 'true' || env.YOGA_KEYBOARD_OWNED_LINK == 'true') }}
         run: |
           set -euo pipefail
           (
@@ -385,8 +410,31 @@ jobs:
           restore-keys: |
             yoga-nativemetal-v2-macos27-
 
+      - name: Link the Yoga arm64e NativeMetal plugin without creating an addon
+        if: env.YOGA_NATIVE_LINK_ONLY == 'true' && env.YOGA_KEYBOARD_OWNED_LINK == 'true'
+        run: |
+          set -euo pipefail
+          python3 UniXNU-yoga-slim7x/tools/build-yoga-gpu-addon-ci.py \
+            --tree "$UNIXNU_OUT_DIR/tree" --base-trust "$RUNNER_TEMP/yoga.trustcache" --link-only
+          test ! -e "$RUNNER_TEMP/yoga-data.dbr"
+          test ! -e "$RUNNER_TEMP/yoga-gpuaddon.bin"
+          test ! -e "$RUNNER_TEMP/yoga-owner.trustcache"
+          python3 UniXNU-yoga-slim7x/tests/yoga-native-link.py \
+            --audit "$RUNNER_TEMP/yoga-keyboard-source-audit" --metadata "$UNIXNU_OUT_DIR/kernel/kernel.json"
+
+      - name: Retain only the verified driver link receipts
+        if: env.YOGA_NATIVE_LINK_ONLY == 'true' && env.YOGA_KEYBOARD_OWNED_LINK == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: yoga-gpio67-mdss-link-receipts
+          path: |
+            ${{ runner.temp }}/yoga-keyboard-source-audit/link-report.json
+            ${{ runner.temp }}/yoga-keyboard-source-audit/driver-link.json
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Build macOS 27.3 UniXNU/NativeMetal (NativeAdrenoMetalV2) GPU addon and extended TrustCache
-        if: ${{ (env.YOGA_KEYBOARD_SOURCE_AUDIT != 'true' || env.YOGA_KEYBOARD_OWNED_LINK == 'true') }}
+        if: ${{ env.YOGA_NATIVE_LINK_ONLY != 'true' && (env.YOGA_KEYBOARD_SOURCE_AUDIT != 'true' || env.YOGA_KEYBOARD_OWNED_LINK == 'true') }}
         run: |
           set -euo pipefail
           python3 UniXNU-yoga-slim7x/tools/build-yoga-gpu-addon-ci.py \
@@ -396,7 +444,7 @@ jobs:
             --out-trust "$RUNNER_TEMP/yoga-owner.trustcache"
 
       - name: Seal and verify the USB root ESP archive
-        if: ${{ (env.YOGA_KEYBOARD_SOURCE_AUDIT != 'true' || env.YOGA_KEYBOARD_OWNED_LINK == 'true') }}
+        if: ${{ env.YOGA_NATIVE_LINK_ONLY != 'true' && (env.YOGA_KEYBOARD_SOURCE_AUDIT != 'true' || env.YOGA_KEYBOARD_OWNED_LINK == 'true') }}
         env:
           YOGA_BOOT_PROFILE: ${{ (env.YOGA_KEYBOARD_OWNED_LINK == 'true' && 'native-keyboard-ram') || inputs.boot_profile || (github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-internal-input-2424' && 'input-display-2424') || 'default' }}
         run: |
@@ -432,7 +480,7 @@ jobs:
           fi
 
       - name: Collect failure logs if anything failed
-        if: ${{ (env.YOGA_KEYBOARD_SOURCE_AUDIT != 'true' || env.YOGA_KEYBOARD_OWNED_LINK == 'true') && (failure()) }}
+        if: ${{ env.YOGA_NATIVE_LINK_ONLY != 'true' && (env.YOGA_KEYBOARD_SOURCE_AUDIT != 'true' || env.YOGA_KEYBOARD_OWNED_LINK == 'true') && (failure()) }}
         run: |
           set -euo pipefail
           mkdir -p stage1-out/logs
@@ -450,7 +498,7 @@ jobs:
           "$py" UniXNU-yoga-slim7x/tools/yoga-test-esp.py stage1-out/yoga-slim7x-usb-root-esp.zip
 
       - name: Upload the USB root ESP
-        if: ${{ (env.YOGA_KEYBOARD_SOURCE_AUDIT != 'true' || env.YOGA_KEYBOARD_OWNED_LINK == 'true') }}
+        if: ${{ env.YOGA_NATIVE_LINK_ONLY != 'true' && (env.YOGA_KEYBOARD_SOURCE_AUDIT != 'true' || env.YOGA_KEYBOARD_OWNED_LINK == 'true') }}
         uses: actions/upload-artifact@v4
         with:
           name: yoga-slim7x-usb-root-esp
@@ -460,7 +508,7 @@ jobs:
           retention-days: 7
 
       - name: Upload build logs
-        if: ${{ (env.YOGA_KEYBOARD_SOURCE_AUDIT != 'true' || env.YOGA_KEYBOARD_OWNED_LINK == 'true') && (always()) }}
+        if: ${{ env.YOGA_NATIVE_LINK_ONLY != 'true' && (env.YOGA_KEYBOARD_SOURCE_AUDIT != 'true' || env.YOGA_KEYBOARD_OWNED_LINK == 'true') && (always()) }}
         uses: actions/upload-artifact@v4
         with:
           name: yoga-slim7x-usb-root-logs
@@ -469,7 +517,7 @@ jobs:
           retention-days: 7
 
       - name: Upload the prelinked macOS kernel and binding report
-        if: ${{ env.YOGA_KEYBOARD_SOURCE_AUDIT != 'true' && (steps.prelink.outcome == 'success') }}
+        if: ${{ env.YOGA_NATIVE_LINK_ONLY != 'true' && env.YOGA_KEYBOARD_SOURCE_AUDIT != 'true' && (steps.prelink.outcome == 'success') }}
         uses: actions/upload-artifact@v4
         with:
           name: yoga-slim7x-prelinked-kernel

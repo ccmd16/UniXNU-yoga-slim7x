@@ -5,6 +5,18 @@
 #define YOGA_SCANOUT_TEST 1
 #include "yoga-dpu-hamoa.cpp"
 #include "../yoga-display/YogaPanelSession.h"
+class IOService {};
+class IOMemoryMap {};
+namespace yoga::dpu::hamoa {
+unsigned shutdowns=0,suspends=0,wakes=0;
+bool modeHeld(){return true;}
+void relinquishMode(IOService *d){assert(d);++shutdowns;}
+void logicalPower(IOService *d,IOMemoryMap *map,bool on) {
+    assert(d && map);
+    if(on) ++wakes;
+    else ++suspends;
+}
+}
 namespace {
 using namespace yoga::scanout;
 using Queue=Channel<Provider>;
@@ -18,12 +30,14 @@ bool render(uintptr_t input,uint64_t length,void (*stripe)(void *,unsigned),void
     if(corrupt) sourceImage[40*2944+368]^=4;
     return true;
 }
-struct Display {
+struct Display:IOService {
     using OSObject=Display;
     using NativeLegacyDisplay=Display;
     struct OriginalLegacySwapRequest {} a,b;
     const OriginalLegacySwapRequest *head=&a;
-    bool primary=true, logicalPM=true, bootMapping=true, transferred=false, shadowValid=true;
+    bool primary=true, logicalPM=true, transferred=false, shadowValid=true;
+    IOMemoryMap map;
+    IOMemoryMap *bootMapping=&map;
     unsigned done=0, retry=0, errors=0, format=0;
     uint64_t clock=1, id=13;
     enum { kIOReturnSuccess=0, kIOReturnNotReady=-1 };
@@ -322,6 +336,7 @@ int main() {
     reserveAndBound(false);
     reserveAndBound(true);
     stopWhileDraining();
+    assert(shutdowns==1 && suspends==1 && wakes==1);
     loss();
     std::puts("PASS Hamoa XR10 rotation, latch-only retirement, PM, stale ticket, bounded GOP retry, grant loss");
 }

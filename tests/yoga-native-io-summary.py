@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Synthetic heartbeats and CRC snapshots only. No device or boot media needed."""
+import json
+from pathlib import Path
+from runpy import run_path
+import struct
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import zlib
+
+tools = Path(__file__).resolve().parents[1] / "tools"
+cli = tools / "yoga-native-io-summary.py"
+summary = run_path(str(cli))["summarize"]
+reader = run_path(str(tools / "read-yoga-boot-log.py"))
+
+
+def beat(tick, fields, stamp=None):
+    return f"[{tick*2000000 if stamp is None else stamp}us] Yoga writer: tick={tick} {fields}\n".encode()
+
+
+def kbd(irq, edges="ykb_down=4 ykb_up=4", hold="0/0/84/0"):
+    return f"ykb_state=32 ykb_frames=9 ykb_irq={irq} {edges} ykb_hold={hold}"
+
+
+def screen(flips, copies, gen=3):
+    return (f"fb_gen={gen} fb_mdss=18/0/0/0 fb_dp3=12/91/89960/140/0 "
+            f"fb_flip={flips} gpu_ready=30 gpu_wait=7 gpu_na=2 gpu_sw=4/1/2 "
+            f"xr10_copies={copies} xr10_changed=2")
+
+
+a = beat(60, kbd("1/5/4/0", "ykb_down=4 ykb_up=3", "1/33/72/0") + " " +
+         screen("1/2/2/0/0", 7))
+b = beat(61, kbd("1/6/5/0") + " " + screen("1/16/15/0/0", 7) +
+         " ytp_evt=5/3/20/2/1 ykb_sync=3/2/0/1 unrelated=PRIVATE_USAGE")
+result = summary(b"PRIVATE_ID\n" + a + b)
+assert result["keyboard"]["irq"]["path"] == "irq_reports"
+assert result["keyboard"]["balance"] == "balanced" and result["keyboard"]["sync"]["released"] == 1
+assert result["display"]["dp3"]["measured_milli_hz"] == 89960
+assert result["interval"]["release_observed_balanced_at_end"]
+assert result["interval"]["activity"] == "flip_confirmed"
+assert result["interval"]["fb_flip"]["confirmed"] == 13
+assert result["interval"]["ykb_irq"] == dict(wakes=1, reports=1, fallbacks=0)
+assert result["counters"]["gpu_sw"] == (4, 1, 2) and "PRIVATE" not in json.dumps(result)
+assert summary(a)["keyboard"]["balance"] == "held"
+assert summary(a+a+b+b) == result  # exact repeats are idempotent
+
+for irq, path in (("1/0/0/0", "armed_only"), ("1/4/0/0", "irq_wakes_only"),
+                  ("4/12/3/1", "poll_fallback"), ("8/0/0/0", "irq_not_admitted"),
+                  ("0/0/0/0", "no_irq_observed"), ("1/0/2/0", None), ("250/1/0/0", None)):
+    assert summary(beat(10, kbd(irq)))["keyboard"]["irq"]["path"] == path
+for hold in ("1/300/400/1", "0/1/1/0", "0/0/0/1"):
+    keyboard = summary(beat(10, kbd("1/1/1/0", "ykb_down=2 ykb_up=2", hold)))["keyboard"]
+    assert keyboard["balance"] == ("balanced" if hold == "0/0/0/1" else None)
+old = summary(beat(5, "ykb_state=33 ykb_frames=0 ykb_why=21 yinput_denial=4 xr10_copies=4"))
+assert old["keyboard"]["phase"] == "retired" and old["keyboard"]["reason"] == 21
+assert old["keyboard"]["balance"] is old["keyboard"]["irq"] is old["display"]["dp3"] is None
+assert old["counters"] == {"xr10_copies": 4}
+assert summary(beat(10, "ykb_state=261 ykb_frames=0"))["keyboard"]["phase"] == "start_failed"
+early = b"[1us] Yoga MDSS: stage=14 epoch=77 native=0 dma=8\n"
+assert summary(early)["mdss_log"] == dict(stage="NoDomain", native=False, dma="NotIdentity")
+assert summary(early)["tick"] is None and summary(early[:-1])["mdss_log"] is None
+timing = summary(early + beat(5, "fb_mdss=17/15/0/1 fb_dp3=8/0/0/1/0 fb_flip=0/0/0/0/0"))
+assert timing["display"]["mdss"]["names"] == dict(stage="Timing", reject="NoBuffers",
+                                                 dma="None", buffer="NoReservation")
+assert timing["display"]["dp3"]["measured_milli_hz"] is None
+for dp in ("12/0/90000/1/0", "12/80/80000/100/0", "9/99/90000/3/0", "0/0/0/0/0"):
+    assert summary(beat(65, "fb_dp3="+dp))["display"]["dp3"]["measured_milli_hz"] is None
+
+for flips, copies, activity in (("1/2/2/1/0", 8, "gop_restored"),
+                                 ("1/2/2/0/0", 9, "gop_xr10_copy"),
+                                 ("1/3/3/1/0", 7, "mixed"), ("1/3/3/0/0", 9, "mixed")):
+    assert summary(a + beat(61, screen(flips, copies)))["interval"]["activity"] == activity
+for tail in (beat(61, screen("1/2/1/0/0", 7)), beat(61, screen("1/2/2/0/0", 6)),
+             beat(61, screen("1/2/3/0/0", 7)), beat(61, screen("1/2/2/0/0", 7, gen=4)),
+             beat(61, "ykb_up=1"), beat(61, "ykb_state=32"), beat(62, "ykb_up=9"),
+             beat(60, "ykb_up=4", 121000000), b"[5 bytes omitted]\n"+b,
+             b"Darwin Kernel Version 27\n"+b, b"[1us] Restarted\n"+b,
+             beat(61, "ykb_up=2 ykb_up=3"), b[:-1], a.replace(b"ykb_up=3", b"ykb_up=2")):
+    assert summary(a + tail)["interval"] is None
+for value in ("ykb_irq=1/0/1", "ykb_irq=1/65536/0/1", "fb_dp3=1/2/3/4/5 fb_dp3=1/2/3/4/5",
+              "fb_mdss=1/2/3/256", "gpu_ready=-1", "gpu_ready=🔴", "xr10_changed=18446744073709551616",
+              "ykb_frames=4294967296", "ykb_up=1 " + "x"*4096, "record_omitted=1"):
+    assert summary(a + beat(61, value))["tick"] is None
+for size in (2046, 4094):
+    clipped = beat(61, "ykb_up=1")[:-1].ljust(size, b" ") + b"\n"
+    assert summary(a + clipped)["tick"] is None
+assert summary(beat(61, "x"*2250 + " ykb_up=24"))["keyboard"]["up"] == 24
+assert summary(beat(61, "fb_mdss=17/14/15/0"))["display"]["mdss"]["names"]["dma"] == "Bypass"
+assert summary(a + b"[50 bytes omitted]\n")["keyboard"]["irq"] is None
+assert summary(early + b"Darwin Kernel Version 27\n")["mdss_log"] is None
+assert summary(a + beat(61, "gpu_ready=4"))["keyboard"]["irq"] is None
+for x, y in ((55, 60), (60, 61), (111, 112), (112, 116)):
+    assert summary(beat(x, "ykb_frames=2") + beat(y, "ykb_frames=7"))["interval"]["ykb_frames"] == 5
+
+# Exercise both CLI inputs and the reader's real CRC and prior-slot selection.
+def run(*opts, stdin=b""):
+    return json.loads(subprocess.check_output([sys.executable, "-B", str(cli), *opts], input=stdin))
+
+
+block, slot = reader["BLOCK"], reader["SLOT"]
+raw = bytearray(block + 2*slot)
+struct.pack_into("<8s16xI", raw, 0, b"YOGALOG1", len(raw)//block)
+for i, payload in enumerate((a, a+b)):
+    offset = block + i*slot
+    struct.pack_into("<8sQQIIII", raw, offset, b"YOGASNP1", 17+i, len(payload), len(payload),
+                     zlib.crc32(payload), i, 0)
+    raw[offset+block:offset+block+len(payload)] = payload
+with TemporaryDirectory() as tmp:
+    source = Path(tmp) / "synthetic.bin"
+    source.write_bytes(raw)
+    decoded = subprocess.check_output([sys.executable, "-B", str(tools / "read-yoga-boot-log.py"),
+                                       str(source)], stderr=subprocess.DEVNULL)
+    assert run(stdin=decoded) == json.loads(json.dumps(result))
+    assert run("--snapshot", source) == dict(run(stdin=decoded), snapshot=18, panic=True)
+    assert run("--snapshot", source, "--previous") == dict(run(stdin=a), snapshot=17, panic=False)
+    raw[-slot+block] ^= 1
+    source.write_bytes(raw)
+    assert run("--snapshot", source)["snapshot"] == 17
+    source.write_bytes(decoded)
+    assert run("--decoded", source) == run(stdin=decoded)
+print("PASS native IO evidence, edge balance, IRQ fallback, timing/flip/GOP, resets, redaction and CRC")
