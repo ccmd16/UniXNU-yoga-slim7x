@@ -11,7 +11,12 @@
 #include <utility>
 using IOOptionBits=unsigned;
 static constexpr IOOptionBits kIOMapAnywhere=1,kIOMapInhibitCache=2,kIOMapReadOnly=4;
-struct OSObject { virtual ~OSObject()=default; };
+struct OSObject {
+  virtual ~OSObject()=default;
+  unsigned refs=1;
+  void retain(){++refs;}
+  void release(){assert(refs>1);--refs;}
+};
 struct OSData: OSObject {
   std::vector<unsigned char> bytes;
   OSData(const void *v, size_t n):bytes((const unsigned char*)v,(const unsigned char*)v+n){}
@@ -19,20 +24,32 @@ struct OSData: OSObject {
   const void *getBytesNoCopy() const{return bytes.data();}
 };
 #define OSDynamicCast(T,p) dynamic_cast<T*>(p)
+class IOWorkLoop;
 class IOService: public OSObject {
 public:
   bool inactive=false, allowOpen=true, ordinary=false;
   IOService *forClient=nullptr,*parent=nullptr;
   std::map<std::string,OSData> props;
   bool isInactive()const{return inactive;}
-  void retain(){}
-  void release(){}
   IOService *getProvider()const{return parent;}
   bool open(IOService *c,unsigned,void*){if(!allowOpen || forClient)return false;forClient=c;return true;}
-  bool isOpen(IOService *c)const{return forClient==c;}
+  bool isOpen(IOService *c)const{return c ? forClient==c : forClient!=nullptr;}
   void close(IOService *c){assert(forClient==c);forClient=nullptr;}
   unsigned getDeviceMemoryCount()const{return ordinary?1:0;}
-  OSData *getProperty(const char *k){auto i=props.find(k);return i==props.end()?nullptr:&i->second;}
+  std::map<std::string,OSObject*> objects;
+  OSObject *getProperty(const char *k){
+    auto o=objects.find(k); if(o!=objects.end()) return o->second;
+    auto i=props.find(k);return i==props.end()?nullptr:&i->second;
+  }
+  OSObject *copyProperty(const char *k){auto *o=getProperty(k);if(o)o->retain();return o;}
+  int trigger=1;
+  int getInterruptType(int index,int *type) {assert(index==0);*type=trigger;return 0;}
+  virtual bool start(IOService*){return true;}
+  virtual void stop(IOService*){}
+  virtual void free(){}
+  virtual IOWorkLoop *getWorkLoop() const {return nullptr;}
+  void setProperty(const char*,unsigned,unsigned){}
+  void setProperty(const char*,const OSObject*){}
   template<class T>void put(const char *k,const T &t){props.insert_or_assign(k,OSData(&t,sizeof(t)));}
 };
 struct IOPlatformDevice: IOService {};
@@ -286,6 +303,8 @@ bool yoga_event_pointer_deliver(void*,const yoga_legacy_pointer_report *r) {
 }
 void yoga_event_pointer_stop(void*) {++stops;}
 
+#include "yoga-keyboard-irq-model.h"
+
 static void sweepRelease(const IOPlatformDevice &board) {
   // Recreate the paired controller, client and reservation for every trial.
   // A quarantined board cannot legally be reused by another owner.
@@ -420,6 +439,7 @@ int main() {
  pointerOpt=paired;
 #ifdef YOGA_RELATIVE_EVENT_TRIAL
  if(argc==2 && !strcmp(argv[1],"sweep-release")) {
+    exerciseKeyboardIrq(nub);
     sweepRelease(nub);
     return 0;
  }

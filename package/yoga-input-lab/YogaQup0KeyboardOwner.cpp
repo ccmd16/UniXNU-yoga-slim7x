@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 #include "YogaQup0KeyboardNative.h"
+#include "YogaKeyboardIrq.h"
 #include "YogaLedPump.h"
-#include <IOKit/IOCommandGate.h>
+#ifndef YOGA_QUP0_HOST_TEST
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOWorkLoop.h>
 #include <libkern/OSKextLib.h>
@@ -17,6 +18,7 @@ extern "C" void yoga_qup0_owner_static_init(void)
 extern "C" void yoga_qup0_pointer_static_init(void)
     __asm__("__GLOBAL__sub_I_YogaNativeEventPointer.cpp");
 #endif
+#endif
 
 static uint32_t gYogaKbdPhase=0;
 static uint32_t gYogaKbdFrames=0;
@@ -24,6 +26,10 @@ static uint64_t gYogaKeyPoll;
 static uint64_t gYogaKeyAttention;
 static uint64_t gYogaKeySync;
 static uint64_t keyHold;
+static uint64_t keyIrq;
+extern "C" uint64_t yoga_key_irq_snapshot() {
+    return __atomic_load_n(&keyIrq,__ATOMIC_ACQUIRE);
+}
 extern "C" uint64_t yoga_key_hold_snapshot() {
     return __atomic_load_n(&keyHold,__ATOMIC_ACQUIRE);
 }
@@ -89,10 +95,19 @@ class YogaQup0KeyboardOwner final : public IOService {
     yoga::keylease::NativeKeyboardTransport device;
     IOWorkLoop *loop=nullptr;
     IOTimerEventSource *timer=nullptr;
-    IOCommandGate *command=nullptr;
-    bool timerAdded=false,commandAdded=false,attempted=false,stopping=false;
+    bool timerAdded=false,attempted=false,stopping=false;
     yoga::keylease::InputCadence cadence;
     yoga::keylease::KeyHold held;
+    yoga::keylease::KeyboardIrq irq;
+    uint64_t nextOffer=0, releasedAt=0;
+    void recordIrq() {
+        __atomic_store_n(&keyIrq,irq.snapshot(),__ATOMIC_RELEASE);
+    }
+    void stopInterrupts() {
+        irq.disable(yoga::keylease::KeyboardIrq::Stopped);
+        recordIrq();
+        if(timer) timer->cancelTimeout();
+    }
     uint64_t lastPoll=0, peakGap=0, peakWork=0;
     uint32_t latePolls=0;
     void measure(uint64_t start,uint64_t finish) {
@@ -158,8 +173,22 @@ class YogaQup0KeyboardOwner final : public IOService {
             __atomic_add_fetch(&openFrames,frames,__ATOMIC_RELAXED);
     }
     static void fired(OSObject *self,IOTimerEventSource *) {
+        service(self,nullptr);
+    }
+    static void interrupted(OSObject *self,IOInterruptEventSource *sender,int) {
+        // XNU masks a level source before queuing this gated action. One
+        // bounded drain is sufficient even when event counts coalesce.
+        if(sender) service(self,sender);
+    }
+    static void service(OSObject *self,IOInterruptEventSource *sender) {
         auto *owner=OSDynamicCast(YogaQup0KeyboardOwner,self);
-        if(!owner || owner->stopping || !owner->timer) return;
+        if(!owner || !owner->timer) return;
+        if(owner->stopping || owner->device.retired) {
+            owner->stopInterrupts();
+            return;
+        }
+        auto &irq=owner->irq;
+        if(sender && !irq.begin(sender)) {owner->recordIrq(); return;}
         unsigned delay=2;
         if(!owner->attempted) {
             owner->attempted=true;
@@ -185,6 +214,7 @@ class YogaQup0KeyboardOwner final : public IOService {
             owner->recordInputStages();
             __atomic_store_n(&keyboardInit,dev.initStep|(dev.resetAck<<8)|(uint32_t(init)<<16),__ATOMIC_RELEASE);
             if(init!=YOGA_SNAP_OK) {
+                owner->stopInterrupts();
                 __atomic_store_n(&gYogaInputFirstDenial,dev.worker.input.first_denial,__ATOMIC_RELEASE);
                 dev.stopSerialized(false);
                 owner->recordInputStages();
@@ -193,6 +223,7 @@ class YogaQup0KeyboardOwner final : public IOService {
             }
             if(wait) {
                 if(owner->timer->setTimeoutMS(wait)!=kIOReturnSuccess) {
+                    owner->stopInterrupts();
                     dev.stopSerialized();
                     owner->recordInputStages();
                     yogaKbdPhase(33u|(uint32_t(YOGA_IR_TIMER)<<16));
@@ -201,7 +232,25 @@ class YogaQup0KeyboardOwner final : public IOService {
             }
             const auto priorWithdrawn=dev.worker.input.withdrawn;
             const auto start=dev.micros(&dev);
-            auto result=owner->device.pollSerialized();
+            if(!sender) {
+                using Irq=yoga::keylease::KeyboardIrq;
+                if(irq.state==Irq::Polling && start>=owner->nextOffer &&
+                   dev.worker.input.report.descriptor.vendor_id==0x048d &&
+                   dev.worker.input.route.keyboard_ready) {
+                    owner->nextOffer=start+1000000;
+                    irq.offer(owner->getProvider(),owner,owner->loop,interrupted,start);
+                    owner->recordIrq();
+                }
+                // Unregister outside of the interrupt callback itself.
+                if(irq.source && irq.state!=Irq::Active) irq.detach();
+            }
+            // Keep the next make in a typing burst on the prepared path
+            // even on firmware without an interrupt domain. Budget this by
+            // elapsed time: an idle poll, IRQ or touch must not extend it.
+            const bool recent=owner->releasedAt && start>=owner->releasedAt &&
+                              start-owner->releasedAt<32000;
+            if(!recent) owner->releasedAt=0;
+            auto result=dev.pollSerialized(sender!=nullptr || recent);
 #if defined(YOGA_RELATIVE_EVENT_TRIAL)
             if(result!=YOGA_INPUT_RETIRED && !owner->pumpLeds()) result=YOGA_INPUT_RETIRED;
 #endif
@@ -238,6 +287,7 @@ class YogaQup0KeyboardOwner final : public IOService {
             owner->recordKeyFrames(frames);
             __atomic_store_n(&keyHold,owner->held.observe(k.route.keys,finish,issue),__ATOMIC_RELEASE);
             if(result==YOGA_INPUT_RETIRED) {
+                owner->stopInterrupts();
                 owner->setProperty("yoga-kbd-retired",kOSBooleanTrue);
                 const auto &input=owner->device.currentInput();
                 const uint32_t why=input.retire_reason;
@@ -245,35 +295,37 @@ class YogaQup0KeyboardOwner final : public IOService {
                 yogaKbdPhase(33u | ((why ? why : uint32_t(YOGA_IR_INACTIVE))<<16));
                 return;
             }
+            if(frames) owner->releasedAt=yoga_key_held(&k.route.keys)?0:finish;
+            if(irq.source) {
+                irq.finish(sender!=nullptr,frames,finish);
+                owner->recordIrq();
+            }
             delay=owner->cadence.delayMs(start,finish,frames || pointerReport || dev.initPublished,
-                                          priorWithdrawn!=k.withdrawn);
+                                          priorWithdrawn!=k.withdrawn || sender);
         }
         if(owner->timer->setTimeoutMS(delay)!=kIOReturnSuccess) {
+            owner->stopInterrupts();
             owner->device.stopSerialized();
             owner->recordInputStages();
             yogaKbdPhase(33u | (uint32_t(YOGA_IR_TIMER)<<16));
         }
     }
     static IOReturn quiet(OSObject *self,void *,void *,void *,void *) {
-        auto *owner=OSDynamicCast(YogaQup0KeyboardOwner,self);
-        if(!owner) return kIOReturnBadArgument;
+        auto *owner=static_cast<YogaQup0KeyboardOwner *>(self);
         owner->stopping=true;
-        if(owner->timer) owner->timer->cancelTimeout();
+        owner->stopInterrupts();
+        owner->irq.detach();
         owner->device.stopSerialized();
         owner->recordInputStages();
         return kIOReturnSuccess;
     }
     void disposeSources() {
+        irq.detach();
         if(timer) {
             timer->cancelTimeout();
             if(timerAdded) loop->removeEventSource(timer);
             timerAdded=false;
             timer->release();timer=nullptr;
-        }
-        if(command) {
-            if(commandAdded) loop->removeEventSource(command);
-            commandAdded=false;
-            command->release();command=nullptr;
         }
         if(loop) {loop->release();loop=nullptr;}
     }
@@ -288,9 +340,8 @@ public:
         // lab profile must explicitly select the compact ykb flag.
         if(!yoga::keylease::ResourceClaim::match(nub) || !IOService::start(nub)) return false;
         loop=IOWorkLoop::workLoop();
-        if(loop) {command=IOCommandGate::commandGate(this,quiet);timer=IOTimerEventSource::timerEventSource(this,fired);}
-        commandAdded=command && timer && loop->addEventSource(command)==kIOReturnSuccess;
-        timerAdded=commandAdded && loop->addEventSource(timer)==kIOReturnSuccess;
+        if(loop) timer=IOTimerEventSource::timerEventSource(this,fired);
+        timerAdded=timer && loop->addEventSource(timer)==kIOReturnSuccess;
         if(!timerAdded) {disposeSources();IOService::stop(nub);return false;}
         // This work loop runs no bus I/O until the explicit guarded start.
         // No waits, registration work or I2C logic run on the boot thread.
@@ -300,17 +351,9 @@ public:
         return true;
     }
     void stop(IOService *nub) override {
-        if(command && commandAdded && command->runAction(quiet)!=kIOReturnSuccess) {
-            // Removing the source goes through the same work-loop gate.
-            // No callback can re-arm after it is detached, even if the
-            // command gate is being torn down by its provider.
-            if(timer && timerAdded) {
-                timer->cancelTimeout();
-                (void)loop->removeEventSource(timer);
-                timerAdded=false;
-            }
-            (void)quiet(this,nullptr,nullptr,nullptr,nullptr);
-        }
+        // IOWorkLoop::runAction takes the same gate as the timer and
+        // IRQ. Do not tear down an event source from an ungated fallback.
+        if(loop) (void)loop->runAction(quiet,this);
         disposeSources();
         IOService::stop(nub);
     }
@@ -321,6 +364,7 @@ public:
 };
 OSDefineMetaClassAndStructors(YogaQup0KeyboardOwner,IOService)
 
+#ifndef YOGA_QUP0_HOST_TEST
 /* Verified prepare/attach function; no eager caller in this translation
  * unit. The lab build strips the owner's automatic static init. */
 extern "C" IOService *yoga_qup0_attach_keyboard_owner(IOService *nub) {
@@ -389,3 +433,4 @@ extern "C" void yoga_qup0_bootstrap(void) {
      * device record leaves the kernel. */
     (void)lifetime;
 }
+#endif

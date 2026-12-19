@@ -108,7 +108,9 @@ struct NativeKeyboardTransport {
     static bool exclusive(void *p) {const auto *x=self(p);return x && x->writeView && !x->retired && x->resource.stillOwns();}
     static bool stableClock(void *p) {return exclusive(p) && self(p)->resource.liveTiming()==Timing::Good;}
     static int attention(void *p,enum yoga_snap_hid_target target) {
-        if(!exclusive(p)) return -1;
+        // Each constituent GPIO read below calls stillOwns(). The former
+        // extra precheck repeated the GIC scan before the very first read.
+        if(!p || self(p)->retired || !self(p)->writeView) return -1;
 #if defined(YOGA_RELATIVE_EVENT_TRIAL)
         if (target != self(p)->pair.selected) return -1;
         const int ready=target==YOGA_SNAP_TOUCHPAD && self(p)->usePointer ?
@@ -683,12 +685,16 @@ struct NativeKeyboardTransport {
 #endif
         return YOGA_SNAP_OK;
     }
-    enum yoga_input_poll pollSerialized() {
+    enum yoga_input_poll pollSerialized(bool prepareKeyboard=false) {
         if(retired || !writeView) return YOGA_INPUT_RETIRED;
         enum yoga_input_poll result;
 #if defined(YOGA_RELATIVE_EVENT_TRIAL)
         if(usePointer) {
             modeAttention=false;
+            // Wake is a scheduling hint, never an authorization to issue a
+            // read. Prepare before sampling the short pulse and still check
+            // the real GPIO before RX length and again before CMD0.
+            if(prepareKeyboard && !pair.ready_polls) pair.ready_polls=1;
             result=yoga_poll_pair(&pair,&worker,&pointer,wire,sizeof(wire));
             if(result!=YOGA_INPUT_RETIRED && initStep>=4 && (!pumpMode() || !checkHeld())) {
                 pair.retired=true;
@@ -697,10 +703,13 @@ struct NativeKeyboardTransport {
         } else
 #endif
         {
-            const int ready=yoga_poll_attention(&worker.input);
+            const bool prepare=prepareKeyboard || yoga_key_held(&worker.input.route.keys);
+            const int ready=prepare?1:yoga_poll_attention(&worker.input);
             if(ready==0) return YOGA_INPUT_IDLE;
+            worker.input.keyboard_ready_poll=prepare;
             result=ready<0 ? YOGA_INPUT_RETIRED :
                 yoga_keyboard_worker_poll(&worker,wire,sizeof(wire));
+            worker.input.keyboard_ready_poll=false;
         }
         if(result==YOGA_INPUT_RETIRED) stopSerialized(false);
         return result;
