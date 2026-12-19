@@ -13,9 +13,15 @@ Native **macOS 27.3 (`26C5035r`, arm64e, EL1 4 KiB XNU)** bring-up repository fo
 | **USB** | Qualcomm DWC3 (`QcomDwc3`) |
 | **Firmware** | Native Lenovo/Qualcomm ARM64 UEFI (no Mu-Silicium firmware port required) |
 
-## Bring-up Stages
+## Current evidence
 
-- **Stage 1 (Current)**: Format 2 device repository, `yoga_slim7x.dts`, `macos-27.3-26C5035r` EL1 4 KiB kernel + `DarwinBoot` + `GopFramebuffer` (`vc-text=1`) console output via external USB ESP.
+[Yoga #130 review, upstream choices and offline reproduction](docs/yoga-130-review.md)
+covers the external-root desktop, lost keyboard releases, XR10 corruption and the remaining MDSS handoff.
+The local driver changes have only been exercised offline. Hardware: NOT RUN.
+
+## Bring-up areas
+
+- **Stage 1**: Format 2 device repository, `yoga_slim7x.dts`, `macos-27.3-26C5035r` EL1 4 KiB kernel + `DarwinBoot` + `GopFramebuffer` (`vc-text=1`) console output via external USB ESP.
 - **Stage 2**: Storage & Root mount (`QcomDwc3` external USB root first, followed by PCIe NVMe).
 - **Stage 3**: Adreno X1-85 GPU hardware acceleration via `UniXNU/Adreno740` + `UniXNU/NativeMetal`.
 - **Stage 4**: WCN7850 Wi-Fi 7 (`Ath12kWifi`), Bluetooth (`QcaBluetooth`), I2C-HID keyboard/touchpad, and power/battery.
