@@ -14,8 +14,17 @@ struct DisplaySample {
     unsigned striped, unstable, generations;
     unsigned waits, ready, unavailable;
     uint64_t planeBase,planeOffset,planePitch,planeElement;
-    unsigned planeBad;
+    unsigned planeBad, gopWcRequested;
+    uint64_t largeCopies, largeTicks, largeBytes;
 };
+
+// Only the firmware colour raster, never controller registers or IOSurfaces.
+// Same write-only arrangement as sqlsec X1EGopDisplay.cpp b7eb8dd7.
+inline bool yogaGopRaster(uint64_t address, uint64_t pitch, uint64_t width, uint64_t height)
+{
+    return address && !(address & 4095u) && width==2944 && height==1840 &&
+           pitch==11776 && address<=UINT64_MAX-11776ull*1840;
+}
 
 enum class Xr10FenceDecision : uint8_t { CpuOnly, Ready, Waiting, NoRetry };
 

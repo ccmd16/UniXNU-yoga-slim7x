@@ -7,6 +7,12 @@
 static void panelMode()
 {
     constexpr uint32_t width = 2944, height = 1840, pixels = width * height;
+    assert(yoga::yogaGopRaster(0xe4800000,11776,width,height));
+    assert(!yoga::yogaGopRaster(0,11776,width,height));
+    assert(!yoga::yogaGopRaster(0xe4800004,11776,width,height));
+    assert(!yoga::yogaGopRaster(0xe4800000,12288,width,height));
+    assert(!yoga::yogaGopRaster(0xe4800000,11776,width,1839));
+    assert(!yoga::yogaGopRaster(UINT64_MAX-4095,11776,width,height));
     static uint32_t source[pixels + pixels / 4], dest[pixels + 1], shadow[pixels];
     auto draw = [&](bool valid) {
         return yoga::copyXr10Rows(dest, pixels * 4, width * 4, source, sizeof(source),

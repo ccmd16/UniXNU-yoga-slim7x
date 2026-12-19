@@ -89,3 +89,46 @@ Verify exclusive ownership, IRQ reservation, clocks, idle bus, empty FIFOs
 and the exact staged RX length before restoring the saved length. Recheck
 the original state before returning idle. Do not issue a bus command or
 retry in this tick. Unreadable GPIO and failed rollback remain terminal.
+
+## Read-only Precision Touchpad report qualification
+
+The same 83ED trackpad advertises the relative-mouse collection (`0x06`) and
+a separate Precision Touchpad collection (`0x01`). The shared input session
+still only publishes `0x06`. While binding the admitted mouse path, it now
+optionally qualifies `0x01` from the *live endpoint descriptor* and checks
+subsequent reports without publishing an event or saving coordinates. Failure
+to qualify that optional collection leaves ordinary mouse admission unchanged;
+this does not admit a precision-only device. In-memory counters distinguish
+checked, rejected and unqualified precision reports from delivered events.
+
+The checked-in adapter uses only the layout parser and the in-memory report
+decoder from the [donor], with its MIT notice. The pin already used by this
+project, Snapintosh `a33e9de7`, and sqlsec `b7eb8dd7` have identical blob IDs
+for the license, `hid-ptp.h`, `hid-ptp/layout.c` and `hid-ptp/engine.c`.
+The adapter does not compile the donor's feature switch or gesture engine,
+add hardware operations, alter the lease, log input, or claim that a packet
+is a complete multi-packet touch frame. The host test exercises the known
+Yoga report IDs and legacy shape with a capability-derived precision fixture.
+On the 83ED, Windows' [HID capability API][usages] and synthetic in-memory
+round trips identified 20-byte 0x01 reports: three 40-bit finger slots,
+16-bit scan time, count 0..5 and one click bit. Within each slot, the
+ID is three bits (0..5), X is 0..3141 and Y 0..1842. This is sufficient
+to demonstrate that the descriptor can describe a hybrid frame, not evidence
+the physical device transmitted one. The [hybrid protocol][hybrid] requires
+the first report to state the full count and later reports to have zero
+count and matching scan time. A zero-count report alone is ambiguous.
+The parser now counts an oversized-for-one-packet head and a zero-count
+candidate separately, rejects counts beyond the live descriptor bounds,
+and does not merge packets, save positions or dispatch either report type.
+Neither the raw hardware descriptor nor macOS report mode/arrival nor
+cursor/gesture behavior has been verified.
+
+In the optional input owner, the boot log field ytp_ptp records
+checked/rejected/unqualified/hybrid-head/zero-count/descriptor-currently-
+qualified, only when observed. Counts saturate at 4095 and survive transport
+stop; descriptor readiness clears. The existing ytp_obs field separately
+counts accepted, decoded and published events. Neither field reveals
+coordinates, IDs, absolute scan times, input bytes or user actions.
+
+[usages]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/hidpi/nf-hidpi-hidp_getvaluecaps
+[hybrid]: https://learn.microsoft.com/en-us/windows-hardware/design/component-guidelines/touchpad-buttons-report-level-usages

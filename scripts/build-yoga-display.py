@@ -48,7 +48,7 @@ def once(source, old, new):
 # 33e1ccbdc01a468db634ec8f6241743b627ede19 to a private copy.
 # The pinned ABI and Yoga CPU-copy completion contract remain unchanged.
 source_text = gop.read_text()
-if os.environ.get("GITHUB_REF") == "refs/heads/codex/yoga-83ed-present":
+if os.environ.get("GITHUB_REF") == "refs/heads/codex/yoga-83ed-input-v2":
     import subprocess
     import tempfile
     with tempfile.TemporaryDirectory() as scratch:
@@ -65,6 +65,15 @@ body = once(source_text, 'IOService *display=OSDynamicCast(IOService,object);', 
         }
         IOService *display=OSDynamicCast(IOService,object);
         if(display && !display->metaCast("IODisplay")) display=nullptr;""")
+# X1E firmware scanout is a pixel buffer. Keep the original map on a
+# different layout or an unavailable WC mapping. The existing code checks
+# the resulting physical address and extent before it can be used.
+body = once(body, 'IOMemoryMap *mapping=provider->mapDeviceMemoryWithIndex(0,kIOMapInhibitCache);',
+            """IOMemoryMap *mapping=nullptr;
+        if(yoga::yogaGopRaster(video.v_baseAddr,video.v_rowBytes,video.v_width,video.v_height))
+            mapping=provider->mapDeviceMemoryWithIndex(0,kIOMapWriteCombineCache);
+        const bool yogaWc=(mapping!=nullptr);
+        if(!mapping)mapping=provider->mapDeviceMemoryWithIndex(0,kIOMapInhibitCache);""")
 body = once(body, 'if(display && edid && display->init()) {', r"""
         const bool initialized=display && edid && edid->getLength()==256 && display->init();
         IOLog("Yoga panel: fallback=%u allocated=%u display=%u edid=%u init=%u\n",
@@ -254,13 +263,14 @@ body = once(body,
 body = once(body,
             'OSSafeReleaseNULL(bootMapping);bootMapping=mapping;mapping=nullptr;primary=video.v_display==1;',
             'OSSafeReleaseNULL(bootMapping);bootMapping=mapping;mapping=nullptr;primary=video.v_display==1;\n'
-            '                shadowValid=false;')
+            '                yoga_gop_mapped(yogaWc);shadowValid=false;')
 body = r'''#include "YogaXr10Scanout.h"
 #include "YogaColourPlane.h"
 extern "C" void yoga_colour_observed(uint64_t,uint64_t,uint64_t,uint64_t,bool);
 extern "C" bool yoga_flush_stripes(uintptr_t,uint64_t,void (*)(uintptr_t,unsigned));
 extern "C" bool yoga_copy_stripes(uintptr_t,uint64_t,void (*)(void *,unsigned),void *);
 extern "C" unsigned yoga_scanout_generation();
+extern "C" void yoga_gop_mapped(bool);
 extern "C" void yoga_xr10_unstable();
 extern "C" void yoga_xr10_fence(unsigned);
 extern "C" void yoga_xr10_copy_observed(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, bool);
@@ -270,7 +280,7 @@ static inline uint64_t yogaXrTicks() {
     return ticks;
 }
 ''' + body
-if os.environ.get('YOGA_OWNED_QUP0_BUILD') == '1' and os.environ.get('GITHUB_REF') == 'refs/heads/codex/yoga-83ed-present':
+if os.environ.get('YOGA_OWNED_QUP0_BUILD') == '1' and os.environ.get('GITHUB_REF') == 'refs/heads/codex/yoga-83ed-input-v2':
     body = '#define YOGA_IOSURFACE_PROVIDER 1\n' + body
 staged.write_text(body)
 script = once(driver.read_text(), 'from kernel_target import',
@@ -459,7 +469,7 @@ print(f'Yoga Ethernet: {len(eth_used)} original bindings, {eth_vt} matches {len(
 keyboard_audit = os.environ.get('YOGA_INERT_KEYBOARD_AUDIT')
 if keyboard_audit:
     require(os.environ.get('GITHUB_ACTIONS') == 'true' and
-            os.environ.get('GITHUB_REF') in ('refs/heads/lab/yoga-native-keyboard-source', 'refs/heads/codex/yoga-83ed-present'),
+            os.environ.get('GITHUB_REF') in ('refs/heads/lab/yoga-native-keyboard-source', 'refs/heads/codex/yoga-83ed-input-v2'),
             'keyboard prelink witness only in isolated CI')
     from runpy import run_path
     auditor = device / 'tools/qualify-yoga-hid-inert-link.py'
@@ -475,7 +485,7 @@ if keyboard_audit:
             'inert keyboard plan provenance and original kernelcache')
     hid_plan['check_no_mod_init'](obj.read_bytes(), True)
     late = folder / 'YogaNativeKeyboard.late.o'
-    paired = os.environ.get('GITHUB_REF') == 'refs/heads/codex/yoga-83ed-present'
+    paired = os.environ.get('GITHUB_REF') == 'refs/heads/codex/yoga-83ed-input-v2'
     if paired:
         pair_tool = device / 'tools/yoga-paired-link.py'
         late, pointer, owned_dir, native = run_path(str(pair_tool))['objects'](
@@ -498,6 +508,7 @@ if keyboard_audit:
             native = report['owned_provider_compile']['objects']
             owned_dir = folder / 'owned-input'
         expected = {'YogaQup0KeyboardOwner.o', 'YogaPhysicalInput.o', 'YogaOwnedInputSession.o',
+                    'YogaPrecisionTouchpad.o',
                     'YogaSnapI2CProof.o', 'YogaKeyboardWorker.o', 'geni-i2c.o',
                     'hid-rdesc.o', 'i2c-hid.o', 'hid-keyboard.o', 'hid-pointer.o'}
         if paired:

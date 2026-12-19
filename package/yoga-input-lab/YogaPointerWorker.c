@@ -84,6 +84,8 @@ enum yoga_input_poll yoga_pointer_worker_poll(struct yoga_pointer_worker *w,uint
             volatile uint8_t *wipe=report.bytes;
             for (unsigned i=0;i<sizeof(report.bytes);i++) wipe[i]=0;
         }
+        yoga_input_bump((w->input.retire_reason || status==YOGA_INPUT_FILTERED)?
+                        &w->input.counters.dropped:&w->input.counters.emitted);
     }
     clear_motion(w);
     if (transport==YOGA_INPUT_RETIRED || w->input.retire_reason || w->retired) {

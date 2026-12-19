@@ -34,6 +34,8 @@ uint64_t planeBase,planeOffset,planePitch,planeElement;
 uint64_t xr10FirstUs, xr10Copies, xr10Ticks, xr10StoredBytes;
 uint64_t xr10TotalTicks, xr10Changed, xr10Slow, xr10MapTicks, xr10FlushTicks;
 uint64_t xr10PathSlow, xr10SparedBytes, xr10RawCopies;
+unsigned gopWcRequested;
+uint64_t largeCopies, largeTicks, largeBytes;
 bool valid(const PE_Video &v) {
     return v.v_baseAddr && v.v_width && v.v_height && v.v_depth == 32 &&
            !v.v_rotate && v.v_width <= 16384 && v.v_height <= 16384 &&
@@ -212,6 +214,9 @@ void native_legacy_surface_rejected(uint64_t w, uint64_t h, uint32_t fmt, uint32
               w, h, fmt, planes, stride, allocation, bytes);
 }
 void native_legacy_copy_timing_observed(uint64_t,uint64_t) {}
+void yoga_gop_mapped(bool requested) {
+    __atomic_store_n(&gopWcRequested, unsigned(requested), __ATOMIC_RELEASE);
+}
 void yoga_xr10_copy_observed(uint64_t ticks, uint64_t bytes, uint64_t mapTicks,
                              uint64_t flushTicks, uint64_t sparedBytes, bool rawShadow)
 {
@@ -225,6 +230,12 @@ void yoga_xr10_copy_observed(uint64_t ticks, uint64_t bytes, uint64_t mapTicks,
     __atomic_add_fetch(&xr10TotalTicks, ticks, __ATOMIC_RELAXED);
     __atomic_add_fetch(&xr10MapTicks, mapTicks, __ATOMIC_RELAXED);
     __atomic_add_fetch(&xr10FlushTicks, flushTicks, __ATOMIC_RELAXED);
+    // Compare like-sized updates, independently of cursor-only intervals.
+    if (bytes >= 11776ull*1840*9/10) {
+        __atomic_add_fetch(&largeTicks,ticks,__ATOMIC_RELAXED);
+        __atomic_add_fetch(&largeBytes,bytes,__ATOMIC_RELAXED);
+        __atomic_add_fetch(&largeCopies,1,__ATOMIC_RELEASE);
+    }
     if (bytes) __atomic_add_fetch(&xr10Changed, 1, __ATOMIC_RELAXED);
     // More than one 60 Hz budget, not proof that a vblank was missed.
     if (ticks > 19200000u / 60u) __atomic_add_fetch(&xr10Slow, 1, __ATOMIC_RELAXED);
@@ -268,6 +279,10 @@ void yoga_display_sample(yoga::DisplaySample *out)
     out->waits=sample(fenceStats[1]);
     out->ready=sample(fenceStats[2]);
     out->planeBad=sample(planeBad);
+    out->gopWcRequested=sample(gopWcRequested);
+    out->largeCopies=__atomic_load_n(&largeCopies,__ATOMIC_ACQUIRE);
+    out->largeTicks=__atomic_load_n(&largeTicks,__ATOMIC_RELAXED);
+    out->largeBytes=__atomic_load_n(&largeBytes,__ATOMIC_RELAXED);
     out->planeBase=__atomic_load_n(&planeBase,__ATOMIC_RELAXED);
     out->planeOffset=__atomic_load_n(&planeOffset,__ATOMIC_RELAXED);
     out->planePitch=__atomic_load_n(&planePitch,__ATOMIC_RELAXED);

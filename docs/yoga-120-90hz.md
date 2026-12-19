@@ -85,6 +85,25 @@ without `--bench`.
    Do not reapply shader/compiler patches or claim effects on 90 Hz
    without separately measuring shader, GPU retirement and panel stages.
 
+### Actual 83ED panel timing reference
+
+Windows [monitor-source capability metadata](https://learn.microsoft.com/en-us/windows/win32/wmicoreprov/wmimonitorlistedsupportedsourcemodes)
+was read from the integrated 83ED panel; no refresh setting or device state was changed. The Adreno
+driver was reporting the low-rate mode, while the listed fractional modes
+show the actual advertised rates rather than an integer 59/89 display:
+
+| Active | Pixel clock | Htotal | Vtotal | Listed refresh |
+|---|---:|---:|---:|---:|
+| 2944 x 1840 | 522,540,000 Hz | 3024 | 2880 | 362875/6048 Hz (59.99917 Hz) |
+| 2944 x 1840 | 522,540,000 Hz | 3024 | 1920 | 362875/4032 Hz (89.99876 Hz) |
+
+These independent totals match the pinned same-board sqlsec DPU timing
+table. The nominal 90 Hz identity has an 11.111264 ms theoretical period.
+Do not reject a real high mode merely because an API truncates 89.998 Hz
+to 89. Match hardware mode readback by geometry/timing and verify actual
+vblanks, distinct frame latching and GPU render deadlines. The capability
+query proves neither the macOS-selected mode nor presentation cadence.
+
 Use a continuous distinct-frame workload for ≥60 s after warmup and capture
 consistent per-frame IDs and timestamps for render start, GPU completion,
 present submission and **hardware** latch, plus a lossless sequence of

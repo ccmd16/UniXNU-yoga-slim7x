@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Extract the newest verified XNU console snapshot from the Yoga USB log file."""
 import argparse
+import json
 from pathlib import Path
 import re
 import struct
@@ -86,11 +87,91 @@ def format_xr10(start, end, delta, counter_hz):
                 ("map_ms", "flush_ms", "copy_ms", "sum_ms"), timing)))
 
 
+_STAMP = re.compile(rb"^\[([0-9]{1,20})us\] ")
+_MATCH = re.compile(rb"Yoga storage proof: match role=(OS|SystemOS|App) "
+                    rb"seen=([0-9]{1,10}) ancestor=([01]) integrity=([01])")
+_PUBLISHED = re.compile(rb"NativeUfs: published (OS|SystemOS|App)")
+_FIRST = re.compile(rb"Yoga storage proof: first role=(OS|SystemOS|App) result=([01]) complete=([01])")
+
+
+def boot_evidence(payload):
+    """Summarize allowlisted records. A transport match is not a mounted volume.
+
+    Never expose free text or hardware, storage or account identifiers.
+    The writer's CRC checks integrity, not attestation or build identity.
+    """
+    def empty():
+        return {name: {"block_published": None, "media_published": None,
+                       "window_association": None, "first_read": None}
+                for name in ("OS", "SystemOS", "App")}
+
+    roles, timestamp, mount = empty(), None, None
+    mount_attempt = False
+    for line in payload.splitlines(keepends=True):
+        if not line.endswith(b"\n"):
+            continue  # A dropped or incomplete last line is never evidence.
+        line = line.rstrip(b"\r\n")
+        m = _STAMP.match(line)
+        tick = int(m[1]) if m else None
+        if m:
+            line = line[m.end():]
+        if (b"bytes omitted]" in line or line.startswith(b"Darwin Kernel Version ") or
+                (tick is not None and timestamp is not None and tick < timestamp)):
+            roles, timestamp, mount = empty(), None, None
+            mount_attempt = False
+        if tick is not None:
+            timestamp = tick
+        m = _PUBLISHED.fullmatch(line)
+        if m:
+            roles[m[1].decode("ascii")]["block_published"] = True
+            continue
+        m = _MATCH.fullmatch(line)
+        if m:
+            role = roles[m[1].decode("ascii")]
+            seen, owner, bad = map(int,m.groups()[1:])
+            if seen > 64:
+                continue
+            # A block service's start and matched IOMedia are different stages.
+            if owner and seen:
+                role["media_published"] = True
+            if bad or seen > 1 or (owner and not seen):
+                role["window_association"] = "conflict"
+            elif seen and owner and role["window_association"] is None:
+                # Existing search stops on the first known ancestor. Never claim
+                # globally unique UUIDs from a successful prefix of that search.
+                role["window_association"] = "reported_matching_ancestor"
+            continue
+        m = _FIRST.fullmatch(line)
+        if m:
+            role = roles[m[1].decode("ascii")]
+            if role["first_read"] is not None:
+                role["first_read"] = "conflict"
+            else:
+                role["first_read"] = "complete" if (m[2],m[3]) == (b"0",b"1") else "failed_or_short"
+            continue
+
+        # Apple public XNU bsd_init.c emits this breadcrumb only after the
+        # successful vfs_mountroot return. It still does not identify Data.
+        if line == b"bsd_init: vfs_mountroot":
+            mount_attempt, mount = True, None
+        elif re.fullmatch(rb"cannot mount root, errno = [0-9]{1,10}",line):
+            mount_attempt, mount = False, "kernel_reported_mount_failure"
+        elif line == b"bsd_init: calling VFS_ROOT" and mount_attempt:
+            mount_attempt, mount = False, "kernel_reached_vfs_root_after_mount"
+
+    return {"roles":roles, "stock_root_mount":mount, "selected_data_mount":None,
+            "launchd_started":None, "setup_assistant":None,
+            "note":"Null means unknown. Transport observations do not establish Apple policy or GUI progress."}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('log', type=Path)
     parser.add_argument('--previous', action='store_true', help='older verified slot, possibly the same boot')
-    parser.add_argument('--xr10', action='store_true',
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument('--boot-evidence', action='store_true',
+                        help='emit a bounded read-only storage and kernel observation summary')
+    output.add_argument('--xr10', action='store_true',
                         help='show XR10 interval averages, not panel FPS; default is the raw snapshot')
     parser.add_argument('--since-us', type=int, help='only pair samples at or beyond this boot timestamp')
     parser.add_argument('--counter-hz', type=int, help='physical timer tick rate for XR10 (default: Yoga 19200000)')
@@ -106,6 +187,9 @@ def main():
     except (OSError, ValueError) as error:
         parser.exit(1, f'{error}\n')
     print(f'Snapshot {seq}, panic={panic}', file=sys.stderr)
+    if args.boot_evidence:
+        print(json.dumps({"snapshot":seq,"panic":bool(panic),**boot_evidence(payload)},indent=2))
+        return
     if not args.xr10:
         sys.stdout.buffer.write(payload)
         return

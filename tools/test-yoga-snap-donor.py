@@ -49,7 +49,7 @@ def main():
         compiler = os.environ.get('CC', 'clang')
 
         lab = ROOT/'package/yoga-input-lab'
-        production = [lab/name for name in ('YogaSnapI2CProof.c', 'YogaPhysicalInput.c',
+        production = [lab/name for name in ('YogaSnapI2CProof.c', 'YogaPhysicalInput.c', 'YogaPrecisionTouchpad.c',
                       'YogaOwnedInputSession.c', 'YogaKeyboardWorker.c', 'YogaPointerWorker.c')]
         production.extend(src/name for name in SOURCES)
         cmd = [compiler, '-std=gnu11', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
@@ -62,7 +62,7 @@ def main():
         subprocess.run([compiler,'-std=c11','-O1','-g','-Wall','-Wextra','-Werror',
             '-fsanitize=address,undefined','-fno-sanitize-recover=all','-I',str(src),
             str(ROOT / 'tests/yoga-physical-input.c'),
-            str(ROOT / 'package/yoga-input-lab/YogaPhysicalInput.c'),
+            str(lab/'YogaPhysicalInput.c'), str(lab/'YogaPrecisionTouchpad.c'),
             *(str(src / p) for p in ('hid-rdesc.c','hid-keyboard.c','hid-pointer.c')), '-o', str(route)],
             check=True, timeout=90)
         subprocess.run([str(route)],check=True,timeout=60)
@@ -123,6 +123,11 @@ def main():
                             str(ROOT/'tests/yoga-qup0-resource-claim.cpp'), *units, '-o', str(probe)],
                            check=True, timeout=60)
             subprocess.run([str(probe)], check=True, timeout=120)
+            if flags:
+                for name in ('foreign','alias','denied','timeout','early','empty'):
+                    subprocess.run([str(probe),'init-'+name],check=True,timeout=20)
+                print("PASS keyboard control identity, command alias, denial quarantine and ack timeout")
+            subprocess.run([str(probe),'publisher-count'],check=True,timeout=20)
             for command in range(1,9 if flags else 5):
                 subprocess.run([str(probe),'probe',str(command)],check=True,timeout=20)
             for fault in ('drop','gpio','read','lease','command','clock','wait-lease','wait-overrun'):
@@ -160,7 +165,7 @@ def main():
                 '-fvisibility=hidden', '-std=c11', '-Wall', '-Wextra', '-Werror',
                 '-O2', '-I', str(shim), '-I', str(src)]
             files=[ROOT / 'package/yoga-input-lab/YogaSnapI2CProof.c',
-                   ROOT / 'package/yoga-input-lab/YogaPhysicalInput.c',
+                   lab/'YogaPhysicalInput.c', lab/'YogaPrecisionTouchpad.c',
                    ROOT / 'package/yoga-input-lab/YogaOwnedInputSession.c',
                    ROOT / 'package/yoga-input-lab/YogaKeyboardWorker.c',
                    ROOT / 'package/yoga-input-lab/YogaPointerWorker.c',

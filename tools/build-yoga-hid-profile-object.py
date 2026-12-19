@@ -193,7 +193,8 @@ def compile_owned_yoga(core, tree, donor, out, target, helpers, upstream, workdi
     need(c_workdir.is_relative_to(tree),"non-profile C compile directory")
     donor_src = donor / DONOR_SRC
     donor_names = ("geni-i2c.c","hid-rdesc.c","i2c-hid.c","hid-keyboard.c","hid-pointer.c")
-    owned_names = ("YogaPhysicalInput.c","YogaOwnedInputSession.c","YogaSnapI2CProof.c","YogaKeyboardWorker.c")
+    owned_names = ("YogaPhysicalInput.c","YogaPrecisionTouchpad.c","YogaOwnedInputSession.c",
+                   "YogaSnapI2CProof.c","YogaKeyboardWorker.c")
     if relative_event:
         owned_names += ("YogaPointerWorker.c",)
     names_paths = [(donor_src,n) for n in donor_names] + [(root,n) for n in owned_names]
@@ -330,8 +331,10 @@ def main():
             inputs[str(into.relative_to(includes))]=sha(into)
     donorheaders=includes/"snap-donor"
     donorheaders.mkdir()
-    for name in ("geni-i2c.h","hid-rdesc.h","i2c-hid.h","hid-keyboard.h","hid-pointer.h"):
+    for name in ("geni-i2c.h","hid-rdesc.h","i2c-hid.h","hid-keyboard.h","hid-pointer.h",
+                 "hid-ptp.h","hid-ptp/layout.c"):
         dest=donorheaders/name
+        dest.parent.mkdir(parents=True,exist_ok=True)
         dest.write_bytes(subprocess.check_output(
             ["git","-C",str(donor),"show",DONOR+":"+DONOR_SRC+"/"+name],timeout=10))
         inputs[str(dest.relative_to(includes))]=sha(dest)

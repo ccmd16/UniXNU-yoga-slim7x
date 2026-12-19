@@ -35,6 +35,9 @@ struct NativeKeyboardTransport {
 #endif
     struct yoga_snap_lease lease{};
     bool everWrote=false, retired=false;
+    uint32_t controlWord=0, initStep=0, resetAck=0;
+    uint64_t deadline=0;
+    bool sawEmpty=false, initPublished=false;
     Acquire lastClaim=Acquire::Disabled;
     uint32_t origTx=0, origRx=0, initialIrq=0;
     uint8_t descriptor[I2C_HID_MAX_RDESC]{}, wire[I2C_HID_MAX_INPUT]{};
@@ -99,6 +102,11 @@ struct NativeKeyboardTransport {
                     input.first_denial=SCOPED_GENI_DENY_CLOCK_SOURCE;
                 return false;
             }
+            if(x->controlWord) {
+                if(dev!=(YOGA_BOARD_KBD_ADDRESS<<GENI_I2C_ADDR_SHIFT) ||
+                   value!=((GENI_I2C_OP_WRITE<<GENI_OPCODE_SHIFT)|dev)) return false;
+                break;
+            }
             if((value!=((GENI_I2C_OP_READ<<GENI_OPCODE_SHIFT)|dev) &&
                 value!=((GENI_I2C_OP_WRITE<<GENI_OPCODE_SHIFT)|dev|GENI_I2C_STOP_STRETCH)))
                 return false;
@@ -107,14 +115,14 @@ struct NativeKeyboardTransport {
             if(!value || (value & ~GENI_IRQ_EVENTS)) return false;
             break;
         case GENI_I2C_TX_TRANS_LEN:
-            if(value!=2 && value!=x->origTx) return false;
+            if(value!=(x->controlWord?4u:2u) && value!=x->origTx) return false;
             break;
         case GENI_I2C_RX_TRANS_LEN:
             if(!value && value!=x->origRx) return false;
             if(value>I2C_HID_MAX_RDESC && value!=x->origRx) return false;
             break;
         case GENI_TX_FIFO:
-            if(value>UINT16_MAX) return false;
+            if(x->controlWord ? value!=x->controlWord : value>UINT16_MAX) return false;
             break;
         default:return false;
         }
@@ -201,6 +209,56 @@ struct NativeKeyboardTransport {
         if(usePointer && pair.selected==YOGA_SNAP_TOUCHPAD) return pointer.input;
 #endif
         return worker.input;
+    }
+    // Paired startup only. The two devices have already passed the full
+    // descriptor checks, but no input has been delivered. Leave the pointer
+    // in firmware mode. The owner timer supplies all long delays.
+    enum yoga_snap_result initializeKeys(unsigned &delayMs) {
+        delayMs=0;initPublished=false;
+#if defined(YOGA_RELATIVE_EVENT_TRIAL)
+        if(!usePointer || initStep>=4) return YOGA_SNAP_OK;
+        if(retired || !exclusive(this) || !worker.input.online || !pointer.input.online)
+            return YOGA_SNAP_UNOWNED;
+        pair.selected=YOGA_SNAP_KEYBOARD;
+        auto &s=worker.input;
+        const auto &d=s.report.descriptor;
+        // Windows QTEC0001 COL01 is VID 048D. Do not use the unrelated
+        // vendor 6243 extra wakeup, or issue controls to an unknown device.
+        if(d.vendor_id!=0x048d || !s.route.keyboard_ready) {
+            initStep=5;
+            return YOGA_SNAP_OK;
+        }
+        if(initStep==2) {
+            const int ready=yoga_poll_attention(&s);
+            if(ready<0) return YOGA_SNAP_REFUSED_IO;
+            if(ready) {
+                // A single owned read feeds both the control state machine and
+                // the existing input publisher. Never consume a real key as an ack.
+                enum yoga_input_marker marker=YOGA_MARK_NONE;
+                const auto rc=yoga_keyboard_worker_poll_marker(&worker,wire,sizeof(wire),&marker);
+                if(rc==YOGA_INPUT_RETIRED)
+                    return s.retire_reason>=YOGA_IR_TRANSPORT ?
+                        static_cast<yoga_snap_result>(s.retire_reason-YOGA_IR_TRANSPORT) :
+                        YOGA_SNAP_REFUSED_IO;
+                initPublished=(rc==YOGA_INPUT_FRAME);
+                if(marker==YOGA_MARK_RESET) resetAck=1;
+                else if(marker==YOGA_MARK_EMPTY) sawEmpty=true;
+            }
+            if(!resetAck && micros(this)<deadline) {delayMs=10;return YOGA_SNAP_OK;}
+            if(!resetAck) resetAck=sawEmpty?2:3; // timed out, with/without empty reports
+        }
+        if(initStep==3) {initStep=4;return YOGA_SNAP_OK;}
+        const bool reset=initStep==1;
+        controlWord=uint32_t(d.command_register) |
+            (uint32_t(reset?I2C_HID_OP_RESET:I2C_HID_OP_SET_POWER)<<24);
+        auto result=scoped_geni_keyboard_control(&yoga_qup_board_config,&lease,&d,reset,&s.first_denial);
+        controlWord=0;
+        if(result!=YOGA_SNAP_OK) return result;
+        ++initStep;
+        if(reset) deadline=micros(this)+1000000;
+        delayMs=reset?100:60;
+#endif
+        return YOGA_SNAP_OK;
     }
     enum yoga_input_poll pollSerialized() {
         if(retired || !writeView) return YOGA_INPUT_RETIRED;

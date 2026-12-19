@@ -276,6 +276,52 @@ int main(void) {
     CHECK(model.commands==retire && M.irq_en==0x33c0007e &&
           !KBD.power_on && !TPAD.power_on && !KBD.resets && !TPAD.resets &&
           !M.cancels && !M.aborts && !M.illegal_writes);
+    /* Real adapter over a simulated endpoint. Build the fixture from 83ED
+     * capability metadata, not a captured report or raw report descriptor. */
+    setup(); setup_qtec();
+    model.owner=true; model.irq_held=true;
+    uint8_t mixed[sizeof(qtec_mouse)+sizeof(qtec_ptp_shape_83ed)];
+    memcpy(mixed,qtec_mouse,sizeof(qtec_mouse));
+    memcpy(mixed+sizeof(qtec_mouse),qtec_ptp_shape_83ed,sizeof(qtec_ptp_shape_83ed));
+    uint8_t mixed_hid_desc[sizeof(md)];
+    memcpy(mixed_hid_desc,md,sizeof(md));
+    mixed_hid_desc[4]=(uint8_t)sizeof(mixed); mixed_hid_desc[5]=sizeof(mixed)>>8;
+    mixed_hid_desc[10]=22; mixed_hid_desc[11]=0;
+    dev_init(&TPAD,0x2c,mixed_hid_desc,mixed,sizeof(mixed));
+    TPAD.powered=1; TPAD.reg_desc=0x20;
+    report_sink=(struct stream_sink){.live=true};
+    struct yoga_input_session mixed_pad={0};
+    CHECK(yoga_input_bind(&mixed_pad,&permission,YOGA_SNAP_TOUCHPAD,&sink,descriptor,sizeof(descriptor))==YOGA_SNAP_OK);
+    CHECK(mixed_pad.precision.report_id==1);
+    CHECK(yoga_ptp_snapshot(&mixed_pad)==(1ull<<60));
+    uint8_t physical_ptp[20]={1,3,100,0,200,0,7,110,0,210,0,11,120,0,220,0,0x34,0x12,5,1};
+    dev_push(&TPAD,physical_ptp,sizeof(physical_ptp));
+    CHECK(yoga_input_poll_one(&mixed_pad,frame,sizeof(frame))==YOGA_INPUT_FILTERED);
+    physical_ptp[18]=0;physical_ptp[1]=15;physical_ptp[6]=19;physical_ptp[11]=0;
+    dev_push(&TPAD,physical_ptp,sizeof(physical_ptp));
+    CHECK(yoga_input_poll_one(&mixed_pad,frame,sizeof(frame))==YOGA_INPUT_FILTERED);
+    physical_ptp[18]=1;
+    dev_push(&TPAD,physical_ptp,sizeof(physical_ptp));
+    CHECK(yoga_input_poll_one(&mixed_pad,frame,sizeof(frame))==YOGA_INPUT_FILTERED);
+    physical_ptp[2]=0xff;physical_ptp[3]=0xff;
+    dev_push(&TPAD,physical_ptp,sizeof(physical_ptp));
+    CHECK(yoga_input_poll_one(&mixed_pad,frame,sizeof(frame))==YOGA_INPUT_FILTERED);
+    CHECK(mixed_pad.precision_hybrid_head==1 && mixed_pad.precision_zero_count==1 &&
+          mixed_pad.precision_checked==1 && mixed_pad.precision_rejected==1 &&
+          mixed_pad.counters.accepted==4 && !mixed_pad.counters.decoded &&
+          !report_sink.moves && !report_sink.scrolls);
+    for(unsigned i=0;i<mixed_pad.report.descriptor.max_input;++i) CHECK(!frame[i]);
+    dev_push(&TPAD,move,sizeof(move));
+    CHECK(yoga_input_poll_one(&mixed_pad,frame,sizeof(frame))==YOGA_INPUT_FRAME);
+    CHECK(mixed_pad.counters.decoded==1 && report_sink.moves==1 && report_sink.scrolls==1);
+    yoga_input_stop(&mixed_pad);
+    const uint64_t counts=1ull|(1ull<<12)|(1ull<<36)|(1ull<<48);
+    CHECK(!mixed_pad.precision.report_id && yoga_ptp_snapshot(&mixed_pad)==counts);
+    mixed_pad.precision_checked=YOGA_INPUT_COUNT_MAX;
+    CHECK(yoga_ptp_snapshot(&mixed_pad)==(counts|4095ull));
+    CHECK(!TPAD.power_on && !TPAD.resets && !M.illegal_writes);
+    puts("PASS: same gated session distinguishes 0x01 hybrid/zero/single/rejected without dispatch; 0x06 still publishes");
+
     /* Inaccessible GPIO and loss of ownership are always terminal. */
     for(unsigned test=0;test<4;test++) {
         setup(); model.owner=true; model.irq_held=true;

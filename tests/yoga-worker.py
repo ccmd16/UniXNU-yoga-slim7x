@@ -62,6 +62,15 @@ extern "C" uint64_t yoga_input_pair_snapshot() {
     return getenv("YOGA_TEST_RETIRED") ? (2ull << 32) | 17u : 0;
 }
 extern "C" uint32_t yoga_input_first_denial() { return 13; }
+extern "C" uint64_t yoga_keyboard_handshake() {return (2ull<<32)|0x104u;}
+extern "C" uint64_t yoga_input_stage_snapshot(unsigned endpoint) {
+ if(endpoint) return 0;
+ return 4ull|(3ull<<14)|(2ull<<28)|(1ull<<42)|(3ull<<56)|(4ull<<58);
+}
+extern "C" uint64_t yoga_ptp_stage_snapshot() {
+    return getenv("YOGA_TEST_RETIRED") ? 0xfffull | (1ull<<12) | (3ull<<24) |
+        (4ull<<36) | (5ull<<48) : 0;
+}
 extern "C" uint64_t yoga_key_edges() { return (2ull << 32) | 3; }
 extern "C" uint32_t yoga_isc_errors() { return 7; }
 extern "C" uint64_t yoga_key_poll_snapshot() {return 0x4000300020001ull;}
@@ -79,6 +88,9 @@ extern "C" unsigned test_yoga_bootstrap_count() { return calls; }
     _, _, strong = read_log(strong_log.read_bytes())
     assert b" ykb_state=32 ykb_frames=3" in strong and b" ykb_why=" not in strong
     assert b" ykb_down=3 ykb_up=2" in strong
+    assert b"ykb_init=4 ykb_ack=1 ykb_init_rc=0 ykb_open=2" in strong
+    assert b" ykb_obs=4/3/2/1/3/4 " in strong and b"ytp_obs=" not in strong
+    assert b"ytp_ptp=" not in strong
     assert b"ykb_cancel=1 ykb_empty=2 ykb_invalid=3 ykb_filtered=4 ykb_cancel_stage=0/0/1" in strong
     assert b"root_err=0 ram_err=0 isc_err=7" in strong
     assert b" data_pages=42 data_reason=3 data_short=1" in strong
@@ -96,6 +108,7 @@ extern "C" unsigned test_yoga_bootstrap_count() { return calls; }
     _, _, history = read_log(stopped.read_bytes())
     assert b" ytp_frames=" not in strong and b" yinput_denial=" not in strong
     assert b" ykb_state=33 ykb_frames=3 ytp_frames=17 yinput_endpoint=2 ykb_why=21 yinput_denial=13" in history
+    assert b" ytp_ptp=4095/1/3/4/5/0 " in history
     for mode, expected in enumerate((None, b"hid=map_failed", b"hid=read_failed hid_esr=101",
                                      b"hid_fifo_disable=5 hid_check=fifo_disabled hid_reg=100 hid_raw=5",
                                      b"hid_fifo_disable=0 hid_check=idle",
@@ -114,6 +127,7 @@ extern "C" unsigned test_yoga_bootstrap_count() { return calls; }
         _, _, text = read_log(log.read_bytes())
         early = next(row for row in text.splitlines() if b"Yoga writer: tick=5 " in row)
         assert b" ykb_state=" not in text and b" ykb_frames=" not in text
+        assert b"ykb_obs=" not in text and b"ytp_obs=" not in text
         assert (expected in early) if expected else (b" hid=" not in text)
         if mode < 9 or mode == 14:
             assert b" hid_lab=" not in text

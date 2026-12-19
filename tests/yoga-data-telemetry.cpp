@@ -49,7 +49,8 @@ static void SHA256_Final(uint8_t *p, SHA256_CTX *c) { memset(p, 0, 32); memcpy(p
 #include "YogaDataJournal.h"
 static uint8_t disk[32][4096];
 static int fail = -1;
-bool yogaJournalOpen(bool &enabled) { enabled = true; return true; }
+static bool mockJournalEnabled = true;
+bool yogaJournalOpen(bool &enabled) { enabled = mockJournalEnabled; return true; }
 bool yogaJournalIO(bool write, uint32_t block, uint8_t *p, uint32_t n) {
     assert(block && n && n <= 16 && block + n <= 32);
     if (write && int(block) == fail) return false;
@@ -91,6 +92,43 @@ static void journalTests() {
     id[1] = 1; boot(false);
     id[1] = 0; disk[2][0] ^= 1; boot(false);
 }
+
+static void persistencePairTests() {
+    Seed seed = {};
+    seed.first[512] = 0x33;
+    const uint8_t id[32] = {7};
+    constexpr bool modes[] = {false, true};
+    for (bool durable : modes) {
+        mockJournalEnabled = durable;
+        fail = -1;
+        memset(disk, 0, sizeof(disk));
+        for (bool reboot : modes) {
+            bool oom = false;
+            Descriptor bytes;
+            YogaDataOverlay cow;
+            YogaDataJournal journal;
+            budget = 100;
+            assert(journal.open(seed, cow, id) && journal.enabled == durable);
+            assert(journal.transfer(seed, cow, id, &bytes, false, 512, 512, oom) == 512);
+            const auto first = durable && reboot ? 0x9d : 0x33;
+            assert(bytes.data[0] == first && !bytes.data[512-1]);
+            if (!reboot) {
+                bytes.data[0] = 0x9d;
+                assert(journal.transfer(seed, cow, id, &bytes, true, 512, 512, oom) == 512);
+                assert(journal.transfer(seed, cow, id, &bytes, false, 512, 512, oom) == 512);
+                assert(bytes.data[0] == 0x9d);
+            }
+            assert(seed.first[512] == 0x33 && !oom);
+            cow.clear();
+            journal.clear();
+            assert(!allocated);
+        }
+        assert((memcmp(disk[1], "YOGACOW1", 8) == 0) == durable);
+    }
+    mockJournalEnabled = true;
+    assert(!allocated);
+}
+
 static void gpuBringupTests() {
     auto allocAligned = [](size_t n) -> uint8_t * {
         void *p = nullptr;
@@ -569,7 +607,7 @@ int main() {
     assert(!YogaAdreno::registerAddress(0x03d00000, 1, addr));
     assert(!YogaAdreno::registerAddress(0, 0, addr));
     assert(!strcmp(YogaAdreno::probe([](const char *, uint32_t &) { return false; }), "chip-id"));
-    cacheTests(); journalTests(); gpuBringupTests();
+    cacheTests(); journalTests(); persistencePairTests(); gpuBringupTests();
     puts("Journal recovery, cache, GPU bringup and governor PASS");
     Seed seed;
     memset(seed.first, 42, 4096);

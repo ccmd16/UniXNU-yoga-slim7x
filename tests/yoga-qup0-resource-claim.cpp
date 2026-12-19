@@ -69,6 +69,9 @@ static bool PE_parse_boot_argn(const char*k,void *v,unsigned s) {
 #ifdef YOGA_NATIVE_TRANSPORT_TEST
 extern "C" {
 void fixture_reset();
+void fixture_controls();
+void fixture_reset_marker(int);
+void fixture_enqueue_empty(int);
 void fixture_queue(int,int);
 uint32_t fixture_line(int);
 uint32_t fixture_read(uint32_t);
@@ -76,7 +79,7 @@ void fixture_write(uint32_t,uint32_t);
 uint64_t fixture_now();
 void fixture_delay(unsigned);
 }
-static bool sim=false,refusedProbe=false;
+static bool sim=false,refusedProbe=false,hideAck=false;
 static unsigned waitedUs=0;
 static unsigned failCommand=0,probeCommands=0;
 enum class Fault { None, Drop, PostArm, Read, Clock, Lease, Command, WaitLease, WaitOverrun };
@@ -96,6 +99,7 @@ extern "C" bool yoga_safe_mmio_rd32(const volatile uint32_t *v,uint32_t *out,uin
     if(addr==0xf103004 || addr==0xf143004) {
       if(armed && fault==Fault::Drop) {*out=1;return true;}
       if(armed && fault==Fault::PostArm) return false; // unreadable, not deasserted
+      if(hideAck && addr==0xf143004) {*out=1;return true;}
       *out=fixture_line(addr==0xf103004);return true;
     }
     if(addr>=0xb80000 && addr<0xb84000 && addr!=0xb8007c) {
@@ -179,7 +183,9 @@ void armcpu_yoga_kbd_irq_release(void*d,IOService*c,uint32_t n){release(d,c,n);}
 IOService *yoga_native_keyboard_start(IOService *p,const yoga_input_session *s) {
   assert(s->prepared && s->route.keyboard_ready);return p;
 }
+static bool rejectKeyReport;
 bool yoga_native_keyboard_deliver(IOService*,const yoga_input_session *s) {
+  if(rejectKeyReport) return false;
   uint8_t snapshot[8];
   assert(yoga_native_keyboard_report(s,snapshot));
   for(unsigned i=0;i<8;++i) assert(snapshot[i]==(i==2 && keys%2==0?0x2b:0));
@@ -303,6 +309,105 @@ int main() {
  // Both 30-byte descriptors and report descriptors require real wire
  // delays. A single 30-byte read includes an address byte at 400 kHz.
  assert(waitedUs>=698u*(paired?2u:1u));
+ unsigned startupWait=0;
+ if(paired && argc==2 && !strncmp(argv[1],"init-",5)) {
+    const auto before=writes;
+    auto &desc=live.worker.input.report.descriptor;
+    if(!strcmp(argv[1],"init-foreign")) {
+        desc.vendor_id=0x6243;
+        assert(live.initializeKeys(startupWait)==YOGA_SNAP_OK);
+        assert(!startupWait && live.initStep==5 && before==writes);
+    } else if(!strcmp(argv[1],"init-alias")) {
+        desc.command_register=desc.input_register;
+        assert(live.initializeKeys(startupWait)==YOGA_SNAP_INVALID_DESC);
+        assert(!startupWait && before==writes && !live.controlWord);
+    } else if(!strcmp(argv[1],"init-denied")) {
+        failCommand=1;
+        assert(live.initializeKeys(startupWait)==YOGA_SNAP_REFUSED_IO);
+        assert(refusedProbe && !live.controlWord && !startupWait);
+        auto after=mmioReads;
+        live.stopSerialized(false);
+        assert(live.resource.quarantined && !liveMaps && after==mmioReads);
+        return 0;
+    } else if(!strcmp(argv[1],"init-early") || !strcmp(argv[1],"init-empty")) {
+        const bool early=!strcmp(argv[1],"init-early");
+        assert(live.initializeKeys(startupWait)==YOGA_SNAP_OK && startupWait==60);
+        fixture_delay(60000);
+        assert(live.initializeKeys(startupWait)==YOGA_SNAP_OK && startupWait==100);
+        fixture_delay(100000);
+        fixture_reset_marker(0);
+        for(int i=0;i<2;++i) {
+            if(early) fixture_queue(i==0,0); // real down and up before RESET ack
+            else fixture_enqueue_empty(i); // length 2, then bogus 0xffff
+            assert(live.initializeKeys(startupWait)==YOGA_SNAP_OK && startupWait==10);
+            assert(!live.resetAck && live.initStep==2);
+            assert(keys==(early?unsigned(i+1):0u) && !pointers);
+            for(auto b:live.wire) assert(!b);
+            fixture_delay(10000);
+        }
+        fixture_reset_marker(1);
+        assert(live.initializeKeys(startupWait)==YOGA_SNAP_OK && startupWait==60 && live.resetAck==1);
+        fixture_delay(60000);
+        assert(live.initializeKeys(startupWait)==YOGA_SNAP_OK && !startupWait);
+        assert(keys==(early?2u:0u) && !pointers);
+        const auto &c=live.worker.input.counters;
+        assert(c.accepted==keys && c.decoded==keys && c.emitted==keys && !c.dropped);
+        fixture_controls();
+        puts(early?"PASS early press and release, exactly once before true RESET ack":
+                   "PASS length 2 and 0xffff are not RESET acknowledgements");
+    } else {
+        assert(!strcmp(argv[1],"init-timeout"));
+        assert(live.initializeKeys(startupWait)==YOGA_SNAP_OK && startupWait==60);
+        fixture_delay(60000);
+        assert(live.initializeKeys(startupWait)==YOGA_SNAP_OK && startupWait==100);
+        fixture_delay(1000000);
+        hideAck=true;
+        assert(live.initializeKeys(startupWait)==YOGA_SNAP_OK && startupWait==60);
+        assert(live.resetAck==3 && !keys && !pointers);
+    }
+    live.stopSerialized();
+    assert(!liveMaps && !currentlyOwned);
+    return 0;
+ }
+ assert(live.initializeKeys(startupWait)==YOGA_SNAP_OK);
+ if(paired) {
+    assert(startupWait==60 && live.initStep==1);
+    fixture_delay(startupWait*1000);
+    assert(live.initializeKeys(startupWait)==YOGA_SNAP_OK && startupWait==100);
+    fixture_delay(startupWait*1000);
+    for(unsigned i=0;i<100;++i) {
+        assert(live.initializeKeys(startupWait)==YOGA_SNAP_OK);
+        if(!startupWait) break;
+        fixture_delay(startupWait*1000);
+    }
+    assert(live.initStep==4 && live.resetAck==1 && !startupWait && !keys && !pointers);
+    fixture_controls();
+    auto before=writes;
+    assert(live.initializeKeys(startupWait)==YOGA_SNAP_OK && !startupWait && writes==before);
+    assert(!live.write(&live,GENI_TX_FIFO,0x08000005));
+    puts("PASS keyboard SET_POWER / RESET / zero ACK / SET_POWER, no touch controls");
+ } else assert(!startupWait);
+ if(argc==2 && !strcmp(argv[1],"publisher-count")) {
+    // Valid decoded Tab reaches the owner, but the native publisher rejects it.
+    // A drop must not be reported as a successful UI delivery or retry the bus.
+    rejectKeyReport=true;
+    fixture_queue(1,0);
+    assert(live.pollSerialized()==YOGA_INPUT_RETIRED);
+    const auto &in=live.worker.input;
+    assert(in.counters.accepted==1 && in.counters.decoded==1 &&
+           in.counters.dropped==1 && !in.counters.emitted && !keys && !pointers);
+    assert(in.retire_reason==YOGA_IR_PUBLISH && !in.online);
+    const auto packed=yoga_input_counts_snapshot(&in);
+    const uint64_t expected=1ull|(1ull<<14)|(1ull<<42)|(3ull<<56)|(uint64_t(YOGA_IR_PUBLISH)<<58);
+    assert(packed==expected && !liveMaps && live.resource.quarantined);
+    uint16_t saturated=YOGA_INPUT_COUNT_MAX-1;
+    yoga_input_bump(&saturated);yoga_input_bump(&saturated);
+    assert(saturated==YOGA_INPUT_COUNT_MAX);
+    const auto observedWrites=writes, observedReads=mmioReads;
+    assert(live.pollSerialized()==YOGA_INPUT_RETIRED && observedWrites==writes && observedReads==mmioReads);
+    puts("PASS keyboard publisher rejection: accepted=1 decoded=1 emitted=0 dropped=1, no retry");
+    return 0;
+ }
  const unsigned ticks=argc==1?64:2;
  for(unsigned i=0;i<ticks;++i) {
     const auto idleWrites=writes, idleWait=waitedUs;
@@ -396,6 +501,12 @@ int main() {
  }
  live.stopSerialized();
  assert(stops==(paired?2u:1u) && releases==4 && !currentlyOwned && !liveMaps);
+ assert(live.worker.input.counters.accepted>=keys && live.worker.input.counters.decoded==keys &&
+        live.worker.input.counters.emitted==keys && !live.worker.input.counters.dropped);
+#if defined(YOGA_RELATIVE_EVENT_TRIAL)
+ if(paired) assert(live.pointer.input.counters.accepted>=pointers &&
+                   live.pointer.input.counters.emitted==pointers && !live.pointer.input.counters.dropped);
+#endif
  printf("PASS native owner: one reservation, %u keyboard, %u pointer callbacks, clean stop\n",keys,pointers);
  sim=false;
  // A failed transaction with earlier writes must quarantine the reservation

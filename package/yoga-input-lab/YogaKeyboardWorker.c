@@ -54,13 +54,19 @@ enum yoga_snap_result yoga_keyboard_worker_start(
 }
 enum yoga_input_poll yoga_keyboard_worker_poll(
       struct yoga_keyboard_worker *w,uint8_t *bytes,uint32_t cap) {
+    return yoga_keyboard_worker_poll_marker(w,bytes,cap,0);
+}
+enum yoga_input_poll yoga_keyboard_worker_poll_marker(
+      struct yoga_keyboard_worker *w,uint8_t *bytes,uint32_t cap,enum yoga_input_marker *marker) {
+    if(marker) *marker=YOGA_MARK_NONE;
     if(!w || w->state!=YOGA_KW_ONLINE) return YOGA_INPUT_RETIRED;
-    const enum yoga_input_poll status=yoga_input_poll_one(&w->input,bytes,cap);
+    const enum yoga_input_poll status=yoga_input_poll_marker(&w->input,bytes,cap,marker);
     if(status==YOGA_INPUT_FRAME) {
         if(!w->input.owner || !w->input.owner->exclusive(w->input.owner->owner))
             w->input.retire_reason=YOGA_IR_LEASE;
         else if(!w->publisher.send(w->device,&w->input))
             w->input.retire_reason=YOGA_IR_PUBLISH;
+        yoga_input_bump(w->input.retire_reason?&w->input.counters.dropped:&w->input.counters.emitted);
     }
     if(status==YOGA_INPUT_RETIRED || w->input.retire_reason) {
         yoga_keyboard_worker_stop(w);

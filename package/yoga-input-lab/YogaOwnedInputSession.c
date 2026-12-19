@@ -6,7 +6,9 @@ static void wipe(uint8_t *p,uint32_t n) {
     while(n--) *v++=0;
 }
 void yoga_input_stop(struct yoga_input_session *s) {
-    if(!s || !s->online) return;
+    if(!s) return;
+    s->precision=(struct hid_ptp_layout){0};
+    if(!s->online) return;
     s->online=false;
     s->prepared=false;
     const bool live=s->sink.online(s->sink.context);
@@ -34,6 +36,10 @@ enum yoga_snap_result yoga_input_prepare(struct yoga_input_session *s,
             yoga_physical_bind_keyboard(&s->route,work,s->report.descriptor.rdesc_length):
             yoga_physical_bind_pointer(&s->route,work,s->report.descriptor.rdesc_length);
         if(!bound) status=YOGA_SNAP_INVALID_DESC;
+        else if(target==YOGA_SNAP_TOUCHPAD) {
+            /* Recognition only, before the existing descriptor wipe. */
+            (void)yoga_ptp_bind(&s->precision,work,s->report.descriptor.rdesc_length);
+        }
     }
     wipe(work,cap);
     if(status==YOGA_SNAP_OK) {
@@ -59,6 +65,11 @@ enum yoga_snap_result yoga_input_bind(struct yoga_input_session *s,
 }
 
 enum yoga_input_poll yoga_input_poll_one(struct yoga_input_session *s,uint8_t *wire,uint32_t cap) {
+    return yoga_input_poll_marker(s,wire,cap,0);
+}
+enum yoga_input_poll yoga_input_poll_marker(struct yoga_input_session *s,uint8_t *wire,uint32_t cap,
+                                           enum yoga_input_marker *marker) {
+    if(marker) *marker=YOGA_MARK_NONE;
     if(!s || !s->online) return YOGA_INPUT_RETIRED;
     if(!wire || cap<s->report.descriptor.max_input || !s->sink.online(s->sink.context)) {
         s->retire_reason=(!wire || cap<s->report.descriptor.max_input) ? YOGA_IR_BUFFER : YOGA_IR_SINK;
@@ -81,20 +92,39 @@ enum yoga_input_poll yoga_input_poll_one(struct yoga_input_session *s,uint8_t *w
         yoga_input_stop(s);
         return YOGA_INPUT_RETIRED;
     }
+    if(marker && n>=2) {
+        const uint32_t length=(uint32_t)wire[0]|((uint32_t)wire[1]<<8);
+        if(!length) *marker=YOGA_MARK_RESET;
+        else if(length==2 || length==65535) *marker=YOGA_MARK_EMPTY;
+    }
     enum yoga_input_poll verdict=YOGA_INPUT_FILTERED;
     struct i2c_hid_input frame;
     const int kind=i2c_hid_classify_input(&s->report.layout,wire,n,&frame);
     if(kind==I2C_HID_IN_EMPTY) ++s->empty;
     else if(kind!=I2C_HID_IN_REPORT) ++s->malformed;
-    else if(s->sink.online(s->sink.context)) {
-        if (s->target==YOGA_SNAP_KEYBOARD) {
-            const int r=yoga_physical_keys(&s->route,wire,n,s->sink.key,s->sink.context);
-            if(r==HID_KBD_EVENTS) verdict=YOGA_INPUT_FRAME;
-            else ++s->ignored;
-        } else {
-            const int r=yoga_physical_pointer(&s->route,wire,n,s->sink.move,s->sink.scroll,s->sink.context);
-            if(r==HID_POINTER_EVENTS) verdict=YOGA_INPUT_FRAME;
+    else {
+        yoga_input_bump(&s->counters.accepted);
+        if(s->sink.online(s->sink.context)) {
+            if (s->target==YOGA_SNAP_KEYBOARD) {
+                const int r=yoga_physical_keys(&s->route,wire,n,s->sink.key,s->sink.context);
+                if(r==HID_KBD_EVENTS) verdict=YOGA_INPUT_FRAME;
+                else ++s->ignored;
+            } else {
+                switch(yoga_ptp_check(&s->precision,frame.report,frame.report_bytes)) {
+                case YOGA_PTP_CHECKED: yoga_input_bump(&s->precision_checked); break;
+                case YOGA_PTP_REJECTED: yoga_input_bump(&s->precision_rejected); break;
+                case YOGA_PTP_UNQUALIFIED: yoga_input_bump(&s->precision_unqualified); break;
+                case YOGA_PTP_HYBRID_HEAD: yoga_input_bump(&s->precision_hybrid_head); break;
+                case YOGA_PTP_ZERO_COUNT: yoga_input_bump(&s->precision_zero_count); break;
+                case YOGA_PTP_OTHER: {
+                    const int r=yoga_physical_pointer(&s->route,wire,n,s->sink.move,s->sink.scroll,s->sink.context);
+                    if(r==HID_POINTER_EVENTS) verdict=YOGA_INPUT_FRAME;
+                    break;
+                }
+                }
+            }
         }
+        if(verdict==YOGA_INPUT_FRAME) yoga_input_bump(&s->counters.decoded);
     }
     wipe(wire,n);
     return verdict;

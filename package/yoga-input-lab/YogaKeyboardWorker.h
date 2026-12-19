@@ -28,5 +28,7 @@ enum yoga_snap_result yoga_keyboard_worker_start(
     const struct yoga_keyboard_publisher *, uint8_t *, uint32_t);
 enum yoga_input_poll yoga_keyboard_worker_poll(
     struct yoga_keyboard_worker *, uint8_t *, uint32_t);
+enum yoga_input_poll yoga_keyboard_worker_poll_marker(struct yoga_keyboard_worker *,uint8_t *,
+                                                       uint32_t,enum yoga_input_marker *);
 void yoga_keyboard_worker_stop(struct yoga_keyboard_worker *);
 #endif

@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import runpy
 import struct
+import secrets
 import shutil
 import subprocess
 import sys
@@ -152,6 +153,24 @@ def yoga_watchdog_policy(volume, verify):
         if script.count(anchor) != 1:
             raise SystemExit('Unexpected seed builder layout')
         script = script.replace(anchor, ' ' * indent + f'yoga_watchdog_policy({volume}, {verify})\n' + anchor)
+    anchor = '                yoga_watchdog_policy(mount, True)'
+    proof = """
+                if args.user and args.skip_setup and args.auto_login:
+                    name, pwd = args.user.split(':', 1)
+                    user = mount / DSLOCAL / 'users' / (name + '.plist')
+                    record = plistlib.loads(user.read_bytes())
+                    if (record['uid'] != ['501'] or record['name'] != [name] or
+                        not (mount / 'private/var/db/.AppleSetupDone').is_file() or
+                        not (mount / 'Users' / name / '.skipbuddy').is_file() or
+                        not (mount / SETUP_SKIP).is_file() or
+                        plistlib.loads((mount / LOGINWINDOW_PREFS).read_bytes()).get('autoLoginUser') != name or
+                        (mount / KCPASSWORD).read_bytes() != kcpassword(pwd)):
+                        raise SystemExit('Test Data readback failed')
+                    print('Verified UniXNU temporary Data user, home and login configuration')
+"""
+    if script.count(anchor) != 1:
+        raise SystemExit('Expected copied Data verification hook')
+    script = script.replace(anchor, anchor + proof)
     anchor = 'def write_root('
     if script.count(anchor) != 1:
         raise SystemExit('Unexpected seed writer layout')
@@ -169,7 +188,7 @@ def stock_hid_scan_scope(env):
     pointer_lane = ref == "refs/heads/lab/yoga-shared-legacy-pointer"
     if inspect_pointer and not pointer_lane:
         raise ValueError("stock pointer evidence is only generated in the isolated pointer CI branch")
-    if inspect_hid and ref not in ("refs/heads/lab/yoga-native-keyboard-source", "refs/heads/codex/yoga-83ed-present") and not (pointer_lane and inspect_pointer):
+    if inspect_hid and ref not in ("refs/heads/lab/yoga-native-keyboard-source", "refs/heads/codex/yoga-83ed-input-v2") and not (pointer_lane and inspect_pointer):
         raise ValueError("stock HID evidence is only generated in an isolated HID CI branch")
     return inspect_hid, inspect_pointer
 
@@ -235,9 +254,17 @@ def main(tree, work, *, policies_only=False):
         shutil.copyfile(manifest, policies / name / manifest.name)
 
     if not policies_only:
-        subprocess.run(['sudo', sys.executable, yoga_seed_builder(), str(system),
-                        str(work / 'yoga-data.dbr'), '--gib', '64',
-                        '--volume-uuid', 'D6B9737F-DDF2-4D54-B58C-0C465914AA11'], check=True)
+        cmd = ['sudo', '-n', sys.executable, yoga_seed_builder(), str(system),
+               str(work / 'yoga-data.dbr'), '--gib', '64',
+               '--volume-uuid', 'D6B9737F-DDF2-4D54-B58C-0C465914AA11']
+        account = None
+        if os.environ.get('GITHUB_REF') == 'refs/heads/codex/yoga-83ed-input-v2':
+            if os.environ.get('GITHUB_ACTIONS') != 'true' or not inspect_hid:
+                raise SystemExit('Test login requires paired Actions build')
+            # Disposable RAM Data only. Use the pinned upstream account API.
+            cmd.extend(['--skip-setup', '--user-stdin', '--auto-login'])
+            account = json.dumps(dict(name='yogatest', password=secrets.token_urlsafe(18))).encode()
+        subprocess.run(cmd, input=account, check=True)
 
 
 if __name__ == '__main__':
