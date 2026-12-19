@@ -12,8 +12,10 @@
  * An empty transport response, zero prefix or malformed frame is NOT.
  * Never expose the bytes to consumers or synthesize key-down events. */
 enum yoga_snap_result yoga_snap_keyboard_idle_state(const struct yoga_snap_lease *lease,
-        const struct yoga_snap_report *report, bool *all_up,uint32_t *denial) {
+        const struct yoga_snap_report *report, bool *all_up,uint32_t *denial,
+        enum yoga_key_reply_error *issue) {
     if(denial) *denial=0;
+    if(issue) *issue=YOGA_QUERY_DESCRIPTOR;
     if(!all_up || !report) return YOGA_SNAP_INVALID_DESC;
     *all_up=false;
     const struct i2c_hid_desc *d=&report->descriptor;
@@ -38,6 +40,7 @@ enum yoga_snap_result yoga_snap_keyboard_idle_state(const struct yoga_snap_lease
     uint8_t request[7];
     if(i2c_hid_encode_get_report(d,I2C_HID_TYPE_INPUT,id,request,sizeof(request))!=7)
         return YOGA_SNAP_INVALID_DESC;
+    if(issue) *issue=YOGA_QUERY_NONE;
     struct guarded_bus guard;
     struct geni_i2c bus;
     uint32_t failure=0;
@@ -67,9 +70,12 @@ enum yoga_snap_result yoga_snap_keyboard_idle_state(const struct yoga_snap_lease
         rc=end_transfer(&guard,&bus);
         if(rc==YOGA_SNAP_OK && guard.key_query.phase!=8) rc=YOGA_SNAP_FAILED_TRANSFER;
         if(rc==YOGA_SNAP_OK) {
-            if(reply[0]!=11 || reply[1] || reply[2]!=id || reply[4])
+            const unsigned len=reply[0]|((unsigned)reply[1]<<8);
+            if(len!=11 || reply[2]!=id || reply[4]) {
+                if(issue) *issue=(!len || len==2 || len==65535)?YOGA_QUERY_EMPTY:
+                    len!=11?YOGA_QUERY_LENGTH:reply[2]!=id?YOGA_QUERY_ID:YOGA_QUERY_RESERVED;
                 rc=SCOPED_GENI_QUERY_BAD_REPLY;
-            else {
+            } else {
                 uint8_t any=0;
                 for(unsigned i=3;i<11;++i) any|=reply[i];
                 *all_up=any==0;

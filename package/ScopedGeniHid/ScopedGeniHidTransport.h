@@ -28,7 +28,9 @@ struct scoped_geni_hid_lease {
      * must already own this exact interrupt source and guarantee the
      * polled operation has no concurrent handler (e.g. source held in its
      * interrupt domain). Merely observing M_IRQ_EN is NOT proof. A false
-     * or missing callback refuses all access on the nonzero path. */
+     * or missing callback refuses all access on the nonzero path. Use
+     * the same function as exclusive only if every call verifies both
+     * conditions. The transport can then combine adjacent checks. */
     bool (*irq_quiesced)(void *owner);
     /* Provider's verified per-endpoint attention line sampler: 1
      * asserted, 0 inactive, negative unavailable. No GPIO writes. */

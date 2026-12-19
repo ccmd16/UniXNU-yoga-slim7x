@@ -48,7 +48,7 @@ def once(source, old, new):
 # 33e1ccbdc01a468db634ec8f6241743b627ede19 to a private copy.
 # The pinned ABI and Yoga CPU-copy completion contract remain unchanged.
 source_text = gop.read_text()
-if os.environ.get("GITHUB_REF") == "refs/heads/codex/yoga-83ed-contact-sync":
+if os.environ.get("GITHUB_REF") == "refs/heads/codex/yoga-83ed-latency-display":
     import subprocess
     import tempfile
     with tempfile.TemporaryDirectory() as scratch:
@@ -136,8 +136,8 @@ body = once(body, '        startVsync();startDirect();return true;',
             '        unsigned raw=0;PE_parse_boot_argn("fb-xr10-raw-shadow",&raw,sizeof(raw));\n'
             '        xr10RawEnabled=(raw==1);\n'
             """        startVsync();startDirect();
-        // The GOP copy path also consumes GPU surfaces. Use the existing
-        // work-loop wakeup and stop/revoke path without mapping any DPU.
+        // The GOP consumer also waits on Adreno. Keep the existing
+        // retry timer even if completion notifications are unavailable.
         if(!directOn && !fenceTimer && (&native_adreno_fences || &native_adreno_fences_detail)) {
             if(auto *wl=getWorkLoop()) {
                 fenceTimer=IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::fenceFired);
@@ -146,7 +146,41 @@ body = once(body, '        startVsync();startDirect();return true;',
                 }
             }
         }
+        if(primary && bootMapping && !directOn && fenceTimer && !fenceWakeSource &&
+           &native_adreno_arm_display_watch && &native_adreno_disarm_display_watch &&
+           &native_adreno_register_display_wake) {
+            if(auto *loop=getWorkLoop()) {
+                unsigned enabled=1;
+                PE_parse_boot_argn("gop-fence-irq",&enabled,sizeof(enabled));
+                if(enabled) {
+                    fenceWakeSource=IOInterruptEventSource::interruptEventSource(this,&NativeLegacyDisplay::fenceWakeFired);
+                    if(fenceWakeSource) {
+                        if(loop->addEventSource(fenceWakeSource)==kIOReturnSuccess) {
+                            fenceWakeSource->enable();
+                            native_adreno_register_display_wake(&NativeLegacyDisplay::fenceWakeCallback,this);
+                            gopFenceIrq=true;
+                            yoga_gop_wake(0);
+                        } else OSSafeReleaseNULL(fenceWakeSource);
+                    }
+                }
+            }
+        }
         return true;""")
+# Reuse the pinned Adreno740 global target, callback and synchronous unregister.
+# No physical page inference. A signal only schedules another gpuWrote check.
+# On missed signals limit the fallback delay to 1ms, not the direct path's
+# 12ms latch interval. A cancelled watch may have queued an earlier interrupt.
+body = once(body, '            fenceTimer->setTimeoutUS(12000);',
+            """            if(!directOn)yoga_gop_wake(1);
+            fenceTimer->setTimeoutUS(directOn?12000:1000);""")
+body = once(body, '        if(!fenceFor && !stagedRequest && !transferred)return;',
+            """        if(!directOn) {
+            if(!fenceFor || (fromIrq && !fenceWatchArmed))return;
+            if(fenceWatchArmed)yoga_gop_wake(fromIrq?2:3);
+        }
+        if(!fenceFor && !stagedRequest && !transferred)return;""")
+body = once(body, '        if(&native_adreno_register_display_wake)native_adreno_register_display_wake(nullptr,nullptr);',
+            '        if(fenceWakeSource && &native_adreno_register_display_wake)native_adreno_register_display_wake(nullptr,nullptr);')
 body = once(body, '        const bool xr10=nativeXr10(format,planes);',
             '        const bool xr10=nativeXr10(format,planes);\n'
             """        if(!xr10)xr10ShadowLayout.forOrdinary(shadowValid);
@@ -280,6 +314,7 @@ extern "C" unsigned yoga_scanout_generation();
 extern "C" void yoga_gop_mapped(bool);
 extern "C" void yoga_xr10_unstable();
 extern "C" void yoga_xr10_fence(unsigned);
+extern "C" void yoga_gop_wake(unsigned);
 extern "C" void yoga_xr10_presented(unsigned,uint64_t,int,const uint32_t *);
 extern "C" void yoga_xr10_copy_observed(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, bool);
 static inline uint64_t yogaXrTicks() {
@@ -288,7 +323,7 @@ static inline uint64_t yogaXrTicks() {
     return ticks;
 }
 ''' + body
-if os.environ.get('YOGA_OWNED_QUP0_BUILD') == '1' and os.environ.get('GITHUB_REF') == 'refs/heads/codex/yoga-83ed-contact-sync':
+if os.environ.get('YOGA_OWNED_QUP0_BUILD') == '1' and os.environ.get('GITHUB_REF') == 'refs/heads/codex/yoga-83ed-latency-display':
     body = '#define YOGA_IOSURFACE_PROVIDER 1\n' + body
 staged.write_text(body)
 script = once(driver.read_text(), 'from kernel_target import',
@@ -477,7 +512,7 @@ print(f'Yoga Ethernet: {len(eth_used)} original bindings, {eth_vt} matches {len(
 keyboard_audit = os.environ.get('YOGA_INERT_KEYBOARD_AUDIT')
 if keyboard_audit:
     require(os.environ.get('GITHUB_ACTIONS') == 'true' and
-            os.environ.get('GITHUB_REF') in ('refs/heads/lab/yoga-native-keyboard-source', 'refs/heads/codex/yoga-83ed-contact-sync'),
+            os.environ.get('GITHUB_REF') in ('refs/heads/lab/yoga-native-keyboard-source', 'refs/heads/codex/yoga-83ed-latency-display'),
             'keyboard prelink witness only in isolated CI')
     from runpy import run_path
     auditor = device / 'tools/qualify-yoga-hid-inert-link.py'
@@ -493,7 +528,7 @@ if keyboard_audit:
             'inert keyboard plan provenance and original kernelcache')
     hid_plan['check_no_mod_init'](obj.read_bytes(), True)
     late = folder / 'YogaNativeKeyboard.late.o'
-    paired = os.environ.get('GITHUB_REF') == 'refs/heads/codex/yoga-83ed-contact-sync'
+    paired = os.environ.get('GITHUB_REF') == 'refs/heads/codex/yoga-83ed-latency-display'
     if paired:
         pair_tool = device / 'tools/yoga-paired-link.py'
         late, pointer, owned_dir, native = run_path(str(pair_tool))['objects'](

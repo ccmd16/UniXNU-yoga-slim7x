@@ -15,6 +15,13 @@ void fixture_reset(void) {
     dev_init(&KBD,0x3a,kd,qtec_kbd,sizeof(qtec_kbd));
     KBD.powered=1;KBD.reg_desc=1;
 }
+void fixture_compact_keyboard(void) {
+    /* The normal A16-shaped simulated input window is 64 bytes. Model
+     * a second device with just the largest declared report plus prefix. */
+    kd[10]=11;kd[11]=0;
+    dev_init(&KBD,0x3a,kd,qtec_kbd,sizeof(qtec_kbd));
+    KBD.powered=1;KBD.reg_desc=1;
+}
 void fixture_ptp(const char *option) {
     static uint8_t mixed[sizeof(qtec_mouse)+sizeof(qtec_ptp_shape_83ed)];
     memcpy(mixed,qtec_mouse,sizeof(qtec_mouse));
@@ -57,7 +64,7 @@ void fixture_mouse_move(uint8_t dx) {
     dev_push(&TPAD,mouse,sizeof(mouse));
 }
 void fixture_snapshot(unsigned kind) {
-    const uint8_t state[]={11,0,kind==3?0x33:0x32,0,0,kind==1?0x2b:0,0,0,0,0,0};
+    const uint8_t state[]={kind==4?10:11,0,kind==3?0x33:0x32,0,kind==5,kind==1?0x2b:0,0,0,0,0,0};
     memcpy(KBD.get_report,state,sizeof(state));
     KBD.get_report_len=kind==2?0:sizeof(state);
 }

@@ -1,0 +1,173 @@
+The 83ED requests an 8 GiB span. Budget two L1 roots and nine L2 pages
+per mapping for an arbitrary slide. The upstream cold-start allocator,
+zeroing loop and exhaustion check all use the generated size. Retain
+the firmware exclusions and count only pages actually adopted by XNU.
+Keep the compressor's VA ceiling at the tested six GiB before its swap
+reservation. The extra physical aperture already costs two GiB of VA.
+
+--- a/osfmk/arm/pmap/pmap.h
++++ b/osfmk/arm/pmap/pmap.h
+@@ -116,9 +116,9 @@
+  */
+ #define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 34)
+ #elif !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
+-/* Native 4 KiB: two roots plus up to seven L2 pages per 6 GiB mapping.
++/* Yoga 4 KiB: two roots plus up to nine L2 pages per 8 GiB mapping.
+  * The physical and virtual bases may each straddle an extra 1 GiB region.
+  */
+-#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 16)
++#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 20)
+ #else /* defined(ARM_LARGE_MEMORY) */
+ #define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 8)
+--- a/osfmk/arm/pmap/pmap_data.c
++++ b/osfmk/arm/pmap/pmap_data.c
+@@ -622,3 +622,6 @@
+-	const uint32_t num_leaf_page_tables =
+-	    (uint32_t)(mem_size / ((PAGE_SIZE / sizeof(pt_entry_t)) * ARM_PGBYTES));
++	extern pmap_paddr_t arm_vm_outside_base, arm_vm_outside_end;
++	const pmap_paddr_t outside_bytes = arm_vm_outside_end - arm_vm_outside_base;
++	const uint32_t num_leaf_page_tables =
++	    (uint32_t)((mem_size + outside_bytes) /
++	    ((PAGE_SIZE / sizeof(pt_entry_t)) * ARM_PGBYTES));
+
+@@ -638,5 +641,4 @@
+-	extern pmap_paddr_t arm_vm_outside_base, arm_vm_outside_end;
+-	const unsigned int outside_pages = (unsigned int)atop(arm_vm_outside_end - arm_vm_outside_base);
+-	unsigned int npages = (unsigned int)atop(mem_size) + outside_pages;
+-	const vm_size_t outside_valid_size = ((outside_pages + 63) / 64) * sizeof(uint64_t);
++	const unsigned int outside_pages = (unsigned int)atop(outside_bytes);
++	unsigned int npages = (unsigned int)atop(mem_size) + outside_pages;
++	const vm_size_t outside_valid_size = ((outside_pages + 63) / 64) * sizeof(uint64_t);
+
+@@ -712,2 +714,8 @@
+-	memset((char *)phystokv(pmap_struct_start), 0, avail_start - pmap_struct_start);
++	/* Do not touch metadata beyond the reserved budget or across a firmware hole. */
++	if (avail_start < pmap_struct_start ||
++	    avail_start - pmap_struct_start > mem_size / 64 ||
++	    arm_vm_excluded_bytes(pmap_struct_start, avail_start) != 0) {
++		panic("Yoga pmap tables exceed available contiguous memory");
++	}
++	memset((char *)phystokv(pmap_struct_start), 0, avail_start - pmap_struct_start);
+
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -2370,5 +2370,7 @@ ml_adopt_outside_memory(void)
+-	ml_outside_memory_pages = adopted;
+-	ml_outside_memory_refused = refused;
+-	printf("memory outside the span: %u pages adopted, %u refused\n", adopted, refused);
++	ml_outside_memory_pages = adopted;
++	ml_outside_memory_refused = refused;
++	printf("memory outside the span: %u pages adopted, %u refused\n"
++	    "Yoga RAM after adoption: mem_actual=%llu max_mem=%llu\n", adopted, refused,
++	    (unsigned long long)mem_actual, (unsigned long long)max_mem);
+ }
+ STARTUP(EARLY_BOOT, STARTUP_RANK_MIDDLE, ml_adopt_outside_memory);
+--- a/osfmk/vm/vm_compressor.c
++++ b/osfmk/vm/vm_compressor.c
+@@ -867,5 +867,14 @@ vm_compressor_set_size(void)
+-	if (vm_compression_limit == 0) {
+-		compressor_pool_size = max_mem;
+-	}
++	if (vm_compression_limit == 0) {
++		compressor_pool_size = max_mem;
++	}
++
++#if XNU_TARGET_OS_OSX && defined(__arm64__) && !defined(ARM_LARGE_MEMORY) && !__ARM_16K_PG__
++	/* Yoga: reserve space for the kernel heaps on this small VA layout.
++	 * Respect smaller RAM sizes, slot limits and explicit pool limits.
++	 * The swap reservation is computed independently below. */
++	if (compressor_pool_max_size > (6ULL << 30)) {
++		compressor_pool_max_size = 6ULL << 30;
++	}
++#endif
+
+ #if XNU_TARGET_OS_WATCH
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -674,30 +674,61 @@ arm_vm_outside_init(void)
+-	for (unsigned int i = 0; arm_vm_outside_pair(pairs, pairs_size, i, &base, &end); i++) {
+-		if (end <= base || base < gDramBase || end > gPhysBase || end - gDramBase > gDramSize) {
+-			continue;
+-		}
+-		arm_vm_outside_add(base, end, reserved, reserved_size, 0);
+-	}
+-	for (unsigned int i = 0; i < arm_vm_outside_count; i++) {
+-		low = MIN(low, arm_vm_outside_table[i].base);
+-		high = MAX(high, arm_vm_outside_table[i].end);
+-	}
+-	if (arm_vm_outside_count == 0) {
+-		return;
+-	}
+-	low &= ~((pmap_paddr_t)ARM_TT_TWIG_OFFMASK);
+-	high = (high + ARM_TT_TWIG_OFFMASK) & ~((pmap_paddr_t)ARM_TT_TWIG_OFFMASK);
+-	if (high > gPhysBase) {
+-		high = gPhysBase & ~((pmap_paddr_t)ARM_TT_TWIG_OFFMASK);
+-	}
+-	/* The aperture's addresses for the span come out of the kernel's address space: no more than 4 GiB of it. */
+-	if (high <= low || high - low > ((pmap_paddr_t)4 << 30)) {
+-		arm_vm_outside_count = 0;
+-		return;
+-	}
+-	arm_vm_outside_base = low;
+-	arm_vm_outside_end = high;
++	/* One aperture backs a contiguous *index* span. The 83ED's two
++	 * banks cannot share it: their intervening hole alone is 30 GiB.
++	 * The 24 GiB upper bound follows Snapdragon-Hackintosh patch 0035.
++	 * Use only whole pages offered by DarwinBoot, less its kept ranges.
++	 * Never infer availability from these physical bounds. */
++	const uint64_t pair_bytes = 2 * sizeof(uint64_t);
++	if (!pairs || pairs_size % pair_bytes || reserved_size % pair_bytes ||
++	    (reserved_size && !reserved) || pairs_size / pair_bytes > ARM_VM_OUTSIDE_RANGES ||
++	    reserved_size / pair_bytes > ARM_VM_OUTSIDE_RANGES) {
++		return;
++	}
++	uint64_t previous = 0;
++	for (unsigned int i = 0; arm_vm_outside_pair(pairs, pairs_size, i, &base, &end); i++) {
++		if (end == base) {
++			continue;
++		}
++		if (end < base || base < previous) {
++			return; /* DarwinBoot guarantees non-overlapping, sorted runs. */
++		}
++		previous = end;
++	}
++	for (unsigned int i = 0; arm_vm_outside_pair(reserved, reserved_size, i, &base, &end); i++) {
++		if (end < base) {
++			return; /* A wrapped reservation cannot be safely subtracted. */
++		}
++	}
++	/* Prefer the high bank below the kernel. When firmware places
++	 * the kernel at the bottom of that bank, retain low-bank adoption. */
++	for (unsigned int bank = 0; bank < 2 && !arm_vm_outside_count; bank++) {
++		const uint64_t first = bank ? 0x80000000ULL : 0x880000000ULL;
++		const uint64_t limit = bank ? 0x100000000ULL : 0x1000000000ULL;
++		for (unsigned int i = 0; arm_vm_outside_pair(pairs, pairs_size, i, &base, &end); i++) {
++			if (end <= base || base < gDramBase || end > gPhysBase ||
++			    end - gDramBase > gDramSize || base < first || end > limit) {
++				continue;
++			}
++			/* Exclude the partial twig shared with the bootstrap window. */
++			end = MIN(end, gPhysBase & ~((uint64_t)ARM_TT_TWIG_OFFMASK));
++			arm_vm_outside_add(base, end, reserved, reserved_size, 0);
++		}
++	}
++	for (unsigned int i = 0; i < arm_vm_outside_count; i++) {
++		low = MIN(low, arm_vm_outside_table[i].base);
++		high = MAX(high, arm_vm_outside_table[i].end);
++	}
++	if (!arm_vm_outside_count) {
++		return;
++	}
++	low &= ~((pmap_paddr_t)ARM_TT_TWIG_OFFMASK);
++	high = (high + ARM_TT_TWIG_OFFMASK) & ~((pmap_paddr_t)ARM_TT_TWIG_OFFMASK);
++	if (high <= low || high > gPhysBase || high - low > ((pmap_paddr_t)24 << 30)) {
++		arm_vm_outside_count = 0;
++		return;
++	}
++	arm_vm_outside_base = low;
++	arm_vm_outside_end = high;
+ }
+
+ /* The runs of memory outside the span, in the order the loader listed them; false past the last. */
+ bool
+ arm_vm_outside_range(unsigned int index, pmap_paddr_t *base, pmap_paddr_t *end)

@@ -24,6 +24,7 @@ extern "C" __attribute__((weak,noinline)) uint64_t yoga_gesture_snapshot() { ret
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_poll_timing() { return 0; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_key_poll_snapshot() { return 0; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_key_sync_snapshot() { return 0; }
+extern "C" __attribute__((weak,noinline)) uint64_t yoga_key_hold_snapshot() { return UINT64_MAX; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_key_attention_snapshot() { return 0; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_data_health() { return UINT64_MAX; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_data_shape() { return UINT64_MAX; }
@@ -256,6 +257,8 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
         literal(" fb_wash="); decimal(display.washSamples); literal("/"); decimal(display.washTop);
         literal("/"); decimal(display.washBody); literal("/"); decimal(display.washBoth);
         literal("/"); decimal(display.washReturns);
+        literal(" gpu_wake="); decimal(display.wakes[0]);
+        for(unsigned i=1;i<4;++i) {literal("/"); decimal(display.wakes[i]);}
     }
     if (const YogaHidProbe *hid = yogaHidResult()) {
         if (hid->status == YogaHidProbe::Ready) {
@@ -338,6 +341,12 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
             literal(" ykb_sync="); decimal(sync&65535); literal("/");
             decimal((sync>>16)&65535); literal("/"); decimal((sync>>32)&65535);
             literal("/"); decimal(sync>>48);
+        }
+        const auto hold=yoga_key_hold_snapshot();
+        if(hold!=UINT64_MAX) {
+            literal(" ykb_hold="); decimal(hold&65535); literal("/");
+            decimal((hold>>16)&65535); literal("/"); decimal((hold>>32)&65535);
+            literal("/"); decimal(hold>>48);
         }
         if(edges!=UINT64_MAX) {
             literal(" ykb_down="); decimal(uint32_t(edges));

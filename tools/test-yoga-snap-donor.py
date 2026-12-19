@@ -126,7 +126,8 @@ def main():
             if flags:
                 for name in ('ok','empty','alias','active','ignored','nack','loss'):
                     subprocess.run([str(probe),'mode-'+name],check=True,timeout=20)
-                for name in ('ok','held','last','empty','wrong','queue','denied'):
+                for name in ('ok','held','last','empty','wrong','length','reserved','interrupted',
+                             'queue','denied','burst','budget','sametick'):
                     subprocess.run([str(probe),'sync-'+name],check=True,timeout=20)
                 print("PASS keyboard current-state confirmation, held keys, queued input, invalid replies and refusal")
                 for name in ('foreign','alias','denied','timeout','early','empty','preserve'):

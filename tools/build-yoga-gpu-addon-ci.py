@@ -26,6 +26,8 @@ NATIVEMETAL_PIN = {
 }
 # Only the in-pass SYSMEM dispatch hunk, not the later fast-chain or MRT changes.
 SYSMEM_BARRIER_BACKPORT = '4e2c112afc2ea641b53ea24004e624b22f7c7294'
+SMALL_HEAP_BACKPORT = '3706d81e18c8f2231a36df77ab2efbd7463b0d53'
+COMMIT_STATE_BACKPORT = '9c6b4ee1a9205860037ab8a02e19c4bdc86687ee'
 
 PM4_SOURCES = (
     'src/ib_writer.cpp',
@@ -97,6 +99,44 @@ def replace_once(path: Path, old: str, new: str) -> None:
     if text.count(old) != 1:
         raise SystemExit(f'Expected 1 match in {path} for:\n{old}')
     path.write_text(text.replace(old, new, 1))
+
+
+def patch_heap_and_submit(objc: Path) -> None:
+    """Adapt two isolated NativeMetal frontend changes to the pinned backend."""
+    text = objc.read_text()
+    # Size queries and allocation must both reach the same layout selector.
+    if (text.count('nm_v2_heap_color_layout_for_desc(') != 3 or
+            text.count('nm_v2_heap_color_layout_for_desc(desc, fmt, sampleCount, mips, is3D, slices, chipId);') != 2 or
+            text.count('cb->_deviceState = st;') != 1):
+        raise SystemExit('Unexpected NativeMetal heap or command buffer contract')
+    # NativeMetal #75 (BSD-2-Clause-Patent): use TILE6_3 for small UI targets.
+    # This pin initializes heap UBWC metadata via CPU. Only switch if both
+    # layouts validate and the tiled allocation saves space at the same pitch.
+    # Leave shared resources, imported IOSurfaces and non-heap textures alone.
+    before = '''        if (nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height,
+                                         fmt, 1u, 1u, 1u, &ubwc) == NM_EMIT_OK) {
+            return NM_LAYOUT_UBWC_4;'''
+    replace_once(objc, before, before.replace('            return NM_LAYOUT_UBWC_4;', '''
+            if (chipId == NM_ADRENO_X185_CHIP_ID && isRt &&
+                desc.storageMode == MTLStorageModePrivate && desc.textureType == MTLTextureType2D &&
+                desc.width < 2048u && desc.height < 2048u && desc.width * desc.height < 32768u) {
+                NmA740Tiled63Layout small{};
+                if (nm_a740_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height,
+                                                  fmt, 1u, 1u, &small) == NM_EMIT_OK &&
+                    small.pixel_pitch == ubwc.pixel_pitch && small.total_bo_bytes < ubwc.total_bo_bytes) {
+                    return NM_LAYOUT_TILED_6_3;
+                }
+            }
+            return NM_LAYOUT_UBWC_4;'''))
+    # NativeMetal #80: use the state retained at command buffer creation.
+    # Keep the existing lookup for buffers without that reference.
+    replace_once(objc, '    NMV2DeviceState *commitSt = nm_v2_state(_device);',
+                 '    NMV2DeviceState *commitSt = cb->_deviceState ? cb->_deviceState : nm_v2_state(_device);')
+    replace_once(objc, '    if (runInline) {\n        NMV2DeviceState *st = nm_v2_state(_device);',
+                 '    if (runInline) {\n        NMV2DeviceState *st = commitSt;')
+    replace_once(objc, '    BOOL hasShadowedPresent = NO;\n    NMV2DeviceState *st = nm_v2_state(_device);',
+                 '    BOOL hasShadowedPresent = NO;\n    NMV2DeviceState *st = _deviceState ? _deviceState : nm_v2_state(_device);')
+    print(f'NativeMetal small private RT: {SMALL_HEAP_BACKPORT}, commit state: {COMMIT_STATE_BACKPORT}', flush=True)
 
 
 def patch_nativemetal_for_x185(nm: Path) -> None:
@@ -201,6 +241,7 @@ def patch_nativemetal_for_x185(nm: Path) -> None:
         '                BarrierOriginScope origin(writer, NmBarrierOrigin::Planner);\n',
     )
     print(f'NativeMetal SYSMEM in-pass barrier dispatch: {SYSMEM_BARRIER_BACKPORT}', flush=True)
+    patch_heap_and_submit(nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm')
     # 6. Mirror nm_v2_oslog_err into plain ASCII inside the sandbox-writable shader cache dir so host analysis sees exact Metal errors without tracev3 LZBITMAP decoding.
     replace_once(
         nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm',
@@ -507,6 +548,8 @@ def main():
         'driver': 'UniXNU/NativeMetal (NativeAdrenoMetalV2)',
         'nativemetal_commit': NATIVEMETAL_PIN['commit'],
         'sysmem_barrier_backport': SYSMEM_BARRIER_BACKPORT,
+        'small_heap_backport': SMALL_HEAP_BACKPORT,
+        'commit_state_backport': COMMIT_STATE_BACKPORT,
         'mesa_compiler_commit': pins['mesa']['commit'],
         'chip_id': '0x43050c01',
         'target': 'macos27',

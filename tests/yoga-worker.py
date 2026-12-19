@@ -79,6 +79,7 @@ extern "C" uint64_t yoga_ptp_stage_snapshot() {
 extern "C" uint64_t yoga_key_edges() { return (2ull << 32) | 3; }
 extern "C" uint32_t yoga_isc_errors() { return 7; }
 extern "C" uint64_t yoga_key_poll_snapshot() {return 0x4000300020001ull;}
+extern "C" uint64_t yoga_key_hold_snapshot() {return 2ull|(480ull<<16)|(65535ull<<32)|(3ull<<48);}
 extern "C" uint64_t yoga_key_sync_snapshot() {return 6ull|(3ull<<16)|(1ull<<32)|(1ull<<48);}
 extern "C" uint64_t yoga_key_attention_snapshot() {return 1ull<<32;}
 extern "C" uint64_t yoga_data_health() { return (1ull << 32) | (3u<<24) | 42; }
@@ -104,6 +105,7 @@ extern "C" unsigned test_yoga_bootstrap_count() { return calls; }
     assert b" ykb_obs=4/3/2/1/3/4 " in strong and b"ytp_obs=" not in strong
     assert b"ytp_ptp=" not in strong
     assert b"ykb_sync=6/3/1/1" in strong
+    assert b" ykb_hold=2/480/65535/3 " in strong
     assert b"ykb_cancel=1 ykb_empty=2 ykb_invalid=3 ykb_filtered=4 ykb_cancel_stage=0/0/1" in strong
     assert b"root_err=0 ram_err=0 isc_err=7" in strong
     assert b" data_pages=42 data_reason=3 data_short=1" in strong
@@ -161,6 +163,7 @@ extern "C" unsigned test_yoga_bootstrap_count() { return calls; }
         assert b"gpu_us=30709/20999/1 fb_us=58434/1 fb_clk=0/0 fb_gap=1/1/0/0 fb_pulse=1/1" in early
         # This 34 ms white flash is outside the sustained 150..850 ms window.
         assert b" fb_wash=3/1/1/1/0 " in early
+        assert b" gpu_wake=1/2/1/1 " in early and b" ykb_hold=" not in early
     data = bytearray(log.read_bytes())
     seq, panic, text = read_log(data)
     assert (seq, panic) == (146, 1) and b"Yoga first panic: host sample" in text

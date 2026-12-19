@@ -235,6 +235,43 @@ static void dataFormatTests() {
     assert(!d.capWriteErrors && !d.budgetHit);
 }
 
+// Separated records and deliberately colliding table slots. Index lookup
+// must never replace the full lane comparison or create cross-page references.
+static void dataBackrefTests() {
+    budget=100;
+    Seed s{};
+    Descriptor b{},copy{};
+    YogaDataOverlay d;
+    bool oom=false;
+    unsigned sizes=0;
+    for(unsigned variants=2;variants<=256;++variants) {
+        for(unsigned i=0;i<256;++i) {
+            uint64_t tag=(i%variants)+1;
+            uint64_t words[]={tag*0x1f123bb5u, tag^0xdecafbadULL};
+            memcpy(b.data+16*i,words,16);
+        }
+        assert(d.transfer(s,&b,true,4096,4096,oom)==4096 && !oom);
+        sizes|=1u<<d.activeChunks;
+        if (variants==2) assert(d.activeChunks==1);
+        assert(d.transfer(s,&copy,false,4096,4096,oom)==4096);
+        assert(!memcmp(copy.data,b.data,4096));
+    }
+    assert(sizes==30);
+    for(unsigned i=0;i<256;++i) {
+        uint64_t words[]={1000-2ull*i,i}; // same lookup value, all distinct
+        memcpy(b.data+16*i,words,16);
+    }
+    assert(d.transfer(s,&b,true,4096,4096,oom)==4096 && d.densePages==1);
+    assert(d.transfer(s,&copy,false,4096,4096,oom)==4096 && !memcmp(copy.data,b.data,4096));
+    memset(b.data,42,4096);
+    assert(d.transfer(s,&b,true,4096,4096,oom)==4096 && d.activeChunks==1);
+    auto *page=d.root[0]->leaf[0]->page[1];
+    page->bytes[0]|=3;
+    assert(!d.transfer(s,&copy,false,4096,4096,oom)); // lane 0 cannot reference itself
+    d.clear();
+    assert(!liveBytes && !allocated);
+}
+
 static void dataJournalShapeTests() {
     // Replay uses ordinary 4 KiB sector contents. A live override of the
     // nonzero seed must remain zero, including after reopening the journal.
@@ -785,7 +822,7 @@ int main() {
     assert(!YogaAdreno::registerAddress(0, 0, addr));
     assert(!strcmp(YogaAdreno::probe([](const char *, uint32_t &) { return false; }), "chip-id"));
     cacheTests(); journalTests(); persistencePairTests(); gpuBringupTests();
-    dataFormatTests(); dataJournalShapeTests(); dataRangeTests();
+    dataFormatTests(); dataBackrefTests(); dataJournalShapeTests(); dataRangeTests();
     puts("Journal recovery, cache, GPU bringup and governor PASS");
     Seed seed;
     memset(seed.first, 42, 4096);

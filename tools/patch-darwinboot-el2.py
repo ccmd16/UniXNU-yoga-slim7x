@@ -3,6 +3,47 @@
 import argparse
 from pathlib import Path
 
+# Based on sqlsec/Snapdragon-Hackintosh b7eb8dd7 patches/efi/darwinboot-window-30gib.patch.
+# This board hands the loader an exclusion table, so it enters AllocateSpan
+# and allocates only the image + early table reserve. Do not use AllocateWindow.
+HIGH_WINDOW = r"""
+// The 83ED high DRAM bank is a search boundary only. Accept one complete
+// conventional run, never bridge holes, reserve DXE space and keep the
+// kernel's physical-to-virtual offset within the 2 MiB block.
+STATIC
+UINT64
+YogaHighStart (CONST VOID *Map, UINTN Size, UINTN Stride, UINT64 Bias, UINT64 Window, UINT64 Head)
+{
+  UINT64  Low = 0x880000000ULL;
+  UINT64  Top = 0x1000000000ULL;
+  UINT64  Slack = 0x10000000ULL;
+  UINT64  Start;
+  UINT64  End;
+  UINT64  Limit;
+  UINT64  Pick;
+  UINT64  Best = 0;
+  UINTN   Index;
+
+  if ((Map == NULL) || (Stride < sizeof (EFI_MEMORY_DESCRIPTOR)) || (Size % Stride != 0) ||
+      (Window != 0x200000000ULL) || (Head == 0) || (Head > Window) ||
+      (Bias >= BLOCK_SIZE) || ((Bias | Head) & (EFI_PAGE_SIZE - 1))) {
+    return 0;
+  }
+  for (Index = 0; Index < Size; Index += Stride) {
+    if (!DarwinOutsideDescriptorRange ((CONST EFI_MEMORY_DESCRIPTOR *)((CONST UINT8 *)Map + Index),
+                                       FALSE, &Start, &End)) { continue; }
+    if (End > Top) { End = Top; }
+    if (Start < Low) { Start = Low; }
+    if ((End <= Start) || (End - Start < Window + 2 * Slack)) { continue; }
+    Limit = End - Slack - Window;
+    Pick = ((Limit - Bias) & ~((UINT64)BLOCK_SIZE - 1)) + Bias;
+    if ((Pick >= Start) && (Pick > Best)) { Best = Pick; }
+  }
+  return Best;
+}
+
+"""
+
 DARWINBOOT_C_OLD = """  if ((Request->KextCount != 0) || (Request->DeviceTree != NULL) || (Request->DeviceTreeSize != 0) ||
       (DarwinCurrentEl () != 4)) {
     Print (L"DARWINBOOT: unsupported inputs or exception level; firmware retained\\n");"""
@@ -335,6 +376,32 @@ def main():
     entry_source = entry_path.read_text(encoding='utf-8')
 
     for old, new in (
+        ('STATIC\nEFI_STATUS\nAllocateSpan (KERNEL *Kernel, UINT64 WindowSize, UINT64 HeadSize, EFI_PHYSICAL_ADDRESS *Address)',
+         HIGH_WINDOW + 'STATIC\nEFI_STATUS\nAllocateSpan (KERNEL *Kernel, UINT64 WindowSize, UINT64 HeadSize, EFI_PHYSICAL_ADDRESS *Address, BOOLEAN YogaHigh)'),
+        ('  SkipUsable = MAX_UINT64;\n  SkipAddress = 0;',
+         """  if (YogaHigh) {
+    Candidate = YogaHighStart (Map, Size, Stride, Kernel->Base & (BLOCK_SIZE - 1), WindowSize, HeadSize);
+    if (Candidate != 0) {
+      Status = gBS->AllocatePages (AllocateAddress, EfiLoaderCode, EFI_SIZE_TO_PAGES (HeadSize), &Candidate);
+      if (!EFI_ERROR (Status)) {
+        *Address = Candidate;
+        FreePool (Map);
+        return Status;
+      }
+    }
+  }
+  // Failed high allocation, missing run or original 6 GiB entry: retain stock selection.
+  SkipUsable = MAX_UINT64;
+  SkipAddress = 0;"""),
+        ('    Status = AllocateSpan (&Kernel, WindowSize, HeadSize, &Address);\n    if (EFI_ERROR (Status)',
+         """    Status = AllocateSpan (&Kernel, WindowSize, HeadSize, &Address,
+                           (ConfigWindowSize == 0x200000000ULL) && (WindowSize == ConfigWindowSize) &&
+                           (OutsideOffset != MAX_UINTN) && (OutsideCapacity == 64) &&
+                           (ExcludedCapacity == 64) && (InputsOffset != MAX_UINTN) &&
+                           DarwinBootArgDisabled (CommandLine, "window-auto=0"));
+    if (EFI_ERROR (Status)"""),
+        ('      Status = AllocateSpan (&Kernel, WindowSize, HeadSize, &Address);',
+         '      Status = AllocateSpan (&Kernel, WindowSize, HeadSize, &Address, FALSE);'),
         (ENTER_DECL, ENTER_DECL_YOGA),
         (DARWINBOOT_C_OLD, DARWINBOOT_C_NEW),
         (READ_FILE_DECL, BOOT_LOG + READ_FILE_DECL),

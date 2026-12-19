@@ -41,8 +41,12 @@ static bool tool_owns(struct guarded_bus *b) {
         deny(b, SCOPED_GENI_DENY_LEASE);
         return false;
     }
-    if (b->expected_irq && (!b->lease->irq_quiesced ||
-                            !b->lease->irq_quiesced(b->lease->owner))) {
+    /* A single live predicate may verify both the provider and its masked
+     * interrupt, under the same lock. Do not take that lock and read the
+     * same GIC registers twice in succession in that case. Never cache the
+     * result across callbacks or skip an independent interrupt check. */
+    if (b->expected_irq && b->lease->irq_quiesced!=b->lease->exclusive &&
+        (!b->lease->irq_quiesced || !b->lease->irq_quiesced(b->lease->owner))) {
         deny(b, SCOPED_GENI_DENY_IRQ_LEASE);
         return false;
     }

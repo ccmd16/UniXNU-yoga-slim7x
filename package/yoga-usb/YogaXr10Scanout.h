@@ -20,6 +20,7 @@ struct DisplaySample {
     unsigned fenceMax, fenceLong, submitLong, clockFlags, clockHz;
     unsigned intervals[4], brightRises, shortPulses;
     unsigned washSamples, washTop, washBody, washBoth, washReturns;
+    unsigned wakes[4]; // registered, armed, completion work-loop kicks, timer fallbacks
 };
 
 // Single writer on the display work loop. No event payload or image history.

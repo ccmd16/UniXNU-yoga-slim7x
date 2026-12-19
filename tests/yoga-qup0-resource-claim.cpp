@@ -69,6 +69,7 @@ static bool PE_parse_boot_argn(const char*k,void *v,unsigned s) {
 #ifdef YOGA_NATIVE_TRANSPORT_TEST
 extern "C" {
 void fixture_reset();
+void fixture_compact_keyboard();
 void fixture_ptp(const char *);
 void fixture_ptp_verify(unsigned,unsigned,unsigned);
 void fixture_contacts(unsigned,unsigned,unsigned,unsigned,unsigned);
@@ -86,6 +87,7 @@ uint64_t fixture_now();
 void fixture_delay(unsigned);
 }
 static bool transientKey=false;
+static bool withdrawAfterSend=false;
 static bool sim=false,refusedProbe=false,hideAck=false;
 static unsigned waitedUs=0;
 static unsigned failCommand=0,probeCommands=0;
@@ -94,7 +96,7 @@ static unsigned waitFaultReads=0,waitFaultWrites=0,waitFaultUs=0;
 static Fault fault=Fault::None;
 static bool armed=false;
 static IOService *testNub=nullptr;
-static unsigned writes=0, keys=0, pointers=0, stops=0;
+static unsigned writes=0, keys=0, pointers=0, stops=0, maskedChecks=0;
 #endif
 extern "C" bool yoga_safe_mmio_rd32(const volatile uint32_t *v,uint32_t *out,uint64_t*){
   assert(currentlyOwned);
@@ -186,7 +188,7 @@ void absolutetime_to_nanoseconds(uint64_t t,uint64_t *ns) {*ns=t;}
 static int domain;
 void *armcpu_yoga_kbd_irq_domain() {return &domain;}
 bool armcpu_yoga_kbd_irq_reserve(void*d,IOService*c,uint32_t n){return reserve(d,c,n);}
-bool armcpu_yoga_kbd_irq_owned(void*d,IOService*c,uint32_t n){return owns(d,c,n);}
+bool armcpu_yoga_kbd_irq_owned(void*d,IOService*c,uint32_t n){++maskedChecks;return owns(d,c,n);}
 void armcpu_yoga_kbd_irq_release(void*d,IOService*c,uint32_t n){release(d,c,n);}
 IOService *yoga_native_keyboard_start(IOService *p,const yoga_input_session *s) {
   assert(s->prepared && s->route.keyboard_ready);return p;
@@ -197,6 +199,9 @@ bool yoga_native_keyboard_deliver(IOService*,const yoga_input_session *s) {
   uint8_t snapshot[8];
   assert(yoga_native_keyboard_report(s,snapshot));
   for(unsigned i=0;i<8;++i) assert(snapshot[i]==(i==2 && keys%2==0?0x2b:0));
+#ifdef YOGA_NATIVE_TRANSPORT_TEST
+  if(withdrawAfterSend && !keys) transientKey=true;
+#endif
   ++keys;return true;
 }
 void yoga_native_keyboard_stop(IOService*) {++stops;}
@@ -312,6 +317,7 @@ int main() {
 #ifdef YOGA_RELATIVE_EVENT_TRIAL
  const bool modeCase=argc==2 && !strncmp(argv[1],"mode-",5);
  if(modeCase) fixture_ptp(argv[1]+5);
+ if(argc==2 && !strcmp(argv[1],"sync-burst")) fixture_compact_keyboard();
 #endif
  pointerOpt=paired;
  yoga::keylease::NativeKeyboardTransport live;
@@ -351,13 +357,89 @@ int main() {
     assert(live.initializeKeys(startupWait,true)==YOGA_SNAP_OK && !startupWait);
     auto cycle=[&](unsigned us) {fixture_delay(us);return live.pollSerialized();};
     auto &k=live.worker.input;
+    if(!strcmp(test,"sametick")) {
+        withdrawAfterSend=true;
+        fixture_queue(1,0);
+        assert(cycle(0)==YOGA_INPUT_FRAME && keys==1 && k.withdrawn==1 && !live.queries);
+        fixture_snapshot(0);
+        assert(cycle(200000)==YOGA_INPUT_IDLE && !live.queries && keys==1);
+        assert(cycle(60000)==YOGA_INPUT_IDLE && live.queries==1 && live.quietProof && keys==1);
+        assert(cycle(50000)==YOGA_INPUT_IDLE && live.queryReleased==1 && keys==2);
+        live.stopSerialized();return 0;
+    }
+    if(!strcmp(test,"budget")) {
+        // The 64-byte model takes more than 1.5 ms for two reads. Do not
+        // spend an extra two wire times simply because the line stays low.
+        for(unsigned i=0;i<4;++i) fixture_queue(!(i&1),0);
+        assert(cycle(0)==YOGA_INPUT_FRAME && keys==2 && !fixture_line(0));
+        assert(cycle(0)==YOGA_INPUT_FRAME && keys==4 && fixture_line(0));
+        live.stopSerialized();
+        return 0;
+    }
+    if(!strcmp(test,"burst")) {
+        using namespace yoga::keylease;
+        assert(live.lease.irq_quiesced==live.lease.exclusive);
+        InputCadence pace;
+        assert(pace.delayMs(10000,10020,false,false)==2);
+        assert(pace.delayMs(12000,12025,false,true)==1);
+        assert(pace.delayMs(19000,19025,false,false)==1);
+        assert(pace.delayMs(20000,20025,false,false)==2);
+        assert(pace.delayMs(21000,22000,false,false)==1);
+        assert(pace.delayMs(23000,23100,true,false)==1);
+        assert(pace.delayMs(29000,29100,false,true)==1);
+        assert(pace.delayMs(420000,420040,false,false)==1);
+        assert(pace.delayMs(423100,423200,false,false)==2);
+        // An entirely idle pointer grants two additional keyboard slots.
+        for(unsigned i=0;i<6;++i) fixture_queue(!(i&1),0);
+        assert(cycle(0)==YOGA_INPUT_FRAME && keys==4 && live.pair.key_published==4);
+        assert(cycle(0)==YOGA_INPUT_FRAME && keys==6 && live.pair.key_published==2);
+        // If both have a backlog, no more than two key reads before touch.
+        for(unsigned i=0;i<4;++i) fixture_queue(!(i&1),i<2?1:0);
+        assert(cycle(0)==YOGA_INPUT_FRAME && keys==8 && pointers==1);
+        assert(cycle(0)==YOGA_INPUT_FRAME && keys==10 && pointers==2);
+        // Split callbacks emulate the previous double-lock path. The new
+        // combined callback must reduce GIC leases without losing any
+        // controller or GPIO samples, or changing command traffic.
+        const auto combined=live.lease.irq_quiesced;
+        live.lease.irq_quiesced=[](void *p) {return NativeKeyboardTransport::exclusive(p);};
+        const auto r0=mmioReads,w0=writes,c0=maskedChecks;
+        fixture_queue(1,0);
+        assert(cycle(0)==YOGA_INPUT_FRAME && keys==11);
+        const auto r1=mmioReads,w1=writes,c1=maskedChecks;
+        live.lease.irq_quiesced=combined;
+        fixture_queue(0,0);
+        assert(cycle(0)==YOGA_INPUT_FRAME && keys==12);
+        assert(mmioReads-r1==r1-r0 && writes-w1==w1-w0);
+        assert(maskedChecks-c1>0 && maskedChecks-c1<c1-c0);
+        printf("PASS combined lock checks %u -> %u, same %u reads and %u writes\n",
+               c1-c0,maskedChecks-c1,r1-r0,w1-w0);
+        const auto w=writes;
+        assert(cycle(0)==YOGA_INPUT_IDLE && w==writes && !live.retired);
+        KeyHold held;
+        hid_kbd_state state{};
+        assert(held.observe(state,5000,YOGA_QUERY_NONE)==0);
+        state.keys[0]=state.keys[1]=0x2b;
+        state.modifiers=0x21;
+        assert(held.observe(state,10000,YOGA_QUERY_NONE)==3);
+        assert(held.observe(state,12000,YOGA_QUERY_EMPTY)==(3ull|(2ull<<16)|(2ull<<32)|(1ull<<48)));
+        state={};
+        assert(held.observe(state,26000,YOGA_QUERY_NONE)==(16ull<<32));
+        state.modifiers=255;
+        for(unsigned i=0;i<6;++i) state.keys[i]=uint8_t(i+4);
+        assert(held.observe(state,45000,YOGA_QUERY_NONE)==(14ull|(16ull<<32)));
+        assert(held.observe(state,72045000,YOGA_QUERY_NONE)==(14ull|(65535ull<<16)|(65535ull<<32)));
+        live.stopSerialized();
+        puts("PASS adaptive cadence, bounded four-frame drain, touch fairness, anonymous hold counters");
+        return 0;
+    }
     fixture_queue(1,0);
     assert(cycle(0)==YOGA_INPUT_FRAME && keys==1);
     assert(cycle(900000)==YOGA_INPUT_IDLE && !live.queries && keys==1);
     // Model a transient IRQ, inactive by the time the guard checks it.
     transientKey=true;
     assert(cycle(0)!=YOGA_INPUT_RETIRED && k.withdrawn && !live.queries);
-    fixture_snapshot((!strcmp(test,"held") || !strcmp(test,"last"))?1:!strcmp(test,"empty")?2:!strcmp(test,"wrong")?3:0);
+    fixture_snapshot((!strcmp(test,"held") || !strcmp(test,"last"))?1:!strcmp(test,"empty")?2:
+                     !strcmp(test,"wrong")?3:!strcmp(test,"length")?4:!strcmp(test,"reserved")?5:0);
     if(!strcmp(test,"denied")) {
         failCommand=2;
         assert(cycle(0)==YOGA_INPUT_RETIRED && refusedProbe && live.resource.quarantined);
@@ -380,9 +462,39 @@ int main() {
         fixture_snapshot(0);
         assert(cycle(820000)==YOGA_INPUT_IDLE && live.queries==6 && keys==1);
         assert(cycle(50000)==YOGA_INPUT_IDLE && live.queries==7 && keys==2);
-    } else if(!strcmp(test,"empty") || !strcmp(test,"wrong")) {
-        assert(cycle(900000)==YOGA_INPUT_IDLE && live.queryInvalid==1 &&
-               live.queryDisabled && live.queries==1 && keys==1);
+    } else if(!strcmp(test,"empty") || !strcmp(test,"wrong") ||
+              !strcmp(test,"length") || !strcmp(test,"reserved")) {
+        const auto expected=!strcmp(test,"empty")?YOGA_QUERY_EMPTY:
+            !strcmp(test,"length")?YOGA_QUERY_LENGTH:
+            !strcmp(test,"wrong")?YOGA_QUERY_ID:YOGA_QUERY_RESERVED;
+        assert(live.lastBadReply==expected && !live.quietProof && !live.queryDisabled);
+        assert(cycle(1200000)==YOGA_INPUT_IDLE && live.queryInvalid==1 &&
+               !live.queryDisabled && live.queries==1 && keys==1);
+        transientKey=true;
+        assert(cycle(0)==YOGA_INPUT_IDLE && live.queries==1 && !live.queryReleased);
+        if(expected==YOGA_QUERY_EMPTY) {
+            fixture_snapshot(0);
+            assert(cycle(0)==YOGA_INPUT_IDLE && live.queries==2 && live.quietProof && keys==1);
+            assert(cycle(50000)==YOGA_INPUT_IDLE && live.queries==3 && live.queryReleased==1 && keys==2);
+        } else {
+            assert(cycle(0)==YOGA_INPUT_IDLE && live.queryInvalid==2 && !live.quietProof);
+            transientKey=true;
+            assert(cycle(0)==YOGA_INPUT_IDLE && live.queries==2);
+            assert(cycle(900000)==YOGA_INPUT_IDLE && live.queries==2);
+            assert(cycle(200000)==YOGA_INPUT_IDLE && live.queries==3 && live.queryDisabled);
+            transientKey=true;
+            assert(cycle(0)==YOGA_INPUT_IDLE && cycle(2000000)==YOGA_INPUT_IDLE);
+            assert(keys==1 && live.queries==3 && !live.queryReleased);
+        }
+    } else if(!strcmp(test,"interrupted")) {
+        assert(live.quietProof && keys==1);
+        fixture_snapshot(2);
+        assert(cycle(60000)==YOGA_INPUT_IDLE && !live.quietProof && keys==1);
+        transientKey=true;
+        assert(cycle(0)==YOGA_INPUT_IDLE && live.queries==2);
+        fixture_snapshot(0);
+        assert(cycle(1200000)==YOGA_INPUT_IDLE && live.quietProof && keys==1);
+        assert(cycle(50000)==YOGA_INPUT_IDLE && live.queryReleased==1 && keys==2);
     } else if(!strcmp(test,"queue")) {
         fixture_queue(0,0);
         assert(cycle(60000)==YOGA_INPUT_FRAME && live.queries==1 && !live.queryReleased && keys==2);

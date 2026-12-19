@@ -53,6 +53,7 @@ def verify_trust_bundle(blob, allow_owner_module=False):
 def check_trust_mapping(blob, expect_addon=False):
     """Require empty /chosen/memory-map TrustCache (and optional GpuAddon) slots."""
     slots = []
+    windows = []
     addon_slots = []
     gpu = []
     defaults = []
@@ -71,6 +72,10 @@ def check_trust_mapping(blob, expect_addon=False):
             attrs[name] = blob[pos:pos + length]
             pos += (length + 3) & ~3
         path += (attrs[b'name'].rstrip(b'\0'),)
+        if path == (b'device-tree', b'chosen'):
+            windows.append(tuple(attrs.get(k) for k in (
+                b'darwinboot-memory-size', b'darwinboot-memory-excluded',
+                b'darwinboot-memory-outside', b'darwinboot-loader-inputs')))
         if path == (b'device-tree', b'chosen', b'yoga-gpu'):
             gpu.append(tuple(attrs.get(k) for k in (b'chip-id', b'gpucc-base', b'gpucc-size')))
         if path == (b'device-tree', b'defaults'):
@@ -85,6 +90,10 @@ def check_trust_mapping(blob, expect_addon=False):
 
     if visit(0, ()) != len(blob) or slots != [((b'device-tree', b'chosen', b'memory-map'), bytes(16))]:
         raise ValueError('Expected one empty /chosen/memory-map/TrustCache slot')
+    # Match the 4 KiB startup table pool and the live-map handoff. Only
+    # DarwinBoot can populate these slots from the final firmware map.
+    if windows != [(struct.pack('<Q', 8 << 30), bytes(64 * 16), bytes(64 * 16), bytes(64))]:
+        raise ValueError('Expected 8 GiB Yoga span and empty DarwinBoot memory tables')
     if expect_addon and addon_slots != [((b'device-tree', b'chosen', b'memory-map'), bytes(16))]:
         raise ValueError('Expected one empty /chosen/memory-map/GpuAddon slot')
     expected = tuple(struct.pack('<I', v) for v in (0x43050c01, 0x03d90000, 0xa000))

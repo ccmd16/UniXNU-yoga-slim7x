@@ -41,6 +41,7 @@ unsigned fenceMax, fenceLong, submitLong, clockFlags, clockHz;
 unsigned intervals[4], brightRises, shortPulses;
 yoga::Xr10Pulse pulse{};
 unsigned washSamples, washTop, washBody, washBoth, washReturns;
+unsigned wakeStats[4];
 yoga::Xr10Wash wash{};
 bool valid(const PE_Video &v) {
     return v.v_baseAddr && v.v_width && v.v_height && v.v_depth == 32 &&
@@ -254,6 +255,9 @@ void yoga_xr10_copy_observed(uint64_t ticks, uint64_t bytes, uint64_t mapTicks,
 void yoga_xr10_unstable() {
     __atomic_add_fetch(&unstableCopies,1u,__ATOMIC_RELAXED);
 }
+void yoga_gop_wake(unsigned index) {
+    if(index<4) count(wakeStats[index]);
+}
 void yoga_xr10_fence(unsigned index) {
     if(index<3) __atomic_add_fetch(&fenceStats[index],1u,__ATOMIC_RELAXED);
 }
@@ -341,6 +345,7 @@ void yoga_display_sample(yoga::DisplaySample *out)
     out->washBody=sample(washBody);
     out->washBoth=sample(washBoth);
     out->washReturns=sample(washReturns);
+    for(unsigned i=0;i<4;++i) out->wakes[i]=sample(wakeStats[i]);
 }
 void native_legacy_retirement_observed(IOService *) { count(retired); }
 void native_legacy_gpu_fallback_observed(int) { count(faults); }

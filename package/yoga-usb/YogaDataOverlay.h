@@ -106,15 +106,21 @@ struct YogaDataOverlay {
     }
 
     // Four slots store raw bytes. One to three store a 64-byte map followed
-    // by 16-byte literals. Each two-bit code is zero, repeat the preceding
-    // lane, or literal. This format never goes to disk or the journal.
+    // by 16-byte literals. Codes are zero, repeat previous, literal, or
+    // a reference to an earlier lane of THIS page. Index bytes grow down
+    // from the end of the last fragment. No extra allocation or cross-page
+    // lifetime. These bytes never reach the disk or the journal.
     struct Lane { uint64_t lo, hi; };
     static constexpr unsigned lane = sizeof(Lane), mapBytes = pageSize / lane / 4;
     static unsigned pack(const uint8_t *plain, uint8_t *out) {
         // Both inputs are regular kernel RAM. Copying by value avoids
         // type-punning and hundreds of out-of-line memcmp calls per page.
         Lane previous{};
-        unsigned used = mapBytes;
+        unsigned used = mapBytes, refs = 0;
+        // The last 256 bytes of the codec buffer are scratch (never part
+        // of a three-slot representation). Index 0 is also a valid guess.
+        auto *recent = out + pageSize - pageSize/lane;
+        memset(recent, 0, pageSize/lane);
         memset(out, 0, mapBytes);
         for (unsigned i = 0; i < pageSize/lane; ++i) {
             Lane value;
@@ -127,16 +133,31 @@ struct YogaDataOverlay {
             if (value.lo == previous.lo && value.hi == previous.hi) {
                 kind = 1;
             } else {
-                if (used + lane > 3*chunk) return 4;
-                kind = 2;
-                __builtin_memcpy(out+used, &value, lane);
-                used += lane;
+                const unsigned slot = unsigned(((value.lo + (value.hi << 1)) *
+                    0x9e3779b97f4a7c15ULL) >> 56);
+                const unsigned prior = recent[slot];
+                recent[slot] = uint8_t(i);
+                Lane candidate;
+                __builtin_memcpy(&candidate, plain+prior*lane, lane);
+                if (prior < i && value.lo == candidate.lo && value.hi == candidate.hi) {
+                    if (used + refs + 1 > 3*chunk) return 4;
+                    kind = 3;
+                    out[3*chunk-1-refs++] = uint8_t(prior);
+                } else {
+                    if (used + refs + lane > 3*chunk) return 4;
+                    kind = 2;
+                    __builtin_memcpy(out+used, &value, lane);
+                    used += lane;
+                }
             }
             out[i/4] |= uint8_t(kind << (2*(i%4)));
             previous = value;
         }
-        const unsigned slots = (used+chunk-1)/chunk;
-        memset(out+used, 0, slots*chunk-used);
+        const unsigned slots = (used + refs+chunk-1)/chunk;
+        // Source is at the end of slot three. For one or two slots the
+        // source and destination cannot overlap (at most 255 index bytes).
+        if (refs && slots < 3) memcpy(out+slots*chunk-refs, out+3*chunk-refs, refs);
+        memset(out+used, 0, slots*chunk-used-refs);
         return slots;
     }
 
@@ -149,12 +170,18 @@ struct YogaDataOverlay {
                 memcpy(plain+i*chunk, entry.part[i]->bytes, chunk);
             return plain;
         }
-        unsigned at = mapBytes;
+        unsigned at = mapBytes, end = n*chunk;
         Lane value{};
         for (unsigned i = 0; i < pageSize/lane; ++i) {
             const unsigned kind = (entry.part[0]->bytes[i/4] >> (2*(i%4))) & 3;
             if (!kind) value = {};
-            else if (kind == 2 && at + lane <= n*chunk) {
+            else if (kind == 3) {
+                if (end <= at) return nullptr;
+                --end;
+                const unsigned prior=entry.part[end/chunk]->bytes[end%chunk];
+                if (prior >= i) return nullptr;
+                __builtin_memcpy(&value, plain+prior*lane, lane);
+            } else if (kind == 2 && at + lane <= end) {
                 __builtin_memcpy(&value, entry.part[at/chunk]->bytes + at%chunk, lane);
                 at += lane;
             } else if (kind != 1 || !i) return nullptr;

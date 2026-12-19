@@ -134,6 +134,8 @@ int main(int argc, char **argv) {
     display_test::faults = 2;
     display_test::vsyncs = 60;
     display_test::missed = 5;
+    const unsigned events[]={0u,1u,2u,1u,3u,4u};
+    for(unsigned event : events) display_test::yoga_gop_wake(event);
     const auto savedUs=mockNowUs;
     static uint32_t rawShadow[2944*1840];
     mockNowUs=1000;

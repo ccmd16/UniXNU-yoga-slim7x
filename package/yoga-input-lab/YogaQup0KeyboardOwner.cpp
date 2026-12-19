@@ -23,6 +23,10 @@ static uint32_t gYogaKbdFrames=0;
 static uint64_t gYogaKeyPoll;
 static uint64_t gYogaKeyAttention;
 static uint64_t gYogaKeySync;
+static uint64_t keyHold;
+extern "C" uint64_t yoga_key_hold_snapshot() {
+    return __atomic_load_n(&keyHold,__ATOMIC_ACQUIRE);
+}
 extern "C" uint64_t yoga_key_sync_snapshot() {
     return __atomic_load_n(&gYogaKeySync,__ATOMIC_ACQUIRE);
 }
@@ -87,7 +91,8 @@ class YogaQup0KeyboardOwner final : public IOService {
     IOTimerEventSource *timer=nullptr;
     IOCommandGate *command=nullptr;
     bool timerAdded=false,commandAdded=false,attempted=false,stopping=false;
-    unsigned activeTicks=0;
+    yoga::keylease::InputCadence cadence;
+    yoga::keylease::KeyHold held;
     uint64_t lastPoll=0, peakGap=0, peakWork=0;
     uint32_t latePolls=0;
     void measure(uint64_t start,uint64_t finish) {
@@ -151,11 +156,11 @@ class YogaQup0KeyboardOwner final : public IOService {
         // An open client is not evidence that userspace consumed an event.
         if(device.worker.device && static_cast<IOService *>(device.worker.device)->isOpen(nullptr))
             __atomic_add_fetch(&openFrames,frames,__ATOMIC_RELAXED);
-        activeTicks=250;
     }
     static void fired(OSObject *self,IOTimerEventSource *) {
         auto *owner=OSDynamicCast(YogaQup0KeyboardOwner,self);
         if(!owner || owner->stopping || !owner->timer) return;
+        unsigned delay=2;
         if(!owner->attempted) {
             owner->attempted=true;
             const auto status=owner->device.startSerialized(owner->getProvider(),owner);
@@ -194,12 +199,14 @@ class YogaQup0KeyboardOwner final : public IOService {
                 }
                 return;
             }
+            const auto priorWithdrawn=dev.worker.input.withdrawn;
             const auto start=dev.micros(&dev);
             auto result=owner->device.pollSerialized();
 #if defined(YOGA_RELATIVE_EVENT_TRIAL)
             if(result!=YOGA_INPUT_RETIRED && !owner->pumpLeds()) result=YOGA_INPUT_RETIRED;
 #endif
-            owner->measure(start,dev.micros(&dev));
+            const auto finish=dev.micros(&dev);
+            owner->measure(start,finish);
             __atomic_add_fetch(&pairTicks,1,__ATOMIC_RELEASE);
             owner->recordInputStages();
             const auto &k=owner->device.worker.input;
@@ -209,15 +216,17 @@ class YogaQup0KeyboardOwner final : public IOService {
             __atomic_store_n(&gYogaKeyAttention,sat(k.withdrawn_at_start)|
                 (sat(k.withdrawn_before_length)<<16)|(sat(k.withdrawn_restored_length)<<32),__ATOMIC_RELEASE);
             unsigned frames=result==YOGA_INPUT_FRAME?1u:0u;
+            bool pointerReport=false;
+            auto issue=YOGA_QUERY_NONE;
 #if defined(YOGA_RELATIVE_EVENT_TRIAL)
             if(owner->device.usePointer) {
                 const auto &pair=owner->device.pair;
+                issue=dev.lastBadReply;
                 __atomic_store_n(&gYogaKeySync,sat(dev.queries)|(sat(dev.queryHeld)<<16)|
                     (sat(dev.queryInvalid)<<32)|(sat(dev.queryReleased)<<48),__ATOMIC_RELEASE);
                 // Pointer-only activity needs the same short burst as keys.
-                if(pair.pointer_frames!=__atomic_load_n(&gYogaPointerFrames,__ATOMIC_RELAXED) ||
-                   owner->device.pointer.precision_packet)
-                    owner->activeTicks=250;
+                pointerReport=pair.pointer_frames!=__atomic_load_n(&gYogaPointerFrames,__ATOMIC_RELAXED) ||
+                              owner->device.pointer.precision_packet;
                 __atomic_store_n(&gYogaPointerFrames,pair.pointer_frames,__ATOMIC_RELAXED);
                 frames=pair.key_published;
                 if(pair.retired)
@@ -225,6 +234,7 @@ class YogaQup0KeyboardOwner final : public IOService {
             }
 #endif
             owner->recordKeyFrames(frames);
+            __atomic_store_n(&keyHold,owner->held.observe(k.route.keys,finish,issue),__ATOMIC_RELEASE);
             if(result==YOGA_INPUT_RETIRED) {
                 owner->setProperty("yoga-kbd-retired",kOSBooleanTrue);
                 const auto &input=owner->device.currentInput();
@@ -233,10 +243,9 @@ class YogaQup0KeyboardOwner final : public IOService {
                 yogaKbdPhase(33u | ((why ? why : uint32_t(YOGA_IR_INACTIVE))<<16));
                 return;
             }
+            delay=owner->cadence.delayMs(start,finish,frames || pointerReport || dev.initPublished,
+                                          priorWithdrawn!=k.withdrawn);
         }
-        // Short burst after each report. Silence is never a key-up.
-        const unsigned delay=owner->activeTicks?1u:4u;
-        if(owner->activeTicks) --owner->activeTicks;
         if(owner->timer->setTimeoutMS(delay)!=kIOReturnSuccess) {
             owner->device.stopSerialized();
             owner->recordInputStages();

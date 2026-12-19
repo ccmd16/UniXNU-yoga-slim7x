@@ -28,6 +28,20 @@ def exactly(text, old, new):
     assert text.count(old) == 1, old
     return text.replace(old, new)
 
+# Exercise the production timer, wake and detach transformations on this pin.
+anchors = ('fenceTimer->setTimeoutUS(12000);', 'if(!fenceFor && !stagedRequest && !transferred)return;',
+           'if(&native_adreno_register_display_wake)native_adreno_register_display_wake(nullptr,nullptr);')
+for anchor in anchors:
+    change, = (node for node in ast.walk(recipe) if isinstance(node, ast.Call)
+               and isinstance(node.func, ast.Name) and node.func.id == "once"
+               and isinstance(node.args[1], ast.Constant) and node.args[1].value.strip() == anchor)
+    actual = exactly(actual, change.args[1].value, ast.literal_eval(change.args[2]))
+start, = (node.value for node in ast.walk(recipe) if isinstance(node, ast.Constant)
+          and isinstance(node.value, str) and "startVsync();startDirect();\n" in node.value)
+start = start[start.index('        if(primary && bootMapping && !directOn'):]
+detach = actual[actual.index('        if(fenceWakeSource && &native_adreno_register_display_wake)'):]
+detach = detach[:detach.index('        if(fenceTimer)')]
+
 # The upstream mock predates the fields that its pinned source now uses.
 # Extend only the mock. Keep the tested real methods unchanged except override.
 prefix = r'''
@@ -38,9 +52,44 @@ struct NativeAdrenoSurfaceFenceInfo {
     uint32_t surf_target[2], recovery_epoch, flags;
 };
 [[maybe_unused]] static bool (*surfaceQuery)(uint64_t,uint64_t,uint64_t,NativeAdrenoSurfaceFenceInfo*) = nullptr;
-[[maybe_unused]] static void (*armWatch)(uint32_t,uint32_t,uint32_t,bool) = nullptr;
+static unsigned armed, disarmed, target, wake[4];
+static void (*callback)(void *);
+static void *context;
+static auto armWatch = +[](uint32_t r0,uint32_t r1,uint32_t global,bool surface) {
+    assert(!surface && !r0 && !r1);
+    ++armed; target=global;
+};
+static auto disarmWatch = +[]() { ++disarmed; };
+static auto registerWatch = +[](void (*cb)(void *),void *ctx) { callback=cb; context=ctx; };
+static void yoga_gop_wake(unsigned index) { assert(index<4); ++wake[index]; }
 #define native_adreno_surface_fence (*surfaceQuery)
 #define native_adreno_arm_display_watch (*armWatch)
+#define native_adreno_disarm_display_watch (*disarmWatch)
+#define native_adreno_register_display_wake (*registerWatch)
+#define OSSafeReleaseNULL(s) do { delete s; s=nullptr; } while(false)
+using NativeLegacyDisplay=struct Display;
+using OSObject=Display;
+using IOTimerEventSource=Timer;
+static bool allowWake=true;
+static void PE_parse_boot_argn(const char*,unsigned *out,unsigned) { *out=allowWake; }
+struct IOInterruptEventSource {
+    Display *owner;
+    using Action=void (*)(Display *,IOInterruptEventSource *,int);
+    Action action;
+    bool enabled=false, pending=false;
+    static IOInterruptEventSource *interruptEventSource(Display *owner,Action action){
+        return new IOInterruptEventSource{owner,action};
+    }
+    void interruptOccurred(void*,void*,int) { assert(enabled); pending=true; }
+    void run() { assert(pending && enabled); pending=false; action(owner,this,1); }
+    void enable() { enabled=true; }
+    void disable() { assert(!callback); enabled=false; }
+};
+struct IOWorkLoop {
+    int status=0;
+    int addEventSource(IOInterruptEventSource*) { return status; }
+    void removeEventSource(IOInterruptEventSource*) {}
+};
 struct E1Snapshot {
     uint64_t startUs, surfReadyUs, globalReadyUs;
     uint32_t globalTarget, surfTarget[2], flags, fenceWaitUs;
@@ -48,12 +97,20 @@ struct E1Snapshot {
 };
 static uint64_t native_legacy_e1_stats[14], native_legacy_last_display_wait;
 struct Phase1Write { Phase1Write(){} ~Phase1Write(){} };
-struct Reset { void reset(){} void cancelPendingWork(){} };
+struct Reset { void reset(){} void cancelPendingWork(){} bool hasDeferredRetire(){return false;} };
 '''
 fields = r'''
     E1Snapshot pendingE1{};
     bool gopSurfaceFence{},gopFenceIrq{},fenceWatchArmed{};
-    void *fenceWakeSource{};
+    IOInterruptEventSource *fenceWakeSource{};
+    IOWorkLoop loop;
+    IOWorkLoop *getWorkLoop(){return &loop;}
+    enum { kIOReturnSuccess=0 };
+    bool directOn{}, stagedReady{}, primary=true, bootMapping=true;
+    const OriginalLegacySwapRequest *stagedRequest{};
+    unsigned kicks{};
+    void advanceStagedFence(){assert(false);}
+    void kickSwapQueue(){assert(!transferred && fenceFor); ++kicks; offerXr10(fenceFor);}
     bool e1HaveSurf{},latchCoarseWake{},timedKickDeferred{};
     uint32_t e1SurfTarget[2]{}, e1SurfEpoch{}, lastFenceWaitUs{};
     uint16_t e1Flags{};
@@ -68,7 +125,6 @@ fields = r'''
     void obsInc(unsigned){}
     uint64_t nowUs(){return clockNow/1000;}
     void clearStaged(){}
-    void disarmFenceWatch(){fenceWatchArmed=false;}
     bool shadowValid{};
     yoga::Xr10ShadowLayout xr10ShadowLayout{};
     unsigned copied{}, unready{}, gpuVote[3]{};
@@ -105,11 +161,54 @@ harness = exactly(harness, '    std::puts("PASS:', r'''
     assert(yoga.unready==1 && yoga.gpuVote[0]==1 && yoga.copied==1);
     queryDetail=nullptr; yoga.offerXr10(&a);
     assert(yoga.unready==1 && yoga.copied==2); // True CPU-only path.
+    queryDetail=detail;
+    Display irq;
+    assert(irq.attach() && callback && context==&irq && wake[0]==1);
+    query(true,201,200); irq.offerXr10(&a);
+    assert(armed==1 && target==201 && irq.timer.delay==1000 && irq.fenceWatchArmed);
+    // Recovery wakes and lock contention are not completion.
+    callback(context); assert(!irq.kicks);
+    query(false,0,0,1); irq.fenceWakeSource->run();
+    assert(!irq.copied && irq.timer.delay==200 && !irq.fenceWatchArmed && irq.fenceTarget==201);
+    query(true,203,200); irq.fenceTick(false);
+    assert(!irq.copied && target==201 && irq.timer.delay==1000);
+    // Missed notification, retry from the timer without moving the target.
+    irq.fenceTick(false);
+    assert(disarmed==1 && armed==3 && target==201 && irq.fenceWatchArmed && !irq.copied);
+    query(true,204,201); callback(context); irq.fenceWakeSource->run();
+    assert(irq.copied==1 && !irq.timer.delay && !irq.fenceFor && !irq.fenceWatchArmed);
+    assert(wake[1]==3 && wake[2]==2 && wake[3]==1);
+    // An already queued callback can arrive after cancellation.
+    query(true,205,201); irq.offerXr10(&b); callback(context);
+    irq.cancelSwapsAfterTimeout();
+    const unsigned kicks=irq.kicks;
+    irq.fenceWakeSource->run();
+    assert(!irq.fenceFor && !irq.timer.delay && irq.kicks==kicks && disarmed==2);
+    // A second instance must neither register nor revoke the primary's watch.
+    Display other;
+    other.primary=false;
+    assert(other.attach() && !other.fenceWakeSource);
+    other.detach(); assert(callback && context==&irq);
+    irq.detach(); assert(!callback && !context && !irq.fenceWakeSource);
+    for (int mode=0;mode<2;++mode) {
+        Display fallback;
+        allowWake=(mode==1);
+        fallback.loop.status=mode;
+        assert(fallback.attach() && !callback && !fallback.fenceWakeSource);
+        fallback.offerXr10(&b);
+        assert(fallback.timer.delay==200 && !fallback.copied);
+        fallback.detach();
+    }
+    std::puts("PASS: GOP watcher, global target, lock contention, timer retry, cancellation and detach");
     std::puts("PASS:''')
 gpu_at = actual.index("    bool gpuWrote(")
 cancel_at = actual.index("    bool cancelSwapsAfterTimeout()")
 methods = (
+    '    bool attach(){\n' + start + '\n    }\n    void detach(){\n' + detach + '\n    }',
+    actual[actual.index('    void disarmFenceWatch()'):actual.index('    IOTimerEventSource *fenceTimer=')],
+    actual[actual.index('    static void fenceWakeCallback('):actual.index('    bool presentNotDue(')],
     actual[gpu_at:actual.index("    static void fenceFired(",gpu_at)],
+    actual[actual.index('    void fenceTick('):actual.index('    void flipStagedNow(')],
     actual[cancel_at:actual.index("\n    }\n#endif",cancel_at)] + "\n    }"
 )
 with tempfile.TemporaryDirectory(prefix="yoga-xr10-upstream-") as d:

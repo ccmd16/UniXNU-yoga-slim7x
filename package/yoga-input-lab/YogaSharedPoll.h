@@ -5,7 +5,9 @@
 
 /* Called on the controller work loop. The selected role also bounds the
  * address allowed by the board's write callback. Never advance after a
- * terminal result. At most two keyboard reads and one pointer read per tick. */
+ * terminal result. Reserve the pointer slot after two keyboard reports.
+ * Like SnapI2CHID step_running, allow at most four queued keyboard reports
+ * only while the pointer is idle and the burst has time left. */
 struct yoga_shared_poll {
     enum yoga_snap_hid_target selected;
     bool retired;
@@ -40,9 +42,22 @@ static inline enum yoga_input_poll yoga_poll_pair(
     enum yoga_input_poll key = YOGA_INPUT_RETIRED;
     if (keyboard->input.owner && keyboard->input.owner == pointer->input.owner &&
         keyboard->input.online && pointer->input.online) {
-        for(unsigned i=0;i<2;++i) {
+        const struct yoga_snap_lease *lease=keyboard->input.owner;
+        uint64_t began=0;
+        for(unsigned i=0;i<4;++i) {
+            if(i>=2) {
+                if(!lease->micros) break;
+                const uint64_t now=lease->micros(lease->owner);
+                if(now<began || now-began>=1500u) break;
+                pair->selected=YOGA_SNAP_TOUCHPAD;
+                const int pending=yoga_poll_attention(&pointer->input);
+                if(pending<0) goto retire;
+                pair->selected=YOGA_SNAP_KEYBOARD;
+                if(pending) break;
+            }
             const uint32_t empty = keyboard->input.empty, malformed = keyboard->input.malformed;
             const int ready = yoga_poll_attention(&keyboard->input);
+            if(!i && ready==1 && lease->micros) began=lease->micros(lease->owner);
             key=ready<0 ? YOGA_INPUT_RETIRED : ready==0 ? YOGA_INPUT_IDLE :
                 yoga_keyboard_worker_poll(keyboard,wire,capacity);
             if(key==YOGA_INPUT_FRAME) {
@@ -77,6 +92,7 @@ static inline enum yoga_input_poll yoga_poll_pair(
             return key; /* preserve keyboard-only frame accounting */
         }
     }
+retire:
     pair->retired = true;
     yoga_pointer_worker_stop(pointer);
     yoga_keyboard_worker_stop(keyboard);

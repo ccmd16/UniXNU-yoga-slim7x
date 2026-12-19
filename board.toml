@@ -63,7 +63,7 @@ sleep-disabled = 1
 vmm-present = 1
 # BCM2837 compiles with CONFIG_VNODES=1024 (<xsmall>), clipping desiredvnodes to
 # 1024 and triggering vnode-limit kills (~172 s in #58). XNU reads /defaults/kern.maxvnodes
-# before clipping: 6 GiB owned window / 64 KiB + 1024 = 99328.
+# before clipping. Preserve the tested 99328-node ceiling as the window grows.
 "kern.maxvnodes" = 99328
 
 # Passive X1-85 resource discovery under /chosen keeps the active GIC
@@ -102,7 +102,8 @@ kernel_args = [
   "acm_fastsim=1",
   "smp=1",
   "armcpu-self-ipi=1",
-  # Keep the cold-boot mapping within the native 4 KiB bootstrap table budget.
+  # The fixed eight GiB span fits the 20-page 4 KiB bootstrap pool.
+  # Auto sizing may request up to 16 GiB on this board.
   "window-auto=0",
   # Native 4 KiB lockdown must keep the early mappings' contiguous hint consistent.
   "use_contiguous_hint=0",
@@ -153,7 +154,7 @@ unixnu = "../UniXNU"
 chip_id = "6050"
 unique_chip_id = "required"
 packed_data_ramdisk = true
-owned_memory_size = "0x180000000"
+owned_memory_size = "0x200000000"
 owned_memory_excluded_ranges = 64
 owned_memory_outside_ranges = 64
 loader_inputs = true

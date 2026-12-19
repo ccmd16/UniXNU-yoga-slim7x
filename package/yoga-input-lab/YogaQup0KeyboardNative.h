@@ -21,6 +21,48 @@ void armcpu_yoga_kbd_irq_release(void *,IOService *,uint32_t);
 }
 
 namespace yoga::keylease {
+/* Same policy as SnapI2CHID::armNextStep: hold the active period by
+ * elapsed time and account for service cost, without catch-up bursts.
+ * Keep the already linked millisecond timer. A cancelled GPIO check
+ * earns only a short follow-up, not a full contact-activity window. */
+struct InputCadence {
+    uint64_t activeAt=0;
+    unsigned activeUs=0;
+    unsigned delayMs(uint64_t start,uint64_t end,bool report,bool withdrawn) {
+        if(end<start || end<activeAt || end-activeAt>=activeUs) activeUs=0;
+        if(report || (withdrawn && (!activeUs || activeUs-(end-activeAt)<8000u))) {
+            activeAt=end;
+            activeUs=report?400000u:8000u;
+        }
+        // A single relative rearm, never an immediate second transfer.
+        return activeUs || end<start || end-start>=1000u ? 1u:2u;
+    }
+};
+
+/* One aggregate per controller tick. Continuous nonempty time can include
+ * overlapping keys. No individual usages, timestamps or samples escape. */
+struct KeyHold {
+    uint64_t since=0;
+    uint16_t peak=0;
+    bool pressed=false;
+    uint64_t observe(const hid_kbd_state &keys,uint64_t now,yoga_key_reply_error issue) {
+        unsigned count=0;
+        for(unsigned mask=keys.modifiers;mask;mask&=mask-1) ++count;
+        for(unsigned i=0;i<6;++i) {
+            if(!keys.keys[i]) continue;
+            unsigned j=0;
+            while(j<i && keys.keys[j]!=keys.keys[i]) ++j;
+            if(j==i) ++count;
+        }
+        if(!pressed || now<since) since=now;
+        const auto ms=(now-since)/1000;
+        const uint16_t age=ms>65535?65535:uint16_t(ms);
+        if(age>peak) peak=age;
+        pressed=count!=0;
+        return count|(uint64_t(pressed?age:0)<<16)|(uint64_t(peak)<<32)|(uint64_t(issue)<<48);
+    }
+};
+
 /* Called only from one ResourceClaim-owning IOService work loop. No
  * constructors install a match, boot hook or timer. Both endpoints use
  * the same controller reservation, descriptor scratch space and I/O gate. */
@@ -45,8 +87,9 @@ struct NativeKeyboardTransport {
     scoped_geni_mode_gate modeIO{};
     scoped_geni_key_query keyIO{};
     bool queryDisabled=false, quietProof=false;
-    uint8_t queryAttempts=0;
-    uint64_t lastKeyAt=0;
+    uint8_t queryAttempts=0, badReplies=0;
+    uint64_t lastKeyAt=0, lastBadAt=0;
+    yoga_key_reply_error lastBadReply=YOGA_QUERY_NONE;
     uint32_t beforeLost=0, queries=0, queryHeld=0, queryInvalid=0, queryReleased=0;
 #endif
     struct yoga_snap_lease lease{};
@@ -61,8 +104,8 @@ struct NativeKeyboardTransport {
     uint8_t descriptor[I2C_HID_MAX_RDESC]{}, wire[I2C_HID_MAX_INPUT]{};
 
     static NativeKeyboardTransport *self(void *p) {return static_cast<NativeKeyboardTransport *>(p);}
+    // stillOwns checks both the live provider and stillMaskedOwner(GIC).
     static bool exclusive(void *p) {const auto *x=self(p);return x && x->writeView && !x->retired && x->resource.stillOwns();}
-    static bool irqQuiet(void *p) {return exclusive(p);}
     static bool stableClock(void *p) {return exclusive(p) && self(p)->resource.liveTiming()==Timing::Good;}
     static int attention(void *p,enum yoga_snap_hid_target target) {
         if(!exclusive(p)) return -1;
@@ -260,7 +303,7 @@ struct NativeKeyboardTransport {
         if(!writeView || writeView->getLength()!=ResourceClaim::QupSize || !originals() || !safelyIdle()) {
             stopSerialized();return YOGA_SNAP_UNREADY;
         }
-        lease={this,ResourceClaim::QupAddress,exclusive,read,write,micros,pause,stableClock,irqQuiet,attention};
+        lease={this,ResourceClaim::QupAddress,exclusive,read,write,micros,pause,stableClock,exclusive,attention};
         yoga_keyboard_publisher pub{ioserviceOwner,attachOutput,deliverOutput,detachOutput};
 #if defined(YOGA_RELATIVE_EVENT_TRIAL)
         if(usePointer) pub={ioserviceOwner,yoga_event_keyboard_start,
@@ -317,10 +360,9 @@ struct NativeKeyboardTransport {
         return worker.input;
     }
 #if defined(YOGA_RELATIVE_EVENT_TRIAL)
-    // Windows Precision Touchpad Configuration Collection, Usage 0x52.
     // A vanished IRQ may have been a release. A timer can schedule a
     // query, but neither silence nor a timeout can release a key.
-    bool checkHeld() {
+    bool checkHeld(uint32_t lostBeforePoll) {
         auto &k=worker.input;
         if(queryDisabled || initStep!=6) return true;
         bool any=false;
@@ -328,7 +370,9 @@ struct NativeKeyboardTransport {
         const uint64_t now=micros(this);
         if(!any || k.route.keys.modifiers || k.route.keys.consumer || pair.key_published) {
             lastKeyAt=now;
-            beforeLost=k.withdrawn;
+            // A withdrawal ends this FIFO pass, so any one observed during
+            // a publishing pass happened after its final accepted report.
+            beforeLost=pair.key_published?lostBeforePoll:k.withdrawn;
             queryAttempts=0;
             quietProof=false;
             return true;
@@ -340,7 +384,9 @@ struct NativeKeyboardTransport {
         // Keep the confirmation credit even if the first all-up is on
         // the last attempt. A new withdrawal after a long physical hold
         // earns at most one extra check every five seconds.
-        const unsigned delay=quietProof?40000u:queryAttempts>=6?5000000u:750000u;
+        if(badReplies && (now<lastBadAt || now-lastBadAt<1000000u)) return true;
+        const unsigned delay=quietProof?40000u:queryAttempts>=6?5000000u:
+                             queryAttempts?750000u:250000u;
         if((!quietProof && k.withdrawn==beforeLost) || now<lastKeyAt ||
            now-lastKeyAt<delay) return true;
         pair.selected=YOGA_SNAP_KEYBOARD;
@@ -352,7 +398,8 @@ struct NativeKeyboardTransport {
         bool up=false;
         const auto &d=k.report.descriptor;
         keyIO={d.command_register,d.data_register,YOGA_QTEC_LED_ID,0};
-        auto rc=yoga_snap_keyboard_idle_state(&lease,&k.report,&up,&k.first_denial);
+        yoga_key_reply_error issue=YOGA_QUERY_NONE;
+        auto rc=yoga_snap_keyboard_idle_state(&lease,&k.report,&up,&k.first_denial,&issue);
         if((rc==YOGA_SNAP_OK || rc==SCOPED_GENI_QUERY_BAD_REPLY) && keyIO.phase!=8)
             rc=YOGA_SNAP_FAILED_TRANSFER;
         keyIO={};
@@ -363,13 +410,23 @@ struct NativeKeyboardTransport {
         lastKeyAt=micros(this);
         if(rc==SCOPED_GENI_QUERY_BAD_REPLY || rc==YOGA_SNAP_INVALID_DESC) {
             ++queryInvalid;
-            queryDisabled=true;
+            // A single unsupported/empty GET must not silence verification
+            // for this boot. Only a completed, quiescent transaction with
+            // an invalid body can be reconsidered, after a *new* withdrawal
+            // and a one-second cooldown. It invalidates any prior all-up.
+            lastBadReply=issue;
+            quietProof=false;
+            beforeLost=k.withdrawn;
+            lastBadAt=lastKeyAt;
+            ++badReplies;
+            queryDisabled=rc==YOGA_SNAP_INVALID_DESC || badReplies>=3;
             return true;
         }
         if(rc!=YOGA_SNAP_OK) {
             k.retire_reason=uint32_t(YOGA_IR_TRANSPORT)+uint32_t(rc);
             return false;
         }
+        badReplies=0;
         const int ready=yoga_poll_attention(&k);
         if(ready<0) return false;
         if(!up || ready) {
@@ -535,8 +592,9 @@ struct NativeKeyboardTransport {
 #if defined(YOGA_RELATIVE_EVENT_TRIAL)
         if(usePointer) {
             modeAttention=false;
+            const auto lostBeforePoll=worker.input.withdrawn;
             result=yoga_poll_pair(&pair,&worker,&pointer,wire,sizeof(wire));
-            if(result!=YOGA_INPUT_RETIRED && initStep>=4 && (!pumpMode() || !checkHeld())) {
+            if(result!=YOGA_INPUT_RETIRED && initStep>=4 && (!pumpMode() || !checkHeld(lostBeforePoll))) {
                 pair.retired=true;
                 result=YOGA_INPUT_RETIRED;
             }
