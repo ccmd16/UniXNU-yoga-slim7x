@@ -269,6 +269,10 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
         literal("/"); decimal(display.washReturns);
         literal(" fb_flip="); decimal(display.flips[0]);
         for(unsigned i=1;i<5;++i) {literal("/"); decimal(display.flips[i]);}
+        if(display.nativeCostValid) {
+            literal(" fb_native="); decimal(display.nativeCost[0]);
+            for(unsigned i=1;i<6;++i) {literal("/"); decimal(display.nativeCost[i]);}
+        }
         literal(" fb_dp3="); decimal(display.dp3[0]);
         for(unsigned i=1;i<5;++i) {literal("/"); decimal(display.dp3[i]);}
         const uint32_t mdss=yoga_mdss_status();
@@ -284,6 +288,8 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
         }
         literal(" gpu_sw="); decimal(display.retirement[0]);
         for(unsigned i=1;i<3;++i) {literal("/"); decimal(display.retirement[i]);}
+        literal(" gpu_guard="); decimal(display.capture[0]);
+        for(unsigned i=1;i<5;++i) {literal("/"); decimal(display.capture[i]);}
         literal(" gpu_wake="); decimal(display.wakes[0]);
         for(unsigned i=1;i<4;++i) {literal("/"); decimal(display.wakes[i]);}
     }

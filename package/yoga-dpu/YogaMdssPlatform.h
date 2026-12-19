@@ -120,7 +120,7 @@ class HamoaPanel final {
     uint64_t serial{},console{};
     uint32_t live{},closing{},attempt{},history{},published{},drained{},halted{};
     uint32_t standby{},systemStop{};
-    bool pause{},wake{},resuming{};
+    bool pause{},wake{};
     bool opened{},pinned{},connected{},mapperOpen{},dma{},failed{};
     Resource state{};
     void *sleepRef{};
@@ -171,6 +171,34 @@ class HamoaPanel final {
         pinned=true;
         return true;
     }
+    bool prepareBoot(uint64_t epoch,uint32_t front) {
+        if(!pinned || !connected || !dma || epoch!=grant.epoch || grant.held!=BootPresent ||
+           buffers.writing() || !validGop(console,firmware) || !owns()) return false;
+        const uint32_t *src=nullptr;
+        const uintptr_t dst=firmware->getVirtualAddress();
+        for(unsigned i=0;i<3;++i) {
+            const auto &slot=backing.slots[i];
+            if(slot.iova!=front) continue;
+            if(slot.iova!=grant.slot[i].iova || slot.bytes!=kBytes || !slot.cpu ||
+               !xr10::Frame::distinct(uintptr_t(slot.cpu),kBytes,dst,kBytes)) return false;
+            src=slot.cpu;
+            break;
+        }
+        if(!src) return false;
+        // The retained boot mapping is WC or uncached, as established at
+        // startHardware. Use aligned writes, not reads from the GOP aperture.
+        auto *out=reinterpret_cast<volatile uint32_t *>(dst);
+        for(unsigned row=0;row<kBytes/kPitch;++row) {
+            if(__atomic_load_n(&halted,__ATOMIC_ACQUIRE)) return false;
+            for(unsigned x=0;x<kPitch/4;++x) *out++=*src++;
+        }
+#if defined(__aarch64__)
+        __asm__ volatile("dsb sy" ::: "memory");
+#else
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+        return owns() && validGop(console,firmware);
+    }
     Platform port() {
         return {this,
             [](void *p,const Binding &b,Use u,uint32_t addr) {
@@ -208,6 +236,9 @@ class HamoaPanel final {
                            value!=s.grant.slot[1].iova && value!=s.grant.slot[2].iova)) return false;
                 uint64_t esr=0;
                 return yoga_safe_mmio_wr32(word,value,&esr) && !esr;
+            },
+            [](void *ctx,uint64_t epoch,uint32_t front) {
+                return static_cast<HamoaPanel *>(ctx)->prepareBoot(epoch,front);
             }};
     }
     static bool begin(void *arg,uint64_t epoch,unsigned slot) {
@@ -396,7 +427,7 @@ class HamoaPanel final {
         release();
     }
     void release() {
-        pause=wake=resuming=false;
+        pause=wake=false;
         __atomic_store_n(&standby,0u,__ATOMIC_RELEASE);
         if(sleep) {sleep->remove();sleep=nullptr;}
         if(timer) {
@@ -425,7 +456,11 @@ class HamoaPanel final {
     }
     static bool validGop(uint64_t address,IOMemoryMap *gop) {
         IOByteCount span=0;
-        return address && gop && gop->getVirtualAddress() && gop->getAddressTask()==kernel_task &&
+        if(!address || !gop) return false;
+        const auto type=gop->getMapOptions()&kIOMapCacheMask;
+        const auto va=gop->getVirtualAddress();
+        return (type==kIOMapInhibitCache || type==kIOMapWriteCombineCache) &&
+               va && !(va&4095u) && va<=UINTPTR_MAX-kBytes && gop->getAddressTask()==kernel_task &&
                gop->getLength()==kBytes && !(address&4095u) && !(gop->getMapOptions()&kIOMapReadOnly) &&
                gop->getPhysicalSegment(0,&span,kIOMemoryMapperNone)==address && span>=kBytes &&
                firmwareCurrent(address);
@@ -490,7 +525,6 @@ class HamoaPanel final {
            loop!=display->getWorkLoop() || !sleep || !timer || !nub ||
            !validGop(console,firmware) || !findBoard(nub)) {release();return;}
         pause=wake=false;
-        resuming=true;
         // getPowerState() can still be zero in setPowerState(1). The normal
         // startup timer waits for ordinal 1 and the new PM assertion before
         // reading clocks or registers, then repeats timing and DMA validation.
@@ -512,7 +546,12 @@ public:
         wake=on;
         if(on) {if(pause && parked()) resume();return;}
         if(!active() || stopping()) return;
-        pause=owns() && (state==Resource::Native || state==Resource::Timing || resuming);
+        // WaitingPower includes the read-only calibration window. An idle
+        // transition there must restart the entire measurement on wake,
+        // whether this is the first claim or a subsequent one. As for an
+        // active session, only drain() can park after a confirmed unbind.
+        pause=owns() && (state==Resource::Native || state==Resource::Timing ||
+                         (state==Resource::WaitingPower && !dma));
         drain();
     }
     void start(IOService *fb,uint64_t address,IOMemoryMap *gop) {
@@ -530,7 +569,7 @@ public:
         loop->retain();
         console=address;
         root=IOService::getPMRootDomain();
-        failed=pause=wake=resuming=false;
+        failed=pause=wake=false;
         claim();
     }
 };

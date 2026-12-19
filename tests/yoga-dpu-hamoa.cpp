@@ -71,6 +71,7 @@ struct Rig {
               {{slot,kBytes},{slot+0x2000000,kBytes},{slot+0x4000000,kBytes}}};
     Provider provider{};
     unsigned stores{},failStore{};
+    unsigned published{},publicationFault{};
     bool afterStore{};
     unsigned checks{},denyAt{},pins{},unpins{},advanceAt{};
     uint64_t time = 1;
@@ -112,7 +113,7 @@ struct Rig {
         auto &r = get(ctx);
         assert(!r.live && b.display == r.b.display && b.epoch == r.b.epoch);
         if (use == Use::Program || use == Use::Verify) {
-            assert(b.held == Present && iova);
+            assert(canPresent(b.held) && iova);
             assert(iova == gop || iova == slot || iova == b.slot[1].iova || iova == b.slot[2].iova);
         }
         if (r.deny || r.revoked) return false;
@@ -301,6 +302,42 @@ void crossFrame() {
     assert(stop(r.provider,epoch));
 }
 
+void republish(unsigned fault) {
+    Rig r;
+    r.b.held=BootPresent;
+    r.platform.load=[](const volatile uint32_t *p,uint32_t &out) {out=*p;return true;};
+    assert(!r.open() && !r.pins); // no access to an established GOP mapping
+    r.publicationFault=fault;
+    r.platform.prepareBoot=[](void *ctx,uint64_t stamp,uint32_t front) {
+        auto &panel=Rig::get(ctx);
+        assert(panel.live && front==slot && stamp==epoch && !panel.published);
+        assert(panel.mdp[first]==slot && panel.mdp[second]==slot && !panel.mdp[flush]);
+        ++panel.published;
+        panel.edge(); // a complete copy need not fit in one frame
+        if(panel.publicationFault==1) return false;
+        if(panel.publicationFault==2) panel.deny=true; // lost before reacquiring Program
+        if(panel.publicationFault==3) panel.mdp[second]=gop; // unsolicited pipe change
+        return true;
+    };
+    assert(r.open() && r.submit()==Flip::Pending && r.stores==3);
+    assert(restore(r.provider,epoch)==Flip::Refused && !r.published);
+    r.edge();
+    assert(r.latch()==Flip::Latched);
+    if(fault==4) r.mdp[flush]=3;
+    if(fault==5) r.mdp[second]=gop;
+    if(!fault) {
+        assert(restore(r.provider,epoch)==Flip::Pending && r.published==1 && r.stores==6);
+        assert(verify(r.provider,epoch,gop)==Flip::Pending && !stop(r.provider,epoch));
+        r.edge();
+        assert(verify(r.provider,epoch,gop)==Flip::Latched && stop(r.provider,epoch));
+    } else {
+        assert(restore(r.provider,epoch)==Flip::Lost && r.published==unsigned(fault<4));
+        assert(r.stores==3 && r.mdp[first]==slot);
+        r.quarantined();
+        assert(r.stores==3);
+    }
+}
+
 void revoke(bool latch,unsigned pos) {
     Rig r;
     assert(r.open());
@@ -336,6 +373,8 @@ int hamoaChecks() {
     observeOnly();
     malformed();
     crossFrame();
+    for(unsigned fault=0;fault<6;++fault) republish(fault);
+    std::puts("PASS GOP publication requires a latched slot, producer handoff, new beam and renewed owner");
     for (unsigned kind=0;kind<13;++kind) fault(kind);
     for (bool latch:{false,true}) {
         const unsigned positions = good(latch);

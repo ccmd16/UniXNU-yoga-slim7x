@@ -3,6 +3,7 @@
 """Run the independent Yoga driver suites on an AArch64 Linux build host."""
 import argparse
 import concurrent.futures
+import hashlib
 import os
 from pathlib import Path
 import subprocess
@@ -55,6 +56,9 @@ def main():
                  "--arm64e-objects", d/"keyboard.a"]],
             "display": [
                 [*PY, "tests/yoga-xr10-upstream-fence.py", gop],
+                [*PY, "tests/yoga-worker.py"],
+                ["env", "SANITIZE=1", *PY, "tests/yoga-present-race.py", metal, gop],
+                [*PY, "tests/yoga-present-race.py", metal, gop, "--qemu"],
                 [*PY, "tests/yoga-present-90hz.py"],
                 [*PY, "tests/yoga-dpu-timing.py", gop, sql, "--qemu", "--link"],
                 [*PY, "tests/yoga-dpu-dp3.py", sql]],
@@ -79,13 +83,22 @@ def main():
             suites["board"].extend([
                 [*PY, "tests/yoga-native-adt.py", core],
                 [*PY, "tests/yoga-memory-window.py", core, "--arm-vm-init", args.arm_vm_init.resolve(strict=True)]])
+        request = (gop / "NativeLegacyRequest.h").read_bytes().replace(b"\r\n", b"\n")
+        if hashlib.sha256(request).hexdigest() != "81e89e1f40f2f1d0919567f53bc0564c650488843082693d00b9ea256cafae21":
+            raise ValueError("review changed GopFramebuffer CPU writer")
         for name in ("yoga-mdss-dma", "yoga-xr10-dense-latency", "yoga-xr10-transfer", "yoga-flush-pool",
+                     "yoga-bgra-transfer",
                      "yoga-colour-plane", "yoga-scanout"):
             build = ["clang++", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
-                     "-Ipackage/yoga-usb", "-Ipackage/yoga-dpu", "-I", sql, f"tests/{name}.cpp", "-o", d/name]
+                     "-Ipackage/yoga-usb", "-Ipackage/yoga-dpu", "-I", sql, "-I", gop,
+                     f"tests/{name}.cpp", "-o", d/name]
             suites["display"].extend([
                 [*build, "-fsanitize=address,undefined", "-fno-sanitize-recover=all"],
                 [d/name], [*build, "-static"], ["qemu-aarch64", d/name]])
+            if name == "yoga-xr10-transfer":
+                suites["display"].extend([
+                    [*build, "-DYOGA_TEST_UNPAIRED", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"],
+                    [d/name], [*build, "-DYOGA_TEST_UNPAIRED", "-static"], ["qemu-aarch64", d/name]])
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
             jobs = {name: pool.submit(run_suite, name, suite) for name, suite in suites.items()}
             failed = [name for name, job in jobs.items() if not job.result()]

@@ -74,9 +74,12 @@ struct ResourceClaim {
         return map;
     }
 
-    bool stillOwns() const {
+    bool providerHeld() const {
         return provider && client && opened && reserved && !provider->isInactive() &&
-               provider->isOpen(client) && irq.stillMaskedOwner(irq.domain,client,ControllerIntid);
+               provider->isOpen(client);
+    }
+    bool stillOwns() const {
+        return providerHeld() && irq.stillMaskedOwner(irq.domain,client,ControllerIntid);
     }
     IOMemoryMap *mapEngineForWrite() const {
         if(!stillOwns() || !match(provider) || !geni || !keyboardGpio || !gcc)

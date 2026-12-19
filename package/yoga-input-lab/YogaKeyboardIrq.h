@@ -23,7 +23,9 @@ namespace yoga::keylease {
 struct KeyboardIrq {
     enum State : uint16_t { Polling, Active, Rejected, Revoked, Storm, Missed, Stopped,
         DomainDenied=Gpio67Domain::Denied, ParentArmFailed=Gpio67Domain::ArmFailed,
-        PowerPending=15 };
+        PowerPending=15, MaskedWaitHigh=17, EmptyCooldown=18 };
+    static constexpr unsigned maxFastDrains=8, maxEmptyWakes=8;
+    static constexpr uint64_t cooldownUs=250000;
     static constexpr const char *link = "yoga-keyboard-irq-service";
     static constexpr uint32_t gpio = YOGA_BOARD_KBD_GPIO;
     static constexpr unsigned sourceIndex = 0;
@@ -38,16 +40,20 @@ struct KeyboardIrq {
 
     State state=Polling;
     uint16_t wakes=0, reports=0, fallbacks=0;
-    unsigned empty=0, missed=0;
+    unsigned empty=0, missed=0, drains=0;
     uint64_t lastSignal=0, lastPinCheck=0;
     IOService *line=nullptr, *controller=nullptr, *client=nullptr;
     IOInterruptEventSource *source=nullptr;
     IOWorkLoop *loop=nullptr;
-    bool direct=false, opened=false, added=false, draining=false;
+    bool direct=false, opened=false, added=false, draining=false, cooling=false;
     Gpio67Domain domain;
 
+    bool fastDrain() const {return draining && !cooling && drains<maxFastDrains;}
     uint64_t snapshot() const {
-        return uint64_t(state)|(uint64_t(wakes)<<16)|(uint64_t(reports)<<32)|
+        // Both temporary modes still own a masked parent and run the
+        // regular shared poll. Neither is a permanent fallback.
+        const State mode=cooling?EmptyCooldown:draining && !fastDrain()?MaskedWaitHigh:state;
+        return uint64_t(mode)|(uint64_t(wakes)<<16)|(uint64_t(reports)<<32)|
                (uint64_t(fallbacks)<<48);
     }
     template<class T>
@@ -72,8 +78,12 @@ struct KeyboardIrq {
         return domains && domains->getCount()==1 && OSDynamicCast(OSSymbol,domains->getObject(sourceIndex)) &&
                specs && specs->getCount()==1 && matches(specs->getObject(sourceIndex),pinSpec);
     }
-    bool live() const {
-        return domain.reserved ? domain.authorized() : opened && identity() && line->isOpen(client);
+    bool live() {
+        if(!domain.reserved) return opened && identity() && line->isOpen(client);
+        if(domain.authorized()) return true;
+        // Do not let close() retry child MMIO after a transient denial.
+        domain.uncertain=true;
+        return false;
     }
 
     // Work-loop gate only. Do not remove or release the currently executing
@@ -81,7 +91,7 @@ struct KeyboardIrq {
     void disable(State why) {
         if(state!=Active) return;
         state=why;
-        draining=false;
+        draining=cooling=false;
         if(why!=Stopped) ++fallbacks;
         if(!domain.close()) state=State(Gpio67Domain::Unrestored);
         source->disable();
@@ -152,45 +162,78 @@ struct KeyboardIrq {
     }
 
     bool begin(IOInterruptEventSource *sender) {
-        if(state!=Active || sender!=source) return false;
-        if(!live()) {disable(Revoked); return false;}
+        if(state!=Active || sender!=source || draining) return false;
         if(domain.reserved) {
+            // begin() checks both owners before each access, and marks
+            // failures uncertain before disable() can enter restoration.
             const auto result=domain.begin();
             if(result!=Gpio67Domain::Ok) {disable(State(result));return false;}
-        }
+        } else if(!live()) {disable(Revoked); return false;}
         if(wakes!=UINT16_MAX) ++wakes;
         return true;
     }
 
+    // Recheck the exact domain only when an outstanding latch credit
+    // would issue a GET or accept its answer, not on every timer tick.
+    bool pulseStillValid() {
+        if(state!=Active || draining || !domain.reserved) return false;
+        bool pending=false;
+        if(!domain.checkArmed(&pending)) {disable(Revoked);return false;}
+        return !pending;
+    }
+
     // Counts come from accepted keyboard reports. An IRQ count, pointer
     // packet, LED write or timer expiry cannot itself generate a key event.
-    void finish(bool signalled,unsigned frames,uint64_t now) {
-        if(state!=Active) return;
-        if(!live() || now<lastSignal) {disable(Revoked); return;}
+    // True is a one-shot opportunity for a state query, never a report.
+    bool finish(bool signalled,unsigned frames,uint64_t now) {
+        if(state!=Active) return false;
+        if(!live() || now<lastSignal) {disable(Revoked); return false;}
         // Detect a silent remux or PDC handoff without waiting for another
         // key. Each write and delivered IRQ still verifies it independently.
-        if(domain.reserved && !signalled && !draining && now-lastPinCheck>=16000) {
-            if(!domain.checkArmed()) {disable(Revoked);return;}
+        if(domain.reserved && !signalled && !fastDrain() && (frames || now-lastPinCheck>=16000)) {
+            bool pending=false;
+            if(!domain.checkArmed(&pending)) {disable(Revoked);return false;}
+            if(frames && pending) domain.consumedLatch=true;
             lastPinCheck=now;
         }
         if(signalled || draining) {
-            if(signalled) lastSignal=now;
+            const bool fast=fastDrain();
+            if(signalled) {lastSignal=now;drains=0;}
+            else if(fast) ++drains;
             missed=0;
-            reports=frames>unsigned(UINT16_MAX-reports)?UINT16_MAX:uint16_t(reports+frames);
+            if(signalled || fast)
+                reports=frames>unsigned(UINT16_MAX-reports)?UINT16_MAX:uint16_t(reports+frames);
             if(frames) empty=0;
-            else if(++empty>=8) disable(Storm);
+            else if(signalled && ++empty>=maxEmptyWakes) {
+                // Only the board domain guarantees the parent stays
+                // masked across this action. Generic level providers can
+                // auto-enable on return, so keep their hard storm stop.
+                if(!domain.reserved) {disable(Storm);return false;}
+                draining=cooling=true;
+            }
             if(domain.reserved) {
+                // Do not disable a working domain for timer retries. A
+                // storm gets at most one new trial per quiet interval
+                // until a real keyboard frame resets the wake budget.
+                if(cooling) {
+                    if(now-lastSignal<cooldownUs) return false;
+                    cooling=false;
+                    drains=maxFastDrains;
+                    if(empty>=maxEmptyWakes) empty=maxEmptyWakes-1;
+                }
                 // SnapI2CHIDBus::step leaves the level masked until FIFO
                 // attention has dropped. Let the shared owner run another
                 // bounded pass instead of immediately taking the same IRQ.
                 const int low=domain.claim->attentionLevel();
-                if(low<0) {domain.uncertain=true;disable(Revoked);return;}
+                if(low<0) {domain.uncertain=true;disable(Revoked);return false;}
                 draining=low!=0;
-                if(draining) return;
-                const auto result=domain.arm();
-                if(result==Gpio67Domain::Drain) {draining=true;return;}
-                if(result!=Gpio67Domain::Ok) disable(State(result));
-                else lastPinCheck=now;
+                if(draining) return false;
+                bool verified=false;
+                const auto result=domain.arm(verified);
+                if(result==Gpio67Domain::Drain) {draining=true;return false;}
+                if(result!=Gpio67Domain::Ok) {disable(State(result));return false;}
+                lastPinCheck=now;
+                return signalled && !frames && verified;
             }
         } else if(frames) {
             // The timer may drain a real packet just before the queued
@@ -198,6 +241,7 @@ struct KeyboardIrq {
             empty=0;
             if(now-lastSignal>=20000 && ++missed>=3) disable(Missed);
         }
+        return false;
     }
 };
 } // namespace yoga::keylease

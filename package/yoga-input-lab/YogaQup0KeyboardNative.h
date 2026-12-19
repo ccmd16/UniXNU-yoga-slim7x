@@ -86,7 +86,7 @@ struct NativeKeyboardTransport {
     uint64_t modeIdleSince=0;
     scoped_geni_mode_gate modeIO{};
     scoped_geni_key_query keyIO{};
-    bool queryDisabled=false, quietProof=false;
+    bool queryDisabled=false, quietProof=false, pulseProof=false;
     uint8_t queryAttempts=0, badReplies=0;
     uint64_t lastKeyAt=0, lastBadAt=0;
     yoga_key_reply_error lastBadReply=YOGA_QUERY_NONE;
@@ -106,7 +106,12 @@ struct NativeKeyboardTransport {
     static NativeKeyboardTransport *self(void *p) {return static_cast<NativeKeyboardTransport *>(p);}
     // stillOwns checks both the live provider and stillMaskedOwner(GIC).
     static bool exclusive(void *p) {const auto *x=self(p);return x && x->writeView && !x->retired && x->resource.stillOwns();}
-    static bool stableClock(void *p) {return exclusive(p) && self(p)->resource.liveTiming()==Timing::Good;}
+    static bool stableClock(void *p) {
+        // liveTiming starts at cpuRead(GccDfs), whose first step is the
+        // same stillOwns() that guards every other sample in the pair.
+        const auto *x=self(p);
+        return x && x->writeView && !x->retired && x->resource.liveTiming()==Timing::Good;
+    }
     static int attention(void *p,enum yoga_snap_hid_target target) {
         // Each constituent GPIO read below calls stillOwns(). The former
         // extra precheck repeated the GIC scan before the very first read.
@@ -458,9 +463,25 @@ struct NativeKeyboardTransport {
         return worker.input;
     }
 #if defined(YOGA_RELATIVE_EVENT_TRIAL)
+    // PDC may have retained a short low before the first live sample.
+    // Never convert that latch into a bus read of the input register,
+    // a withdrawal count or a key report. It can qualify one idle GET
+    // and, only for an all-up reply, the existing confirmation GET.
+    void cancelPulseProof() {
+        if(pulseProof) quietProof=false;
+        pulseProof=false;
+    }
+    void qualifyPulseProof() {
+        const auto &keys=worker.input.route.keys;
+        if(!usePointer || initStep!=6 || queryDisabled || pair.key_published ||
+           !yoga_key_held(&keys) || keys.modifiers || keys.consumer ||
+           modeAttention || pointer.buttons || pointer.input.route.pointer.buttons) return;
+        quietProof=false;
+        pulseProof=true;
+    }
     // A vanished IRQ may have been a release. A timer can schedule a
     // query, but neither silence nor a timeout can release a key.
-    bool checkHeld() {
+    template<class PulseCheck> bool checkHeld(PulseCheck pulseLive) {
         auto &k=worker.input;
         if(queryDisabled || initStep!=6) return true;
         bool any=false;
@@ -470,11 +491,11 @@ struct NativeKeyboardTransport {
             lastKeyAt=now;
             beforeLost=pair.key_published?pair.withdrawn_at_frame:k.withdrawn;
             queryAttempts=0;
-            quietProof=false;
+            pulseProof=quietProof=false;
             return true;
         }
         if(modeAttention || pointer.buttons || pointer.input.route.pointer.buttons) {
-            quietProof=false;
+            pulseProof=quietProof=false;
             return true;
         }
         // Keep the confirmation credit even if the first all-up is on
@@ -483,8 +504,9 @@ struct NativeKeyboardTransport {
         if(badReplies && (now<lastBadAt || now-lastBadAt<1000000u)) return true;
         const unsigned delay=quietProof?40000u:queryAttempts>=6?5000000u:
                              queryAttempts?750000u:250000u;
-        if((!quietProof && k.withdrawn==beforeLost) || now<lastKeyAt ||
+        if((!quietProof && !pulseProof && k.withdrawn==beforeLost) || now<lastKeyAt ||
            now-lastKeyAt<delay) return true;
+        if(pulseProof && !pulseLive()) {cancelPulseProof();return true;}
         pair.selected=YOGA_SNAP_KEYBOARD;
         if(!k.online || k.owner!=&lease || pointer.input.owner!=&lease || !exclusive(this) ||
            modeIO.id || keyIO.id || ledTail || controlWord) {
@@ -501,9 +523,11 @@ struct NativeKeyboardTransport {
         keyIO={};
         if(rc==SCOPED_GENI_QUERY_DEFERRED) {
             if(pair.ready_polls<8) pair.ready_polls=8;
-            quietProof=false;
+            pulseProof=quietProof=false;
             return true;
         }
+        const bool fromPulse=pulseProof;
+        pulseProof=false;
         if(queryAttempts<6) ++queryAttempts;
         if(queryAttempts==6) beforeLost=k.withdrawn;
         ++queries;
@@ -529,12 +553,12 @@ struct NativeKeyboardTransport {
         badReplies=0;
         const int ready=yoga_poll_attention(&k);
         if(ready<0) return false;
-        if(!up || ready) {
+        if(!up || ready || (fromPulse && !pulseLive())) {
             if(!up) ++queryHeld;
             quietProof=false;
             return true;
         }
-        if(!quietProof) { quietProof=true; return true; }
+        if(!quietProof) { quietProof=true; pulseProof=fromPulse; return true; }
         if(!exclusive(this)) { k.retire_reason=YOGA_IR_LEASE;return false; }
         k.route.keys={};
         quietProof=false;
@@ -686,6 +710,11 @@ struct NativeKeyboardTransport {
         return YOGA_SNAP_OK;
     }
     enum yoga_input_poll pollSerialized(bool prepareKeyboard=false) {
+        return pollSerialized(prepareKeyboard,[]{return false;});
+    }
+    template<class PulseCheck>
+    enum yoga_input_poll pollSerialized(bool prepareKeyboard,PulseCheck pulseLive) {
+        (void)pulseLive;
         if(retired || !writeView) return YOGA_INPUT_RETIRED;
         enum yoga_input_poll result;
 #if defined(YOGA_RELATIVE_EVENT_TRIAL)
@@ -696,7 +725,7 @@ struct NativeKeyboardTransport {
             // the real GPIO before RX length and again before CMD0.
             if(prepareKeyboard && !pair.ready_polls) pair.ready_polls=1;
             result=yoga_poll_pair(&pair,&worker,&pointer,wire,sizeof(wire));
-            if(result!=YOGA_INPUT_RETIRED && initStep>=4 && (!pumpMode() || !checkHeld())) {
+            if(result!=YOGA_INPUT_RETIRED && initStep>=4 && (!pumpMode() || !checkHeld(pulseLive))) {
                 pair.retired=true;
                 result=YOGA_INPUT_RETIRED;
             }

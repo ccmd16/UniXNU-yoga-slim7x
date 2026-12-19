@@ -3,10 +3,13 @@
 // The GPU timer is disarmed by gpuWrote before a native submission. Reserve
 // an independent drain timer before allowing a plane address to change.
 using PanelStep = yoga::scanout::Step;
+using PanelInput = yoga::scanout::Input;
+PanelInput yogaInput=PanelInput::Xr10;
 using PanelQueue = yoga::scanout::Channel<yoga::dpu::hamoa::Provider>;
 const OriginalLegacySwapRequest *yogaRequest=nullptr;
 IOTimerEventSource *yogaDrainTimer=nullptr;
 uint64_t yogaStarted=0, yogaTicket=0, yogaRequestId=0, yogaGopRetry=0;
+uint64_t yogaPrepareUs=0, yogaSubmittedUs=0, yogaMeasuredId=0;
 unsigned yogaEpoch=0, yogaPolls=0;
 bool yogaRestoring=false, yogaAbandoned=false, yogaPaused=false, yogaStopping=false;
 
@@ -43,6 +46,7 @@ bool yogaCurrent() {
 
 void yogaForget() {
     if(!yogaRequest) return;
+    yogaMeasuredId=0;
     if(fenceTimer) fenceTimer->cancelTimeout();
     if(yogaDrainTimer) yogaDrainTimer->cancelTimeout();
     yogaRequest=nullptr;
@@ -122,20 +126,38 @@ void yogaArmPanel() {
 }
 
 PanelStep yogaSubmit(uint64_t ticket,const OriginalLegacySwapRequest *r,unsigned generation,
-                     uint64_t console,const uint32_t *src,uint64_t bytes,yoga::xr10::Dispatch dispatch) {
+                     uint64_t console,const uint32_t *src,uint64_t bytes,yoga::xr10::Dispatch dispatch,
+                     PanelInput input=PanelInput::Xr10,yoga::producer::Guard *producer=nullptr) {
+    if(input==PanelInput::Blank) producer=nullptr;
     const auto id=traceId(r);
-    auto current=[&] {
+    auto owned=[&] {
         return primary && logicalPM && bootMapping && generation==yoga_scanout_generation() &&
             !yogaPaused && !yogaStopping && r==pendingSwapRequest() && isValidated(r) &&
             id && id==traceId(r) && ticket && ticket==PanelQueue::ticket();
     };
-    if(!current()) return PanelStep::Blocked;
+    if(!owned() || (producer && !producer->ok())) return PanelStep::Blocked;
     if(yogaGopRetry==id || !yogaReserveDrain()) return PanelQueue::restore(ticket);
-    return PanelQueue::queue(console,src,bytes,dispatch,current,ticket);
+    // Ring::queue calls this before starting a writer, after conversion
+    // and after cache maintenance. A pure restore has no producer to poll.
+    auto current=[&] { return owned() && (!producer || producer->validate()); };
+    const auto started=nowUs();
+    const auto step=PanelQueue::queue(console,src,bytes,dispatch,current,ticket,input);
+    // A changed pixel at a sample site can itself abort Prepare::run
+    // before the post-copy current() call. Classify that race too, after
+    // the writer has been dropped but before the caller can start a drain.
+    if(step==PanelStep::Blocked && producer && producer->ok()) (void)current();
+    if(step==PanelStep::Submitted) {
+        yogaPrepareUs=started;
+        yogaSubmittedUs=nowUs();
+        yogaMeasuredId=id;
+    }
+    return step;
 }
 
-void yogaAwait(const OriginalLegacySwapRequest *r,unsigned generation,PanelStep step,uint64_t ticket) {
+void yogaAwait(const OriginalLegacySwapRequest *r,unsigned generation,PanelStep step,uint64_t ticket,
+               PanelInput input=PanelInput::Xr10) {
     shadowValid=false;
+    yogaInput=input;
     yogaRequest=r;
     yogaRequestId=traceId(r);
     yogaTicket=ticket;
@@ -182,12 +204,16 @@ void yogaPanelTick() {
     if(!yogaCurrent()) { yogaPanelFault(); return; }
     if(step==PanelStep::Submitted) { yogaArmPanel(); return; }
     if(step!=PanelStep::Visible) { yogaDrain(); return; }
+    const auto visible=nowUs();
     yoga::dpu::dp3::observe(yoga_scanout_generation);
     if(!yogaCurrent()) { yogaPanelFault(); return; }
+    if(yogaMeasuredId && yogaMeasuredId==yogaRequestId)
+        yoga::scanout::timing.record(yogaInput,yogaPrepareUs,yogaSubmittedUs,visible);
+    yogaMeasuredId=0;
     const auto *r=yogaRequest;
     yogaRequest=nullptr;
     yogaTicket=yogaRequestId=0;
     yogaAbandoned=false;
-    countFormat(9);
+    if(yogaInput!=PanelInput::Blank) countFormat(yogaInput==PanelInput::Bgra?8:9);
     finishTransfer(r,false,mach_absolute_time());
 }

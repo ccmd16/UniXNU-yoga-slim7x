@@ -23,7 +23,7 @@ constexpr unsigned kIOMapAnywhere=2,kIOMapReadOnly=flags.readOnly,kIOMapCacheMas
     kIOMessageSystemPagingOff=4,gIODTPlane=0,kIOReturnSuccess=0,PAGE_SIZE=4096;
 void *kernel_task=&task;
 constexpr auto TASK_NULL=nullptr;
-constexpr unsigned kIOMapCopybackCache=0x30;
+constexpr unsigned kIOMapCopybackCache=0x30,kIOMapWriteCombineCache=0x40;
 enum Fault {None,NoRange,High,Duplicate,InVideo,Hole,MapMissing,MapShort,WrongPa,ReadOnly,Uncached};
 static Fault dmaFault;
 unsigned reservedUse;
@@ -143,7 +143,8 @@ constexpr uint64_t boot=0x90000000u;
 constexpr uint64_t dmaBase=0xa0000000u;
 constexpr uint64_t dmaStride=0x2000000u;
 Rig rig;
-alignas(4096) uint32_t output[3][kBytes/4],image[kBytes/4],smmu[3][1024],disp[2048],gcc[1024];
+alignas(4096) uint32_t output[3][kBytes/4],image[kBytes/4],framebuffer[kBytes/4],smmu[3][1024],disp[2048],gcc[1024];
+const uint32_t *mustPublish;
 uint64_t mach_absolute_time() {return rig.time;}
 void absolutetime_to_nanoseconds(uint64_t v,uint64_t *ns) {*ns=v;}
 void IOLog(const char *,...) {}
@@ -151,6 +152,10 @@ unsigned ioReads,mmuReads;
 extern "C" bool yoga_safe_mmio_wr32(volatile uint32_t *p,uint32_t value,uint64_t *esr) {
     assert(board.isOpen(&fb) && powerRoot.level && priority.fn);
     assert(p==rig.mdp+first || p==rig.mdp+second || (p==rig.mdp+flush && value==3));
+    // The old GOP must already show the latched frame before the FIRST
+    // address store, even when a stop races with the next swap.
+    if(mustPublish && p==rig.mdp+first && value==boot)
+        assert(!memcmp(framebuffer,mustPublish,kBytes));
     *p=value;
     *esr=0;
     return true;
@@ -368,6 +373,33 @@ void freshBoot() {
     session.~PanelSession();
     new (&session) PanelSession{};
 }
+void earlyPowerCycle(bool calibrating) {
+    adopt();
+    if(calibrating) wakeTimer.fire();
+    assert(phase()==Resource::WaitingPower && wakeTimer.armed==(calibrating?1020u:10u));
+    const auto previous=boundEpoch();
+    assert(bool(previous)==calibrating && !Queue::attached() && !wired);
+    const auto probes=mmuReads;
+    logical(false);
+    assert(phase()==Resource::Released && bootPanel.parked() && !bootPanel.active());
+    assert(!boundEpoch() && !board.holder && !wakeTimer.armed && !powerRoot.level && priority.fn);
+    const auto reads=ioReads;
+    fb.power=0;
+    logical(true);
+    assert(phase()==Resource::WaitingPower && wakeTimer.armed==10 && board.holder==&fb);
+    wakeTimer.fire();
+    assert(wakeTimer.armed==10 && ioReads==reads && !wired);
+    fb.power=1;
+    wakeTimer.fire();
+    assert(wakeTimer.armed==1020 && boundEpoch() && boundEpoch()!=previous);
+    assert(!Queue::attached() && !wired && probes==mmuReads);
+    rig.time+=1020000000;
+    rig.mdp[frame]+=61;
+    wakeTimer.fire();
+    assert(phase()==Resource::Native && Queue::ticket() && wired==3 && mmuReads>probes);
+    bootPanel.stop(&fb);
+    clean();
+}
 void powerCycle() {
     activate();
     auto firstTicket=Queue::ticket();
@@ -434,19 +466,23 @@ void rejectWake(unsigned why) {
     if(why==7)
         assert(!priority.fn(priority.ctx,nullptr,kIOMessageSystemWillPowerOff,&fb,nullptr,0));
     if(why==8) bootPanel.logicalPower(&fb,nullptr,true);
+    if(why==9) consoleMapping.opts=kIOMapCopybackCache;
+    if(why==10) ++consoleMapping.va;
     logical(true);
     logical(true);
     assert(ioReads==reads && !wakeTimer.armed && !Queue::attached());
     originalConsole=true;
     matches=disabled=1;
     board.inactive=fb.inactive=false;
-    consoleMapping.opts=0;
+    consoleMapping.opts=kIOMapWriteCombineCache;
+    consoleMapping.va=uintptr_t(framebuffer);
     board.holder=nullptr;
     if(why==7) {adopt();assert(ioReads==reads);freshBoot();}
     clean();
 }
 int main() {
-    consoleMapping.pa=boot;consoleMapping.len=kBytes;consoleMapping.va=uintptr_t(image);
+    consoleMapping.pa=boot;consoleMapping.len=kBytes;consoleMapping.va=uintptr_t(framebuffer);
+    consoleMapping.opts=kIOMapWriteCombineCache;
     rig.mdp[first]=rig.mdp[second]=boot;
     matches=0;adopt();clean();
     matches=2;adopt();clean();
@@ -517,21 +553,35 @@ int main() {
     assert(Queue::queue(boot,image,kBytes,stripe,[]{return true;})==Step::Blocked);
     assert(rig.mdp[first]==boot && !rig.mdp[flush]);
     badSync=false;
+    // Simulate a bright boot screen, then two unrelated native frames.
+    memset(framebuffer,0xff,kBytes);
+    for(unsigned i=0;i<kBytes/4;++i) image[i]=i*0x31ab8fu;
     assert(Queue::queue(boot,image,kBytes,stripe,[]{return true;})==Step::Submitted);
     assert(rig.mdp[first]==dmaBase && rig.mdp[second]==dmaBase && cacheStores==2);
     rig.edge();
     assert(Queue::poll()==Step::Visible);
+    for(unsigned i=0;i<kBytes/4;++i) image[i]^=0x328afc51u;
+    assert(Queue::queue(boot,image,kBytes,stripe,[]{return true;})==Step::Submitted);
+    rig.edge();
+    assert(Queue::poll()==Step::Visible && framebuffer[0]==UINT32_MAX);
+    assert(rig.mdp[first]==dmaBase+dmaStride);
+    mustPublish=output[1];
+    memset(image,0,kBytes); // The producer can already be gone.
     IOPowerStateChangeNotification n{&acks,0};
     assert(!priority.fn(priority.ctx,nullptr,kIOMessageSystemWillSleep,&fb,&n,sizeof(n)));
     assert(n.returnValue==200000 && !acks && wakeTimer.armed && wired==3);
     wakeTimer.fire();
     assert(phase()==Resource::Draining && rig.mdp[first]==boot && wired==3 && !acks);
+    mustPublish=nullptr;
     rig.edge();
     wakeTimer.fire();clean();
     assert(acks==1 && phase()==Resource::Released);
     freshBoot();
+    consoleMapping.opts=kIOMapInhibitCache;
+    earlyPowerCycle(false);
+    earlyPowerCycle(true);
     powerCycle();
-    for(unsigned why=0;why<=8;++why) rejectWake(why);
+    for(unsigned why=0;why<=10;++why) rejectWake(why);
     activate();logical(false);logical(true);
     board.holder=&board; // Claim lost while waiting for power. Never close the new holder.
     logical(false);

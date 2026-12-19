@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "YogaScanoutRing.h"
+#include "YogaProducerEpoch.h"
 
 namespace yoga::dpu::hamoa {class Provider;}
 namespace yoga::scanout {
@@ -9,10 +10,43 @@ namespace yoga::scanout {
 // A real owner must drain and successfully detach before dropping its
 // references. A lost latch requires recovery by the platform owner.
 enum Metric : unsigned { Installed, Queued, Confirmed, Restored, Refused, Count };
+// One producer (the internal display work loop). Counters advance together
+// only for the original request after an observed latch. A log snapshot may
+// skip a racing producer, but must never block it or combine two frames.
+struct LatchTiming {
+    enum { Xr, Bgra, Blank, PrepareUs, LatchUs, Over16667Us, Width };
+    uint64_t version;
+    uint64_t value[Width];
+
+    void record(Input format, uint64_t start, uint64_t submit, uint64_t visible) {
+        if(start>submit || submit>visible) return;
+        const unsigned index=format==Input::Xr10?Xr:format==Input::Bgra?Bgra:Blank;
+        __atomic_fetch_add(&version,1ull,__ATOMIC_SEQ_CST);
+        __atomic_fetch_add(&value[index],1ull,__ATOMIC_RELAXED);
+        __atomic_fetch_add(&value[PrepareUs],submit-start,__ATOMIC_RELAXED);
+        __atomic_fetch_add(&value[LatchUs],visible-submit,__ATOMIC_RELAXED);
+        if(visible-start>16667) __atomic_fetch_add(&value[Over16667Us],1ull,__ATOMIC_RELAXED);
+        __atomic_fetch_add(&version,1ull,__ATOMIC_RELEASE);
+    }
+
+    bool snapshot(uint64_t (&out)[Width]) const {
+        for(unsigned attempt=0;attempt<2;++attempt) {
+            const auto before=__atomic_load_n(&version,__ATOMIC_ACQUIRE);
+            if(before&1u) continue;
+            for(unsigned i=0;i<Width;++i)
+                out[i]=__atomic_load_n(&value[i],__ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if(before==__atomic_load_n(&version,__ATOMIC_RELAXED)) return true;
+        }
+        return false;
+    }
+};
 #if defined(KERNEL) || defined(YOGA_DISPLAY_LINK)
 extern uint32_t counters[Count];
+extern LatchTiming timing;
 #else
 inline uint32_t counters[Count];
+inline LatchTiming timing{};
 #endif
 inline void note(Metric m) { __atomic_fetch_add(&counters[m],1u,__ATOMIC_RELAXED); }
 inline uint32_t read(Metric m) { return __atomic_load_n(&counters[m],__ATOMIC_RELAXED); }
@@ -79,10 +113,11 @@ public:
     }
     template<class Current>
     static Step queue(uint64_t console,const uint32_t *src,uint64_t bytes,
-                      xr10::Dispatch dispatch,Current current,uint64_t expected=0) {
+                      xr10::Dispatch dispatch,Current current,uint64_t expected=0,
+                      Input input=Input::Xr10) {
         Guard lock;
         if(!lock.held || (expected && ticket()!=expected)) return Step::Blocked;
-        const auto state=ring.queue(console,src,bytes,dispatch,current);
+        const auto state=ring.queue(console,src,bytes,dispatch,current,input);
         if(state==Step::Submitted) { awaiting=true; note(Queued); }
         if(state==Step::Blocked) note(Refused);
         return state;

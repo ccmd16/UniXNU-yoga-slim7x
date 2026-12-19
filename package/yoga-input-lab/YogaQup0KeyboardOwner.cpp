@@ -279,7 +279,13 @@ class YogaQup0KeyboardOwner final : public IOService {
             const bool recent=owner->releasedAt && start>=owner->releasedAt &&
                               start-owner->releasedAt<32000;
             if(!recent) owner->releasedAt=0;
-            auto result=dev.pollSerialized(sender!=nullptr || recent || irq.draining);
+#if defined(YOGA_RELATIVE_EVENT_TRIAL)
+            // A new event, loss of the domain, or backlog supersedes any
+            // earlier credit. A queued notification alone never grants it.
+            if(sender || !irq.domain.reserved || irq.draining) dev.cancelPulseProof();
+#endif
+            auto result=dev.pollSerialized(sender!=nullptr || recent || irq.fastDrain(),
+                                            [&irq](){return irq.pulseStillValid();});
 #if defined(YOGA_RELATIVE_EVENT_TRIAL)
             if(result!=YOGA_INPUT_RETIRED && !owner->pumpLeds()) result=YOGA_INPUT_RETIRED;
 #endif
@@ -326,14 +332,19 @@ class YogaQup0KeyboardOwner final : public IOService {
             }
             if(frames) owner->releasedAt=yoga_key_held(&k.route.keys)?0:finish;
             if(irq.source) {
-                irq.finish(sender!=nullptr,frames,finish);
+                const bool pulse=irq.finish(sender!=nullptr,frames,finish);
+#if defined(YOGA_RELATIVE_EVENT_TRIAL)
+                if(pulse && !pointerReport) dev.qualifyPulseProof();
+#else
+                (void)pulse;
+#endif
                 owner->recordIrq();
             }
             delay=owner->cadence.delayMs(start,finish,frames || pointerReport || dev.initPublished,
                                           priorWithdrawn!=k.withdrawn || sender);
         }
         if(owner->stopping) return;
-        const auto scheduled=irq.draining ? owner->timer->setTimeoutUS(500) :
+        const auto scheduled=irq.fastDrain() ? owner->timer->setTimeoutUS(500) :
                                             owner->timer->setTimeoutMS(delay);
         if(scheduled!=kIOReturnSuccess) {
             owner->stopInterrupts();

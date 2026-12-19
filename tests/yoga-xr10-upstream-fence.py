@@ -32,8 +32,9 @@ for bad, enabled in ((actual+"// unknown revision", False), (actual, True)):
     raise AssertionError("accepted wrong source or profile")
 actual = materialize(actual, retire=True, provider=True)
 assert actual.startswith("#define YOGA_IOSURFACE_PROVIDER 1")
+assert "slotBgra=yoga::producer::trackBgra(fenceFor==request,frameTicket)" in actual
 gate = actual[actual.index("        const bool xr10=nativeXr10(format,planes);"):]
-gate = gate[:gate.index("        if(!xr10 && yogaNeedFirmware(request))")]
+gate = gate[:gate.index("        if(!xr10 && !slotBgra && yogaNeedFirmware(request))")]
 harness, = (ast.literal_eval(node.value) for node in script.body
             if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
             and node.targets[0].id == "harness")
@@ -52,6 +53,22 @@ detach = detach[:detach.index('        if(fenceTimer)')]
 # Extend only the mock. Keep the tested real methods unchanged except override.
 prefix = r'''
 #include "YogaXr10Scanout.h"
+#define YOGA_IOSURFACE_PROVIDER 1
+#include "../yoga-display/YogaProducerEpoch.h"
+static bool serviceLive;
+extern "C" bool yoga_gpu_live_is_active(){return serviceLive;}
+using IOByteCount=uint64_t;
+constexpr int kIOMemoryMapperNone=1;
+struct SourceKey {
+    unsigned pins=0;
+    uint64_t getLength()const{return 64*4096;}
+    int prepare(){++pins;return 0;}
+    int complete(){assert(pins);--pins;return 0;}
+    uint64_t getPhysicalSegment(uint64_t off,uint64_t *bytes,int mode){
+        assert(pins && mode==kIOMemoryMapperNone);
+        *bytes=4096;return 0x400000+off;
+    }
+};
 struct DirectSlot { uint64_t physical, midPhysical, lastPhysical; };
 struct NativeAdrenoSurfaceFenceInfo {
     uint32_t global_submitted, global_retired, ring_done[2], detail_state;
@@ -65,6 +82,12 @@ static bool yoga_adreno_retirement(uint32_t *issued,uint32_t *retired,uint32_t *
     *issued=querySubmitted;
     *retired=lag?visible:queryRetired;
     *e=epoch; *f=fault;
+    return true;
+}
+extern "C" bool yoga_adreno_capture(const uint64_t *key,uint32_t *s,uint64_t *gen){
+    assert(key && key[0]==0x400000 && key[1]==0x420000 && key[2]==0x43f000 && key[3]==0x40000);
+    if(!yoga_adreno_retirement(s,s+1,s+2,s+3)) return false;
+    *gen=0x100000001ull;
     return true;
 }
 static unsigned armed, disarmed, target, wake[4];
@@ -150,14 +173,20 @@ fields = r'''
     void native_legacy_transfer_observed(int code,const OriginalLegacySwapRequest *,unsigned bytes){
         assert(code==kIOReturnNotReady && !bytes); ++unready;
     }
+    bool slotBgra=false;
+    SourceKey sourceKey;
     void offerXr10(const OriginalLegacySwapRequest *request){
-        const bool xr10=true;
+        auto *memory=&sourceKey;
+        const bool xr10=!slotBgra;
 #include "yoga-gate.inc"
-        assert(generation==5);
+        assert(generation==5 && !sourceKey.pins);
         ++copied;  // Stands in for mapping and writing the real GOP surface.
     }
 '''
 harness = exactly(harness, "struct Display {", prefix + "\nstruct Display {")
+harness = exactly(harness, "void setTimeoutUS(unsigned us) {delay=us;++polls;}",
+                  "bool refused=false; int setTimeoutUS(unsigned us){"
+                  "if(refused) return -1;delay=us;++polls;return 0;}")
 harness = exactly(harness, '#include "methods.inc"', fields + '\n#include "methods.inc"')
 harness = exactly(harness, '    std::puts("PASS:', r'''
     // Exercise Yoga's integrated gate with the pinned upstream retry body.
@@ -219,6 +248,13 @@ harness = exactly(harness, '    std::puts("PASS:', r'''
     }
     allowWake=true;
     Display wait;
+    // BGRA can be the first rendered swap after a blank or registration.
+    assert(!yoga::producer::trackBgra(false,9));
+    assert(yoga::producer::trackBgra(true,0));
+    serviceLive=true;
+    assert(!yoga::producer::trackBgra(false,0));
+    wait.slotBgra=yoga::producer::trackBgra(false,9);
+    assert(wait.slotBgra && !wait.copied);
     assert(wait.attach() && wait.fenceWakeSource);
     const unsigned before=armed;
     lag=true; busy=true; visible=204;
@@ -246,6 +282,20 @@ harness = exactly(harness, '    std::puts("PASS:', r'''
     assert(wait.copied==1 && wait.fenceCaptured && !wait.fenceTarget);
     visible=0; wait.fenceTick();
     assert(wait.copied==2 && !wait.fenceFor);
+    wait.timer.refused=true;
+    lag=false;
+    query(true,3,1);
+    wait.offerXr10(&a);
+    assert(!wait.fenceWatchArmed && !wait.timer.delay && !wait.fenceFor && !wait.transferred);
+    assert(wait.copied==2 && wait.gpuVote[0]==1);
+    callback(context); wait.fenceWakeSource->run();
+    assert(!wait.fenceFor && wait.copied==2);
+    busy=true;wait.offerXr10(&b);
+    assert(wait.gpuVote[0]==2 && !wait.fenceFor && !wait.transferred && wait.copied==2);
+    busy=false;wait.timer.refused=false;
+    query(true,3,3);
+    wait.offerXr10(&a);
+    assert(wait.copied==3);
     wait.detach();
     std::puts("PASS: CPU read waits for hardware and software, no IRQ spin, fixed target, reset/fault and rollover");
     std::puts("PASS: GOP watcher, global target, lock contention, timer retry, cancellation and detach");

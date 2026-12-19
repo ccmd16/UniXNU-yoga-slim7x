@@ -8,6 +8,15 @@
 // physical address is recovered from the compositor's memory descriptor.
 namespace yoga::scanout {
 enum class Step : uint8_t { Firmware, Submitted, Restoring, Visible, Blocked };
+enum class Input : uint8_t { Xr10, Bgra, Blank };
+// Only a fully described, zero-offset, ordinary BGRA panel image may
+// bypass the generic presenter. No assumptions about &BGA or FP16.
+inline bool plainBgra(uint32_t format,uint32_t planes,uint64_t base,uint64_t width,
+                      uint64_t height,uint64_t stride,uint64_t allocation) {
+    return format==0x42475241u && !planes && !base && width==xr10::width &&
+        height==xr10::height && stride==xr10::pitch &&
+        allocation>=xr10::planeBytes && allocation<=UINT32_MAX;
+}
 struct Target {
     uint32_t *cpu;
     uint32_t iova;
@@ -28,6 +37,7 @@ struct Prepare {
     uint32_t *out;
     static_assert(xr10::stripes>0 && xr10::stripes<32);
     uint32_t completed;
+    Input input;
 
     static inline uint32_t bgra(uint32_t x) {
         // NativeMetal's X1-85 emitter writes UNORM, NOT extended XR.
@@ -37,10 +47,20 @@ struct Prepare {
         if(index>=xr10::stripes) return;
         auto &s=*static_cast<Prepare *>(ctx);
         constexpr unsigned count=xr10::pixels/xr10::stripes;
-        for(unsigned i=count*index;i<count*(index+1);++i) s.out[i]=bgra(s.in[i]);
+        if(s.input==Input::Bgra) {
+            // The boot pipe consumes opaque BGRA. Preserve the source's
+            // three colour bytes without applying a second XR conversion.
+            for(unsigned i=count*index;i<count*(index+1);++i) s.out[i]=0xff000000u|s.in[i];
+        } else {
+            for(unsigned i=count*index;i<count*(index+1);++i) s.out[i]=bgra(s.in[i]);
+        }
         __atomic_fetch_or(&s.completed,1u<<index,__ATOMIC_RELEASE);
     }
     bool run(xr10::Dispatch dispatch) {
+        if(input==Input::Blank) {
+            for(unsigned i=0;i<xr10::pixels;++i) out[i]=0xff000000u;
+            return true;
+        }
         if(!dispatch || !dispatch(uintptr_t(in),xr10::planeBytes,stripe,this))
             for(unsigned i=0;i<xr10::stripes;++i) stripe(this,i);
         if(__atomic_load_n(&completed,__ATOMIC_ACQUIRE)!=(1u<<xr10::stripes)-1) return false;
@@ -48,7 +68,7 @@ struct Prepare {
         const volatile uint32_t *r=in;
         for(unsigned i=0;i<xr10::stripes;++i) for(unsigned j=1;j<=7;++j) {
             const unsigned k=(80*i+40)*xr10::width+j*368;
-            if(bgra(r[k])!=out[k]) return false;
+            if((input==Input::Bgra ? (0xff000000u|r[k]) : bgra(r[k]))!=out[k]) return false;
         }
         return true;
     }
@@ -134,20 +154,25 @@ public:
     }
     template<class Current>
     Step queue(uint64_t console,const uint32_t *source,uint64_t bytes,
-               xr10::Dispatch dispatch,Current current) {
+               xr10::Dispatch dispatch,Current current,Input input=Input::Xr10) {
         using namespace xr10;
         if(!device) return Step::Firmware;
         if(unknown || pending!=idle || console!=maps.consolePa || device->epoch()!=epoch)
             return Step::Blocked;
-        if(!Frame::region(uintptr_t(source),bytes,planeBytes,4) || !current())
-            return Step::Blocked;
-        for(auto &s:maps.slots)
-            if(!Frame::distinct(uintptr_t(source),planeBytes,uintptr_t(s.cpu),planeBytes))
-                return Step::Blocked;
+        if(!current()) return Step::Blocked;
+        if(input==Input::Blank) {
+            if(source || bytes || dispatch) return Step::Blocked;
+        } else {
+            if((input!=Input::Xr10 && input!=Input::Bgra) ||
+               !Frame::region(uintptr_t(source),bytes,planeBytes,4)) return Step::Blocked;
+            for(auto &s:maps.slots)
+                if(!Frame::distinct(uintptr_t(source),planeBytes,uintptr_t(s.cpu),planeBytes))
+                    return Step::Blocked;
+        }
         unsigned slot=cursor;
         while(int(slot)==previous || int(slot)==active) slot=(slot+1)%3;
         if(!maps.begin(maps.owner,epoch,slot)) return restore();
-        Prepare job{source,maps.slots[slot].cpu,{}};
+        Prepare job{source,maps.slots[slot].cpu,{},input};
         const bool ready=job.run(dispatch) && current();
         if(!maps.end(maps.owner,epoch,slot,ready) || !ready || !current()) return Step::Blocked;
         const auto f=device->submit(epoch,address(int(slot)),pitch);

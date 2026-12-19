@@ -37,7 +37,7 @@ namespace display_test {
 static unsigned yoga_scanout_generation() { return 2; }
 unsigned validated, retired, rejected, faults, vsyncs, missed;
 unsigned stripedCopies=1, unstableCopies=1, scanoutGeneration=2;
-unsigned fenceStats[6]={0,1,3,9,4,1}, planeBad;
+unsigned fenceStats[11]={0,1,3,9,4,1,14,7,6,3,1}, planeBad;
 uint64_t planeBase,planeOffset,planePitch,planeElement;
 unsigned count(unsigned &v) { return __atomic_add_fetch(&v,1u,__ATOMIC_RELAXED); }
 unsigned sample(const unsigned &v) { return __atomic_load_n(&v, __ATOMIC_RELAXED); }
@@ -159,7 +159,9 @@ extern "C" unsigned test_yoga_bootstrap_count() { return calls; }
         assert b" fb_keys=" + b"/".join(counts) + b" " in packet
     assert b"ykb_cancel=1 ykb_empty=2 ykb_invalid=3 ykb_filtered=4 ykb_cancel_stage=0/0/1 ykb_tail=19 " in strong
     assert b" fb_flip=0/0/0/0/0 " in strong
+    assert b" fb_native=0/0/0/0/0/0 " in strong
     assert b" gpu_sw=9/4/1 " in strong
+    assert b" gpu_guard=14/7/6/3/1 " in strong
     assert b" ykb_irq=1/10/5/3 " in strong
     assert b" fb_dp3=0/0/0/0/0 " in strong
     assert b" fb_mdss=17/14/8/0 " in strong

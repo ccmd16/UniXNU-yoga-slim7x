@@ -108,6 +108,10 @@ extern "C" bool armcpu_yoga_gpio67_claim(IOService *client,void(*notify)(void *)
     return true;
 }
 extern "C" bool armcpu_yoga_gpio67_owned(IOService *c) {
+    if(++tlmm.jointChecks==tlmm.denyJointAt) {
+        tlmm.noMorePdc=true;
+        return false;
+    }
     return tlmm.client==c && currentlyOwned && !tlmm.revoked;
 }
 extern "C" bool armcpu_yoga_gpio67_rearm(IOService *c) {
@@ -249,14 +253,41 @@ static void exerciseKeyboardIrq(const IOPlatformDevice &board) {
 static void exerciseGpio67(const IOPlatformDevice &board) {
     using Irq=yoga::keylease::KeyboardIrq;
     using Domain=yoga::keylease::Gpio67Domain;
+    {
+        // An arbitrary predicate cannot stand in for ArmCpu's joint lease.
+        fixture_reset();
+        IOPlatformDevice nub=board;
+        nub.put(Domain::property,Domain::topology);
+        nub.put("yoga-keyboard-pdc-ap",Domain::pdcWindow);
+        nub.put("yoga-keyboard-pdc-owner",Domain::apOwner);
+        IOService client;client.parent=&nub;
+        yoga::keylease::ResourceClaim r;
+        const yoga::keylease::IrqDomain irq{armcpu_yoga_kbd_irq_domain(),armcpu_yoga_kbd_irq_reserve,
+                                            armcpu_yoga_kbd_irq_owned,armcpu_yoga_kbd_irq_release};
+        assert(r.acquireReadOnly(&nub,&client,irq)==yoga::keylease::Acquire::ReadyReadOnly);
+        assert(Domain::matches(r));
+        const unsigned reads=mmioReads,checks=maskedChecks;
+        r.irq.domain=&nub;
+        assert(!Domain::matches(r));
+        r.irq=irq;r.irq.stillMaskedOwner=owns;
+        assert(!Domain::matches(r) && reads==mmioReads && checks==maskedChecks);
+        r.irq=irq;
+        r.releaseReadOnly();
+    }
     enum Case { WrongTopology, NoWindow, WideWindow, Page16K, Legacy, NoOwner, WrongOwner, Conflict,
         PdcMap, PdcInfo, PdcBank, PdcMode, PdcPending, PdcVersion, Pdc32Busy, PdcType, V27,
         Spi, NoPin, NoParam, PdcRead, PinEnabled, RawPending, Pending, ParentBusy, BadPa, InitialFail,
         ConfigFail, Ignored, SiblingRace, BankReadback, ArmFail, Ordinary, V31, V32, Raw, ForeignTarget,
         Passthrough, NoPM, ColdKey, LatePM, Revoke, Remux, UnexpectedLatch, PdcChanged, ParentChanged, ChangedInfo, ReadFail,
-        FailAck, AckSticky, Rearm, Storm, PendingStop, TimerStop, Restart, Halt, Backlog, Mixed,
+        FailAck, AckSticky, Rearm, DenyFinish, DenyRearm, LongDrain, Storm, StormV32,
+        StormRevoke, StormStop, PendingStop, TimerStop, Restart, Halt, Backlog, Mixed,
         TimerFirst, QuietFail, ReleaseFail, IdleRemux, IdlePdc, SiblingChanged, AckRace, Count };
-    for(unsigned what=0;what<Count;++what) {
+    // Additional one-shot refusals at each live GPIO/PDC read on entry.
+    // A second check would succeed, so the driver must latch the first denial.
+    unsigned rearmProof=0;
+    for(unsigned scenario=0;scenario<Count+13;++scenario) {
+        const unsigned failAt=scenario<Count ? 0 : scenario-Count+1;
+        const unsigned what=failAt ? unsigned(failAt<=7 ? Ordinary:V32) : scenario;
         fixture_reset();
         keys=stops=pointers=mmioReads=0;
         tlmm=Gpio67Registers{};
@@ -283,9 +314,9 @@ static void exerciseGpio67(const IOPlatformDevice &board) {
         if(what==PdcType) tlmm.pdcConfig|=1;
         if(what==PdcPending) tlmm.pdcConfig|=16;
         if(what==PdcVersion) tlmm.revision=0;
-        if(what==Pdc32Busy || what==V32) {
+        if(what==Pdc32Busy || what==V32 || what==StormV32) {
             tlmm.revision=0x30200;
-            tlmm.pdcConfig=what==V32?16:24;
+            tlmm.pdcConfig=what==Pdc32Busy?24:16;
         }
         if(what==V27) tlmm.revision=0x20700;
         if(what==V31) tlmm.revision=0x30105;
@@ -354,7 +385,7 @@ static void exerciseGpio67(const IOPlatformDevice &board) {
         } else {
             assert(tlmm.client && !tlmm.masked && tlmm.cfg==original && tlmm.enabled() &&
                    wl->irq && wl->irq->enabled && status()==Irq::Active);
-            const unsigned initial=(what==V32 || what==Passthrough)?1:2;
+            const unsigned initial=(what==V32 || what==StormV32 || what==Passthrough)?1:2;
             const unsigned idle=writes;
             wl->timer->tick();
             assert(!keys && writes==idle && tlmm.changes==initial);
@@ -363,12 +394,35 @@ static void exerciseGpio67(const IOPlatformDevice &board) {
                 tlmm.signal(own);
                 assert(mmioReads==before && writes+tlmm.changes==prior);
             };
-            if(what<=LatePM) {
+            if(failAt) {
+                fixture_queue(1,0);signal();
+                const unsigned next=failAt<=7 ? failAt:failAt-7;
+                const unsigned previous=mmioReads,stores=writes;
+                tlmm.denyJointAt=tlmm.jointChecks+next;
+                wl->irq->deliver();
+                assert(tlmm.noMorePdc && tlmm.jointChecks==tlmm.denyJointAt &&
+                       mmioReads==previous+next-1 && writes==stores && tlmm.changes==initial &&
+                       status()==Domain::Unrestored && !keys && !tlmm.client && tlmm.masked);
+            } else if(what<=LatePM) {
                 for(unsigned i=0;i<2;++i) {
                     fixture_queue(1-i,0);
                     signal(what!=Passthrough);
                     assert(tlmm.masked && keys==i);
+                    const unsigned solo=maskedChecks,joint=tlmm.jointChecks,reads=mmioReads;
+                    tlmm.readsAtCmd=0;
                     wl->irq->deliver();
+                    if(what==Ordinary || what==V32) {
+                        // One joint lease proof per TLMM/PDC read. No
+                        // separate QUP check for those exact same reads.
+                        assert(tlmm.jointAtCmd-joint==(what==V32 ? 6u:7u));
+                        assert(tlmm.maskedAtCmd-solo==110);
+                        assert(tlmm.readsAtCmd-reads==(what==V32 ? 105u:106u));
+                        // The stub makes one last self-check inside rearm.
+                        if(what==Ordinary) rearmProof=tlmm.jointChecks-joint-1;
+                        printf("GPIO67 PDC %x %s before CMD0: QUP %u joint %u reads %u\n",
+                               tlmm.revision,i?"break":"make",tlmm.maskedAtCmd-solo,
+                               tlmm.jointAtCmd-joint,tlmm.readsAtCmd-reads);
+                    }
                     assert(!tlmm.masked && tlmm.acks==(what==Passthrough?0u:i+1) && tlmm.rearms==i+2 &&
                            tlmm.cfg==original && keys==i+1);
                 }
@@ -429,10 +483,67 @@ static void exerciseGpio67(const IOPlatformDevice &board) {
                        status()==Irq::Stopped && !wl->irq->enabled && !keys);
                 pm.send(kIOMessageSystemWillPowerOff);
                 assert(tlmm.releases==1);
-            } else if(what==Storm) {
+            } else if(what==LongDrain) {
+                // One physical IRQ, then more than eight empty reads on a
+                // still-low pin. Give each pass a real pointer packet too.
+                tlmm.heldLow=true;
+                signal();
+                for(unsigned i=0;i<12;++i) {
+                    fixture_enqueue_empty(i&1);
+                    fixture_queue(!(i&1),2);
+                    if(i) wl->timer->tick(); else wl->irq->deliver();
+                    assert(!keys && pointers==i+1 && tlmm.client && tlmm.masked &&
+                           !tlmm.acks && tlmm.rearms==1 && wl->irq->enabled);
+                    assert(yoga_key_irq_snapshot()>>16==1);
+                    if(i<8) assert(wl->timer->delay==500);
+                    else assert(wl->timer->delay>=1000 && status()==17);
+                }
+                tlmm.heldLow=false;
+                wl->timer->tick();
+                assert(status()==Irq::Active && !tlmm.masked && tlmm.acks==1 && tlmm.rearms==2);
+                fixture_queue(1,0);signal();wl->irq->deliver();
+                fixture_queue(0,0);signal();wl->irq->deliver();
+                assert(keys==2 && tlmm.rearms==4 && !tlmm.masked &&
+                       yoga_key_irq_snapshot()==(1ull|(3ull<<16)|(2ull<<32)));
+            } else if(what>=Storm && what<=StormStop) {
                 for(unsigned i=0;i<8;++i) {signal();wl->irq->deliver();}
-                assert(status()==Irq::Storm && !keys && !tlmm.client && tlmm.masked &&
-                       tlmm.cfg==original && tlmm.acks==8);
+                assert(status()==18 && !keys && tlmm.client && tlmm.masked &&
+                       tlmm.cfg==original && tlmm.acks==7 && tlmm.rearms==8);
+                assert(wl->timer->delay>=1000 && yoga_key_irq_snapshot()>>16==8);
+                if(what==StormStop) {
+                    pm.send(kIOMessageSystemWillRestart);
+                    assert(!tlmm.client && tlmm.masked && !wl->timer->delay && status()==Irq::Stopped);
+                } else if(what==StormRevoke) {
+                    tlmm.revoked=true;
+                    wl->timer->tick();
+                    assert(!tlmm.client && status()==Domain::Unrestored && tlmm.masked &&
+                           !wl->irq->enabled && tlmm.acks==7 && tlmm.rearms==8);
+                } else {
+                    // Neither idle time shorter than the cooldown nor
+                    // a pointer packet may trigger early re-enablement.
+                    fixture_queue(1,2);fixture_delay(210000);wl->timer->tick();
+                    assert(status()==18 && pointers==1 && !keys && tlmm.rearms==8 && tlmm.masked);
+                    fixture_delay(50000);wl->timer->tick();
+                    assert(status()==Irq::Active && !tlmm.masked && tlmm.acks==8 && tlmm.rearms==9);
+                    // Another false wake can trigger only ONE retry.
+                    signal();wl->irq->deliver();
+                    assert(status()==18 && tlmm.masked && tlmm.rearms==9 && !keys);
+                    fixture_queue(1,0);fixture_queue(0,2);wl->timer->tick();
+                    assert(status()==18 && tlmm.masked && keys==1 && pointers==2);
+                    fixture_queue(0,0);wl->timer->tick();
+                    assert(status()==18 && tlmm.masked && keys==2 && yoga_key_irq_snapshot()>>16==9);
+                    tlmm.heldLow=true;
+                    fixture_enqueue_empty(0);fixture_delay(260000);wl->timer->tick();
+                    assert(status()==17 && tlmm.masked && tlmm.rearms==9 && wl->timer->delay>=1000);
+                    tlmm.heldLow=false;wl->timer->tick();
+                    assert(status()==Irq::Active && !tlmm.masked && tlmm.rearms==10);
+                    signal();wl->irq->deliver();
+                    assert(status()==Irq::Active && !tlmm.masked && tlmm.rearms==11);
+                    fixture_queue(1,0);signal();wl->irq->deliver();
+                    fixture_queue(0,0);signal();wl->irq->deliver();
+                    assert(keys==4 && !tlmm.masked && tlmm.rearms==13 &&
+                           yoga_key_irq_snapshot()==(1ull|(12ull<<16)|(2ull<<32)));
+                }
             } else {
                 signal();
                 if(what==Revoke) tlmm.revoked=true;
@@ -445,6 +556,11 @@ static void exerciseGpio67(const IOPlatformDevice &board) {
                 if(what==FailAck) tlmm.failWrite=3;
                 if(what==AckSticky) tlmm.stickyStatus=true;
                 if(what==Rearm) tlmm.armFailure=true;
+                if(what==DenyFinish) tlmm.denyJointAt=tlmm.jointChecks+8;
+                if(what==DenyRearm) {
+                    assert(rearmProof>8);
+                    tlmm.denyJointAt=tlmm.jointChecks+rearmProof;
+                }
                 if(what==TimerStop) wl->timer->fail=true;
                 wl->irq->deliver();
                 assert(!tlmm.client && tlmm.masked && !keys && !wl->irq->enabled);
@@ -453,6 +569,9 @@ static void exerciseGpio67(const IOPlatformDevice &board) {
                 if(what==FailAck) assert(status()==Domain::Unrestored && !tlmm.acks);
                 if(what==AckSticky) assert(status()==Domain::Unrestored && tlmm.acks==1);
                 if(what==Rearm) assert(status()==Domain::ArmFailed && tlmm.acks==1);
+                if(what==DenyFinish || what==DenyRearm)
+                    assert(tlmm.noMorePdc && status()==Domain::Unrestored &&
+                           tlmm.jointChecks==tlmm.denyJointAt && tlmm.acks==(what==DenyRearm));
                 if(what==TimerStop) assert(status()==Irq::Stopped && !liveMaps);
                 if(what==Revoke || what==Rearm) {
                     fixture_queue(1,0);wl->timer->tick();
@@ -473,6 +592,7 @@ static void exerciseGpio67(const IOPlatformDevice &board) {
             assert(tlmm.pdcBank==(what==SiblingChanged?(bank^(1u<<10)):bank));
         }
     }
+    puts("PASS GPIO67: refusal at each of 7+6 guarded domain reads, no subsequent MMIO");
     unsigned triggerCases=0;
     auto trigger=[&](uint32_t rev,unsigned type,bool masked,Gpio67Registers::TypeTest effect) {
         using Model=Gpio67Registers;
@@ -561,6 +681,92 @@ static void exerciseGpio67(const IOPlatformDevice &board) {
                        Gpio67Registers::ArmFailed,Gpio67Registers::WriteFailed})
             trigger(rev,4,true,test);
     }
+    // After a real make, the low interval for a break can end before the
+    // work loop sees it. Inject the interrupt at the production boundary.
+    // Only TWO valid GETs can confirm a release. A high line, a pending
+    // bit, elapsed time or motion by itself cannot establish key state.
+    enum Pulse { Released, Held, Empty, NoLatch, AlreadyRead, TouchOnly,
+                 TouchDuringWake, LostRearm, PhysicalFirst, NewLatch, RevokedAfterFirst,
+                 TouchAfterFirst, StillDownAfterFirst, ReleasedPhysically, PulseCount };
+    for(uint32_t rev:{0x30000u,0x30200u}) for(unsigned test=0;test<PulseCount;++test) {
+        fixture_reset();
+        keys=stops=pointers=mmioReads=0;
+        tlmm=Gpio67Registers{};
+        tlmm.board=pm.ready=true;
+        tlmm.revision=rev;
+        tlmm.pdcConfig=tlmm.separate()?8:16;
+        pm.deny=false;
+        yogaKernelPageSize=4096;
+        IOPlatformDevice nub=board;
+        nub.put(Domain::property,Domain::topology);
+        nub.put("yoga-keyboard-pdc-ap",Domain::pdcWindow);
+        nub.put("yoga-keyboard-pdc-owner",Domain::apOwner);
+        YogaQup0KeyboardOwner owner;owner.parent=&nub;
+        assert(owner.start(&nub));
+        auto *wl=owner.getWorkLoop();
+        auto tick=[&](unsigned usec){fixture_delay(usec);wl->timer->tick();};
+        tick(0);tick(0);
+        assert(wl->irq && tlmm.enabled() && !tlmm.masked && !keys);
+        fixture_queue(1,0);tlmm.signal();
+        if(test==AlreadyRead) tick(0); // timer wins, IRQ must not count the same latch twice
+        wl->irq->deliver();
+        assert(keys==1 && !yoga_key_sync_snapshot() && !tlmm.masked && tlmm.acks==1);
+        fixture_snapshot(test==Held?1:test==Empty?2:0);
+        if(test==TouchOnly || test==TouchDuringWake) {
+            unbuttonedMoves=1;fixture_mouse_move(4);
+        }
+        if(test==TouchOnly) tick(0);
+        else if(test!=AlreadyRead) {
+            if(test==LostRearm) tlmm.armFailure=true;
+            tlmm.signal(test!=NoLatch);
+            wl->irq->deliver();
+        }
+        assert(keys==1 && !yoga_key_sync_snapshot() && !yoga_key_poll_snapshot());
+        if(test==TouchOnly || test==TouchDuringWake) assert(pointers==1);
+        if(test==PhysicalFirst) fixture_queue(0,0);
+        tick(300000);
+        if(test==Released) {
+            assert(yoga_key_sync_snapshot()==1 && keys==1);
+            tick(10000);
+            assert(yoga_key_sync_snapshot()==1 && keys==1);
+            tick(50000);
+            assert(yoga_key_sync_snapshot()==(2ull|(1ull<<48)) && keys==2);
+        } else if(test>=NewLatch) {
+            assert(yoga_key_sync_snapshot()==1 && keys==1);
+            if(test==NewLatch) tlmm.signal();
+            if(test==RevokedAfterFirst) tlmm.revoked=true;
+            if(test==TouchAfterFirst) {unbuttonedMoves=1;fixture_mouse_move(4);}
+            if(test==StillDownAfterFirst) fixture_snapshot(1);
+            if(test==ReleasedPhysically) fixture_queue(0,0);
+            tick(60000);
+            if(test==NewLatch) wl->irq->deliver();
+            if(test==StillDownAfterFirst) assert(yoga_key_sync_snapshot()==(2ull|(1ull<<16)));
+            else assert(yoga_key_sync_snapshot()==1);
+            if(test==TouchAfterFirst) assert(pointers==1 && !unbuttonedMoves);
+            if(test==RevokedAfterFirst) assert(tlmm.masked && !tlmm.client && !tlmm.clean);
+            assert(keys==(test==ReleasedPhysically?2u:1u));
+        } else if(test==Held) {
+            assert(yoga_key_sync_snapshot()==(1ull|(1ull<<16)) && keys==1);
+            tick(6000000);
+            assert(yoga_key_sync_snapshot()==(1ull|(1ull<<16)) && keys==1);
+        } else if(test==Empty) {
+            for(unsigned i=1;i<=4;++i) {
+                const auto n=i<3?i:3u;
+                assert(yoga_key_sync_snapshot()==(n|(uint64_t(n)<<32)) && keys==1);
+                tick(1100000);
+                assert(yoga_key_sync_snapshot()==(n|(uint64_t(n)<<32)) && keys==1);
+                if(i<4) {tlmm.signal();wl->irq->deliver();tick(0);}
+            }
+        } else {
+            tick(1000000);
+            assert(!yoga_key_sync_snapshot() && keys==(test==PhysicalFirst?2u:1u));
+        }
+        if(keys==1) {fixture_queue(0,0);tick(0);}
+        assert(keys==2 && !(yoga_key_hold_snapshot()&65535));
+        owner.stop(&nub);owner.free();
+        assert(!currentlyOwned && !tlmm.client && !liveMaps && tlmm.masked &&
+               tlmm.clean==(test!=RevokedAfterFirst));
+    }
     tlmm=Gpio67Registers{};
-    printf("PASS owner GPIO67: %d routes, %u PDC type cases, read-only TLMM, PDC88 bank2/alias, drain, revoke and stop\n",Count,triggerCases);
+    printf("PASS owner GPIO67: %d routes, %u PDC type cases, %d release pulse cases, read-only TLMM, PDC88 bank2/alias, drain, revoke and stop\n",Count,triggerCases,2*PulseCount);
 }

@@ -5,6 +5,7 @@
 #define YOGA_SCANOUT_TEST 1
 #include "yoga-dpu-hamoa.cpp"
 #include "../yoga-display/YogaPanelSession.h"
+#include "../yoga-display/YogaProducerEpoch.h"
 class IOService {};
 class IOMemoryMap {};
 namespace yoga::dpu::hamoa {
@@ -146,6 +147,8 @@ struct Fixture {
 void rotate() {
     Fixture f;
     auto &d=f.display;
+    uint64_t cost[LatchTiming::Width]{};
+    assert(timing.snapshot(cost) && cost[LatchTiming::Xr]==0);
     assert(f.queue()==Step::Firmware && !f.ends);
     assert(f.connect() && !f.connect());
     assert(Queue::queue(console,buffers[0],kBytes,nullptr,[]{return true;})==Step::Blocked);
@@ -165,10 +168,13 @@ void rotate() {
         d.tick(); // VIG address matches, flush still pending
         f.rig.mdp[flush]=0;
         d.tick(); // flush cleared but no frame boundary
+        assert(timing.snapshot(cost) && cost[LatchTiming::Xr]==i);
         assert(d.done==i);
         f.rig.edge();
         d.tick();
         assert(d.done==i+1 && !d.transferred && d.format==9);
+        assert(timing.snapshot(cost) && cost[LatchTiming::Xr]==i+1 &&
+               cost[LatchTiming::PrepareUs]==0 && cost[LatchTiming::LatchUs]==(i+1)*1500);
         assert(Queue::poll(Queue::ticket())==Step::Blocked); // no second latch
         ++d.id;
     }
@@ -178,6 +184,156 @@ void rotate() {
     f.rig.edge();
     d.tick();
     assert(d.retry==1 && d.done==6 && !d.errors && !d.yogaNeedFirmware(d.head));
+    assert(timing.snapshot(cost) && cost[LatchTiming::Xr]==6);
+    LatchTiming isolated{};
+    isolated.record(Input::Bgra,110,3510,16777);
+    isolated.record(Input::Blank,1,101,16669);
+    isolated.record(Input::Xr10,9,8,10);
+    isolated.record(Input::Xr10,1,3,2);
+    assert(isolated.snapshot(cost) && !cost[0] && cost[1]==1 && cost[2]==1 &&
+           cost[3]==3500 && cost[4]==29835 && cost[5]==1);
+    ++isolated.version; // writer preempted, no spin from a panic snapshot
+    assert(!isolated.snapshot(cost));
+    assert(f.client.disconnect(epoch));
+}
+void normalSlots() {
+    auto plain=[](uint32_t format,uint32_t n,uint64_t base,uint64_t w,uint64_t h,uint64_t pitch,uint64_t bytes) {
+        return plainBgra(format,n,base,w,h,pitch,bytes);
+    };
+    constexpr uint32_t bgra=0x42475241;
+    assert(plain(bgra,0,0,2944,1840,kPitch,kBytes));
+    for(unsigned fmt:{0x26424741u,0x52476841u,0x62336138u})
+        assert(!plain(fmt,0,0,2944,1840,kPitch,kBytes));
+    assert(!plain(bgra,1,0,2944,1840,kPitch,kBytes));
+    assert(!plain(bgra,0,4,2944,1840,kPitch,kBytes));
+    assert(!plain(bgra,0,0,2943,1840,kPitch,kBytes));
+    assert(!plain(bgra,0,0,2944,1839,kPitch,kBytes));
+    assert(!plain(bgra,0,0,2944,1840,kPitch+4,kBytes));
+    assert(!plain(bgra,0,0,2944,1840,kPitch,kBytes-1));
+    assert(!plain(bgra,0,0,2944,1840,kPitch,1ull<<32));
+    Fixture f;
+    auto &d=f.display;
+    assert(f.connect());
+    const auto t=Queue::ticket();
+    auto enqueue=[&](Input input,const uint32_t *src,uint64_t size,yoga::xr10::Dispatch dispatch) {
+        return d.yogaSubmit(t,d.head,d.pm,console,src,size,dispatch,input);
+    };
+    assert(enqueue(Input::Blank,sourceImage,kBytes,render)==Step::Blocked);
+    assert(enqueue(Input::Blank,nullptr,0,render)==Step::Blocked);
+    assert(enqueue(Input::Bgra,nullptr,0,nullptr)==Step::Blocked);
+    assert(enqueue(Input::Bgra,sourceImage,kBytes-4,render)==Step::Blocked);
+    assert(enqueue(Input(99),sourceImage,kBytes,render)==Step::Blocked);
+    assert(!f.ends && !f.rig.stores && !d.done);
+    // A pure black swap needs neither a producer nor an Adreno fence.
+    auto blank=[&](unsigned slot) {
+        const auto done=d.done;
+        yoga::producer::Guard ignored{{},nullptr,
+            [](void *,yoga::producer::Snapshot &) {assert(false);return false;}};
+        const auto status=d.yogaSubmit(t,d.head,d.pm,console,nullptr,0,nullptr,Input::Blank,&ignored);
+        assert(status==Step::Submitted && f.rig.mdp[first]==f.rig.b.slot[slot].iova);
+        d.yogaAwait(d.head,d.pm,status,t,Input::Blank);
+        for(auto pixel:buffers[slot]) assert(pixel==0xff000000u);
+        d.tick();assert(d.done==done);
+        f.rig.edge();d.tick();assert(d.done==done+1);
+        ++d.id;
+    };
+    blank(0);
+    assert(d.done==1 && Queue::ticket()==t);
+    f.startFrame();
+    f.rig.edge();d.tick();
+    ++d.id;
+    assert(Queue::ticket()==t && d.done==2);
+    for(unsigned i=0;i<kBytes/4;++i) sourceImage[i]=i*0x700311u;
+    corrupt=true;
+    assert(enqueue(Input::Bgra,sourceImage,kBytes,render)==Step::Blocked);
+    assert(f.aborts==1 && f.rig.mdp[first]==f.rig.b.slot[1].iova);
+    corrupt=false;
+    const auto step=enqueue(Input::Bgra,sourceImage,kBytes,render);
+    assert(step==Step::Submitted && f.rig.mdp[first]==f.rig.b.slot[2].iova);
+    d.yogaAwait(d.head,d.pm,step,t,Input::Bgra);
+    for(unsigned i=0;i<kBytes/4;++i) assert(buffers[2][i]==(0xff000000u|sourceImage[i]));
+    d.tick();assert(d.done==2);
+    f.rig.edge();d.tick();
+    assert(d.done==3 && d.format==8 && Queue::ticket()==t);
+    ++d.id;
+    blank(0);
+    assert(Queue::ticket()==t && !f.client.disconnect(epoch));
+    f.rig.edge();
+    assert(f.client.disconnect(epoch));
+    std::puts("PASS guarded blank/XR10/BGRA transitions, opaque pixels and latch-only completion");
+}
+// Change a pixel after the worker copied it. Pixel zero is outside all
+// 161 sample points. A new producer must still block the first VIG write.
+bool raceAfterFirstStripe(uintptr_t input,uint64_t length,void (*stripe)(void *,unsigned),void *ctx) {
+    assert(input==uintptr_t(sourceImage) && length==kBytes);
+    stripe(ctx,0);
+    sourceImage[0]^=0xfc;
+    for(unsigned i=1;i<yoga::xr10::stripes;++i) stripe(ctx,i);
+    return true;
+}
+void producerRace(Input input,unsigned where) {
+    using yoga::producer::Guard;
+    using yoga::producer::Snapshot;
+    Fixture f;
+    auto &d=f.display;
+    assert(f.connect());
+    f.startFrame();
+    f.rig.edge();d.tick();
+    ++d.id;
+    const auto t=Queue::ticket();
+    const auto writes=f.rig.stores;
+    const auto oldFront=f.rig.mdp[first];
+    const auto oldPixel=buffers[0][0];
+    assert(writes==3 && f.ends==1 && d.done==1 && Queue::ticket()==t);
+    sourceImage[0]=0;
+    struct State {
+        Fixture *owner;
+        unsigned where, reads;
+        Snapshot value;
+    } state{&f,where,0,{7,7,1,0,0x100000009ull}};
+    const auto sample=+[](void *ctx,Snapshot &result) {
+        auto &s=*static_cast<State *>(ctx);
+        ++s.reads;
+        result=s.value;
+        // Trigger either during conversion, in cache maintenance, or
+        // at a sparse sample site that causes Prepare::run to fail first.
+        if(s.where==3 || (s.where==0 && sourceImage[0]) ||
+           (s.where==1 && s.owner->ends>1) ||
+           (s.where==2 && s.owner->aborts)) {
+            // A generation change alone disqualifies the capture, even
+            // before the new job appears in the global submitted prefix.
+            if(s.where!=0) ++result.issued;
+            ++result.generation;
+        }
+        return true;
+    };
+    Guard guard{state.value,&state,sample};
+    auto submit=[&](Guard &g,yoga::xr10::Dispatch dispatch) {
+        return d.yogaSubmit(t,d.head,d.pm,console,sourceImage,kBytes,dispatch,input,&g);
+    };
+    corrupt=where==2;
+    const auto step=submit(guard,where==0?raceAfterFirstStripe:render);
+    corrupt=false;
+    assert(step==Step::Blocked && !guard.ok() && !f.writers);
+    assert(f.aborts==unsigned(where==0 || where==2) && f.ends==1+unsigned(where==1));
+    assert(f.rig.stores==writes && f.rig.mdp[first]==oldFront && f.rig.mdp[second]==oldFront);
+    assert(!f.rig.mdp[flush] && buffers[0][0]==oldPixel);
+    assert(d.done==1 && !d.transferred && !d.yogaRequest && !d.timer.armed && !d.drain.armed);
+    const auto reads=state.reads;
+    assert(!guard.validate() && state.reads==reads); // no query after loss
+    // The retry has a new completed prefix and must overwrite the whole
+    // same free slot. No request completed or moved to GOP in between.
+    state.value={8,8,1,0,0x10000000aull};
+    state.where=4;
+    Guard retry{state.value,&state,sample};
+    assert(submit(retry,render)==Step::Submitted && retry.ok() && state.reads>reads);
+    assert(f.rig.mdp[first]==f.rig.b.slot[1].iova && d.done==1);
+    const auto wanted=input==Input::Bgra?(0xff000000u|sourceImage[0]):Prepare::bgra(sourceImage[0]);
+    assert(buffers[1][0]==wanted);
+    d.yogaAwait(d.head,d.pm,Step::Submitted,t,input);
+    f.rig.edge();d.tick();
+    assert(d.done==2 && !f.client.disconnect(epoch));
+    f.rig.edge();
     assert(f.client.disconnect(epoch));
 }
 void cancel(unsigned which) {
@@ -337,6 +493,10 @@ int main() {
     reserveAndBound(true);
     stopWhileDraining();
     assert(shutdowns==1 && suspends==1 && wakes==1);
+    normalSlots();
+    for(auto input:{Input::Xr10,Input::Bgra})
+        for(unsigned where=0;where<4;++where) producerRace(input,where);
+    std::puts("PASS XR10/BGRA: producer changed during copy or sync, no flip until a fresh capture");
     loss();
     std::puts("PASS Hamoa XR10 rotation, latch-only retirement, PM, stale ticket, bounded GOP retry, grant loss");
 }

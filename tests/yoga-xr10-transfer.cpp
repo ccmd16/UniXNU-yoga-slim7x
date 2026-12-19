@@ -2,18 +2,53 @@
 // Execute the same transfer body as NativeLegacyDisplay::kickOnce. The fence
 // and mapping have already succeeded when the upstream caller gets here.
 #include "../yoga-display/YogaXr10Frame.h"
+#if !defined(YOGA_TEST_UNPAIRED)
+#define YOGA_IOSURFACE_PROVIDER 1
+#endif
+#include "../yoga-display/YogaProducerEpoch.h"
+#if __has_include("NativeLegacyRequest.h")
+#include "NativeLegacyRequest.h"
+#endif
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
+static unsigned queries,changeAt,unknownAt,resetAt;
+static void (*afterCapture)();
+extern "C" bool yoga_adreno_capture(const uint64_t *key,uint32_t *s,uint64_t *gen) {
+    assert(key && key[0]==0x300000 && key[1]==0x302000 && key[2]==0x303000 && key[3]==16384);
+    ++queries;
+    if(queries==2 && afterCapture) afterCapture();
+    if(queries==unknownAt) return false;
+    s[0]=s[1]=42; s[2]=(queries==resetAt)?5:4; s[3]=2;
+    *gen=(queries==changeAt)?0x100000003ull:0x100000002ull;
+    return true;
+}
+
 namespace {
 using namespace yoga::xr10;
 using vm_size_t = size_t;
-constexpr int kIOReturnSuccess=0, kIOReturnNotReady=-1, kIOReturnBadArgument=-2;
+constexpr int kIOReturnSuccess=0, kIOReturnNotReady=-1, kIOReturnBadArgument=-2, kIOReturnNoMemory=-3;
 constexpr int noReport=1, timerError=-17;
-alignas(4096) uint32_t plane[pixels], panel[pixels];
+alignas(4096) uint32_t plane[pixels+2*height], panel[pixels+4*height];
 bool tear;
+using IOByteCount=uint64_t;
+constexpr auto kIOMemoryMapperNone=2;
+struct PanelQueue {static unsigned ticket(){return 88;}};
+struct Backing {
+    unsigned pins=0, calls=0;
+    int failed=0;
+    uint64_t base=0x300000, size=16384;
+    uint64_t getLength()const{return size;}
+    int prepare(){++calls;if(failed==1)return 1;assert(!pins);++pins;return 0;}
+    int complete(){assert(pins==1);--pins;return failed==3;}
+    uint64_t getPhysicalSegment(uint64_t off,uint64_t *len,int opts) {
+        assert(pins==1 && off<size && opts==kIOMemoryMapperNone);
+        *len=failed==2?128:4096;
+        return base+off;
+    }
+};
 bool yoga_copy_stripes(uintptr_t p,uint64_t n,void (*fn)(void *,unsigned),void *ctx) {
     assert(p==uintptr_t(plane) && n==planeBytes);
     for(unsigned i=stripes;i;--i) fn(ctx,i-1);
@@ -28,12 +63,15 @@ struct Mapping {
 struct Timer {
     int status=0;
     unsigned calls=0;
-    int setTimeoutUS(unsigned delay) { assert(delay==16000); ++calls; return status; }
+    unsigned last=0;
+    int setTimeoutUS(unsigned delay) {assert(delay==16000 || delay==1000);last=delay;++calls;return status;}
 };
 
 struct Display {
     unsigned width=yoga::xr10::width, height=yoga::xr10::height;
     struct { unsigned v_rowBytes=pitch; } video;
+    uint64_t sourceStride=pitch, mappedBytes=planeBytes;
+    unsigned diffEnabled=1, publishes=0;
     Mapping map, *bootMapping=&map;
     Timer timer, *fenceTimer=&timer;
     int first=1, next=2;
@@ -48,6 +86,15 @@ struct Display {
     unsigned attempts=0, releases=0, unstable=0, retired=0, allocations=0, frees=0;
     bool rawCopy=false, switchPower=false, replaceHead=false;
     int result=noReport;
+    bool yogaPaused=false, yogaStopping=false, yogaInvalid=false;
+    const int *yogaRequest=nullptr;
+    unsigned resets=0;
+    unsigned captures[5]{};
+    void yoga_xr10_fence(unsigned n){
+        if(n==5) ++resets;
+        else {assert(n>=6 && n<=10);++captures[n-6];}
+    }
+    Backing backing;
 
     ~Display() {
         if(shadow) IOFreeAligned(shadow,shadowBytes);
@@ -72,7 +119,24 @@ struct Display {
     }
     void PE_parse_boot_argn(const char *name,unsigned *out,size_t n) {
         assert(!std::strcmp(name,"fb-xr10-diff") && n==sizeof(*out));
-        *out=1;
+        *out=diffEnabled;
+    }
+    bool native_legacy_copy_pixels(volatile void *dst,uint64_t bytes,uint64_t stride,
+                                   const void *src,uint64_t size,uint64_t row,unsigned w,unsigned h) {
+        assert(dst==panel && src==shadow && src!=plane && row==pitch && size==shadowBytes);
+        assert(w==width && h==height && bytes==map.bytes && stride==video.v_rowBytes);
+        ++publishes;
+#if __has_include("NativeLegacyRequest.h")
+        return ::native_legacy_copy_pixels(dst,bytes,stride,src,size,row,w,h);
+#else
+        // Standalone host suite has no GopFramebuffer checkout. The paired
+        // suite with its headers uses the pinned function directly.
+        if((stride&3) || stride<row || bytes<stride*h || size<row*h) return false;
+        for(unsigned y=0;y<h;++y)
+            for(unsigned x=0;x<w;++x)
+                panel[y*(stride/4)+x]=static_cast<const uint32_t *>(src)[y*w+x];
+        return true;
+#endif
     }
     bool native_legacy_prepare_scanout() const { return false; }
     unsigned yoga_scanout_generation() {
@@ -112,8 +176,19 @@ struct Display {
         auto *source=plane;
         const auto baseVA=uintptr_t(plane);
         const unsigned generation=epoch;
-        constexpr uint64_t length=planeBytes, mappedBytes=length, flushBytes=length, skip=0;
-        constexpr uint64_t sourceStride=pitch, mapStart=0, mapEnd=2, flushStart=2, flushEnd=5;
+        constexpr uint64_t length=planeBytes, skip=0;
+        const uint64_t flushBytes=mappedBytes;
+        constexpr uint64_t mapStart=0, mapEnd=2, flushStart=2, flushEnd=5;
+        constexpr bool xr10=true;
+#if defined(YOGA_IOSURFACE_PROVIDER)
+        constexpr bool slotBgra=false;
+        constexpr unsigned frameTicket=88, fenceTarget=42;
+        auto *memory=&backing;
+        yoga::producer::Snapshot yogaCaptured{42,39,4,2,0x100000002ull};
+        yoga::producer::Surface yogaSurfaceKey{{0x300000,0x302000,0x303000,16384}};
+#endif
+        queries=0;
+#include "../yoga-display/YogaCapture.inc"
 #if !defined(__aarch64__)
         // Only non-Arm hosts omit the instruction. AArch64 and QEMU execute it.
 #define __asm__ if constexpr(false) __asm__
@@ -124,16 +199,18 @@ struct Display {
 #endif
     }
     void run(int expected) {
+        fenceCaptured=true;
         const auto priorRetired=retired, alarms=timer.calls;
         ++attempts;
         result=noReport;
         written=UINT64_MAX;
         transfer();
-        assert(releases==attempts && result==expected);
+        assert(releases==attempts && result==expected && !backing.pins);
         assert(retired==priorRetired+(expected==0));
         const bool waiting=expected==noReport;
         assert(transferred==waiting && fenceFor==(waiting ? request : nullptr));
-        if(waiting) assert(timer.calls==alarms+1 && !fenceCaptured && !fenceSlow && !fenceSince);
+        if(waiting && yogaInvalid) assert(timer.calls==alarms && resets==1);
+        else if(waiting) assert(timer.calls==alarms+1 && !fenceCaptured && !fenceSlow && !fenceSince);
         if(expected!=0) assert(!shadowValid);
     }
     void retry() {
@@ -147,6 +224,21 @@ struct Display {
 }
 
 int main() {
+    {
+        Backing m;
+        yoga::producer::Surface surface{};
+        for(int i=0;i<=3;++i) {
+            m.failed=i;
+            surface.identify<IOByteCount>(&m,kIOMemoryMapperNone);
+            assert((surface.words[3]!=0)==(i==0) && m.pins==0 && m.calls==unsigned(i+1));
+        }
+        m.failed=0; m.size=1024;
+        surface.identify<IOByteCount>(&m,kIOMemoryMapperNone);
+        assert(!surface.words[3] && m.calls==4);
+        m.size=16384; ++m.base;
+        surface.identify<IOByteCount>(&m,kIOMemoryMapperNone);
+        assert(!surface.words[3] && !m.pins);
+    }
     Display d;
     d.run(0);
     assert(d.rawCopy && d.written==planeBytes && panel[pixels-1]==0xff000000u);
@@ -196,8 +288,14 @@ int main() {
     assert(!fallback.allocations && !fallback.timer.calls);
     fallback.gpuBypass=false;
     fallback.failAllocation=true;
+#if defined(YOGA_IOSURFACE_PROVIDER)
+    panel[0]=0x42424242;
+    fallback.run(kIOReturnNoMemory);
+    assert(!fallback.publishes && !fallback.shadow && panel[0]==0x42424242 && !fallback.timer.calls);
+#else
     fallback.run(0);
     assert(!fallback.rawCopy && !fallback.shadow && fallback.written==planeBytes);
+#endif
     fallback.failAllocation=false;
     fallback.xr10RawEnabled=false;
     fallback.run(0);
@@ -209,8 +307,103 @@ int main() {
     assert(!fallback.switchPower && panel[0]==0xff000003u);
     fallback.retry();
     fallback.xr10RawEnabled=true;
+    fallback.failAllocation=true; // raw workspace too large, BGRA shadow still available
+    fallback.run(0);
+    assert(!fallback.rawCopy && fallback.shadowBytes==planeBytes && fallback.allocations==1);
+    fallback.failAllocation=false;
     fallback.run(0);
     assert(fallback.rawCopy && fallback.frees==1 && fallback.shadowBytes==workspace &&
            fallback.written==planeBytes);
-    std::puts("PASS XR10 transfer, source release, PM, cancellation, head change, timer failure and full redraw");
+#if defined(YOGA_IOSURFACE_PROVIDER)
+    {
+        // Unequal surface, private shadow and scanout row pitches. The
+        // producer callback runs after conversion, before publication.
+        Display scalar;
+        scalar.sourceStride=pitch+8;
+        scalar.mappedBytes=sizeof(plane);
+        scalar.video.v_rowBytes=pitch+16;
+        scalar.map.bytes=sizeof(panel);
+        for(auto &pixel:plane) pixel=44;
+        std::memset(panel,0x5a,sizeof(panel));
+        static Display *watched=&scalar;
+        afterCapture=[] {
+            const auto *staged=static_cast<const uint32_t *>(watched->shadow);
+            assert(staged && staged[0]==0xff00000bu && staged[pixels-1]==0xff00000bu);
+            assert(!watched->publishes && panel[0]==0x5a5a5a5a);
+            plane[0]=48; // publication must not reread even the first word
+        };
+        changeAt=2;
+        scalar.run(noReport);
+        assert(scalar.timer.last==1000 && scalar.captures[2]==1 && !scalar.publishes);
+        for(auto pixel:panel) assert(pixel==0x5a5a5a5a);
+        changeAt=0;
+        plane[0]=44;
+        scalar.retry();
+        assert(!scalar.rawCopy && scalar.publishes==1 && scalar.allocations==1);
+        for(unsigned y=0;y<height;++y)
+            for(unsigned x=0;x<width+4;++x)
+                assert(panel[y*(width+4)+x]==(x<width?0xff00000bu:0x5a5a5a5au));
+        afterCapture=[] {watched->head=&watched->next;};
+        scalar.run(kIOReturnNotReady);
+        assert(scalar.publishes==1 && panel[0]==0xff00000bu && scalar.timer.calls==1);
+        afterCapture=nullptr;
+        watched=nullptr;
+        scalar.head=scalar.request;
+        unknownAt=2;
+        scalar.run(noReport);
+        assert(scalar.publishes==1 && scalar.captures[3]==1 && panel[0]==0xff00000bu);
+        unknownAt=0;
+        scalar.retry();
+        assert(scalar.publishes==2 && panel[0]==0xff00000cu);
+        scalar.mappedBytes-=9;
+        scalar.run(kIOReturnBadArgument);
+        assert(scalar.publishes==2 && panel[0]==0xff00000cu);
+        scalar.mappedBytes+=9;
+        resetAt=2;
+        scalar.run(noReport);
+        assert(scalar.yogaInvalid && scalar.resets==1 && scalar.publishes==2 && scalar.timer.calls==2);
+        resetAt=0;
+    }
+    {
+        Display noDiff;
+        noDiff.diffEnabled=0;
+        noDiff.failAllocation=true;
+        noDiff.run(kIOReturnNoMemory);
+        assert(!noDiff.publishes && !noDiff.shadow && !noDiff.timer.calls);
+        noDiff.failAllocation=false;
+        noDiff.run(0);
+        assert(noDiff.publishes==1 && !noDiff.shadowValid && noDiff.written==planeBytes);
+    }
+    {
+        Display guarded;
+        guarded.run(0);
+        plane[0]=16;
+        const auto old=panel[0];
+        changeAt=2; // after private capture, immediately before visible stores
+        guarded.run(noReport);
+        assert(guarded.timer.last==1000 && panel[0]==old && !guarded.shadowValid);
+        changeAt=0;
+        guarded.retry();
+        assert(panel[0]!=old);
+        unknownAt=1;
+        guarded.run(noReport);
+        unknownAt=0;
+        guarded.retry();
+        guarded.fenceSince=1;
+        guarded.backing.base+=4096;
+        guarded.run(noReport);
+        assert(!queries); // backed by different pages across the workloop wait
+        guarded.backing.base-=4096;
+        guarded.retry();
+        resetAt=2;
+        guarded.run(noReport);
+        assert(guarded.yogaInvalid && guarded.resets==1 && !guarded.shadowValid);
+        assert(guarded.captures[0]==8 && !guarded.captures[1] && guarded.captures[2]==1 &&
+               guarded.captures[3]==1 && guarded.captures[4]==1);
+    }
+    std::puts("PASS XR10 raw and staged BGRA, padded rows, producer retry, reset, OOM, PM, cancellation, redraw");
+#else
+    assert(!queries && !fallback.publishes);
+    std::puts("PASS unpaired XR10 direct scalar fallback and raw transfer");
+#endif
 }

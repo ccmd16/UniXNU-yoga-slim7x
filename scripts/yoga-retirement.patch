@@ -6,36 +6,46 @@
 +extern "C" bool yoga_adreno_retirement(uint32_t *,uint32_t *,uint32_t *,uint32_t *);
  extern "C" void yoga_gop_wake(unsigned);
  extern "C" void yoga_xr10_presented(unsigned,uint64_t,int,const uint32_t *);
-@@ -908,9 +909,13 @@
+@@ -908,9 +909,15 @@
      // a slow GPU leaves the previous frame on screen until completion or family cancellation.
      bool traceGpuComplete=false;
 -    bool gpuWrote(const OriginalLegacySwapRequest *request,const DirectSlot *slot=nullptr,E1Snapshot *outE1=nullptr) {
 +    uint32_t yogaRecovery=0, yogaFault=0;
-+    bool yogaInvalid=false;
++    bool yogaInvalid=false, yogaEpochHeld=false;
++    yoga::producer::Surface yogaSurfaceKey{};
++    yoga::producer::Snapshot yogaCaptured{};
 +    bool gpuWrote(const OriginalLegacySwapRequest *request,const DirectSlot *slot=nullptr,
 +                  E1Snapshot *outE1=nullptr,bool cpuReads=false) {
          traceGpuComplete=false;
          if(!outE1)outE1=&pendingE1;
          if(fenceFor!=request) {
              disarmFenceWatch();
-+            yogaInvalid=false;
++            yogaInvalid=false; yogaEpochHeld=false;
              fenceFor=request;fenceTarget=0;fenceSince=0;fenceCaptured=false;fenceSlow=false;
              e1HaveSurf=false;e1SurfTarget[0]=e1SurfTarget[1]=0;e1SurfEpoch=0;
-@@ -933,4 +938,28 @@
+@@ -933,4 +940,36 @@
              known=&native_adreno_fences_detail?native_adreno_fences_detail(&submitted,&retired,detail):
                  (&native_adreno_fences && native_adreno_fences(&submitted,&retired));
 +        }
 +        // A CP fence can signal before the retirement worker acquires the
-+        // imported memory for CPU access. Only the paired XR10 reader needs
++        // imported memory for CPU access. Both XR10 and native BGRA need
 +        // both prefixes. Latch one target even under continuing submissions.
 +        const bool hwKnown=known;
 +        const uint32_t hwRetired=retired;
 +        if(cpuReads) {
 +            uint32_t epoch=0,fault=0,issued=0,visible=0;
-+            known=yoga_adreno_retirement(&issued,&visible,&epoch,&fault);
++            // Capture the identity's generation under the same lock as the
++            // original fence. IRQ/timer retries keep that exact first target.
++            if(!fenceCaptured) {
++                known=yoga::producer::Surface::poll(&yogaSurfaceKey,yogaCaptured);
++                if(known) {
++                    issued=yogaCaptured.issued; visible=yogaCaptured.visible;
++                    epoch=yogaCaptured.recovery; fault=yogaCaptured.fault;
++                }
++            } else known=yoga_adreno_retirement(&issued,&visible,&epoch,&fault);
 +            if(!known) yoga_xr10_fence(3);
 +            else {
-+                if(!fenceCaptured) { yogaRecovery=epoch; yogaFault=fault; }
++                if(!yogaEpochHeld) { yogaRecovery=epoch; yogaFault=fault; yogaEpochHeld=true; }
 +                if(yogaInvalid || epoch!=yogaRecovery || fault!=yogaFault) {
 +                    // A reset can make a discarded job appear retired. The
 +                    // family owns cancellation and release of this request.
@@ -50,7 +60,7 @@
 +            }
          }
          if(known && !fenceCaptured) {
-@@ -951,5 +980,8 @@
+@@ -951,5 +990,8 @@
              }
          }
 -        const bool globalDone=known && fenceCaptured && int32_t(retired-fenceTarget)>=0;
@@ -60,7 +70,7 @@
 +        if(cpuReads && known && hwDone && !globalDone)yoga_xr10_fence(4);
          bool surfDone=globalDone;
          if(useE1Query && known && e1HaveSurf) {
-@@ -1026,5 +1058,8 @@
+@@ -1026,14 +1068,23 @@
          }
          gpuTraceEvent(GpuTraceDisplayFence,0,traceId(request),known?3:4,fenceTarget,submitted,retired,ns,detail[0],detail[1],detail[2]);
 -        const bool useIrq=gopFenceIrq && known && fenceCaptured && fenceWakeSource && &native_adreno_arm_display_watch;
@@ -70,12 +80,36 @@
 +                          &native_adreno_arm_display_watch && (!cpuReads || (hwKnown && !hwDone));
          if(useIrq) {
              const bool useSurf=gopSurfaceFence && e1HaveSurf && !(e1Flags&((1u<<0)|(1u<<4)));
-@@ -1696,6 +1731,6 @@
+             fenceWatchArmed=true;
+             native_adreno_arm_display_watch(e1SurfTarget[0],e1SurfTarget[1],fenceTarget,useSurf);
+             if(!directOn)yoga_gop_wake(1);
+-            fenceTimer->setTimeoutUS(directOn?12000:1000);
+-        } else {
+-            fenceTimer->setTimeoutUS(200);
++        }
++        const auto timerResult=fenceTimer->setTimeoutUS(useIrq?(directOn?12000:1000):200);
++        if(cpuReads && timerResult!=kIOReturnSuccess) {
++            // Leave no waiting head without a retry source. A pending
++            // IRQ after the disarm is ignored by fenceTick.
++            disarmFenceWatch();
++            fenceTimer->cancelTimeout();
++            fenceFor=nullptr;
++            fenceCaptured=false;
+         }
+         return false;
+     }
+@@ -1696,6 +1747,11 @@
              const bool globalFence=&native_adreno_fences || &native_adreno_fences_detail;
              const bool first=fenceFor!=request;
 -            const auto decision=yoga::xr10GopFence(globalFence || &native_adreno_surface_fence,
 -                globalFence,fenceTimer!=nullptr,[&]{return gpuWrote(request);});
 +            const auto decision=yoga::xr10GopFence(true,globalFence,fenceTimer!=nullptr,
-+                [&]{return gpuWrote(request,nullptr,nullptr,true);});
-             if(decision==yoga::Xr10FenceDecision::NoRetry) {
++                [&]{
++                    if(first || (!fenceCaptured && !yogaInvalid))
++                        yogaSurfaceKey.identify<IOByteCount>(memory,kIOMemoryMapperNone);
++                    return gpuWrote(request,nullptr,nullptr,true);
++                });
+-            if(decision==yoga::Xr10FenceDecision::NoRetry) {
++            if(decision==yoga::Xr10FenceDecision::NoRetry ||
++               (decision==yoga::Xr10FenceDecision::Waiting && !fenceFor)) {
                  yoga_xr10_fence(0);

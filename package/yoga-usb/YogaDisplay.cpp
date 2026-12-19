@@ -38,7 +38,7 @@ unsigned offered, retired, copied, rejected, faults, clients, stage, lastHz;
 unsigned opens, validated, invalidSurfaces, powerEvents, vsyncs, missed;
 unsigned lastPower = UINT32_MAX;
 unsigned scanoutGeneration, stripedCopies, unstableCopies;
-unsigned fenceStats[6], planeBad;
+unsigned fenceStats[11], planeBad;
 uint64_t planeBase,planeOffset,planePitch,planeElement;
 uint64_t xr10FirstUs, xr10Copies, xr10Ticks, xr10StoredBytes;
 uint64_t xr10TotalTicks, xr10Changed, xr10Slow, xr10MapTicks, xr10FlushTicks;
@@ -329,7 +329,7 @@ void yoga_gop_wake(unsigned index) {
     if(index<4) count(wakeStats[index]);
 }
 void yoga_xr10_fence(unsigned index) {
-    if(index<6) __atomic_add_fetch(&fenceStats[index],1u,__ATOMIC_RELAXED);
+    if(index<sizeof(fenceStats)/sizeof(fenceStats[0])) __atomic_add_fetch(&fenceStats[index],1u,__ATOMIC_RELAXED);
 }
 // The sole GOP copy writer runs under the upstream command gate. Completion
 // measures source validation through the memory store, inclusive of GPU wait.
@@ -390,6 +390,7 @@ void yoga_display_sample(yoga::DisplaySample *out)
     out->striped=sample(stripedCopies);
     out->unstable=sample(unstableCopies);
     out->generations=sample(scanoutGeneration);
+    out->nativeCostValid=yoga::scanout::timing.snapshot(out->nativeCost);
     static_assert(sizeof(out->flips)/sizeof(out->flips[0])==yoga::scanout::Count);
     for(unsigned i=0;i<yoga::scanout::Count;++i)
         out->flips[i]=yoga::scanout::read(yoga::scanout::Metric(i));
@@ -403,6 +404,7 @@ void yoga_display_sample(yoga::DisplaySample *out)
     out->waits=sample(fenceStats[1]);
     out->ready=sample(fenceStats[2]);
     for(unsigned i=0;i<3;++i) out->retirement[i]=sample(fenceStats[3+i]);
+    for(unsigned i=0;i<5;++i) out->capture[i]=sample(fenceStats[6+i]);
     out->planeBad=sample(planeBad);
     out->gopWcRequested=sample(gopWcRequested);
     out->largeCopies=__atomic_load_n(&largeCopies,__ATOMIC_ACQUIRE);

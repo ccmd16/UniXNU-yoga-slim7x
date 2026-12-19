@@ -94,39 +94,118 @@
          // synchronous CPU surfaces, with no GPU or display fence fabricated.
          OSObject *surface=nullptr;
          memcpy(&surface,reinterpret_cast<const unsigned char *>(request)+kRequestSurfaces,sizeof(surface));
-+        if((!surface || yogaAbandoned) && yogaNeedFirmware(request))return;
++        if(yogaAbandoned && yogaNeedFirmware(request))return;
          if(!surface) {
              // Validated blank swap (all layers disabled over black): solid-fill the actual GOP.
              PE_Video blank={};
-@@ -1688,6 +1717,7 @@
+@@ -1628,6 +1657,18 @@
              }
-             if(decision==yoga::Xr10FenceDecision::Ready)yoga_xr10_fence(2);
-         }
-+        if(!xr10 && yogaNeedFirmware(request))return;
-         if(half) {
-             // Every 32nd half-float frame: the centre pixel's four raw components and the sample count, for the boot log. They tell
-             // whether a compositor writes linear or encoded values (a mid grey is 0.214 linear and 0.5 encoded).
-@@ -1791,6 +1821,19 @@
-             flush_dcache64((addr64_t)mapVA,(unsigned)flushBytes,false);
-         const uint64_t flushEnd=xr10?yogaXrTicks():0;
-         if(xr10) {
+             if(snapshotPin.deferFallbackKickIfActive())return;
+             if(!native_legacy_prepare_scanout()) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
 +            if(const auto ticket=PanelQueue::ticket()) {
-+                const bool eligible=traceGpuComplete && !directOn && !gpuBypass && fenceTimer &&
-+                    !fenceFor && width==yoga::xr10::width && height==yoga::xr10::height &&
-+                    sourceStride==yoga::xr10::pitch && video.v_rowBytes==yoga::xr10::pitch;
-+                const auto step=eligible?yogaSubmit(ticket,request,generation,video.v_baseAddr,
-+                    reinterpret_cast<const uint32_t *>(baseVA),mappedBytes-skip,yoga_copy_stripes):
-+                    PanelQueue::restore(ticket);
++                const auto generation=yoga_scanout_generation();
++                const bool use=!directOn && !gpuBypass && !fenceFor && fenceTimer &&
++                    bw==yoga::xr10::width && bh==yoga::xr10::height && blank.v_rowBytes==yoga::xr10::pitch;
++                const auto step=use?yogaSubmit(ticket,request,generation,blank.v_baseAddr,
++                    nullptr,0,nullptr,PanelInput::Blank):PanelQueue::restore(ticket);
 +                if(step!=PanelStep::Firmware) {
-+                    OSSafeReleaseNULL(source);
-+                    yogaAwait(request,generation,step,ticket);
++                    noteScanTaken(request,&scanBlank);
++                    yogaAwait(request,generation,step,ticket,PanelInput::Blank);
 +                    return;
 +                }
 +            }
+             directToBoot();
+             noteScanTaken(request,&scanBlank);
+             if(!native_legacy_fill_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
+@@ -1668,10 +1709,19 @@
+         noteSurface(surface,memory);
+         const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);
+         const bool half=nativeHalf(format,planes);
++        const auto frameTicket=PanelQueue::ticket();
++        bool slotBgra=false;
++#if defined(YOGA_IOSURFACE_PROVIDER)
++        slotBgra=yoga::producer::trackBgra(fenceFor==request,frameTicket) &&
++            !directOn && !gpuBypass && fenceTimer && format==0x42475241u && !planes &&
++            width==yoga::xr10::width && height==yoga::xr10::height && video.v_rowBytes==yoga::xr10::pitch &&
++            yoga::scanout::plainBgra(format,planes,yogaSurfaceBase(surface),
++                native_legacy_surface_width(surface),native_legacy_surface_height(surface),sourceStride,allocation);
++#endif
+         const bool xr10=nativeXr10(format,planes);
+-        const auto generation=xr10?yoga_scanout_generation():0u;
++        const auto generation=(xr10 || slotBgra)?yoga_scanout_generation():0u;
+         if(!xr10)xr10ShadowLayout.forOrdinary(shadowValid);
+-        if(xr10) {
++        if(xr10 || slotBgra) {
+             const bool globalFence=&native_adreno_fences || &native_adreno_fences_detail;
+             const bool first=fenceFor!=request;
+             const auto decision=yoga::xr10GopFence(globalFence || &native_adreno_surface_fence,
+@@ -1688,6 +1738,7 @@
+             }
+             if(decision==yoga::Xr10FenceDecision::Ready)yoga_xr10_fence(2);
+         }
++        if(!xr10 && !slotBgra && yogaNeedFirmware(request))return;
+         if(half) {
+             // Every 32nd half-float frame: the centre pixel's four raw components and the sample count, for the boot log. They tell
+             // whether a compositor writes linear or encoded values (a mid grey is 0.214 linear and 0.5 encoded).
+@@ -1745,7 +1796,7 @@
+         directToBoot();
+         noteScanTaken(request,&scanBlank);
+         stat(7);note(7,-1,request);
+-        if(!gpuBypass && !xr10 && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {
++        if(!gpuBypass && !xr10 && !slotBgra && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {
+             // The GPU writes the scanout memory behind the CPU's back: the differential copy's picture of it is stale from now on.
+             native_legacy_swap_stage(1);countFormat(half?7:6);
+             obsPath(half?3:2);
+@@ -1770,7 +1821,8 @@
+         }
+         const uint64_t mappedBytes=source->getLength();
+         const uintptr_t mapVA=source->getVirtualAddress();
+-        if(xr10 && (!sourceStride || !colour.mapped(mapVA,mappedBytes,allocation))) {
++        if((xr10 && (!sourceStride || !colour.mapped(mapVA,mappedBytes,allocation))) ||
++           (slotBgra && (!mapVA || (mapVA&3) || mappedBytes>UINT32_MAX || mapVA>UINTPTR_MAX-mappedBytes))) {
+             shadowValid=false;
+             OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
+         }
+@@ -1783,3 +1835,4 @@
+         }
++#include "../yoga-display/YogaCapture.inc"
+         const uint64_t flushStart=xr10?yogaXrTicks():0;
+         // Only the validated, tightly packed colour plane can take this path.
+@@ -1790,7 +1843,33 @@
+             [](uintptr_t a,unsigned n) {flush_dcache64((addr64_t)a,n,false);}))
+             flush_dcache64((addr64_t)mapVA,(unsigned)flushBytes,false);
+         const uint64_t flushEnd=xr10?yogaXrTicks():0;
++        if(xr10 || slotBgra) {
++            if(frameTicket!=PanelQueue::ticket() || generation!=yoga_scanout_generation()) {
++                OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);
++                return;
++            }
++            if(const auto ticket=frameTicket) {
++                const auto input=slotBgra?PanelInput::Bgra:PanelInput::Xr10;
++                const bool eligible=(!slotBgra || yogaProducer.read) &&
++                    traceGpuComplete && !directOn && !gpuBypass && fenceTimer &&
++                    !fenceFor && width==yoga::xr10::width && height==yoga::xr10::height &&
++                    sourceStride==yoga::xr10::pitch && video.v_rowBytes==yoga::xr10::pitch;
++                const auto step=eligible?yogaSubmit(ticket,request,generation,video.v_baseAddr,
++                    reinterpret_cast<const uint32_t *>(baseVA),mappedBytes-skip,yoga_copy_stripes,input,&yogaProducer):
++                    PanelQueue::restore(ticket);
++                if(!yogaProducer.ok()) {yogaRetryCapture();return;}
++                if(step!=PanelStep::Firmware) {
++                    OSSafeReleaseNULL(source);
++                    yogaAwait(request,generation,step,ticket,input);
++                    return;
++                }
++            }
++            if(slotBgra) {
++#include "../yoga-display/YogaBgraTransfer.inc"
++                return;
++            }
++        }
+         if(xr10) {
  #include "../yoga-display/YogaXr10Transfer.inc"
              return;
          }
-@@ -1919,6 +1962,7 @@
+@@ -1919,6 +1998,7 @@
      // request (finishGpuSwap), a request the family cancelled is no longer its queue's head, so nothing completes twice and the next
      // frame is not held behind the cancelled one. The family only logs the result; the slot used to be a guard that panicked.
      bool cancelSwapsAfterTimeout() override {

@@ -15,6 +15,7 @@ PROFILE = "macos-27.3-26C5035r"
 ORIGINAL = "d1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9"
 METAL_PIN = "82c2454f2289ec37954a408a5d9f8cbb690046c2"
 IRQ = {"_armcpu_yoga_gpio67_" + name for name in ("claim", "owned", "rearm", "quiesce", "release")}
+PRODUCERS = {"_yoga_adreno_capture", "_yoga_adreno_retirement", "_yoga_gpu_live_is_active"}
 ENTRIES = IRQ | {
     "_yoga_mdss_reserved_slots", "_yoga_mdss_status", "_native_legacy_display_late_probe",
     "_yoga_safe_mmio_rd32", "_yoga_safe_mmio_wr32", "_yoga_qup0_bootstrap",
@@ -27,6 +28,7 @@ CONTRACT = dict(stage="owned-provider-linked", supported_profile=PROFILE, paired
                 event_fixed_scroll_slot=316, event_led_slot=285, event_branches=57, plane_getters=6,
                 event_parent_setter_verified=True, event_gesture_callback="_yoga_event_gesture",
                 gpio67_imports=sorted(IRQ), native_driver_entries=sorted(ENTRIES), original_sha256=ORIGINAL,
+                producer_entries=sorted(PRODUCERS),
                 boot_package=False, runtime_qualified=False, hardware_active=False, automatic_initializer=False)
 
 
@@ -64,6 +66,7 @@ def report(metadata, link, metal, revision):
                 fileset_sha256=link["fileset_sha256"], source_kernelcache_sha256=ORIGINAL,
                 baseline_sha256=link["baseline_sha256"], owner_sha256=digest(link["owner_sha256"]),
                 publisher_sha256=digest(link["publisher_sha256"]), driver_entries=sorted(ENTRIES),
+                producer_entries=sorted(PRODUCERS),
                 paired_callbacks=link["paired_callbacks"], retained_families=len(metadata["closure"]),
                 mapping_complete=True, missing=0, stubbed=0, keyboard_slots=link["virtual_slots"],
                 event_slots=link["event_slots"], native_metal_pin=METAL_PIN, plugin_bytes=metal["bytes"],
@@ -81,7 +84,8 @@ def check_scope():
         env = dict(GITHUB_ACTIONS="true", GITHUB_EVENT_NAME="push", GITHUB_REF=REF,
                    GITHUB_SHA="4"*40, GITHUB_EVENT_PATH=str(path), YOGA_NATIVE_LINK_ONLY="true",
                    YOGA_KEYBOARD_OWNED_LINK="true", YOGA_KEYBOARD_SOURCE_AUDIT="true", YOGA_VERIFY_STOCK_HID="1")
-        event = dict(created=True, forced=False, deleted=False, before="0"*40, after=env["GITHUB_SHA"], ref=REF)
+        event = dict(created=False, forced=False, deleted=False, before=gates["NATIVE_LINK_BASE"],
+                     after=env["GITHUB_SHA"], ref=REF)
         path.write_text(json.dumps(event))
         require(scope(env) and scan(env) == (True, False), "isolated branch refused")
         require(not scope(dict(env, GITHUB_REF="refs/heads/main")), "main confused with driver branch")
@@ -91,6 +95,15 @@ def check_scope():
             except ValueError:
                 continue
             raise AssertionError(key)
+        for change in ({"created": True}, {"forced": True}, {"deleted": True},
+                       {"before": "0"*40}, {"before": "f"*40}, {"ref": "refs/heads/main"},
+                       {"after": "0"*40}, {"after": gates["NATIVE_LINK_BASE"]}, {"after": "g"*40}):
+            path.write_text(json.dumps(event | change))
+            try:
+                scope(dict(env, GITHUB_SHA=change.get("after", env["GITHUB_SHA"])))
+            except ValueError:
+                continue
+            raise AssertionError(change)
         for key in event:
             path.write_text(json.dumps({k:v for k,v in event.items() if k != key}))
             try:
@@ -124,6 +137,9 @@ def self_test():
     cases = [(0,"missing",{"bad":1}), (0,"stubbed",{"bad":1}), (0,"closure",[]),
              (0,"mapping_complete",1), (0,"candidate_sha256","5"*64), (0,"runtime_qualified",True),
              (1,"gpio67_imports",sorted(IRQ)[:-1]), (1,"native_driver_entries",sorted(ENTRIES)[:-1]),
+             (1,"producer_entries",sorted(PRODUCERS)[:-1]), (1,"producer_entries",sorted(PRODUCERS)[1:]),
+             (1,"producer_entries",sorted(PRODUCERS - {"_yoga_adreno_retirement"})),
+             (1,"producer_entries",["_yoga_adreno_capture"]*len(PRODUCERS)),
              (1,"virtual_slots",333), (1,"event_slots",325), (1,"paired_dispatch_verified",False),
              (1,"baseline_sha256","a"*64), (1,"owner_sha256",""), (1,"hardware_active",True),
              (2,"revision","0"*40), (2,"arch","arm64"), (2,"bytes",0), (2,"packaged",True),

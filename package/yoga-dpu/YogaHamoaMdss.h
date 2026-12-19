@@ -58,6 +58,9 @@ struct Platform {
     bool (*fetchStopped)(void *,uint64_t epoch);
     bool (*load)(const volatile uint32_t *,uint32_t &)=nullptr;
     bool (*store)(void *,volatile uint32_t *,uint32_t)=nullptr;
+    // The boot owner can write only its existing console mapping. The
+    // source is the confirmed active private slot, never a producer VA.
+    bool (*prepareBoot)(void *,uint64_t epoch,uint32_t active)=nullptr;
 };
 
 // SDK constants are supplied by the IOKit caller. The three IOMemoryMaps
@@ -219,6 +222,18 @@ class Provider final {
         if (!registration || !canPresent(board.held)) return Flip::Refused;
         if (generation != board.epoch) return fail();
         if (pending || address == active) return Flip::Refused;
+        if (board.held==BootPresent && address==bootIova()) {
+            // The firmware framebuffer has not followed the native flips.
+            // Keep the current private front scanned until its complete
+            // image has been published to GOP. Never recycle it on error.
+            const auto pin=enter(Use::Verify,active);
+            if (pin!=Enter::Held) return pin==Enter::Busy ? Flip::Refused : fail();
+            const bool staged=is(kCtlFlush,0) && planes(active) && current() &&
+                owner.prepareBoot(owner.ctx,board.epoch,active);
+            if (!leave() || !staged) return fail();
+            // A copy can span one or more frame boundaries. Reacquire the
+            // domain and sample a fresh beam and both planes below.
+        }
         const auto state = enter(Use::Program,address);
         if (state != Enter::Held) return state == Enter::Busy ? Flip::Refused : fail();
         Beam b{};
@@ -275,6 +290,7 @@ public:
             !(__atomic_load_n(&panel::choice,__ATOMIC_ACQUIRE) & panel::kBound) ||
             !p.ctx || !p.pin || !p.current || !p.unpin || !p.nowNs ||
             (canPresent(b.held) && (!p.fetchStopped || !p.store)) ||
+            (b.held==BootPresent && !p.prepareBoot) ||
             ((b.held & FirmwareMode) && !p.load) ||
             !options.inhibitCache || !options.readOnly ||
             (options.cacheMask & options.inhibitCache) != options.inhibitCache ||

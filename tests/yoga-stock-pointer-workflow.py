@@ -5,16 +5,21 @@ import ast
 from itertools import product
 from pathlib import Path
 import re
+from runpy import run_path
 
 FLOW = (Path(__file__).resolve().parents[1] / ".github/workflows/stage1-kernel.yml").read_text()
 POINTER = "refs/heads/lab/yoga-shared-legacy-pointer"
 NATIVE = "refs/heads/codex/yoga-83ed-gpio67-mdss"
+NATIVE_BASE = run_path(str(Path(__file__).resolve().parents[1] / "tools/prepare-usb-root-ci.py"))["NATIVE_LINK_BASE"]
 BASE = "9da5cfcaedfc886fd39e04721829919ad803f701"
 STOCK, LINK, ESP = "pointer-stock", "pointer-link-contract", "build-stage1-esp"
 
 
-def parse_guard(job):
-    matches = re.findall(r"^  " + re.escape(job) + r":\n    if: \$\{\{ (.+) \}\}$", FLOW, re.M)
+def parse_guard(job, *, variable=False):
+    if variable:
+        matches = re.findall(r"^  " + re.escape(job) + r": \$\{\{ (.+) \}\}$", FLOW, re.M)
+    else:
+        matches = re.findall(r"^  " + re.escape(job) + r":\n    if: \$\{\{ (.+) \}\}$", FLOW, re.M)
     assert len(matches) == 1, job
     text = matches[0].replace("&&", " and ").replace("||", " or ").replace("needs.pointer-stock.", "needs.pointer_stock.")
     tree = ast.parse(re.sub(r"!(?!=)", " not ", text).strip(), mode="eval").body
@@ -39,11 +44,13 @@ def parse_guard(job):
 
 
 guards = {job: parse_guard(job) for job in (STOCK, LINK, ESP)}
+audit, owned, driver = (parse_guard(key, variable=True) for key in (
+    "YOGA_KEYBOARD_SOURCE_AUDIT", "YOGA_KEYBOARD_OWNED_LINK", "YOGA_NATIVE_LINK_ONLY"))
 count = 0
 for ref, event, before, created, deleted, forced, mode, keyboard, profile, eligible in product(
         (POINTER, NATIVE, "refs/heads/main", "refs/heads/lab/unrelated"),
         ("push", "workflow_dispatch", "pull_request"),
-        (BASE, "7444b6dc53c23932370f5369631f7144fd2ae24e", "0"*40, "f"*40), (False, True), (False, True), (False, True),
+        (NATIVE_BASE, BASE, "7444b6dc53c23932370f5369631f7144fd2ae24e", "0"*40, "f"*40), (False, True), (False, True), (False, True),
         ("", "off", "stock-only", "link-contract"), (False, True), ("default", "input-display-2424"),
         ("true", "false")):
     env = {"github.ref": ref, "github.event_name": event, "github.event.before": before,
@@ -56,8 +63,11 @@ for ref, event, before, created, deleted, forced, mode, keyboard, profile, eligi
     assert guards[LINK](env) == (manual and mode == "link-contract" and eligible == "true"), env
     if ref == POINTER:
         assert not guards[ESP](env), env
+    assert driver(env) == (ref == NATIVE), env
     if ref == NATIVE:
-        first = event == "push" and before == "0"*40 and created and not deleted and not forced
-        assert guards[ESP](env) == (first and mode in {"", "off"}), env
+        pinned = event == "push" and before == NATIVE_BASE and not (created or deleted or forced)
+        assert guards[ESP](env) == (pinned and mode in {"", "off"}), env
+        assert owned(env) == pinned, env
+        assert audit(env) == (pinned or event == "workflow_dispatch" and keyboard), env
     count += 1
 print(f"PASS: {count} event/input combinations for actual stock, inert link and ESP job guards")

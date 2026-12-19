@@ -70,11 +70,26 @@ static void snapshot(uint32_t submitted, uint32_t retired) {
     CHECK(yoga_adreno_retirement(&s,&r,&e,&f));
     CHECK(!gate.held && s==submitted && r==retired);
     CHECK(e==g.submit->recoveryEpoch() && f==g.fault_epoch);
+    const auto kicks=queued;
+    uint32_t words[4]{};
+    uint64_t generation=~0ull;
+    CHECK(yoga_adreno_capture(nullptr,words,&generation) && !generation);
+    CHECK(!gate.held && words[0]==s && words[1]==r && words[2]==e && words[3]==f);
+    const uint64_t unknown[]={0x710000,0x712000,0x713000,16384};
+    CHECK(yoga_adreno_capture(unknown,words,&generation));
+    CHECK(!gate.held && !uint32_t(generation) && generation>>32);
+    CHECK(!yoga_adreno_capture(unknown,nullptr,&generation));
+    CHECK(!yoga_adreno_capture(unknown,words,nullptr));
+    CHECK(kicks==queued);
 }
 static void unavailable() {
     uint32_t s=4,r=3,e=2,f=1;
     CHECK(!yoga_adreno_retirement(&s,&r,&e,&f));
     CHECK(s==4 && r==3 && e==2 && f==1);
+    uint32_t words[4]={4,3,2,1};
+    uint64_t generation=0xbeef;
+    CHECK(!yoga_adreno_capture(nullptr,words,&generation));
+    CHECK(words[0]==4 && words[1]==3 && words[2]==2 && words[3]==1 && generation==0xbeef);
 }
 '''
     if original:
@@ -119,14 +134,34 @@ static void unavailable() {
                 "connectDisplay(p); snapshot(lfB,hfA-1);")
     text = once(text, "CHECK(sub == lfB && gret == lfB && rret[0] == hfA && rret[1] == lfB);",
                 "snapshot(lfB,lfB);")
+    text = once(text, "CHECK(p.submit.submit(&p.vm, &sb, 1, 1, &f1, &ringclock, &mf) == kIOReturnSuccess && f1 == 1);", r'''
+        connectDisplay(p);
+        CHECK(imp.spanCount() && imp.bytes()==8192);
+        const auto &tail=imp.spans()[imp.spanCount()-1];
+        CHECK(tail.bytes>=4096);
+        const uint64_t last=tail.physical+tail.bytes-4096;
+        // An 8 KiB import's middle and last pages coincide.
+        uint64_t key[]={imp.spans()[0].physical,last,last,imp.bytes()};
+        uint32_t observed[4]{};
+        uint64_t gen1=0,gen2=0;
+        CHECK(yoga_adreno_capture(key,observed,&gen1) && observed[0]==f1 && !observed[1]);
+        CHECK((gen1>>32) && uint32_t(gen1)==1);
+''')
     text = once(text, "CHECK(p.submit.outstanding() == 2); /* f1 deferred because it needs dc civac */", r'''
+        CHECK(yoga_adreno_capture(key,observed,&gen2) && observed[0]==f2 && gen2==gen1);
         connectDisplay(p);
         uint32_t hs=0,hr=0,detail[3]={};
         CHECK(!yoga_adreno_retirement(&hs,&hr,nullptr,&detail[2]));
         g.published=false; unavailable(); g.published=true;
         IOLockLock(g.lock); unavailable(); CHECK(gate.held); IOLockUnlock(g.lock);
         CHECK(native_adreno_fences_detail(&hs,&hr,detail) && hs==f2 && hr==f1);
-        g.fence_call=nullptr; unavailable(); g.fence_call=&queued;
+        g.fence_call=nullptr;
+        CHECK(!yoga_adreno_retirement(&hs,&hr,&detail[0],&detail[1]));
+        uint32_t prefix[4]{};
+        uint64_t generation=1;
+        CHECK(yoga_adreno_capture(nullptr,prefix,&generation) && !generation);
+        CHECK(prefix[0]==f2 && !prefix[1] && !queued);
+        g.fence_call=&queued;
         snapshot(f2,0);
         CHECK(queued==1); // CP ahead, no interrupt delivered
 ''')
@@ -146,6 +181,11 @@ static void unavailable() {
     text = once(text, "CHECK(p.submit.softwareFenceStatus(&sub, &gret, rret) && rret[0] == f2);", r'''
         snapshot(f2,f2);
         std::puts("PASS Yoga HW=2 / software=0 during acquire, then software=1,2; lock, poison, recovery and lost IRQ");
+''')
+    text = once(text, "CHECK(p.submit.outstanding() == 64); /* all 64 deferred */", r'''
+        CHECK(yoga_adreno_capture(key,observed,&gen2));
+        CHECK(gen2==gen1+64 && observed[0]==f3+64 && observed[1]==f3 && !gate.held);
+        std::puts("PASS imported surface generation 1 -> 1 after read -> 65 after 64 writes before CPU retirement");
 ''')
     return text
 

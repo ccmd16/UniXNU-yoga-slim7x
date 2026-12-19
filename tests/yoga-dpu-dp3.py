@@ -126,6 +126,7 @@ Step reset() { return Queue::restore(); }
     presenter.write_text(interface + """
 uint64_t requestTicket() { return Queue::ticket(); }
 unsigned requestCounter() { return yoga::scanout::read(Confirmed); }
+void countCost(uint64_t begin,uint64_t end) { timing.record(Input::Xr10,begin,end,end); }
 unsigned timingBound() { return yoga::dpu::panel::choice; }
 void sample(unsigned (*generation)()) { yoga::dpu::dp3::observe(generation); }
 """)
@@ -139,7 +140,7 @@ void sample(unsigned (*generation)()) { yoga::dpu::dp3::observe(generation); }
     defined = subprocess.check_output([nm, "-C", "--defined-only", "--extern-only", all_objects[0]], text=True)
     used = subprocess.check_output([nm, "-C", "-u", all_objects[1]], text=True)
     for field in ("yoga::scanout::Channel<yoga::dpu::hamoa::Provider>::registered",
-                  "yoga::scanout::counters", "yoga::dpu::panel::choice",
+                  "yoga::scanout::counters", "yoga::scanout::timing", "yoga::dpu::panel::choice",
                   "yoga::dpu::dp3::monitor::state"):
         if field not in used or field not in defined:
             raise SystemExit("Lost external reference to " + field + "\n" + used + defined)

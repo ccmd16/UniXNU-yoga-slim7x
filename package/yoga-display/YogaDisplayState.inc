@@ -13,6 +13,7 @@ History history{};
 }
 namespace yoga::scanout {
 uint32_t counters[Count]{};
+LatchTiming timing{};
 template<> Ring<dpu::hamoa::Provider> Channel<dpu::hamoa::Provider>::ring{};
 template<> uint32_t Channel<dpu::hamoa::Provider>::busy{};
 template<> uint64_t Channel<dpu::hamoa::Provider>::serial{};

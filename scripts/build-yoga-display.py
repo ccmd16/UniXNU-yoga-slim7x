@@ -78,15 +78,31 @@ import struct
 import subprocess
 
 
-def object_symbols(data):
+def object_symbols(data, *, required_imports=()):
     commands = macho(data)['commands']
     st = next(p for c, p, _ in commands if c == 2)
     sy, count, strings, _ = struct.unpack_from('<4I', data, st + 8)
     found = []
+    required = set(required_imports)
+    verified = set()
     for i in range(count):
-        ix, kind, _, _, va = struct.unpack_from('<IBBHQ', data, sy + i * 16)
-        found.append((data[strings + ix:data.index(b'\0', strings + ix)].decode(), va, kind))
+        ix, kind, section, desc, va = struct.unpack_from('<IBBHQ', data, sy + i * 16)
+        name = data[strings + ix:data.index(b'\0', strings + ix)].decode()
+        if name in required:
+            # N_UNDF|N_EXT, neither common nor N_WEAK_REF.
+            require(kind == 1 and section == 0 and va == 0 and not (desc & 0x40) and name not in verified,
+                    'Expected a unique strong presenter import ' + name)
+            verified.add(name)
+        found.append((name, va, kind))
+    require(required == verified, 'Presenter missing GPU producer imports ' + str(sorted(required - verified)))
     return found
+
+
+if paired and os.environ.get('YOGA_OWNED_QUP0_BUILD') == '1':
+    object_symbols(ctx['late'].read_bytes(),
+                   required_imports=('_yoga_adreno_capture', '_yoga_adreno_retirement',
+                                     '_yoga_gpu_live_is_active'))
+    print('PASS NativeLegacyDisplay.late.o imports the Adreno service and two strong producer queries')
 
 
 def object_vtable(data, found, name, count):

@@ -262,6 +262,7 @@ static int testLineBudget() {
     for(auto &n:wakeStats) n=UINT32_MAX;
     for(auto &n:intervals) n=UINT32_MAX;
     for(auto &n:yoga::scanout::counters) n=UINT32_MAX;
+    for(auto &n:yoga::scanout::timing.value) n=UINT64_MAX;
     hidProbe.status=YogaHidProbe::Ready;
     hidProbe.readiness={"fifo_disabled",100,UINT32_MAX};
     hidProbe.trial={"profile_changed",UINT32_MAX,UINT32_MAX,3,0,true};

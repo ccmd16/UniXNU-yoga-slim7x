@@ -144,6 +144,7 @@ required = (
     '_NativeAdrenoGpuContextBringup',
     '_native_adreno_publish',
     '_yoga_adreno_retirement',
+    '_yoga_adreno_capture',
     '_yoga_gpu_live_bringup',
     '_yoga_gpu_live_status_report',
     '_yoga_gpu_live_is_active',

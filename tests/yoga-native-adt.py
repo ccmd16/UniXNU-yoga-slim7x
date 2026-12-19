@@ -33,8 +33,20 @@ def main():
                                       data=True, trust=True, addon=True)
     paired = overlay["plan"](initial, relative_pointer=True, mdss=True, native_irq=True)
     basic = overlay["plan"](initial)
+    # The VM reservation and display PM checks run before the first flip.
+    # Checking synthetic driver nodes alone misses a missing loader handoff.
+    handoff = {"darwinboot-memory-size": 8, "darwinboot-memory-outside": 1024,
+               "darwinboot-memory-excluded": 1024, "darwinboot-loader-inputs": 64}
+    baseline = parser(initial).child(b"chosen").props
     for blob in (initial, basic, paired):
         tools["check_trust_mapping"](blob, expect_addon=True)
+        root = parser(blob)
+        chosen = root.child(b"chosen").props
+        for key, length in handoff.items():
+            if len(chosen[key].data) != length or chosen[key].data != baseline[key].data:
+                raise SystemExit(f"incorrect or modified /chosen/{key} handoff")
+        if root.child(b"defaults").props["sleep-disabled"].data != struct.pack("<I", 1):
+            raise SystemExit("display requires the Yoga no-sleep policy")
     original = parser(initial).child(b"arm-io")
     bus = parser(paired).child(b"arm-io")
     keyboard = bus.child(b"yoga-kbd-qup0").props
@@ -43,15 +55,18 @@ def main():
             len(bus.props["ranges"].data) != 24 or
             any(key in props for props in (keyboard, display) for key in ("reg", "ranges")) or
             struct.unpack("<6I", keyboard["yoga-keyboard-irq-domain"].data) != (2, 67, 8, 208, 88, 563) or
+            struct.unpack("<2Q", keyboard["yoga-keyboard-pdc-ap"].data) != (0xb220000, 0x2000) or
             struct.unpack("<3I", keyboard["yoga-keyboard-pdc-owner"].data) != (88, 2, 24) or
             struct.unpack("<3I", keyboard["yoga-legacy-pointer-hid"].data) != (0x2c, 0x20, 3) or
             struct.unpack("<5I", display["dpu-topology"].data) != (1, 3, 5, 0, 1) or
+            display["compatible"].data != b"lenovo,yoga-slim7x-mdss\0" or
+            struct.unpack("<6Q", display["yoga-mdss-mmio"].data) != (
+                0xae01000, 0x8f000, 0xaea0000, 0x200, 0xaea0400, 0xc00) or
+            struct.unpack("<4Q", display["mdss-clock-ro"].data) != (0xaf08000, 0x2000, 0x127000, 0x1000) or
             struct.unpack("<2I", display["mdss-stream"].data) != (0x1c00, 2)):
         raise SystemExit("generated board overlay does not match Yoga 83ED")
     base = tools["compose_kernel_args"](board["payload"], True, tools["KEYBOARD_LAB_PROFILE"])
     flags = tools["paired_args"](base,native=True)
-    if not {"outside-bs=0","outside-splash-tail=0","yoga-usb-root=1","ytp=1"}.issubset(flags.split()):
-        raise SystemExit("required USB or display pool arguments were lost")
     for conflict in ("outside-bs=1", "outside-unused-pil=1", "outside-splash-tail=1"):
         try:
             tools["paired_args"](base+" "+conflict,native=True)
@@ -59,6 +74,11 @@ def main():
             continue
         raise SystemExit("conflicting outside RAM selector accepted")
     worst = tools["checked_boot_args"](flags, tools["MAX_USB_RAM_SUFFIX"])
+    for flag in ("outside-bs=0", "outside-splash-tail=0", "yoga-usb-root=1", "ykb=1", "ytp=1",
+                 "fb-xr10-diff", "fb-xr10-raw-shadow=1"):
+        key = flag.split("=", 1)[0]
+        if [x for x in worst.split() if x.lstrip("-").split("=", 1)[0] == key] != [flag]:
+            raise SystemExit(f"lost, overridden or duplicate driver setting: {flag}")
     print(f"PASS real FDT to ADT {len(initial)} -> {len(paired)} bytes, GPIO67, DP3, "
           f"unchanged ranges and trust slots, arguments with maximum suffix {len(worst)}/1023")
 

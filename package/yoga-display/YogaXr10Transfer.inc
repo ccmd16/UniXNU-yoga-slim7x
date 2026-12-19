@@ -12,7 +12,10 @@ const bool packed=xr10RawEnabled && diff==1 &&
     width==yoga::xr10::width && height==yoga::xr10::height &&
     video.v_rowBytes==yoga::xr10::pitch && sourceStride==yoga::xr10::pitch;
 const uint64_t need=packed?yoga::xr10::workspace:length;
-if(diff==1 && need<=(64ull<<20) && (!shadow || shadowBytes<need)) {
+// A paired scalar capture needs scratch space even with differential copies
+// disabled. Untracked boot profiles retain their original allocation policy.
+const bool pairedXr10=yogaProducer.read!=nullptr;
+if((diff==1 || pairedXr10) && need<=(64ull<<20) && (!shadow || shadowBytes<need)) {
     // An earlier BGRA frame may have allocated just the pixel storage.
     if(void *larger=IOMallocAligned((vm_size_t)need,16384)) {
         if(shadow) IOFreeAligned(shadow,shadowBytes);
@@ -64,11 +67,32 @@ int band=-1;
 if(useRaw) {
     const yoga::xr10::Frame frame{src,mappedBytes-skip,dst,bootMapping->getLength(),raw,shadowBytes};
     using Result=yoga::xr10::Frame::Result;
-    const auto result=frame.present(prior,yoga_copy_stripes,current,stored,band);
+    const auto result=frame.present(prior,yoga_copy_stripes,
+        [&] {return current() && yogaProducer.validate();},stored,band);
+    if(!yogaProducer.ok()) {yogaRetryCapture();return;}
     if(result==Result::Stale) {defer();return;}
     if(result==Result::Invalid) stored=UINT64_MAX;
+} else if(pairedXr10) {
+    // Conversion can race a newer write to the same IOSurface. Do not touch
+    // the live aperture until every visible pixel is private and rechecked.
+    // A failed raw workspace upgrade may still leave a usable BGRA shadow.
+    if(!raw || shadowBytes<length) {
+        OSSafeReleaseNULL(source);
+        native_legacy_transfer_observed(kIOReturnNoMemory,request,0);
+        return;
+    }
+    const uint64_t stagedPitch=uint64_t(width)*sizeof(uint32_t);
+    stored=yoga::copyXr10Rows(raw,shadowBytes,stagedPitch,
+        src,mappedBytes-skip,sourceStride,width,height,nullptr,false);
+    if(stored!=UINT64_MAX) {
+        if(!yogaProducer.validate()) {yogaRetryCapture();return;}
+        if(!current()) {defer();return;}
+        if(!native_legacy_copy_pixels(dst,bootMapping->getLength(),video.v_rowBytes,
+                                     raw,shadowBytes,stagedPitch,width,height))
+            stored=UINT64_MAX;
+    }
 } else {
-    // Unrecognised pitches and allocation pressure use the scalar presenter.
+    if(!yogaProducer.validate()) {yogaRetryCapture();return;}
     stored=yoga::copyXr10Rows(dst,bootMapping->getLength(),video.v_rowBytes,
         src,mappedBytes-skip,sourceStride,width,height,canShadow?raw:nullptr,prior);
 }

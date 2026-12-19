@@ -41,15 +41,34 @@ assert result["display"]["dp3"]["measured_milli_hz"] == 89960
 assert result["interval"]["release_observed_balanced_at_end"]
 assert result["interval"]["activity"] == "flip_confirmed"
 assert result["interval"]["fb_flip"]["confirmed"] == 13
+assert "native_cost" not in result["display"]  # pre-timing logs
+cost0 = beat(10, screen("1/2/2/0/0", 7) + " fb_native=1/1/0/3000/11000/0")
+def cost1(values, gen=3):
+    return beat(15, screen("1/7/6/0/0", 7, gen) + " fb_native=" + values)
+good = summary(cost0 + cost1("3/2/1/14000/71000/2"))
+part = good["interval"]["native_cost"]
+assert part["frames"] == 4 and part["xr10"] == 2 and part["bgra"] == part["blank"] == 1
+assert part["mean_prepare_submit_us"] == 2750 and part["mean_observed_latch_wait_us"] == 15000
+assert part["over_16667_us"] == 2
+for bad in ("5/2/1/14000/71000/2", "3/2/1/2000/71000/2", "3/2/1/3100/12000/3",
+            "3/2/1/14000/71000/5", "3/1/2/3100/12000/2"):
+    assert "native_cost" not in summary(cost0 + cost1(bad))["interval"]
+assert "native_cost" not in (summary(cost0 + cost1("3/2/1/14000/71000/2",4))["interval"] or {})
 assert result["interval"]["ykb_irq"] == dict(wakes=1, reports=1, fallbacks=0)
 assert result["counters"]["gpu_sw"] == (4, 1, 2) and "PRIVATE" not in json.dumps(result)
 assert summary(a)["keyboard"]["balance"] == "held"
 assert summary(a+a+b+b) == result  # exact repeats are idempotent
 
 for irq, path in (("1/0/0/0", "armed_only"), ("1/4/0/0", "irq_wakes_only"),
+                  ("17/1/0/0", "masked_wait_high"), ("18/8/0/0", "empty_irq_cooldown"),
                   ("4/12/3/1", "poll_fallback"), ("8/0/0/0", "irq_not_admitted"),
                   ("0/0/0/0", "no_irq_observed"), ("1/0/2/0", None), ("250/1/0/0", None)):
     assert summary(beat(10, kbd(irq)))["keyboard"]["irq"]["path"] == path
+guard = beat(10, "fb_gen=3 gpu_guard=14/7/6/3/1")
+assert summary(guard + beat(15, "fb_gen=3 gpu_guard=24/8/8/6/1"))["interval"]["gpu_guard"] == {
+    "tracked": 10, "global": 1, "changed": 2, "unavailable": 3, "other": 0}
+assert "gpu_guard" not in (summary(guard + beat(15, "fb_gen=4 gpu_guard=24/8/8/6/1"))["interval"] or {})
+assert summary(guard + beat(15, "fb_gen=3 gpu_guard=24/1/8/6/1"))["interval"] is None
 for hold in ("1/300/400/1", "0/1/1/0", "0/0/0/1"):
     keyboard = summary(beat(10, kbd("1/1/1/0", "ykb_down=2 ykb_up=2", hold)))["keyboard"]
     assert keyboard["balance"] == ("balanced" if hold == "0/0/0/1" else None)

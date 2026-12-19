@@ -15,7 +15,8 @@ import sys
 # Positional enums in YogaKeyboardIrq, YogaGpio67Domain, YogaPanelClock,
 # YogaMdssPlatform, YogaHamoaDma and YogaMdssBuffers, respectively.
 IRQ = ("Polling Active Rejected Revoked Storm Missed Stopped Denied PdcBusy PinBusy "
-       "ParentBusy CommitFailed OtherLine Unrestored ArmFailed PowerPending Drain").split()
+       "ParentBusy CommitFailed OtherLine Unrestored ArmFailed PowerPending Drain "
+       "MaskedWaitHigh EmptyIrqCooldown").split()
 DP3 = ("NoOwner Denied BadGrant ReadFailed Revoked Fingerprint Unstable Clock First "
        "TooEarly Expired RateMismatch Ready AlreadyStarted WrongGop CountersOff Waiting Busy").split()
 MDSS = ("None Unpublished Ambiguous WrongBoard OpenBusy MissingPolicy NoRoot NoTimer "
@@ -35,6 +36,7 @@ SIZES = {
     "ykb_down": (32,), "ykb_up": (32,), "ykb_irq": (16,)*4, "ykb_hold": (16,)*4,
     "ykb_sync": (16,)*4, "ypoll_us": (24, 24, 16), "ytp_evt": (8, 8, 16, 16, 16),
     "fb_mdss": (8,)*4, "fb_flip": (32,)*5, "fb_dp3": (32,)*5,
+    "fb_native": (64,)*6, "gpu_guard": (32,)*5,
     "fb_pulse": (32,)*2, "fb_wash": (32,)*5,
     "gpu_sw": (32,)*3, "gpu_wake": (32,)*4, "gpu_us": (64, 32, 32),
 }
@@ -141,6 +143,8 @@ def keyboard(row):
                 path = ("irq_reports" if reports else "irq_wakes_only" if wakes else "armed_only")
             elif mode in (0, 15) and not any(irq[1:]):
                 path = "no_irq_observed"
+            elif mode in (17, 18):
+                path = "masked_wait_high" if mode == 17 else "empty_irq_cooldown"
             elif mode in (2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14):
                 path = "poll_fallback" if fallbacks else "irq_not_admitted"
         result["irq"].update(name=label(IRQ, mode), path=path)
@@ -153,11 +157,29 @@ def keyboard(row):
     return result
 
 
+def native_cost(values, confirmed):
+    xr, bgra, blank, prepare, wait, slow = values
+    count = xr + bgra + blank
+    # Cancellations can remove a latched frame before request retirement.
+    # Reject a sample racing either counter instead of inventing a rate.
+    if (count > confirmed or slow > count or prepare + wait < slow * 16668 or
+            (not count and (prepare or wait))):
+        return None
+    result = dict(frames=count, xr10=xr, bgra=bgra, blank=blank, over_16667_us=slow,
+                  prepare_submit_us=prepare, observed_latch_wait_us=wait)
+    if count:
+        result.update(mean_prepare_submit_us=round(prepare / count, 2),
+                      mean_observed_latch_wait_us=round(wait / count, 2))
+    return result
+
+
 def display(row):
     dp, mdss, flip = row.get("fb_dp3"), row.get("fb_mdss"), row.get("fb_flip")
     result = dict(generation=row.get("fb_gen"), mdss=named(mdss, "stage reject dma buffer"),
                   dp3=named(dp, "status frames milli_hz samples gaps"),
                   flips=named(flip, "installed queued confirmed gop_restored refused"))
+    if flip and "fb_native" in row:
+        result["native_cost"] = native_cost(row["fb_native"], flip[2])
     if mdss:
         # Last rejection persists through a later timing-only attach or release.
         result["mdss"]["names"] = dict(zip(("stage","reject","dma","buffer"),
@@ -177,14 +199,14 @@ def interval(a, b):
     # or records across display generations. No interpolation across holes.
     window = dict(start_us=a["us"], end_us=b["us"])
     for key in ("ykb_frames", "ykb_down", "ykb_up", "yinput_ticks", "ytp_frames", "ykb_irq",
-                "fb_flip", "gpu_wait", "gpu_ready", "gpu_na", "xr10_copies", "xr10_changed"):
+                "fb_flip", "gpu_wait", "gpu_ready", "gpu_na", "gpu_guard", "xr10_copies", "xr10_changed"):
         if key not in a or key not in b:
             continue
         if key.startswith(("fb_", "gpu_", "xr10_")) and ("fb_gen" not in a or a["fb_gen"] != b.get("fb_gen")):
             continue
         if key == "ykb_irq":
             delta = [y-x for x, y in zip(a[key][1:], b[key][1:])]
-        elif key == "fb_flip":
+        elif key in ("fb_flip", "gpu_guard"):
             delta = [y-x for x, y in zip(a[key], b[key])]
         else:
             delta = [b[key]-a[key]]
@@ -193,11 +215,20 @@ def interval(a, b):
         window[key] = delta if len(delta) > 1 else delta[0]
     if "ykb_irq" in window:
         window["ykb_irq"] = named(window["ykb_irq"], "wakes reports fallbacks")
+    if "gpu_guard" in window:
+        window["gpu_guard"] = named(window["gpu_guard"], "tracked global changed unavailable other")
     if "fb_flip" in window:
         _, _, confirmed, restored, _ = window["fb_flip"]
         if any(not v[0] and any(v[1:]) or v[2] > v[1] for v in (a["fb_flip"], b["fb_flip"])):
             return None
         window["fb_flip"] = named(window["fb_flip"], "installed queued confirmed gop_restored refused")
+        if all("fb_native" in r and native_cost(r["fb_native"], r["fb_flip"][2]) is not None
+               for r in (a, b)):
+            delta = [y-x for x, y in zip(a["fb_native"], b["fb_native"])]
+            if min(delta) >= 0:
+                part = native_cost(delta, confirmed)
+                if part and part["frames"]:
+                    window["native_cost"] = part
         # Both events can occur between heartbeats. Their order is unknown.
         copies = window.get("xr10_copies")
         if confirmed or restored or copies:
@@ -224,7 +255,7 @@ def summarize(payload):
         boundary = "incomparable_counters"
     counts = {key: row[key] for key in (
         "yinput_ticks ykb_cancel ykb_invalid ykb_empty ykb_filtered ykb_init_rc ykb_open "
-        "ytp_frames ytp_evt gpu_wait gpu_ready gpu_na gpu_us gpu_sw gpu_wake "
+        "ytp_frames ytp_evt gpu_wait gpu_ready gpu_na gpu_us gpu_sw gpu_guard gpu_wake "
         "fb_faults fb_rejected fb_retired p0_bad fb_pulse fb_wash xr10_copies xr10_changed "
         "xr10_total_ticks xr10_map_ticks xr10_flush_ticks xr10_over_budget xr10_unstable"
     ).split() if key in row}

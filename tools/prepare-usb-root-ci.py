@@ -182,6 +182,7 @@ def yoga_watchdog_policy(volume, verify):
 
 
 NATIVE_LINK_REF = "refs/heads/codex/yoga-83ed-gpio67-mdss"
+NATIVE_LINK_BASE = "575316d7fcd9a7626761dfa943e5f9cc907f3edb"
 
 
 def driver_link_scope(env):
@@ -192,11 +193,11 @@ def driver_link_scope(env):
             env.get("YOGA_KEYBOARD_SOURCE_AUDIT") != "true" or env.get("YOGA_VERIFY_STOCK_HID") != "1"):
         raise ValueError("Driver-only build requires an isolated, paired CI push")
     event = json.loads(Path(env["GITHUB_EVENT_PATH"]).read_text())
-    if (event.get("created") is not True or event.get("deleted") is not False or
-            event.get("forced") is not False or event.get("before") != "0"*40 or
-            event.get("ref") != NATIVE_LINK_REF or not env.get("GITHUB_SHA") or
-            event.get("after") != env["GITHUB_SHA"]):
-        raise ValueError("Expected first push of the exact driver branch")
+    if (event.get("created") is not False or event.get("deleted") is not False or
+            event.get("forced") is not False or event.get("before") != NATIVE_LINK_BASE or
+            event.get("ref") != NATIVE_LINK_REF or not re.fullmatch(r"[0-9a-f]{40}", env.get("GITHUB_SHA", "")) or
+            event.get("after") in ("0"*40, NATIVE_LINK_BASE) or event.get("after") != env["GITHUB_SHA"]):
+        raise ValueError("Expected a driver-only fast-forward from the reviewed revision")
     return True
 
 

@@ -67,12 +67,16 @@ struct Gpio67Registers {
     uint32_t cfg=0x60, status=0;
     unsigned claims=0, releases=0, rearms=0, changes=0, acks=0, failWrite=0;
     unsigned bankReads=0, alterBankAt=0;
+    // Count checks up to (and including) the first real launch of one
+    // make/break. The host does not model the time of GIC transactions.
+    unsigned jointChecks=0, denyJointAt=0;
+    unsigned jointAtCmd=0, maskedAtCmd=0, readsAtCmd=0;
     bool stickyStatus=false, dropBank=false, raceAck=false, wrongMap=false, failRead=false;
     enum TypeTest { Normal, KeyOnChange, Phantom, IgnoreType, BadTypeReadback, BadRestore,
                     PendingOnRestore, PendingBeforeType, KeyBeforeType, KeyBeforeRestore,
                     WriteFailed, ArmFailed } typeTest=Normal;
     unsigned typeWrites=0, configReads=0;
-    bool noMorePdc=false;
+    bool noMorePdc=false, heldLow=false;
     bool separate() const {return (revision>>8)!=0x302;}
     uint32_t pending() const {return separate()?16:32;}
     bool enabled() const {return separate() ? bool(pdcBank&(1u<<24)) : bool(pdcConfig&8u);}
@@ -219,6 +223,7 @@ extern "C" bool yoga_safe_mmio_rd32(const volatile uint32_t *v,uint32_t *out,uin
         case 0xf143008:*out=tlmm.cfg;return true;
         case 0xf14300c:*out=tlmm.status;return true;
         }
+        if(addr==0xf143004 && tlmm.heldLow) {*out=0;return true;}
     }
 #endif
     if(addr==0xf103004 || addr==0xf143004) {
@@ -318,6 +323,13 @@ extern "C" bool yoga_safe_mmio_wr32(volatile uint32_t *p,uint32_t v,uint64_t*) {
   sweep.beforeAccess();
   ++writes;
   const auto off=addr-0xb80000;
+#if defined(YOGA_RELATIVE_EVENT_TRIAL)
+  if(tlmm.board && off==GENI_M_CMD0 && !tlmm.readsAtCmd) {
+    tlmm.jointAtCmd=tlmm.jointChecks;
+    tlmm.maskedAtCmd=maskedChecks;
+    tlmm.readsAtCmd=mmioReads;
+  }
+#endif
   if(off==GENI_M_CMD0 && pulseLimit) {
     assert(pulseStart && mmioReads-pulseStart<pulseLimit);
     pulseToCommand=mmioReads-pulseStart;

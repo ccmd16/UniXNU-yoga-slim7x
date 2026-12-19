@@ -10,6 +10,8 @@
 // calling notify(). No TLMM, QUP, IOKit registry or locking operations in the
 // hard interrupt. Release drains in-flight callbacks before returning.
 extern "C" {
+void *armcpu_yoga_kbd_irq_domain();
+bool armcpu_yoga_kbd_irq_owned(void *,IOService *,uint32_t);
 bool armcpu_yoga_gpio67_claim(IOService *,void (*)(void *),void *);
 bool armcpu_yoga_gpio67_owned(IOService *);
 bool armcpu_yoga_gpio67_rearm(IOService *);
@@ -49,6 +51,9 @@ struct Gpio67Domain {
     IOMemoryMap *config=nullptr,*info=nullptr;
     uint32_t version=0,params=0,pinCtl=0,pinCfg=0,baseline=0,current=0;
     bool reserved=false,enabled=false,uncertain=false;
+    // Work-loop state only. A type-change artifact or an interrupt whose
+    // report the timer already read cannot qualify a fresh state query.
+    bool consumedLatch=false, freshLatch=false;
 
     static void notify(void *context) {
         static_cast<IOInterruptEventSource *>(context)->interruptOccurred(nullptr,nullptr,0);
@@ -64,8 +69,11 @@ struct Gpio67Domain {
                bool(options&kIOMapReadOnly)!=rw &&
                m->getPhysicalSegment(0,&span,kIOMemoryMapperNone)==pa && span>=4096;
     }
-    static bool matches(const ResourceClaim &r) {
-        return PAGE_SIZE==4096 && r.provider && r.client && !r.quarantined && r.stillOwns() &&
+private:
+    static bool binding(const ResourceClaim &r) {
+        return PAGE_SIZE==4096 && !r.quarantined && r.irq.domain &&
+            r.irq.domain==armcpu_yoga_kbd_irq_domain() &&
+            r.irq.stillMaskedOwner==armcpu_yoga_kbd_irq_owned &&
             r.client->getProvider()==r.provider && r.keyboardGpio && ResourceClaim::match(r.provider) &&
             !r.provider->getProperty("yoga-keyboard-pdc-ro") &&
             !r.provider->getProperty("yoga-keyboard-irq-service") &&
@@ -73,8 +81,18 @@ struct Gpio67Domain {
             ResourceClaim::property(r.provider,"yoga-keyboard-pdc-ap",pdcWindow,sizeof(pdcWindow)) &&
             ResourceClaim::property(r.provider,"yoga-keyboard-pdc-owner",apOwner,sizeof(apOwner));
     }
+public:
+    static bool matches(const ResourceClaim &r) {
+        // Before installing the child the ordinary QUP check stands alone.
+        return r.providerHeld() && binding(r) &&
+               r.irq.stillMaskedOwner(r.irq.domain,r.client,ResourceClaim::ControllerIntid);
+    }
     bool authorized() const {
-        return reserved && claim && owner==claim->client && matches(*claim) &&
+        // Only this exact native domain is eligible. ArmCpu::attached ->
+        // eligible checks gYogaKbdMaskedOwner and yogaKbdGicReadOnly(false)
+        // for INTID405 under the same SPI lock as the live INTID595 checks.
+        // Take that joint lock once for EACH access, never across accesses.
+        return reserved && claim && owner==claim->client && claim->providerHeld() && binding(*claim) &&
                armcpu_yoga_gpio67_owned(owner);
     }
 private:
@@ -130,7 +148,9 @@ private:
         return read(config,bankRead,bank) && bool(bank&bankBit)==enabled;
     }
     bool sample(uint32_t &cfg,uint32_t &bank) {
-        if(!uncertain && authorized() && pinReady(false) && identify(false) &&
+        // pinReady starts with read(), which revalidates the full binding
+        // and both IRQ owners before touching even the first TLMM word.
+        if(!uncertain && reserved && claim && pinReady(false) && identify(false) &&
            state(cfg,bank)) return true;
         uncertain=true;
         return false;
@@ -191,12 +211,15 @@ private:
         return state(cfg,bank);
     }
 public:
-    bool checkArmed() {
+    bool checkArmed(bool *latched=nullptr) {
         uint32_t cfg=0,bank=0;
-        return enabled && current==online() && sample(cfg,bank);
+        if(!enabled || current!=online() || !sample(cfg,bank)) return false;
+        if(latched) *latched=(cfg&status())!=0;
+        return true;
     }
-    Result arm() {
+    Result arm(bool &verified) {
         uint32_t cfg=0,bank=0;
+        verified=false;
         if(!enabled || current!=online() || !sample(cfg,bank)) return CommitFailed;
         if(cfg&status()) {
             // Secondary mode holds a level until cleared. In pass-through
@@ -212,8 +235,13 @@ public:
                 uncertain=true;
                 return CommitFailed;
             }
+            verified=freshLatch;
         }
-        return authorized() && armcpu_yoga_gpio67_rearm(owner) ? Ok : ArmFailed;
+        freshLatch=consumedLatch=false;
+        if(!authorized()) uncertain=true;
+        else if(armcpu_yoga_gpio67_rearm(owner)) return Ok;
+        verified=false;
+        return ArmFailed;
     }
     Result open(ResourceClaim &r,IOInterruptEventSource *wake) {
         if(!wake || !matches(r) || !view(r.keyboardGpio,ResourceClaim::AttentionAddress,false))
@@ -247,13 +275,15 @@ public:
         }
         // A real assertion during admission should be delivered normally:
         // leave any fresh latch alone until the FIFO has been serviced.
-        return checkArmed() && armcpu_yoga_gpio67_rearm(owner) ? Ok : ArmFailed;
+        return checkArmed(&consumedLatch) && armcpu_yoga_gpio67_rearm(owner) ? Ok : ArmFailed;
     }
     Result begin() {
         // The dedicated parent has already masked this source. The timer
         // can win a race and drain the report before this action. A high
         // line without a PDC latch is therefore valid in pass-through mode.
-        return checkArmed()?Ok:Denied;
+        if(!checkArmed(&freshLatch)) return Denied;
+        freshLatch=freshLatch && !consumedLatch;
+        return Ok;
     }
     bool close() {
         const bool quiet=!reserved || armcpu_yoga_gpio67_quiesce(owner);
