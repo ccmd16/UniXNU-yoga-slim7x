@@ -135,12 +135,15 @@ int main(int argc, char **argv) {
     display_test::vsyncs = 60;
     display_test::missed = 5;
     const auto savedUs=mockNowUs;
+    static uint32_t rawShadow[2944*1840];
     mockNowUs=1000;
-    display_test::yoga_xr10_presented(10,9000,0);
+    display_test::yoga_xr10_presented(10,9000,0,rawShadow);
     mockNowUs+=17400;
-    display_test::yoga_xr10_presented(9700,16100,2);
+    memset(rawShadow,255,sizeof(rawShadow));
+    display_test::yoga_xr10_presented(9700,16100,2,rawShadow);
     mockNowUs+=34100;
-    display_test::yoga_xr10_presented(20999,33334,0);
+    memset(rawShadow,0,sizeof(rawShadow));
+    display_test::yoga_xr10_presented(20999,33334,0,rawShadow);
     mockNowUs=savedUs;
     storage.buffer = dma;
     logBlocks = kFileBlocks;

@@ -19,6 +19,7 @@ struct DisplaySample {
     uint64_t fenceUs, submitUs;
     unsigned fenceMax, fenceLong, submitLong, clockFlags, clockHz;
     unsigned intervals[4], brightRises, shortPulses;
+    unsigned washSamples, washTop, washBody, washBoth, washReturns;
 };
 
 // Single writer on the display work loop. No event payload or image history.
@@ -38,6 +39,82 @@ struct Xr10Pulse {
         previous=now;
         level=band;
         return up?Rise:down?Pulse:None;
+    }
+};
+
+// A translucent white overlay raises the mean and compresses the dark-to-light
+// range. Measure the same 8-bit channels as the raw XR10 -> GOP copy, from the
+// completed, tightly packed CPU shadow only. Never sample the live GOP or
+// include a pixel, address, or region average in a report.
+struct Xr10Light {
+    unsigned mean, variance;
+    bool lifted(Xr10Light base) const {
+        return mean>=base.mean+16 && variance*3<=base.variance*2+64;
+    }
+    bool restored(Xr10Light base) const {
+        return mean<=base.mean+12 && base.mean<=mean+12 && variance*2+64>=base.variance;
+    }
+};
+struct Xr10LightFrame {
+    Xr10Light top, body;
+private:
+    static Xr10Light region(const uint32_t *shadow,unsigned start,unsigned rows,unsigned step) {
+        // 32 columns, at most 12 rows. n*sumSquares and sum*sum fit in uint64_t.
+        uint64_t sum=0, sumSquares=0;
+        for(unsigned i=0;i<rows;++i) {
+            const uint32_t *row=shadow+(start+i*step)*2944;
+            for(unsigned x=46;x<2944;x+=92) {
+                const uint32_t p=row[x];
+                const unsigned luma=(((p>>22)&255u)+2*((p>>12)&255u)+((p>>2)&255u)+2)/4;
+                sum+=luma;
+                sumSquares+=luma*luma;
+            }
+        }
+        const unsigned n=32*rows;
+        return {unsigned(sum/n),unsigned((n*sumSquares-sum*sum)/(n*n))};
+    }
+public:
+    static Xr10LightFrame sample(const uint32_t *shadow) {
+        return {region(shadow,12,2,24),region(shadow,130,12,148)};
+    }
+};
+
+// Single writer under the display command gate. Keep an aggregate baseline
+// briefly for gradual fades. A rise alone can be a normal window transition.
+struct Xr10Wash {
+    enum : unsigned { Top=1, Body=2, Both=4, Return=8 };
+    Xr10LightFrame base;
+    uint64_t last, baseAt, first, joint;
+    unsigned seen;
+    void reset(uint64_t now,Xr10LightFrame frame) {
+        base=frame;
+        last=baseAt=now;
+        first=joint=seen=0;
+    }
+    unsigned next(uint64_t now,Xr10LightFrame frame) {
+        const uint64_t start=joint?joint:first;
+        if(!last || now<=last || now-last>850000 || (start && now-start>850000)) {
+            reset(now,frame);
+            return 0;
+        }
+        last=now;
+        const unsigned raised=(frame.top.lifted(base.top)?Top:0u) |
+                              (frame.body.lifted(base.body)?Body:0u);
+        unsigned events=raised & ~seen;
+        if(raised && !seen) first=now;
+        seen|=raised;
+        if(raised==(Top|Body) && !joint && now-first<=180000) {
+            joint=now;
+            events|=Both;
+        }
+        if(seen && frame.top.restored(base.top) && frame.body.restored(base.body)) {
+            if(joint && now-joint>=150000) events|=Return;
+            reset(now,frame);
+        } else if(!seen && (now-baseAt>=250000 ||
+                   frame.top.mean+frame.body.mean<base.top.mean+base.body.mean)) {
+            reset(now,frame);
+        }
+        return events;
     }
 };
 

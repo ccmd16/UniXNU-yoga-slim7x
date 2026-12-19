@@ -41,6 +41,8 @@
 #define YOGA_DENY_WRITE_CALLBACK SCOPED_GENI_DENY_WRITE_CALLBACK
 #define YOGA_DENY_TIMEOUT_GUARD SCOPED_GENI_DENY_TIMEOUT_GUARD
 
+enum yoga_snap_result yoga_snap_keyboard_idle_state(const struct yoga_snap_lease *,
+        const struct yoga_snap_report *,bool *,uint32_t *);
 struct hid_ptp_layout;
 enum yoga_snap_result yoga_snap_input_mode(const struct yoga_snap_lease *,
     const struct yoga_snap_report *,const struct hid_ptp_layout *,bool set,uint8_t *,uint32_t *);

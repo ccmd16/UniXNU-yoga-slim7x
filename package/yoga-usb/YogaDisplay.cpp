@@ -40,6 +40,8 @@ uint64_t fenceUs, submitUs;
 unsigned fenceMax, fenceLong, submitLong, clockFlags, clockHz;
 unsigned intervals[4], brightRises, shortPulses;
 yoga::Xr10Pulse pulse{};
+unsigned washSamples, washTop, washBody, washBoth, washReturns;
+yoga::Xr10Wash wash{};
 bool valid(const PE_Video &v) {
     return v.v_baseAddr && v.v_width && v.v_height && v.v_depth == 32 &&
            !v.v_rotate && v.v_width <= 16384 && v.v_height <= 16384 &&
@@ -257,7 +259,7 @@ void yoga_xr10_fence(unsigned index) {
 }
 // The sole GOP copy writer runs under the upstream command gate. Completion
 // measures source validation through the memory store, inclusive of GPU wait.
-void yoga_xr10_presented(unsigned waitUs,uint64_t validatedUs,int band) {
+void yoga_xr10_presented(unsigned waitUs,uint64_t validatedUs,int band,const uint32_t *rawShadow) {
     __atomic_add_fetch(&fenceUs,waitUs,__ATOMIC_RELAXED);
     __atomic_add_fetch(&submitUs,validatedUs,__ATOMIC_RELAXED);
     if(waitUs>sample(fenceMax)) __atomic_store_n(&fenceMax,waitUs,__ATOMIC_RELAXED);
@@ -271,6 +273,16 @@ void yoga_xr10_presented(unsigned waitUs,uint64_t validatedUs,int band) {
     const auto event=pulse.next(now,band);
     if(event==yoga::Xr10Pulse::Rise) count(brightRises);
     if(event==yoga::Xr10Pulse::Pulse) count(shortPulses);
+    if(!rawShadow) {
+        wash={};
+        return;
+    }
+    const auto flags=wash.next(now,yoga::Xr10LightFrame::sample(rawShadow));
+    count(washSamples);
+    if(flags&yoga::Xr10Wash::Top) count(washTop);
+    if(flags&yoga::Xr10Wash::Body) count(washBody);
+    if(flags&yoga::Xr10Wash::Both) count(washBoth);
+    if(flags&yoga::Xr10Wash::Return) count(washReturns);
 }
 void yoga_colour_observed(uint64_t base,uint64_t offset,uint64_t pitch,uint64_t element,bool ok) {
     __atomic_store_n(&planeBase,base,__ATOMIC_RELAXED);
@@ -324,6 +336,11 @@ void yoga_display_sample(yoga::DisplaySample *out)
     for(unsigned i=0;i<4;++i) out->intervals[i]=sample(intervals[i]);
     out->brightRises=sample(brightRises);
     out->shortPulses=sample(shortPulses);
+    out->washSamples=sample(washSamples);
+    out->washTop=sample(washTop);
+    out->washBody=sample(washBody);
+    out->washBoth=sample(washBoth);
+    out->washReturns=sample(washReturns);
 }
 void native_legacy_retirement_observed(IOService *) { count(retired); }
 void native_legacy_gpu_fallback_observed(int) { count(faults); }

@@ -24,6 +24,8 @@ NATIVEMETAL_PIN = {
     'repository': 'https://github.com/UniXNU/NativeMetal.git',
     'commit': 'aaaa1f9b3eea57bfb38d30433fcd37c8b524a5e9',
 }
+# Only the in-pass SYSMEM dispatch hunk, not the later fast-chain or MRT changes.
+SYSMEM_BARRIER_BACKPORT = '4e2c112afc2ea641b53ea24004e624b22f7c7294'
 
 PM4_SOURCES = (
     'src/ib_writer.cpp',
@@ -180,6 +182,25 @@ def patch_nativemetal_for_x185(nm: Path) -> None:
             raise SystemExit(f'Expected >=8 chip_id checks in {emitter_path}, found {em_count}')
         emitter_path.write_text(em_text.replace(em_old, em_new))
         print(f'Patched {em_count} A740_GEN2 chip_id checks in emitter.cpp', flush=True)
+    # UniXNU/NativeMetal (BSD-2-Clause-Patent), cpp/pm4-a740/src/emitter.cpp.
+    # The pinned inner handler already distinguishes framebuffer fetch from
+    # scoped barriers and drains color and resolve writes before invalidation.
+    # Preserve this pin's profiling API and the planner outside render passes.
+    replace_once(
+        emitter_path,
+        '            case NM_CMD_BARRIER: {\n'
+        '                BarrierOriginScope origin(writer, NmBarrierOrigin::Planner);\n'
+        '                if (t_prof.armed) t_prof.cur_barriers++;\n',
+        '            case NM_CMD_BARRIER: {\n'
+        '                if (t_prof.armed) t_prof.cur_barriers++;\n'
+        '                if (writer.in_pass()) {\n'
+        '                    st = emit_render_pass_inner_cmd(writer, ci, false, cur_pass_state);\n'
+        '                    if (st != NM_EMIT_OK) return st;\n'
+        '                    break;\n'
+        '                }\n'
+        '                BarrierOriginScope origin(writer, NmBarrierOrigin::Planner);\n',
+    )
+    print(f'NativeMetal SYSMEM in-pass barrier dispatch: {SYSMEM_BARRIER_BACKPORT}', flush=True)
     # 6. Mirror nm_v2_oslog_err into plain ASCII inside the sandbox-writable shader cache dir so host analysis sees exact Metal errors without tracev3 LZBITMAP decoding.
     replace_once(
         nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm',
@@ -485,6 +506,7 @@ def main():
     (resources / 'gpu-build.json').write_text(json.dumps({
         'driver': 'UniXNU/NativeMetal (NativeAdrenoMetalV2)',
         'nativemetal_commit': NATIVEMETAL_PIN['commit'],
+        'sysmem_barrier_backport': SYSMEM_BARRIER_BACKPORT,
         'mesa_compiler_commit': pins['mesa']['commit'],
         'chip_id': '0x43050c01',
         'target': 'macos27',

@@ -188,7 +188,7 @@ def stock_hid_scan_scope(env):
     pointer_lane = ref == "refs/heads/lab/yoga-shared-legacy-pointer"
     if inspect_pointer and not pointer_lane:
         raise ValueError("stock pointer evidence is only generated in the isolated pointer CI branch")
-    if inspect_hid and ref not in ("refs/heads/lab/yoga-native-keyboard-source", "refs/heads/codex/yoga-83ed-interaction") and not (pointer_lane and inspect_pointer):
+    if inspect_hid and ref not in ("refs/heads/lab/yoga-native-keyboard-source", "refs/heads/codex/yoga-83ed-contact-sync") and not (pointer_lane and inspect_pointer):
         raise ValueError("stock HID evidence is only generated in an isolated HID CI branch")
     return inspect_hid, inspect_pointer
 
@@ -258,7 +258,7 @@ def main(tree, work, *, policies_only=False):
                str(work / 'yoga-data.dbr'), '--gib', '64',
                '--volume-uuid', 'D6B9737F-DDF2-4D54-B58C-0C465914AA11']
         account = None
-        if os.environ.get('GITHUB_REF') == 'refs/heads/codex/yoga-83ed-interaction':
+        if os.environ.get('GITHUB_REF') == 'refs/heads/codex/yoga-83ed-contact-sync':
             if os.environ.get('GITHUB_ACTIONS') != 'true' or not inspect_hid:
                 raise SystemExit('Test login requires paired Actions build')
             # Disposable RAM Data only. Use the pinned upstream account API.

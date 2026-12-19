@@ -214,8 +214,12 @@ def adapt_ram_block(native):
 #include "YogaDataOverlay.h"
 #include "YogaDataJournal.h"
 static uint64_t dataHealth;
+static uint64_t dataShape;
 extern "C" uint64_t yoga_data_health() {
   return __atomic_load_n(&dataHealth,__ATOMIC_RELAXED);
+}
+extern "C" uint64_t yoga_data_shape() {
+  return __atomic_load_n(&dataShape,__ATOMIC_RELAXED);
 }''')
     native = replace(native, '  bool isBig = false;', '  bool isBig = false;\n  YogaDataOverlay yogaData;\n  YogaDataJournal journal;')
     native = replace(native, '  memcpy(native_ram_block_seed_sha256,seedHash,32);',
@@ -230,11 +234,14 @@ extern "C" uint64_t yoga_data_health() {
     if 'return kIOReturnNotReady;' not in native[start:end]:
         raise ValueError('Unexpected packed seed write policy')
     native = native[:start] + '''  bool firstWrite = false;
+  bool printError = true;
   if (isBig && !direct) {
     const bool write = buffer->getDirection() == kIODirectionOut;
     actual = journal.transfer(big, yogaData, seedHash, buffer, write, block * 512, bytes, noMemory);
     const uint64_t health = yogaData.healthAfter(yoga_data_health(), actual==bytes, write, noMemory);
     __atomic_store_n(&dataHealth, health, __ATOMIC_RELAXED);
+    __atomic_store_n(&dataShape, yogaData.shape(), __ATOMIC_RELAXED);
+    if (!journal.enabled && actual != bytes) printError = yogaData.printFailure(write, actual, noMemory);
     firstWrite = write && actual == bytes && !yogaData.reported;
     if (firstWrite) yogaData.reported = true;
     __atomic_fetch_add(write ? &native_ram_block_writes : &native_ram_block_reads, 1, __ATOMIC_RELAXED);
@@ -242,7 +249,7 @@ extern "C" uint64_t yoga_data_health() {
   } else ''' + native[end:].lstrip()
     native = replace(native, '  completion->action(completion->target, completion->parameter, status, actual);',
                      '''  if (firstWrite) printf("Yoga Data: first write completed, durable=%u %llu bytes\\n", (unsigned)journal.enabled, (unsigned long long)actual);
-  if (status) printf("Yoga Data: block=%llu actual=%llu/%llu status=0x%x\\n",
+  if (status && printError) printf("Yoga Data: block=%llu actual=%llu/%llu status=0x%x\\n",
                      (unsigned long long)block, (unsigned long long)actual, (unsigned long long)bytes, (unsigned)status);
   completion->action(completion->target, completion->parameter, status, actual);''')
     return replace(native, 'void NativeRamBlock::free()\n{', 'void NativeRamBlock::free()\n{\n  journal.clear();\n  yogaData.clear();')

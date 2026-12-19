@@ -32,11 +32,22 @@ struct NativeKeyboardTransport {
     yoga_pointer_worker pointer{};
     bool usePointer=false;
     yoga_shared_poll pair{YOGA_SNAP_KEYBOARD, false, false, 0};
-    enum ModeStage : uint8_t { Legacy=0,Query,Select,Check,Already,Verified,
-                               Unsupported,Refused,Busy,Fault,Streaming };
+    // Preserve ytp_evt numbering. State 1 now waits for actual legacy
+    // reports. State 4 was the old pre-SET GET_REPORT success.
+    enum ModeStage : uint8_t { Legacy=0,AwaitMouse,Select,Check,Already,Verified,
+                               Unsupported,Refused,Busy,Fault,Streaming,
+                               BadRegisters,BadFeature,BadCollection,BadReply,UnknownMode,
+                               ReservedCommand,ReservedData,AliasCommand,AliasData };
     ModeStage modeStage=Legacy;
     uint8_t modeDefers=0;
+    bool modeAttention=false;
+    uint64_t modeIdleSince=0;
     scoped_geni_mode_gate modeIO{};
+    scoped_geni_key_query keyIO{};
+    bool queryDisabled=false, quietProof=false;
+    uint8_t queryAttempts=0;
+    uint64_t lastKeyAt=0;
+    uint32_t beforeLost=0, queries=0, queryHeld=0, queryInvalid=0, queryReleased=0;
 #endif
     struct yoga_snap_lease lease{};
     bool everWrote=false, retired=false;
@@ -57,10 +68,16 @@ struct NativeKeyboardTransport {
         if(!exclusive(p)) return -1;
 #if defined(YOGA_RELATIVE_EVENT_TRIAL)
         if (target != self(p)->pair.selected) return -1;
-        if (target == YOGA_SNAP_TOUCHPAD && self(p)->usePointer)
-            return self(p)->resource.pointerAttentionLevel();
-#endif
+        const int ready=target==YOGA_SNAP_TOUCHPAD && self(p)->usePointer ?
+            self(p)->resource.pointerAttentionLevel() :
+            target==YOGA_SNAP_KEYBOARD ? self(p)->resource.attentionLevel() : -1;
+        // Filtered reports and activity that vanishes before the read
+        // are still bus activity. Never count those cycles as quiet.
+        if(ready==1) self(p)->modeAttention=true;
+        return ready;
+#else
         return target==YOGA_SNAP_KEYBOARD ? self(p)->resource.attentionLevel() : -1;
+#endif
     }
     static uint64_t micros(void *) {
         uint64_t ns=0;
@@ -99,7 +116,21 @@ struct NativeKeyboardTransport {
         constexpr uint32_t dev=YOGA_BOARD_KBD_ADDRESS<<GENI_I2C_ADDR_SHIFT;
 #endif
 #if defined(YOGA_RELATIVE_EVENT_TRIAL)
-        if(x->modeIO.id) {
+        if(x->keyIO.id) {
+            if(touch || x->modeIO.id || x->ledTail || x->controlWord ||
+               x->keyIO.id!=YOGA_QTEC_LED_ID || !x->worker.input.online) return false;
+            if(off==GENI_M_IRQ_CLEAR) {
+                if(!value || (value & ~GENI_IRQ_EVENTS) || x->keyIO.phase<2 ||
+                   x->keyIO.phase>6) return false;
+            } else {
+                if(off==GENI_M_CMD0 && !stableClock(p)) {
+                    x->worker.input.first_denial=SCOPED_GENI_DENY_CLOCK_SOURCE;
+                    return false;
+                }
+                if(!scoped_geni_key_step(&x->keyIO,off,value,dev,x->origTx,x->origRx))
+                    return false;
+            }
+        } else if(x->modeIO.id) {
             if(!touch || x->ledTail || x->controlWord || x->modeIO.id!=4 ||
                !x->pointer.input.online) return false;
             if(off==GENI_M_IRQ_CLEAR) {
@@ -244,7 +275,7 @@ struct NativeKeyboardTransport {
                                                  yoga_event_pointer_deliver,yoga_event_pointer_stop};
             result=yoga_pointer_worker_start(&pointer,&lease,&events,descriptor,sizeof(descriptor));
             if(result==YOGA_SNAP_OK && yoga_pointer_arm(&pointer,yoga_event_gesture))
-                modeStage=Query;
+                modeStage=AwaitMouse;
         }
 #endif
         if(result!=YOGA_SNAP_OK) stopSerialized(false);
@@ -286,44 +317,159 @@ struct NativeKeyboardTransport {
         return worker.input;
     }
 #if defined(YOGA_RELATIVE_EVENT_TRIAL)
-    // At most one standard feature transaction per owner callback. Both
-    // physical endpoints get first use of the wire. Read-before-write and
-    // readback are separate states. No retry after transfer failure.
+    // Windows Precision Touchpad Configuration Collection, Usage 0x52.
+    // A vanished IRQ may have been a release. A timer can schedule a
+    // query, but neither silence nor a timeout can release a key.
+    bool checkHeld() {
+        auto &k=worker.input;
+        if(queryDisabled || initStep!=6) return true;
+        bool any=false;
+        for(auto usage:k.route.keys.keys) any|=usage!=0;
+        const uint64_t now=micros(this);
+        if(!any || k.route.keys.modifiers || k.route.keys.consumer || pair.key_published) {
+            lastKeyAt=now;
+            beforeLost=k.withdrawn;
+            queryAttempts=0;
+            quietProof=false;
+            return true;
+        }
+        if(modeAttention || pointer.buttons || pointer.input.route.pointer.buttons) {
+            quietProof=false;
+            return true;
+        }
+        // Keep the confirmation credit even if the first all-up is on
+        // the last attempt. A new withdrawal after a long physical hold
+        // earns at most one extra check every five seconds.
+        const unsigned delay=quietProof?40000u:queryAttempts>=6?5000000u:750000u;
+        if((!quietProof && k.withdrawn==beforeLost) || now<lastKeyAt ||
+           now-lastKeyAt<delay) return true;
+        pair.selected=YOGA_SNAP_KEYBOARD;
+        if(!k.online || k.owner!=&lease || pointer.input.owner!=&lease || !exclusive(this) ||
+           modeIO.id || keyIO.id || ledTail || controlWord) {
+            k.retire_reason=YOGA_IR_LEASE;
+            return false;
+        }
+        bool up=false;
+        const auto &d=k.report.descriptor;
+        keyIO={d.command_register,d.data_register,YOGA_QTEC_LED_ID,0};
+        auto rc=yoga_snap_keyboard_idle_state(&lease,&k.report,&up,&k.first_denial);
+        if((rc==YOGA_SNAP_OK || rc==SCOPED_GENI_QUERY_BAD_REPLY) && keyIO.phase!=8)
+            rc=YOGA_SNAP_FAILED_TRANSFER;
+        keyIO={};
+        if(rc==SCOPED_GENI_QUERY_DEFERRED) { quietProof=false; return true; }
+        if(queryAttempts<6) ++queryAttempts;
+        if(queryAttempts==6) beforeLost=k.withdrawn;
+        ++queries;
+        lastKeyAt=micros(this);
+        if(rc==SCOPED_GENI_QUERY_BAD_REPLY || rc==YOGA_SNAP_INVALID_DESC) {
+            ++queryInvalid;
+            queryDisabled=true;
+            return true;
+        }
+        if(rc!=YOGA_SNAP_OK) {
+            k.retire_reason=uint32_t(YOGA_IR_TRANSPORT)+uint32_t(rc);
+            return false;
+        }
+        const int ready=yoga_poll_attention(&k);
+        if(ready<0) return false;
+        if(!up || ready) {
+            if(!up) ++queryHeld;
+            quietProof=false;
+            return true;
+        }
+        if(!quietProof) { quietProof=true; return true; }
+        if(!exclusive(this)) { k.retire_reason=YOGA_IR_LEASE;return false; }
+        k.route.keys={};
+        quietProof=false;
+        if(!worker.publisher.send(worker.device,&k)) {
+            k.retire_reason=YOGA_IR_PUBLISH;
+            return false;
+        }
+        ++queryReleased;
+        return true;
+    }
+    // Like Linux hid-multitouch::mt_set_modes without FORCE_GET_FEATURE,
+    // write only an isolated Input Mode byte. A pre-SET GET is not a
+    // prerequisite. Require the actual mouse stream as evidence of mode 0.
+    // A verified contact stream wins, including after a missing readback.
     bool pumpMode() {
-        if(modeStage!=Query && modeStage!=Select && modeStage!=Check) return true;
-        auto &s=pointer.input;
-        pair.selected=YOGA_SNAP_TOUCHPAD;
-        if(pointer.in_precision && modeStage!=Check) {
+        if(pointer.in_precision && modeStage!=Verified && modeStage!=Fault) {
             modeStage=Streaming;
             return true;
         }
-        if(retired || !usePointer || pair.retired || !worker.input.online || !s.online ||
-           s.owner!=&lease || !s.contacts || !exclusive(this) || modeIO.id || ledTail ||
-           controlWord || initStep<4) {
+        if(modeStage!=AwaitMouse && modeStage!=Select && modeStage!=Check) return true;
+        auto &s=pointer.input;
+        auto &k=worker.input;
+        pair.selected=YOGA_SNAP_TOUCHPAD;
+        if(retired || !usePointer || pair.retired || !k.online || !s.online ||
+           k.owner!=&lease || s.owner!=&lease || !s.contacts || !exclusive(this) ||
+           modeIO.id || ledTail || controlWord || initStep<4) {
             modeStage=Fault;
             s.retire_reason=YOGA_IR_LEASE;
             return false;
         }
-        uint8_t mode=0xff;
+        if(initStep!=6 || !k.route.keyboard_ready || !s.route.pointer_ready) {
+            modeStage=Unsupported;
+            return true;
+        }
+        // The owner counts one frame per successfully published report.
+        // Before any contacts, the only eligible report is the validated
+        // 0x06 mouse. Require at least two and never switch during a drag.
+        if(modeStage==AwaitMouse) {
+            if(pair.pointer_frames<2) return true;
+            modeStage=Select;
+        }
         const bool set=modeStage==Select;
+        bool held=k.route.keys.modifiers || k.route.keys.consumer;
+        for(auto usage:k.route.keys.keys) held|=usage!=0;
+        if(modeAttention || pair.key_published || s.route.pointer.buttons ||
+           pointer.buttons || held) {
+            modeIdleSince=0;
+            return true;
+        }
+        if(set) {
+            // Let both endpoints drain, without blocking the polling timer.
+            const auto now=micros(this);
+            if(!modeIdleSince || now<modeIdleSince) modeIdleSince=now;
+            if(now-modeIdleSince<120000u) return true;
+        }
+        // Reserve a separate idle callback for each of SET and readback.
+        // The transaction guard checks the touchpad GPIO again before TX.
+        pair.selected=YOGA_SNAP_KEYBOARD;
+        const int keyReady=yoga_poll_attention(&k);
+        if(keyReady<0) { modeStage=Fault;return false; }
+        pair.selected=YOGA_SNAP_TOUCHPAD;
+        if(keyReady) { modeIdleSince=0; return true; }
+        uint8_t mode=0xff;
         const auto &d=s.report.descriptor;
         modeIO={d.command_register,d.data_register,4,0,set};
         auto rc=yoga_snap_input_mode(&lease,&s.report,&s.precision,set,&mode,&s.first_denial);
-        if(rc==YOGA_SNAP_OK && modeIO.phase!=8) rc=YOGA_SNAP_FAILED_TRANSFER;
+        if((rc==YOGA_SNAP_OK || rc==SCOPED_GENI_MODE_BAD_REPLY) && modeIO.phase!=8)
+            rc=YOGA_SNAP_FAILED_TRANSFER;
         modeIO={};
         if(rc==YOGA_SNAP_MODE_DEFERRED) {
+            modeIdleSince=0;
             if(++modeDefers==32) modeStage=Busy;
             return true;
         }
-        if(rc==YOGA_SNAP_INVALID_DESC) {modeStage=Unsupported;return true;}
-        if(rc!=YOGA_SNAP_OK) {
+        switch(rc) {
+        case YOGA_SNAP_OK: break;
+        case YOGA_SNAP_INVALID_DESC: modeStage=Unsupported;return true;
+        case SCOPED_GENI_MODE_REGISTER: modeStage=BadRegisters;return true;
+        case SCOPED_GENI_MODE_COMMAND_RESERVED: modeStage=ReservedCommand;return true;
+        case SCOPED_GENI_MODE_DATA_RESERVED: modeStage=ReservedData;return true;
+        case SCOPED_GENI_MODE_COMMAND_ALIAS: modeStage=AliasCommand;return true;
+        case SCOPED_GENI_MODE_DATA_ALIAS: modeStage=AliasData;return true;
+        case SCOPED_GENI_MODE_SHAPE: modeStage=BadFeature;return true;
+        case SCOPED_GENI_MODE_COLLECTION: modeStage=BadCollection;return true;
+        case SCOPED_GENI_MODE_BAD_REPLY: modeStage=BadReply;return true;
+        default:
             modeStage=Fault;
             s.retire_reason=uint32_t(YOGA_IR_TRANSPORT)+uint32_t(rc);
             return false;
         }
         if(set) modeStage=Check;
-        else if(modeStage==Check) modeStage=mode==3?Verified:Refused;
-        else modeStage=mode==3?Already:mode==0?Select:Unsupported;
+        else modeStage=mode==3?Verified:mode==0?Refused:UnknownMode;
         return true;
     }
 #endif
@@ -388,8 +534,9 @@ struct NativeKeyboardTransport {
         enum yoga_input_poll result;
 #if defined(YOGA_RELATIVE_EVENT_TRIAL)
         if(usePointer) {
+            modeAttention=false;
             result=yoga_poll_pair(&pair,&worker,&pointer,wire,sizeof(wire));
-            if(result!=YOGA_INPUT_RETIRED && initStep>=4 && !pumpMode()) {
+            if(result!=YOGA_INPUT_RETIRED && initStep>=4 && (!pumpMode() || !checkHeld())) {
                 pair.retired=true;
                 result=YOGA_INPUT_RETIRED;
             }

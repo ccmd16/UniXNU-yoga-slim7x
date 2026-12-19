@@ -75,6 +75,37 @@ def xr10_rows(payload, since_us=0):
         last = point
 
 
+def wash_rows(payload, since_us=0):
+    """Only adjacent, same-generation XR10 shadow observations. Never emit pixels."""
+    last = None
+    for line in payload.splitlines():
+        if b"bytes omitted]" in line or b"Darwin Kernel Version " in line:
+            last = None
+        if b"Yoga writer:" not in line:
+            continue
+        match = re.match(rb"^\[([0-9]{1,20})us\] Yoga writer: ", line)
+        generation = re.search(rb" fb_gen=(\d{1,10})(?= |$)", line)
+        wash = re.search(rb" fb_wash=(\d{1,10}(?:/\d{1,10}){4})(?= |$)", line)
+        if (not match or not generation or not wash or
+                line.count(b" fb_gen=") != 1 or line.count(b" fb_wash=") != 1):
+            last = None
+            continue
+        stamp, gen = int(match[1]), int(generation[1])
+        values = tuple(map(int, wash[1].split(b"/")))
+        samples, top, body, joint, returns = values
+        if (stamp >= 1 << 64 or max(gen, *values) >= 1 << 32 or
+                not returns <= joint <= min(top, body) or max(top, body) > samples):
+            last = None
+            continue
+        if last and since_us <= last[0] < stamp and gen == last[1]:
+            delta = tuple(b-a for a, b in zip(last[2], values))
+            # A rise may have occurred before this window. A return does
+            # not require a matching rise in the same heartbeat interval.
+            if min(delta) >= 0 and max(delta) <= delta[0] and delta[0]:
+                yield last[0], stamp, delta
+        last = stamp, gen, values
+
+
 def format_xr10(start, end, delta, counter_hz):
     copies, changed, mapping, flush, copying = delta
     seconds = (end - start) / 1_000_000
@@ -173,11 +204,15 @@ def main():
                         help='emit a bounded read-only storage and kernel observation summary')
     output.add_argument('--xr10', action='store_true',
                         help='show XR10 interval averages, not panel FPS; default is the raw snapshot')
+    output.add_argument('--fb-wash', action='store_true',
+                        help='show translucent brightening counts from the XR10 shadow')
     parser.add_argument('--since-us', type=int, help='only pair samples at or beyond this boot timestamp')
     parser.add_argument('--counter-hz', type=int, help='physical timer tick rate for XR10 (default: Yoga 19200000)')
     args = parser.parse_args()
-    if not args.xr10 and (args.since_us is not None or args.counter_hz is not None):
-        parser.error('--since-us and --counter-hz require --xr10')
+    if args.since_us is not None and not (args.xr10 or args.fb_wash):
+        parser.error('--since-us requires --xr10 or --fb-wash')
+    if not args.xr10 and args.counter_hz is not None:
+        parser.error('--counter-hz requires --xr10')
     if args.since_us is not None and not 0 <= args.since_us < 1 << 64:
         parser.error('--since-us must be a nonnegative 64-bit timestamp')
     if args.counter_hz is not None and not 0 < args.counter_hz < 1 << 64:
@@ -189,6 +224,15 @@ def main():
     print(f'Snapshot {seq}, panic={panic}', file=sys.stderr)
     if args.boot_evidence:
         print(json.dumps({"snapshot":seq,"panic":bool(panic),**boot_evidence(payload)},indent=2))
+        return
+    if args.fb_wash:
+        rows = list(wash_rows(payload, args.since_us or 0))
+        if not rows:
+            parser.exit(1, 'No comparable XR10 wash samples in this range.\n')
+        print("XR10 shadow only. Joint returns in 150..850 ms are candidates, not panel measurements.")
+        for start, end, (n, top, body, joint, returns) in rows:
+            print(f"{start/1e6:.3f}..{end/1e6:.3f}s samples={n} top={top} body={body} "
+                  f"joint={joint} returns={returns}")
         return
     if not args.xr10:
         sys.stdout.buffer.write(payload)

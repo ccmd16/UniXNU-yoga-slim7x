@@ -74,13 +74,18 @@ extern "C" uint64_t yoga_input_stage_snapshot(unsigned endpoint) {
 }
 extern "C" uint64_t yoga_ptp_stage_snapshot() {
     return getenv("YOGA_TEST_RETIRED") ? 0xfffull | (1ull<<12) | (3ull<<24) |
-        (4ull<<36) | (5ull<<48) : 0;
+        (4ull<<36) | (5ull<<48) | (3ull<<61) : 0;
 }
 extern "C" uint64_t yoga_key_edges() { return (2ull << 32) | 3; }
 extern "C" uint32_t yoga_isc_errors() { return 7; }
 extern "C" uint64_t yoga_key_poll_snapshot() {return 0x4000300020001ull;}
+extern "C" uint64_t yoga_key_sync_snapshot() {return 6ull|(3ull<<16)|(1ull<<32)|(1ull<<48);}
 extern "C" uint64_t yoga_key_attention_snapshot() {return 1ull<<32;}
 extern "C" uint64_t yoga_data_health() { return (1ull << 32) | (3u<<24) | 42; }
+extern "C" uint64_t yoga_data_shape() {
+    return getenv("YOGA_TEST_RETIRED") ? (1432100ull<<42) | (291123ull<<21) | 123456 :
+                                         (45ull<<42) | (7ull<<21) | 9;
+}
 extern "C" void yoga_qup0_bootstrap() { ++calls; }
 extern "C" unsigned test_yoga_bootstrap_count() { return calls; }
 """)
@@ -98,9 +103,11 @@ extern "C" unsigned test_yoga_bootstrap_count() { return calls; }
     assert b"ykb_init=4 ykb_ack=1 ykb_init_rc=0 ykb_open=2" in strong
     assert b" ykb_obs=4/3/2/1/3/4 " in strong and b"ytp_obs=" not in strong
     assert b"ytp_ptp=" not in strong
+    assert b"ykb_sync=6/3/1/1" in strong
     assert b"ykb_cancel=1 ykb_empty=2 ykb_invalid=3 ykb_filtered=4 ykb_cancel_stage=0/0/1" in strong
     assert b"root_err=0 ram_err=0 isc_err=7" in strong
     assert b" data_pages=42 data_reason=3 data_short=1" in strong
+    assert b" data_shape=9/7/45 " in strong
     older, _, _ = read_log(strong_log.read_bytes(), previous=True)
     assert older < read_log(strong_log.read_bytes())[0]
     failed = work / "pointer-probe.bin"
@@ -115,7 +122,8 @@ extern "C" unsigned test_yoga_bootstrap_count() { return calls; }
     _, _, history = read_log(stopped.read_bytes())
     assert b" ytp_frames=" not in strong and b" yinput_denial=" not in strong
     assert b" ykb_state=33 ykb_frames=3 ytp_frames=17 yinput_endpoint=2 ykb_why=21 yinput_denial=13" in history
-    assert b" ytp_ptp=4095/1/3/4/5/0 " in history
+    assert b" ytp_ptp=4095/1/3/4/5/0 ytp_sw=3 " in history
+    assert b" data_shape=123456/291123/1432100 " in history
     for mode, expected in enumerate((None, b"hid=map_failed", b"hid=read_failed hid_esr=101",
                                      b"hid_fifo_disable=5 hid_check=fifo_disabled hid_reg=100 hid_raw=5",
                                      b"hid_fifo_disable=0 hid_check=idle",
@@ -134,6 +142,7 @@ extern "C" unsigned test_yoga_bootstrap_count() { return calls; }
         _, _, text = read_log(log.read_bytes())
         early = next(row for row in text.splitlines() if b"Yoga writer: tick=5 " in row)
         assert b" ykb_state=" not in text and b" ykb_frames=" not in text
+        assert b" data_shape=" not in text
         assert b"ykb_obs=" not in text and b"ytp_obs=" not in text
         assert (expected in early) if expected else (b" hid=" not in text)
         if mode < 9 or mode == 14:
@@ -150,6 +159,8 @@ extern "C" unsigned test_yoga_bootstrap_count() { return calls; }
         assert b"xr10_striped=1 xr10_unstable=1 p0_base=32 p0_offset=4096 p0_pitch=12288 p0_elem=4 p0_bad=1 fb_gen=2" in early
         assert b"gpu_wait=1 gpu_ready=3 gpu_na=0" in early
         assert b"gpu_us=30709/20999/1 fb_us=58434/1 fb_clk=0/0 fb_gap=1/1/0/0 fb_pulse=1/1" in early
+        # This 34 ms white flash is outside the sustained 150..850 ms window.
+        assert b" fb_wash=3/1/1/1/0 " in early
     data = bytearray(log.read_bytes())
     seq, panic, text = read_log(data)
     assert (seq, panic) == (146, 1) and b"Yoga first panic: host sample" in text

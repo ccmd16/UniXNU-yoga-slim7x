@@ -22,6 +22,7 @@ struct guarded_bus {
     uint16_t led_tail;
     bool led_armed, led_sent;
     struct scoped_geni_mode_gate mode;
+    struct scoped_geni_key_query key_query;
     uint64_t start, last;
     bool denied;
     uint32_t *first_denial;
@@ -64,6 +65,10 @@ static uint32_t donor_read(void *ctx, uint32_t reg) {
     return checked_read(ctx, reg, &value) ? value : UINT32_MAX;
 }
 static bool whitelist_write(struct guarded_bus *b, uint32_t reg, uint32_t value) {
+    if(b->key_query.id && reg!=GENI_M_IRQ_EN && reg!=GENI_M_IRQ_CLEAR)
+        return b->target==SCOPED_GENI_KEYBOARD && !b->mode.id &&
+            scoped_geni_key_step(&b->key_query,reg,value,(uint32_t)b->address<<GENI_I2C_ADDR_SHIFT,
+                                 b->saved_tx,b->saved_rx);
     if(b->mode.id && reg!=GENI_M_IRQ_EN && reg!=GENI_M_IRQ_CLEAR)
         return b->target==SCOPED_GENI_TOUCHPAD &&
             scoped_geni_mode_step(&b->mode,reg,value,(uint32_t)b->address<<GENI_I2C_ADDR_SHIFT,
@@ -377,13 +382,17 @@ scoped_geni_touchpad_mode(const struct scoped_geni_hid_config *config,
     const struct i2c_hid_desc *d=&report->descriptor;
     const struct hid_rdesc_info *l=&report->layout;
     const uint16_t regs[]={d->command_register,d->data_register};
-    for(unsigned i=0;i<2;++i)
-        if(!regs[i] || regs[i]==UINT16_MAX || regs[i]==config->relative.hid_descriptor ||
-           regs[i]==d->rdesc_register || regs[i]==d->input_register || regs[i]==d->output_register)
-            return SCOPED_GENI_INVALID_DESC;
-    if(regs[0]==regs[1] || !l->numbered || l->napps>HID_RDESC_MAX_APPS ||
+    for(unsigned i=0;i<2;++i) {
+        if(!regs[i] || regs[i]==UINT16_MAX)
+            return i?SCOPED_GENI_MODE_DATA_RESERVED:SCOPED_GENI_MODE_COMMAND_RESERVED;
+        if(regs[i]==config->relative.hid_descriptor || regs[i]==d->rdesc_register ||
+           regs[i]==d->input_register || regs[i]==d->output_register)
+            return i?SCOPED_GENI_MODE_DATA_ALIAS:SCOPED_GENI_MODE_COMMAND_ALIAS;
+    }
+    if(regs[0]==regs[1]) return SCOPED_GENI_MODE_REGISTER;
+    if(!l->numbered || l->napps>HID_RDESC_MAX_APPS ||
        l->nreports>HID_RDESC_MAX_REPORTS ||
-       hid_rdesc_report_bytes(l,HID_REPORT_FEATURE,id)!=2) return SCOPED_GENI_INVALID_DESC;
+       hid_rdesc_report_bytes(l,HID_REPORT_FEATURE,id)!=2) return SCOPED_GENI_MODE_SHAPE;
     bool ptp=false, cfg=false, feature=false;
     for(uint32_t i=0;i<l->napps;++i) if(l->apps[i].page==13) {
         ptp|=l->apps[i].usage==5;
@@ -392,11 +401,12 @@ scoped_geni_touchpad_mode(const struct scoped_geni_hid_config *config,
     for(uint32_t i=0;i<l->nreports;++i) {
         const struct hid_report_shape *s=&l->reports[i];
         if(s->type==HID_REPORT_FEATURE && s->id==id) {
-            if(feature || s->bits!=8) return SCOPED_GENI_INVALID_DESC;
+            if(feature || s->bits!=8) return SCOPED_GENI_MODE_SHAPE;
             feature=true;
         }
     }
-    if(!ptp || !cfg || !feature) return SCOPED_GENI_INVALID_DESC;
+    if(!feature) return SCOPED_GENI_MODE_SHAPE;
+    if(!ptp || !cfg) return SCOPED_GENI_MODE_COLLECTION;
     uint8_t packet[10]={0}, response[4]={0};
     const uint8_t touch=3;
     const uint32_t n=set ?
@@ -432,10 +442,13 @@ scoped_geni_touchpad_mode(const struct scoped_geni_hid_config *config,
     r=end_transfer(&g,&bus);
     if(r!=SCOPED_GENI_OK) return r;
     if(g.mode.phase!=8) return SCOPED_GENI_FAILED_TRANSFER;
-    // A complete but unexpected reply cannot authorize a SET. Only
-    // descriptor-valid mouse (0) / precision (3) values are actionable.
-    if(!set) *mode=response[0]==4 && !response[1] && response[2]==id ?
-                   response[3]:UINT8_MAX;
+    // A complete transaction does not imply a valid GET_REPORT response.
+    // Do not conflate missing/invalid framing with a valid nonstandard mode.
+    if(!set) {
+        if(response[0]!=4 || response[1] || response[2]!=id)
+            return SCOPED_GENI_MODE_BAD_REPLY;
+        *mode=response[3];
+    }
     return SCOPED_GENI_OK;
 }
 

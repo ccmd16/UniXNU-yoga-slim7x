@@ -23,8 +23,10 @@ extern "C" __attribute__((weak,noinline)) uint32_t yoga_keyboard_capabilities() 
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_gesture_snapshot() { return 0; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_poll_timing() { return 0; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_key_poll_snapshot() { return 0; }
+extern "C" __attribute__((weak,noinline)) uint64_t yoga_key_sync_snapshot() { return 0; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_key_attention_snapshot() { return 0; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_data_health() { return UINT64_MAX; }
+extern "C" __attribute__((weak,noinline)) uint64_t yoga_data_shape() { return UINT64_MAX; }
 extern "C" __attribute__((weak,noinline)) uint32_t yoga_isc_errors() { return UINT32_MAX; }
 extern "C" __attribute__((weak,noinline)) uint32_t yoga_input_first_denial() { return 0; }
 extern "C" void yoga_display_sample(yoga::DisplaySample *) __attribute__((weak));
@@ -200,6 +202,13 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
         literal(" data_pages="); decimal(data & 0xffffff);
         literal(" data_reason="); decimal((data>>24)&255);
         literal(" data_short="); decimal(data>>32);
+        // Live packed pages / raw pages / occupied 1 KiB slots. Sampled
+        // independently of the allocated high water mark in data_pages.
+        const auto shape=yoga_data_shape();
+        if(shape!=UINT64_MAX) {
+            literal(" data_shape="); decimal(shape & 0x1fffff); literal("/");
+            decimal((shape>>21)&0x1fffff); literal("/"); decimal(shape>>42);
+        }
     }
     if (yoga_display_sample) {
         yoga::DisplaySample display{};
@@ -244,6 +253,9 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
         literal(" fb_gap="); decimal(display.intervals[0]);
         for(unsigned i=1;i<4;++i) {literal("/"); decimal(display.intervals[i]);}
         literal(" fb_pulse="); decimal(display.brightRises); literal("/"); decimal(display.shortPulses);
+        literal(" fb_wash="); decimal(display.washSamples); literal("/"); decimal(display.washTop);
+        literal("/"); decimal(display.washBody); literal("/"); decimal(display.washBoth);
+        literal("/"); decimal(display.washReturns);
     }
     if (const YogaHidProbe *hid = yogaHidResult()) {
         if (hid->status == YogaHidProbe::Ready) {
@@ -321,6 +333,12 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
             literal(" ykb_cancel_stage="); decimal(at&65535); literal("/");
             decimal((at>>16)&65535); literal("/"); decimal((at>>32)&65535);
         }
+        const auto sync=yoga_key_sync_snapshot();
+        if(sync) {
+            literal(" ykb_sync="); decimal(sync&65535); literal("/");
+            decimal((sync>>16)&65535); literal("/"); decimal((sync>>32)&65535);
+            literal("/"); decimal(sync>>48);
+        }
         if(edges!=UINT64_MAX) {
             literal(" ykb_down="); decimal(uint32_t(edges));
             literal(" ykb_up="); decimal(edges>>32);
@@ -345,6 +363,7 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
             decimal((ptp>>(field*12))&4095u);literal("/");
         }
         decimal((ptp>>60)&1u);
+        literal(" ytp_sw="); decimal(ptp>>61);
     }
     uint64_t census = 0;
     const uint64_t masks=yogaMediaCensus();

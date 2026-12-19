@@ -5,12 +5,21 @@
 #include <cstring>
 #include <cstdio>
 static int budget = 100, allocated;
+static uint64_t liveBytes;
 static void *IOMallocZero(size_t n) {
     if (!budget) return nullptr;
     --budget; ++allocated;
-    return calloc(1, n);
+    auto p = calloc(1, n);
+    assert(p);
+    liveBytes += n;
+    return p;
 }
-static void IOFree(void *p, size_t) { --allocated; free(p); }
+static void IOFree(void *p, size_t n) {
+    assert(liveBytes >= n && p && allocated > 0);
+    liveBytes -= n;
+    --allocated;
+    free(p);
+}
 #include "YogaDataOverlay.h"
 #include "YogaTelemetry.h"
 #include "YogaAdreno.h"
@@ -127,6 +136,174 @@ static void persistencePairTests() {
     }
     mockJournalEnabled = true;
     assert(!allocated);
+}
+
+// Distinct neighboring lanes force the incompressible fallback.
+static void dense(uint8_t *p, unsigned n = 256) {
+    memset(p, 0, 4096);
+    for (unsigned i = 0; i < n; ++i) memset(p+i*16, 1+i%251, 16);
+}
+
+static void dataFormatTests() {
+    assert(!allocated && !liveBytes);
+    budget = 100;
+    Seed s{};
+    memset(s.first, 42, sizeof(s.first));
+    Descriptor b{};
+    YogaDataOverlay d;
+    bool oom = false;
+    auto write = [&](unsigned at) {
+        return d.transfer(s, &b, true, at*4096, 4096, oom);
+    };
+    auto check = [&](unsigned at) {
+        Descriptor copy{};
+        assert(d.transfer(s, &copy, false, at*4096, 4096, oom) == 4096);
+        assert(!memcmp(copy.data,b.data,4096));
+    };
+    constexpr unsigned lanes[] = {0,1,60,61,124,125,188,189,256,61,1,0};
+    for (unsigned n : lanes) {
+        dense(b.data, n);
+        assert(write(0) == 4096 && !oom);
+        const unsigned need = (64+n*16+1023)/1024;
+        const uint64_t count = need > 3 ? 4 : need;
+        assert(d.shape() == ((count << 42) | (count == 4 ? 1ull << 21 : 1)));
+        check(0);
+        assert(liveBytes == d.resident && d.resident <= d.limit);
+    }
+    // A zero overlay must mask seed bytes. Restoring exactly the seed
+    // removes the override. Neither changes the seed itself.
+    assert(s.first[0] == 42 && s.first[4095] == 42 && d.activeChunks == 1);
+    memcpy(b.data,s.first,4096);
+    assert(write(0) == 4096 && d.shape() == 0);
+    check(0);
+    // Fill all but two slots. A one-slot page cannot grow to four: its two
+    // tentative fragments must become usable by another write.
+    memset(b.data, 33, 4096);
+    assert(write(1)==4096 && d.activeChunks==1);
+    dense(b.data);
+    for (unsigned i=2; i<=32; ++i) assert(write(i)==4096);
+    assert(d.activeChunks == 125 && d.densePages == 31);
+    d.limit = d.resident + 4096; // enough for a table, not for a batch
+    assert(write(1)==0 && oom && d.activeChunks==125);
+    assert((d.healthAfter(0,false,true,oom)>>24 & 255) == 1);
+    uint64_t health=0;
+    unsigned printed=0;
+    for (unsigned i=1; i<=522816; ++i) {
+        health=d.healthAfter(health,false,true,oom);
+        bool print=d.printFailure(true,0,oom);
+        assert(print==(i<=4 || !(i&(i-1))));
+        printed+=print;
+    }
+    assert(printed==20 && health>>32==522816);
+    assert(d.printFailure(false,0,oom) && d.printFailure(true,4096,oom));
+    assert(d.printFailure(true,0,false));
+    // An allocator failure on a table that fits the remaining allowance
+    // must keep its distinct reason and log even after many cap failures.
+    budget=0;
+    oom=false;
+    assert(!write(512) && oom && !d.budgetHit && d.printFailure(true,0,oom));
+    assert((d.healthAfter(0,false,true,oom)>>24 & 255) == 2);
+    budget=100;
+    d.limit=d.resident;
+    oom = false;
+    memset(b.data, 33, 4096);
+    check(1);
+    dense(b.data, 125);
+    assert(write(1)==4096 && !oom && d.activeChunks==127);
+    check(1);
+    assert(!write(33) && oom && d.activeChunks==127);
+    oom = false;
+    memset(b.data, 0, 4096);
+    check(33);
+    // One cross-page transfer commits the first page, not the second,
+    // and must return exactly the first page's byte count.
+    dense(b.data); dense(b.data+4096);
+    b.data[0] ^= 0x40;
+    assert(d.transfer(s, &b, true, 32*4096, 8192, oom)==4096 && oom);
+    assert(d.budgetHit && d.printFailure(true,4096,oom));
+    oom = false;
+    check(32);
+    memset(b.data, 0, 4096);
+    check(33);
+    assert(write(32)==4096 && d.activeChunks==123);
+    dense(b.data);
+    assert(write(33)==4096 && d.activeChunks==127 && !oom);
+    check(33);
+    assert(d.resident==d.limit && d.resident==liveBytes);
+    d.clear();
+    assert(!allocated && !liveBytes && !d.resident && !d.shape());
+    assert(!d.capWriteErrors && !d.budgetHit);
+}
+
+static void dataJournalShapeTests() {
+    // Replay uses ordinary 4 KiB sector contents. A live override of the
+    // nonzero seed must remain zero, including after reopening the journal.
+    Seed s{};
+    dense(s.first);
+    const uint8_t id[32] = {1};
+    Descriptor b{};
+    YogaDataOverlay d;
+    bool oom = false;
+    budget = 100;
+    fail = -1;
+    memset(disk, 0, sizeof(disk));
+    for (int pass=0; pass<2; ++pass) {
+        YogaDataJournal j;
+        assert(j.open(s, d, id) && j.enabled);
+        if (!pass) {
+            memset(b.data, 77, sizeof(b.data));
+            assert(j.transfer(s,d,id,&b,true,0,8192,oom)==8192);
+            assert(d.sparsePages==2 && d.activeChunks==2);
+            memset(b.data, 0, 4096);
+            dense(b.data+4096);
+            assert(j.transfer(s,d,id,&b,true,0,8192,oom)==8192);
+            assert(!memcmp(disk[5],b.data,4096) && !memcmp(disk[6],b.data+4096,4096));
+        }
+        assert(d.activeChunks==5 && d.densePages==1 && d.sparsePages==1);
+        Descriptor copy{};
+        assert(j.transfer(s,d,id,&copy,false,0,8192,oom)==8192);
+        assert(!memcmp(copy.data,b.data,8192) && !oom && s.first[0]==1);
+        j.clear(); d.clear();
+        assert(!allocated && !liveBytes && !d.shape());
+    }
+}
+
+static void dataRangeTests() {
+    // Partial writes, short writes, every index split, and the last legal
+    // byte of the radix, checked against a flat byte array with no codec.
+    Seed s{};
+    s.bytes = 1ull << 39;
+    dense(s.first);
+    bool oom = false;
+    uint32_t state = 0x718f2151;
+    auto rand32 = [&](){state = state*1664525u+1013904223u; return state;};
+    constexpr uint64_t offsets[] = {0,(2ull<<20)-4096,(1ull<<30)-4096,(1ull<<39)-8192};
+    YogaDataOverlay d;
+    Descriptor b{};
+    budget = 1000;
+    for (auto start : offsets) {
+        uint8_t flat[8192] = {};
+        if (!start) memcpy(flat,s.first,4096);
+        for (unsigned i=0; i<2048; ++i) {
+            auto at = rand32()%8192;
+            auto n = 1+rand32()%(8192-at);
+            b.available = i%3==0 ? rand32()%n : n;
+            memset(b.data, i%4 ? 0 : 0xa5, n);
+            if (i%4==1 || i%4==2) {
+                for (unsigned j=0; j<n; ++j)
+                    if (i%4==1 || j%163==0) b.data[j]=uint8_t(rand32()>>24);
+            }
+            assert(d.transfer(s,&b,true,start+at,n,oom)==b.available && !oom);
+            memcpy(flat+at,b.data,b.available);
+            assert(d.transfer(s,&b,false,start,8192,oom)==8192);
+            assert(!memcmp(flat,b.data,8192) && liveBytes==d.resident);
+        }
+    }
+    assert(!d.transfer(s,&b,true,s.bytes-1,2,oom));
+    ++s.bytes;
+    assert(!d.transfer(s,&b,false,0,1,oom));
+    d.clear();
+    assert(!allocated && !liveBytes && !d.shape());
 }
 
 static void gpuBringupTests() {
@@ -608,6 +785,7 @@ int main() {
     assert(!YogaAdreno::registerAddress(0, 0, addr));
     assert(!strcmp(YogaAdreno::probe([](const char *, uint32_t &) { return false; }), "chip-id"));
     cacheTests(); journalTests(); persistencePairTests(); gpuBringupTests();
+    dataFormatTests(); dataJournalShapeTests(); dataRangeTests();
     puts("Journal recovery, cache, GPU bringup and governor PASS");
     Seed seed;
     memset(seed.first, 42, 4096);
@@ -628,13 +806,14 @@ int main() {
     assert(!io(true, seed.bytes - 1, 2) && !io(false, UINT64_MAX, 1));
     // Drain the first batch. Allocation failure at the next boundary
     // must leave existing data readable and the new slot unmodified.
-    memset(b.data, 7, sizeof(b.data));
+    dense(b.data);
     b.available = sizeof(b.data);
-    for (unsigned i=2;i<30;++i) assert(io(true,i*4096,4096)==4096);
+    for (unsigned i=2;i<=32;++i) assert(io(true,i*4096,4096)==4096);
+    assert(d.activeChunks==127);
     budget = 0;
-    assert(!io(true, 30*4096, 512) && oom);
-    assert(io(false,30*4096,512)==512 && !b.data[0]);
-    assert(io(false,29*4096,512)==512 && b.data[0]==7);
+    assert(!io(true, 33*4096, 512) && oom);
+    assert(io(false,33*4096,512)==512 && !b.data[0]);
+    assert(io(false,32*4096,512)==512 && b.data[0]==1);
     oom=false;
     memset(b.data,0,sizeof(b.data));
     const auto charged=d.resident;
@@ -643,8 +822,8 @@ int main() {
     assert(io(false,0,8192)==8192 && !b.data[0] && !b.data[4096]);
     assert(seed.first[0]==42);
     memset(b.data,5,512);
-    assert(io(true,30*4096,512)==512 && !oom && d.resident==charged);
-    assert(io(false,30*4096,4096)==4096 && b.data[0]==5 && b.data[511]==5 && !b.data[512]);
+    assert(io(true,33*4096,512)==512 && !oom && d.resident==charged);
+    assert(io(false,33*4096,4096)==4096 && b.data[0]==5 && b.data[511]==5 && !b.data[512]);
     d.clear();
     assert(!allocated);
     budget=500;
@@ -658,7 +837,13 @@ int main() {
         assert(io(false,i*4096,4096)==4096 && b.data[0]==9 && b.data[4095]==9);
     }
     printf("PASS pooled Data: 4096 payloads, %d allocations, %llu bytes\n",allocated,(unsigned long long)d.resident);
+    assert(d.sparsePages==4096 && d.activeChunks==4096 && d.resident<5*1024*1024);
+    dense(b.data);
+    for (unsigned i=1;i<=4096;++i) assert(io(true,i*4096,4096)==4096 && !oom);
+    assert(d.densePages==4096 && d.activeChunks==16384 && d.resident<17*1024*1024);
+    printf("PASS dense Data: 4096 payloads, %d allocations, %llu bytes\n",allocated,(unsigned long long)d.resident);
     d.clear();
+    assert(!liveBytes && !allocated);
     d.limit=4*4096;
     assert(!io(true,4096,4096) && oom && d.resident<=d.limit);
     d.clear();

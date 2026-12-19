@@ -8,6 +8,78 @@
  * Existing packaging continues compiling this board glue, not a second copy. */
 #include "../ScopedGeniHid/ScopedGeniHidTransport.c"
 
+/* A fresh, synchronous all-up snapshot is evidence for a release.
+ * An empty transport response, zero prefix or malformed frame is NOT.
+ * Never expose the bytes to consumers or synthesize key-down events. */
+enum yoga_snap_result yoga_snap_keyboard_idle_state(const struct yoga_snap_lease *lease,
+        const struct yoga_snap_report *report, bool *all_up,uint32_t *denial) {
+    if(denial) *denial=0;
+    if(!all_up || !report) return YOGA_SNAP_INVALID_DESC;
+    *all_up=false;
+    const struct i2c_hid_desc *d=&report->descriptor;
+    const struct hid_rdesc_info *l=&report->layout;
+    const uint8_t id=YOGA_QTEC_LED_ID; /* QTEC uses 32h for both input and LEDs. */
+    if(d->vendor_id!=0x048d || d->product_id!=0x8987 || d->max_input<11 ||
+       d->max_input>I2C_HID_MAX_INPUT || d->command_register==d->data_register ||
+       !l->numbered || l->napps>HID_RDESC_MAX_APPS || l->nreports>HID_RDESC_MAX_REPORTS ||
+       hid_rdesc_report_bytes(l,HID_REPORT_INPUT,id)!=9)
+        return YOGA_SNAP_INVALID_DESC;
+    bool keyboard=false;
+    for(unsigned i=0;i<l->napps;++i)
+        keyboard|=l->apps[i].page==1 && l->apps[i].usage==6;
+    if(!keyboard) return YOGA_SNAP_INVALID_DESC;
+    const uint16_t registers[]={d->command_register,d->data_register};
+    for(unsigned i=0;i<2;++i) {
+        const uint16_t r=registers[i];
+        if(!r || r==UINT16_MAX || r==yoga_qup_board_config.key.hid_descriptor ||
+           r==d->input_register || r==d->output_register || r==d->rdesc_register)
+            return YOGA_SNAP_INVALID_DESC;
+    }
+    uint8_t request[7];
+    if(i2c_hid_encode_get_report(d,I2C_HID_TYPE_INPUT,id,request,sizeof(request))!=7)
+        return YOGA_SNAP_INVALID_DESC;
+    struct guarded_bus guard;
+    struct geni_i2c bus;
+    uint32_t failure=0;
+    enum yoga_snap_result rc=start_transfer(&yoga_qup_board_config,lease,YOGA_SNAP_KEYBOARD,
+                                            &guard,&bus,false,11,&failure,denial);
+    if(rc!=YOGA_SNAP_OK) return rc;
+    if(!tool_owns(&guard)) return YOGA_SNAP_REFUSED_IO;
+    const int asserted=lease->attention?lease->attention(lease->owner,guard.target):-1;
+    if(!tool_owns(&guard)) return YOGA_SNAP_REFUSED_IO;
+    if(asserted==1) return SCOPED_GENI_QUERY_DEFERRED;
+    if(asserted!=0) {
+        deny(&guard,SCOPED_GENI_DENY_INITIAL_GPIO);
+        return YOGA_SNAP_REFUSED_IO;
+    }
+    if(bus.tx_fifo_words<2) return YOGA_SNAP_UNREADY;
+    guard.key_query=(struct scoped_geni_key_query){d->command_register,d->data_register,id,0};
+    failure=geni_i2c_write(&bus,guard.address,request,7,1);
+    if(guard.denied) return YOGA_SNAP_REFUSED_IO;
+    if(failure!=GENI_I2C_OK || guard.commands!=1 || guard.key_query.phase!=4)
+        return YOGA_SNAP_FAILED_TRANSFER;
+    uint8_t reply[11]={0};
+    failure=geni_i2c_read(&bus,guard.address,reply,sizeof(reply));
+    if(guard.denied) rc=YOGA_SNAP_REFUSED_IO;
+    else if(failure!=GENI_I2C_OK || guard.commands!=2 || guard.key_query.phase!=6)
+        rc=YOGA_SNAP_FAILED_TRANSFER;
+    else {
+        rc=end_transfer(&guard,&bus);
+        if(rc==YOGA_SNAP_OK && guard.key_query.phase!=8) rc=YOGA_SNAP_FAILED_TRANSFER;
+        if(rc==YOGA_SNAP_OK) {
+            if(reply[0]!=11 || reply[1] || reply[2]!=id || reply[4])
+                rc=SCOPED_GENI_QUERY_BAD_REPLY;
+            else {
+                uint8_t any=0;
+                for(unsigned i=3;i<11;++i) any|=reply[i];
+                *all_up=any==0;
+            }
+        }
+    }
+    for(unsigned i=0;i<sizeof(reply);++i) ((volatile uint8_t *)reply)[i]=0;
+    return rc;
+}
+
 enum yoga_snap_result yoga_snap_input_mode(const struct yoga_snap_lease *lease,
         const struct yoga_snap_report *r,const struct hid_ptp_layout *l,
         bool set,uint8_t *mode,uint32_t *denial) {

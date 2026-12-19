@@ -21,6 +21,11 @@ void fixture_ptp(const char *option) {
     memcpy(mixed+sizeof(qtec_mouse),qtec_ptp_shape_83ed,sizeof(qtec_ptp_shape_83ed));
     md[4]=(uint8_t)sizeof(mixed); md[5]=(uint8_t)(sizeof(mixed)>>8);
     md[10]=22;md[11]=0;
+    if(!strcmp(option,"empty")) {
+        // Alternate legal layout in this model only. Neither gate may
+        // rely on the model's usual command/data register numbers.
+        md[6]=0x21;md[7]=0;md[16]=0x22;md[17]=0;md[18]=0x23;md[19]=0;
+    }
     dev_init(&TPAD,0x2c,md,mixed,sizeof(mixed));
     TPAD.powered=1;TPAD.reg_desc=0x20;TPAD.features=1;
     TPAD.mode_id=4;TPAD.feat_len[4]=2;TPAD.feat[4][0]=4;
@@ -46,6 +51,15 @@ void fixture_contacts(unsigned n,unsigned x,unsigned y,unsigned button,unsigned 
     b[16]=(uint8_t)scan;b[17]=(uint8_t)(scan>>8);
     b[18]=(uint8_t)n;b[19]=(uint8_t)button;
     dev_push(&TPAD,b,sizeof(b));
+}
+void fixture_mouse_move(uint8_t dx) {
+    const uint8_t mouse[]={0x06,0,dx,0,0};
+    dev_push(&TPAD,mouse,sizeof(mouse));
+}
+void fixture_snapshot(unsigned kind) {
+    const uint8_t state[]={11,0,kind==3?0x33:0x32,0,0,kind==1?0x2b:0,0,0,0,0,0};
+    memcpy(KBD.get_report,state,sizeof(state));
+    KBD.get_report_len=kind==2?0:sizeof(state);
 }
 void fixture_queue(int down,int paired) {
     const uint8_t key[]={0x32,0,0,down?0x2b:0,0,0,0,0,0};

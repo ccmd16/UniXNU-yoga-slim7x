@@ -22,6 +22,10 @@ static uint32_t gYogaKbdPhase=0;
 static uint32_t gYogaKbdFrames=0;
 static uint64_t gYogaKeyPoll;
 static uint64_t gYogaKeyAttention;
+static uint64_t gYogaKeySync;
+extern "C" uint64_t yoga_key_sync_snapshot() {
+    return __atomic_load_n(&gYogaKeySync,__ATOMIC_ACQUIRE);
+}
 static uint32_t keyboardInit,openFrames;
 static uint64_t pairTicks,ledStats;
 static uint64_t pointerActivity,pollTiming;
@@ -125,8 +129,14 @@ class YogaQup0KeyboardOwner final : public IOService {
 #if defined(YOGA_RELATIVE_EVENT_TRIAL)
         if(device.usePointer) {
             __atomic_store_n(&inputStage[1],yoga_input_counts_snapshot(&device.pointer.input),__ATOMIC_RELEASE);
-            __atomic_store_n(&precisionStage,yoga_ptp_snapshot(&device.pointer.input),__ATOMIC_RELEASE);
             const auto &w=device.pointer;
+            // Presence only. Do not expose report IDs or enable other features.
+            const auto &layout=w.input.precision;
+            const auto ptp=yoga_ptp_snapshot(&w.input) |
+                (uint64_t(layout.surface_switch.report_id!=0)<<61) |
+                (uint64_t(layout.button_switch.report_id!=0)<<62) |
+                (uint64_t(w.in_precision)<<63);
+            __atomic_store_n(&precisionStage,ptp,__ATOMIC_RELEASE);
             auto sat=[](uint32_t v)->uint64_t{return v>0xffff?0xffff:v;};
             const uint64_t activity=uint64_t(device.modeStage) |
                 (uint64_t(w.max_contacts&255u)<<8) | (sat(w.dispatched)<<16) |
@@ -202,6 +212,8 @@ class YogaQup0KeyboardOwner final : public IOService {
 #if defined(YOGA_RELATIVE_EVENT_TRIAL)
             if(owner->device.usePointer) {
                 const auto &pair=owner->device.pair;
+                __atomic_store_n(&gYogaKeySync,sat(dev.queries)|(sat(dev.queryHeld)<<16)|
+                    (sat(dev.queryInvalid)<<32)|(sat(dev.queryReleased)<<48),__ATOMIC_RELEASE);
                 // Pointer-only activity needs the same short burst as keys.
                 if(pair.pointer_frames!=__atomic_load_n(&gYogaPointerFrames,__ATOMIC_RELAXED) ||
                    owner->device.pointer.precision_packet)

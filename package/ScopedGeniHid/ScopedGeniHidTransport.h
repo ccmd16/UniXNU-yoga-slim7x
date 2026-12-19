@@ -39,7 +39,15 @@ enum scoped_geni_hid_result {
     SCOPED_GENI_OK=0, SCOPED_GENI_UNOWNED, SCOPED_GENI_UNREADY,
     SCOPED_GENI_FAILED_TRANSFER, SCOPED_GENI_INVALID_DESC, SCOPED_GENI_REFUSED_IO,
     SCOPED_GENI_NOT_QUIESCENT, SCOPED_GENI_ALREADY_ATTEMPTED, SCOPED_GENI_NO_ATTENTION,
-    SCOPED_GENI_LED_DEFERRED, SCOPED_GENI_MODE_DEFERRED
+    SCOPED_GENI_LED_DEFERRED, SCOPED_GENI_MODE_DEFERRED,
+    /* Nonterminal mode diagnoses only. REGISTER/SHAPE/COLLECTION are
+     * rejected before any I/O. A bad response is reported only after a
+     * successful, quiescent transfer. No feature contents are logged. */
+    SCOPED_GENI_MODE_REGISTER, SCOPED_GENI_MODE_SHAPE,
+    SCOPED_GENI_MODE_COLLECTION, SCOPED_GENI_MODE_BAD_REPLY,
+    SCOPED_GENI_QUERY_DEFERRED, SCOPED_GENI_QUERY_BAD_REPLY,
+    SCOPED_GENI_MODE_COMMAND_RESERVED, SCOPED_GENI_MODE_DATA_RESERVED,
+    SCOPED_GENI_MODE_COMMAND_ALIAS, SCOPED_GENI_MODE_DATA_ALIAS
 };
 /* Successful idle outcomes have no refusal; report where GPIO went inactive. */
 enum scoped_geni_hid_idle {
@@ -51,6 +59,37 @@ struct scoped_geni_hid_report {
     struct hid_rdesc_info layout;
     uint32_t donor_failure;
 };
+/* GET_REPORT(Input) for a numbered eight-byte keyboard state. The two
+ * independent guards validate the entire extended-ID request and restore
+ * the original transfer lengths. No arbitrary payload or feature selector. */
+struct scoped_geni_key_query {
+    uint16_t command, data;
+    uint8_t id, phase;
+};
+static inline bool scoped_geni_key_step(struct scoped_geni_key_query *g,
+        uint32_t reg,uint32_t value,uint32_t dev,uint32_t tx,uint32_t rx) {
+    if(!g || g->id<15 || !g->command || !g->data || g->command==g->data) return false;
+    switch(g->phase) {
+    case 0: if(reg!=GENI_I2C_TX_TRANS_LEN || value!=7) return false; break;
+    case 1: if(reg!=GENI_M_CMD0 || value!=((GENI_I2C_OP_WRITE<<GENI_OPCODE_SHIFT)|
+                     dev|GENI_I2C_STOP_STRETCH)) return false;
+            break;
+    case 2: if(reg!=GENI_TX_FIFO || value!=(0x021f0000u|g->command)) return false;
+            break;
+    case 3: if(reg!=GENI_TX_FIFO || value!=(((uint32_t)g->data<<8)|g->id)) return false;
+            break;
+    case 4: if(reg!=GENI_I2C_RX_TRANS_LEN || value!=11) return false; break;
+    case 5: if(reg!=GENI_M_CMD0 || value!=((GENI_I2C_OP_READ<<GENI_OPCODE_SHIFT)|dev))
+                return false;
+            break;
+    case 6: if(reg!=GENI_I2C_TX_TRANS_LEN || value!=tx) return false; break;
+    case 7: if(reg!=GENI_I2C_RX_TRANS_LEN || value!=rx) return false; break;
+    default:return false;
+    }
+    ++g->phase;
+    return true;
+}
+
 /* Standard I2C-HID Input Mode. A gate belongs to ONE previously parsed
  * touchpad feature transaction. No other feature, value, bus, or register
  * can be selected by the command stream. The native boundary uses its own

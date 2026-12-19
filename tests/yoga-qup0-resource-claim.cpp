@@ -76,13 +76,16 @@ void fixture_controls();
 void fixture_led(unsigned,unsigned);
 void fixture_reset_marker(int);
 void fixture_enqueue_empty(int);
+void fixture_snapshot(unsigned);
 void fixture_queue(int,int);
+void fixture_mouse_move(uint8_t);
 uint32_t fixture_line(int);
 uint32_t fixture_read(uint32_t);
 void fixture_write(uint32_t,uint32_t);
 uint64_t fixture_now();
 void fixture_delay(unsigned);
 }
+static bool transientKey=false;
 static bool sim=false,refusedProbe=false,hideAck=false;
 static unsigned waitedUs=0;
 static unsigned failCommand=0,probeCommands=0;
@@ -103,6 +106,7 @@ extern "C" bool yoga_safe_mmio_rd32(const volatile uint32_t *v,uint32_t *out,uin
     if(addr==0xf103004 || addr==0xf143004) {
       if(armed && fault==Fault::Drop) {*out=1;return true;}
       if(armed && fault==Fault::PostArm) return false; // unreadable, not deasserted
+      if(transientKey && addr==0xf143004) {transientKey=false;*out=0;return true;}
       if(hideAck && addr==0xf143004) {*out=1;return true;}
       *out=fixture_line(addr==0xf103004);return true;
     }
@@ -198,12 +202,19 @@ bool yoga_native_keyboard_deliver(IOService*,const yoga_input_session *s) {
 void yoga_native_keyboard_stop(IOService*) {++stops;}
 #ifdef YOGA_RELATIVE_EVENT_TRIAL
 constexpr bool paired=true;
-static uint32_t fixedMoves=0, fixedButtons=0, fixedScroll=0, fixedEnd=0;
+static uint32_t fixedMoves=0, fixedButtons=0, fixedScroll=0, fixedEnd=0, unbuttonedMoves=0;
+static uint32_t fixedBegin=0, fixedUpdate=0;
+static int32_t lastVertical=0, lastHorizontal=0;
 bool yoga_event_gesture(void *p,const yoga_precision_event *v) {
   assert(p && v);
   if(v->phase) {
+    if(v->phase==HID_PTP_SCROLL_PHASE_BEGAN) ++fixedBegin;
+    if(v->phase==HID_PTP_SCROLL_PHASE_CHANGED) ++fixedUpdate;
     if(v->phase==HID_PTP_SCROLL_PHASE_ENDED) ++fixedEnd;
-    if(v->x || v->y) ++fixedScroll;
+    if(v->x || v->y) {
+        ++fixedScroll;
+        lastVertical=v->x;lastHorizontal=v->y;
+    }
   } else {
     fixedButtons=v->buttons;
     if(v->x || v->y) ++fixedMoves;
@@ -214,6 +225,10 @@ void *yoga_event_pointer_start(void *p,const yoga_input_session *s) {
   assert(s->prepared && s->route.pointer_ready);return p;
 }
 bool yoga_event_pointer_deliver(void*,const yoga_legacy_pointer_report *r) {
+  if(unbuttonedMoves) {
+    assert(!r->bytes[0] && r->bytes[1]==4 && !r->bytes[2] && !r->bytes[3]);
+    --unbuttonedMoves;++pointers;return true;
+  }
   const bool down=(pointers%2)==0;
   assert(r->bytes[0]==down && r->bytes[1]==(down?5:0) &&
          r->bytes[2]==(down?0xf9:0) && !r->bytes[3]);
@@ -331,28 +346,129 @@ int main() {
  assert(waitedUs>=698u*(paired?2u:1u));
  unsigned startupWait=0;
 #ifdef YOGA_RELATIVE_EVENT_TRIAL
+ if(argc==2 && !strncmp(argv[1],"sync-",5)) {
+    auto test=argv[1]+5;
+    assert(live.initializeKeys(startupWait,true)==YOGA_SNAP_OK && !startupWait);
+    auto cycle=[&](unsigned us) {fixture_delay(us);return live.pollSerialized();};
+    auto &k=live.worker.input;
+    fixture_queue(1,0);
+    assert(cycle(0)==YOGA_INPUT_FRAME && keys==1);
+    assert(cycle(900000)==YOGA_INPUT_IDLE && !live.queries && keys==1);
+    // Model a transient IRQ, inactive by the time the guard checks it.
+    transientKey=true;
+    assert(cycle(0)!=YOGA_INPUT_RETIRED && k.withdrawn && !live.queries);
+    fixture_snapshot((!strcmp(test,"held") || !strcmp(test,"last"))?1:!strcmp(test,"empty")?2:!strcmp(test,"wrong")?3:0);
+    if(!strcmp(test,"denied")) {
+        failCommand=2;
+        assert(cycle(0)==YOGA_INPUT_RETIRED && refusedProbe && live.resource.quarantined);
+        assert(cycle(0)==YOGA_INPUT_RETIRED && keys==1);
+        return 0;
+    }
+    assert(cycle(0)==YOGA_INPUT_IDLE && live.queries==1 && keys==1 && !live.keyIO.id);
+    assert(cycle(30000)==YOGA_INPUT_IDLE && live.queries==1 && keys==1);
+    if(!strcmp(test,"held")) {
+        for(unsigned i=0;i<9;++i) assert(cycle(820000)==YOGA_INPUT_IDLE && keys==1);
+        assert(live.queryHeld==6 && !live.queryReleased && live.queries==6);
+        transientKey=true;
+        assert(cycle(0)!=YOGA_INPUT_RETIRED);
+        fixture_snapshot(0);
+        assert(cycle(100000)==YOGA_INPUT_IDLE && live.queries==6 && keys==1);
+        assert(cycle(5000000)==YOGA_INPUT_IDLE && live.queries==7 && keys==1);
+        assert(cycle(50000)==YOGA_INPUT_IDLE && live.queries==8 && keys==2);
+    } else if(!strcmp(test,"last")) {
+        for(unsigned i=0;i<4;++i) assert(cycle(820000)==YOGA_INPUT_IDLE && keys==1);
+        fixture_snapshot(0);
+        assert(cycle(820000)==YOGA_INPUT_IDLE && live.queries==6 && keys==1);
+        assert(cycle(50000)==YOGA_INPUT_IDLE && live.queries==7 && keys==2);
+    } else if(!strcmp(test,"empty") || !strcmp(test,"wrong")) {
+        assert(cycle(900000)==YOGA_INPUT_IDLE && live.queryInvalid==1 &&
+               live.queryDisabled && live.queries==1 && keys==1);
+    } else if(!strcmp(test,"queue")) {
+        fixture_queue(0,0);
+        assert(cycle(60000)==YOGA_INPUT_FRAME && live.queries==1 && !live.queryReleased && keys==2);
+    } else {
+        assert(!strcmp(test,"ok") && live.quietProof);
+        assert(cycle(40000)==YOGA_INPUT_IDLE && live.queries==2 && live.queryReleased==1 && keys==2);
+        assert(cycle(900000)==YOGA_INPUT_IDLE && keys==2 && !live.retired);
+        assert(fixture_read(GENI_I2C_TX_TRANS_LEN)==live.origTx &&
+               fixture_read(GENI_I2C_RX_TRANS_LEN)==live.origRx);
+    }
+    if(keys==1) {fixture_queue(0,0);assert(cycle(100)==YOGA_INPUT_FRAME && keys==2);}
+    live.stopSerialized();return 0;
+ }
  if(modeCase) {
     using Bus=yoga::keylease::NativeKeyboardTransport;
     assert(live.initializeKeys(startupWait,true)==YOGA_SNAP_OK && !startupWait);
-    assert(live.modeStage==Bus::Query);
+    assert(live.modeStage==Bus::AwaitMouse);
     auto cycle=[&] {return live.pollSerialized();};
-    if(!strcmp(argv[1],"mode-alias")) {
-        auto &d=live.pointer.input.report.descriptor;
-        d.command_register=d.data_register;
-        const auto initial=writes;
-        assert(cycle()==YOGA_INPUT_IDLE && live.modeStage==Bus::Unsupported && writes==initial);
-        fixture_ptp_verify(0,0,0);
-    } else {
+    fixture_delay(250000);
+    assert(cycle()==YOGA_INPUT_IDLE && live.modeStage==Bus::AwaitMouse);
+    if(!strcmp(argv[1],"mode-active")) {
+        fixture_contacts(1,700,600,0,100);
+        assert(cycle()==YOGA_INPUT_IDLE && live.modeStage==Bus::Streaming);
+        fixture_contacts(0,0,0,0,200);
         assert(cycle()==YOGA_INPUT_IDLE);
-        if(!strcmp(argv[1],"mode-empty")) {
-            assert(live.modeStage==Bus::Unsupported);
-            fixture_ptp_verify(1,0,0);
-        } else if(!strcmp(argv[1],"mode-active")) {
-            assert(live.modeStage==Bus::Already);
-            fixture_ptp_verify(1,0,3);
+        fixture_ptp_verify(0,0,3);
+    } else {
+        // No speculative request at attach, after one mouse report, during
+        // a drag, or while the other endpoint has a held key.
+        unbuttonedMoves=2;
+        fixture_mouse_move(4);
+        assert(cycle()==YOGA_INPUT_IDLE && live.modeStage==Bus::AwaitMouse);
+        fixture_delay(200000);
+        assert(cycle()==YOGA_INPUT_IDLE && live.modeStage==Bus::AwaitMouse);
+        fixture_mouse_move(4);
+        assert(cycle()==YOGA_INPUT_IDLE && live.modeStage==Bus::Select);
+        assert(cycle()==YOGA_INPUT_IDLE);
+        fixture_delay(119000);
+        assert(cycle()==YOGA_INPUT_IDLE && live.modeStage==Bus::Select);
+        fixture_delay(10000);
+        fixture_mouse_move(0); // no delivered movement, but definitely not idle
+        assert(cycle()==YOGA_INPUT_IDLE && live.modeStage==Bus::Select && pointers==2);
+        assert(cycle()==YOGA_INPUT_IDLE && !live.modeIO.id);
+        fixture_queue(1,2);assert(cycle()==YOGA_INPUT_IDLE);
+        assert(cycle()==YOGA_INPUT_IDLE);
+        fixture_delay(200000);
+        assert(cycle()==YOGA_INPUT_IDLE && live.modeStage==Bus::Select);
+        fixture_queue(0,2);assert(cycle()==YOGA_INPUT_IDLE);
+        fixture_queue(1,0);assert(cycle()==YOGA_INPUT_FRAME);
+        assert(cycle()==YOGA_INPUT_IDLE);
+        fixture_delay(200000);
+        assert(cycle()==YOGA_INPUT_IDLE && live.modeStage==Bus::Select);
+        fixture_queue(0,0);assert(cycle()==YOGA_INPUT_FRAME);
+        assert(cycle()==YOGA_INPUT_IDLE);
+        fixture_delay(125000);
+        fixture_ptp_verify(0,0,0);
+        if(!strcmp(argv[1],"mode-alias")) {
+            auto &s=live.pointer.input;
+            auto &d=s.report.descriptor;
+            const auto initial=writes;
+            uint8_t mode=0xff;uint32_t why=0;
+            auto copy=s.report;
+            for(uint32_t i=0;i<copy.layout.nreports;++i)
+                if(copy.layout.reports[i].type==HID_REPORT_FEATURE && copy.layout.reports[i].id==4)
+                    copy.layout.reports[i].bits=9;
+            assert(yoga_snap_input_mode(&live.lease,&copy,&s.precision,true,&mode,&why)
+                   ==SCOPED_GENI_MODE_SHAPE);
+            copy=s.report;copy.layout.napps=0;
+            assert(yoga_snap_input_mode(&live.lease,&copy,&s.precision,true,&mode,&why)
+                   ==SCOPED_GENI_MODE_COLLECTION);
+            copy=s.report;copy.descriptor.command_register=0;
+            assert(yoga_snap_input_mode(&live.lease,&copy,&s.precision,true,&mode,&why)
+                   ==SCOPED_GENI_MODE_COMMAND_RESERVED);
+            copy=s.report;copy.descriptor.data_register=UINT16_MAX;
+            assert(yoga_snap_input_mode(&live.lease,&copy,&s.precision,true,&mode,&why)
+                   ==SCOPED_GENI_MODE_DATA_RESERVED);
+            copy=s.report;copy.descriptor.command_register=d.rdesc_register;
+            assert(yoga_snap_input_mode(&live.lease,&copy,&s.precision,true,&mode,&why)
+                   ==SCOPED_GENI_MODE_COMMAND_ALIAS);
+            copy=s.report;copy.descriptor.data_register=0x20;
+            assert(yoga_snap_input_mode(&live.lease,&copy,&s.precision,true,&mode,&why)
+                   ==SCOPED_GENI_MODE_DATA_ALIAS);
+            d.command_register=d.data_register;
+            assert(cycle()==YOGA_INPUT_IDLE && live.modeStage==Bus::BadRegisters && writes==initial);
+            fixture_ptp_verify(0,0,0);
         } else {
-            assert(live.modeStage==Bus::Select);
-            fixture_ptp_verify(1,0,0);
             if(!strcmp(argv[1],"mode-nack") || !strcmp(argv[1],"mode-loss")) {
                 if(!strcmp(argv[1],"mode-loss")) failCommand=1;
                 assert(cycle()==YOGA_INPUT_RETIRED && live.modeStage==Bus::Fault);
@@ -362,18 +478,29 @@ int main() {
                 puts("PASS refused feature: quiet after fault");return 0;
             }
             assert(cycle()==YOGA_INPUT_IDLE && live.modeStage==Bus::Check);
+            fixture_ptp_verify(0,1,!strcmp(argv[1],"mode-ignored")?0:3);
             assert(cycle()==YOGA_INPUT_IDLE);
-            if(!strcmp(argv[1],"mode-ignored")) {
+            if(!strcmp(argv[1],"mode-empty")) {
+                assert(live.modeStage==Bus::BadReply);
+                fixture_ptp_verify(1,1,3);
+                fixture_contacts(1,700,600,0,100);
+                assert(cycle()==YOGA_INPUT_IDLE && live.modeStage==Bus::Streaming);
+                fixture_contacts(0,0,0,0,200);
+                assert(cycle()==YOGA_INPUT_IDLE);
+                fixture_ptp_verify(1,1,3);
+            } else if(!strcmp(argv[1],"mode-ignored")) {
                 assert(live.modeStage==Bus::Refused);
-                fixture_ptp_verify(2,1,0);
+                fixture_ptp_verify(1,1,0);
             } else {
                 assert(!strcmp(argv[1],"mode-ok") && live.modeStage==Bus::Verified);
-                fixture_ptp_verify(2,1,3);
+                fixture_ptp_verify(1,1,3);
+                fixture_delay(HID_PTP_TYPING_US); // the held-key test must not inhibit later taps
+                const auto legacy=pointers;
                 unsigned scan=0;
                 auto point=[&](unsigned n,unsigned x,unsigned y,unsigned click=0) {
                     fixture_delay(10000);scan+=100;
                     fixture_contacts(n,x,y,click,scan);
-                    assert(cycle()==YOGA_INPUT_IDLE && !pointers && !live.retired);
+                    assert(cycle()==YOGA_INPUT_IDLE && pointers==legacy && !live.retired);
                     for(auto byte:live.wire) assert(!byte);
                 };
                 point(1,700,600);
@@ -388,19 +515,33 @@ int main() {
                 point(2,750,500);
                 for(unsigned i=1;i<=15;++i) point(2,750,500+18*i);
                 assert(fixedScroll>0 && live.pointer.max_contacts==2);
-                point(0,0,0);assert(fixedEnd>0 && !fixedButtons);
+                assert(fixedBegin==1 && fixedUpdate>0 && lastVertical<0 && !lastHorizontal);
+                point(0,0,0);assert(fixedEnd==1 && !fixedButtons);
+                const auto changed=fixedUpdate;
+                point(2,900,500);
+                for(unsigned i=1;i<=15;++i) point(2,900-18*i,500);
+                assert(fixedBegin==2 && fixedUpdate>changed && !lastVertical && lastHorizontal>0);
+                point(0,0,0);assert(fixedEnd==2 && !fixedButtons);
+                assert(live.pointer.wheel_events>=fixedBegin+fixedUpdate+fixedEnd);
                 point(1,770,650,1);assert(fixedButtons==1);
-                fixture_ptp_verify(2,1,3);
-                puts("PASS mode 0->3 readback, physical movement, click/up, two-finger tap/up and scrolling");
+                fixture_ptp_verify(1,1,3);
+                puts("PASS mode 0->3 readback, physical movement, click/up, two-finger tap/up and scrolling on both axes");
             }
         }
     }
     // If a controller stays in or returns to mouse mode, do not lose
     // either endpoint or send a second mode change.
-    fixture_queue(1,1);assert(cycle()==YOGA_INPUT_FRAME && pointers==1 && keys==1);
+    const auto np=pointers,nk=keys;
+    fixture_queue(1,1);assert(cycle()==YOGA_INPUT_FRAME && pointers==np+1 && keys==nk+1);
     assert(!fixedButtons && live.pointer.buttons==1);
-    fixture_queue(0,1);assert(cycle()==YOGA_INPUT_FRAME && pointers==2 && keys==2);
+    fixture_queue(0,1);assert(cycle()==YOGA_INPUT_FRAME && pointers==np+2 && keys==nk+2);
     assert(!fixedButtons && !live.pointer.buttons);
+    assert(cycle()==YOGA_INPUT_IDLE);
+    fixture_delay(250000);
+    assert(cycle()==YOGA_INPUT_IDLE && live.modeStage!=Bus::Check);
+    if(!strcmp(argv[1],"mode-active")) fixture_ptp_verify(0,0,3);
+    else if(!strcmp(argv[1],"mode-alias")) fixture_ptp_verify(0,0,0);
+    else fixture_ptp_verify(1,1,!strcmp(argv[1],"mode-ignored")?0:3);
     live.stopSerialized();assert(stops==2 && !liveMaps);
     if(!strcmp(argv[1],"mode-ok")) assert(live.pointer.secondary_taps==1);
     printf("PASS %s, legacy fallback and keyboard\n",argv[1]);return 0;

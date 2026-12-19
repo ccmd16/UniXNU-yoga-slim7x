@@ -11,7 +11,7 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-RECIPIENT = '08ca04e219887c47a796263f086a2991aeaf3294a8f2d7b6a5710db11c13da70'
+RECIPIENT = '2257f6c3a4760f4d3b5c2f47bb7f770dfb2e74c85e45dd718b91b160f8214da5'
 LABEL = b'UniXNU-Yoga-83ED-v1'
 
 
