@@ -759,6 +759,7 @@ inputs = ["UniXNU Format 2 packaging and macos-26 GitHub Actions CI."]
 configuration = ["stage1-kernel.yml validates the porting record, signs and validates the pinned IPSW windows, prelinks the native EL1 4 KiB kernel, and packages it with the EFI loaders, verified policy bundle and Data seed."]
 procedure = ["Run stage1-kernel.yml and porting-record.yml on every push to main."]
 findings = [
+  "Replay of the pinned historical object checks the former hook shape independently. Production packaging still requires slot 285 of the paired publisher and the verified base fallback.",
   "Seal a fresh official RAM test account for the XR trial and require the new paired link receipt. Keep build 124 available separately for rollback.",
   "Use temporary official RAM test user and a fresh per-trial recipient. Preserve #123 as a separate external fallback. Hardware validation of this revision pending.",
   "Use only the pinned UniXNU Data builder for a disposable desktop test. Read back login metadata before packaging. Keep the test archive encrypted for its local recipient and bound to the source commit.",
