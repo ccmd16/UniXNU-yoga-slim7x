@@ -235,6 +235,10 @@ def compile_owned_yoga(core, tree, donor, out, target, helpers, upstream, workdi
         keys={"_yoga_event_keyboard_"+op for op in ("start","deliver","stop")}
         need(keys <= set(names(own_out,"-u")) & set(names(event_obj,"-gU")),
              "event keyboard owner/publisher edge missing")
+        led="_yoga_take_pending_leds"
+        need(led in names(own_out,"-u") and led in names(event_obj,"-gU"),
+             "missing LED mailbox owner/publisher edge")
+        report["event_led_callback"]=led
         report["event_keyboard_callbacks"]=sorted(keys)
         report["pointer_imports"]=names(event_obj,"-u")
         report["owner_imports"]=names(own_out,"-u")

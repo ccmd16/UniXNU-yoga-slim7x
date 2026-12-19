@@ -55,6 +55,12 @@ class YogaNativeEventPointer final : public IOHIDEventService {
     bool online=false, keyboard=false;
     uint8_t held[8]{};
 
+    // IOHIDKeyboard can issue LED updates from a callout thread. Keep the
+    // five requested values and the pending bit in one per-service word.
+    // The physical transport is owned and drained by QUP's work loop.
+    enum : uint32_t { LedBits=0x1f, LedPending=0x20, LedOpen=0x40 };
+    uint32_t ledMailbox=0;
+
     static bool contains(const uint8_t *a,unsigned end,uint8_t key) {
         for(unsigned i=2;i<end;++i) if(a[i]==key) return true;
         return false;
@@ -93,6 +99,32 @@ protected:
     UInt32 getReportInterval() override {return 8000;}
 
 public:
+    IOReturn setElementValue(UInt32 page,UInt32 usage,UInt32 value) override {
+        if(page!=8) return IOHIDEventService::setElementValue(page,usage,value);
+        if(!keyboard || vendor!=0x048d || product!=0x8987) return kIOReturnUnsupported;
+        if(usage<1 || usage>5 || value>1) return kIOReturnBadArgument;
+        if(isInactive()) return kIOReturnNotReady;
+        const uint32_t mask=1u<<(usage-1);
+        uint32_t old=__atomic_load_n(&ledMailbox,__ATOMIC_ACQUIRE);
+        while(old&LedOpen) {
+            const uint32_t next=(old&~mask) | (value?mask:0u) | LedPending;
+            if(__atomic_compare_exchange_n(&ledMailbox,&old,next,false,
+                                            __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))
+                return kIOReturnSuccess; // queued, not confirmation from the EC
+        }
+        return kIOReturnNotReady;
+    }
+    bool takeLeds(uint8_t *bits) {
+        if(!bits || isInactive()) return false;
+        // Retain the other LEDs' requested values across single-usage changes.
+        const uint32_t old=__atomic_fetch_and(&ledMailbox,~LedPending,__ATOMIC_ACQ_REL);
+        if(!(old&LedPending)) return false;
+        *bits=uint8_t(old&LedBits);
+        return true;
+    }
+    void closeLeds() {
+        __atomic_store_n(&ledMailbox,0u,__ATOMIC_RELEASE);
+    }
     bool initialize(IOService *owner,const yoga_input_session &s) {
         keyboard=s.target==YOGA_SNAP_KEYBOARD;
         auto *props=OSDictionary::withCapacity(keyboard ? 2 : 1);
@@ -117,11 +149,17 @@ public:
         return physicalOwner ? physicalOwner->getWorkLoop() : nullptr;
     }
     bool start(IOService *p) override {
-        if(p!=physicalOwner || !p->getWorkLoop() || !IOHIDEventService::start(p))
+        if(p!=physicalOwner || !p->getWorkLoop()) return false;
+        // Registration inside start can synchronously report initial LED state.
+        if(keyboard) __atomic_store_n(&ledMailbox,LedOpen,__ATOMIC_RELEASE);
+        if(!IOHIDEventService::start(p)) {
+            closeLeds();
             return false;
+        }
         online=true;return true;
     }
     void stop(IOService *p) override {
+        closeLeds();
         clearState();
         online=false;
         IOHIDEventService::stop(p);
@@ -193,6 +231,10 @@ bool yoga_event_keyboard_deliver(void *d,const yoga_input_session *s) {
     auto *device=OSDynamicCast(YogaNativeEventPointer,static_cast<IOService *>(d));
     return device && device->sendKeys(s);
 }
+bool yoga_take_pending_leds(void *d,uint8_t *bits) {
+    auto *device=OSDynamicCast(YogaNativeEventPointer,static_cast<IOService *>(d));
+    return device && device->takeLeds(bits);
+}
 void yoga_event_keyboard_stop(void *d) {yoga_event_pointer_stop(d);}
 bool yoga_event_pointer_deliver(void *d,const yoga_legacy_pointer_report *r)
 {
@@ -204,6 +246,7 @@ void yoga_event_pointer_stop(void *d)
     auto *device=OSDynamicCast(YogaNativeEventPointer,static_cast<IOService *>(d));
     if(!device) return;
     /* Release the host button state before base teardown, no physical I/O. */
+    device->closeLeds();
     device->clearState();
     (void)device->terminate(kIOServiceSynchronous);
     device->release();

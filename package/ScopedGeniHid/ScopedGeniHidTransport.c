@@ -18,6 +18,9 @@ struct guarded_bus {
     bool reading, input_only;
     uint32_t control_word;
     bool control_sent;
+    /* Nonzero only on a numbered 6-byte LED transaction. */
+    uint16_t led_tail;
+    bool led_armed, led_sent;
     uint64_t start, last;
     bool denied;
     uint32_t *first_denial;
@@ -68,7 +71,8 @@ static bool whitelist_write(const struct guarded_bus *b, uint32_t reg, uint32_t 
             const uint32_t kind=value >> GENI_OPCODE_SHIFT;
             const uint32_t device=(uint32_t)b->address << GENI_I2C_ADDR_SHIFT;
             if (b->control_word)
-                return !b->commands && value==((GENI_I2C_OP_WRITE<<GENI_OPCODE_SHIFT)|device);
+                return (!b->led_tail || b->led_armed) && !b->commands &&
+                       value==((GENI_I2C_OP_WRITE<<GENI_OPCODE_SHIFT)|device);
             if (b->input_only)
                 return !b->commands && kind==GENI_I2C_OP_READ &&
                        value==((kind<<GENI_OPCODE_SHIFT)|device);
@@ -79,10 +83,14 @@ static bool whitelist_write(const struct guarded_bus *b, uint32_t reg, uint32_t 
                    value==((kind<<GENI_OPCODE_SHIFT)|device|GENI_I2C_STOP_STRETCH);
         }
         case GENI_I2C_TX_TRANS_LEN:
+            if(b->led_tail) return !b->commands ? (!b->led_armed && value==6) :
+                                                  (b->led_sent && value==b->saved_tx);
             return b->control_word ? (b->commands ? value==b->saved_tx : value==4) :
                                       ((!b->input_only && value==2) || value==b->saved_tx);
         case GENI_I2C_RX_TRANS_LEN: return (!b->control_word && value==b->expected_rx) || value==b->saved_rx;
         case GENI_TX_FIFO:
+            if (b->led_tail) return b->commands==1 && !b->led_sent &&
+                value==(b->control_sent ? b->led_tail : b->control_word);
             if (b->control_word) return b->commands==1 && !b->control_sent && value==b->control_word;
             return !b->input_only && (b->commands & 1u) && value==b->pointer;
         default: return false;
@@ -102,7 +110,12 @@ static void donor_write(void *ctx,uint32_t reg,uint32_t value) {
         return;
     }
     if (reg==GENI_M_IRQ_EN) return;
-    if (b->control_word && reg==GENI_TX_FIFO) b->control_sent=true;
+    if (b->led_tail && reg==GENI_I2C_TX_TRANS_LEN && !b->commands)
+        b->led_armed=true;
+    if (b->control_word && reg==GENI_TX_FIFO) {
+        if (b->control_sent) b->led_sent=true;
+        b->control_sent=true;
+    }
     if (b->input_only && !b->commands && reg==GENI_I2C_RX_TRANS_LEN &&
         !b->pending_rx && value==b->expected_rx) {
         b->pending_rx=true;
@@ -284,6 +297,66 @@ static enum scoped_geni_hid_result end_transfer(struct guarded_bus *guard,struct
         guard->saved_tx!=restore_tx || guard->saved_rx!=restore_rx)
         return SCOPED_GENI_NOT_QUIESCENT;
     return SCOPED_GENI_OK;
+}
+
+enum scoped_geni_hid_result
+scoped_geni_keyboard_leds(const struct scoped_geni_hid_config *config,
+        const struct scoped_geni_hid_lease *lease,const struct scoped_geni_hid_report *report,
+        uint8_t report_id,uint8_t bits,uint32_t *first_denial)
+{
+    if(first_denial) *first_denial=0;
+    if(!config || !report || !report_id || (bits & ~0x1fu)) return SCOPED_GENI_INVALID_DESC;
+    const struct i2c_hid_desc *d=&report->descriptor;
+    const struct hid_rdesc_info *layout=&report->layout;
+    const uint16_t reg=d->output_register;
+    if(!reg || reg==UINT16_MAX || reg==config->key.hid_descriptor ||
+       reg==d->rdesc_register || reg==d->input_register || reg==d->command_register ||
+       reg==d->data_register || d->max_output<4 || d->max_output>I2C_HID_MAX_OUTPUT ||
+       !layout->numbered || layout->napps>HID_RDESC_MAX_APPS ||
+       layout->nreports>HID_RDESC_MAX_REPORTS ||
+       hid_rdesc_report_bytes(layout,HID_REPORT_INPUT,report_id)!=9 ||
+       hid_rdesc_report_bytes(layout,HID_REPORT_OUTPUT,report_id)!=2)
+        return SCOPED_GENI_INVALID_DESC;
+    bool keyboard=false, output=false;
+    for(uint32_t i=0;i<layout->napps;++i)
+        if(layout->apps[i].page==1 && layout->apps[i].usage==6) keyboard=true;
+    for(uint32_t i=0;i<layout->nreports;++i) {
+        const struct hid_report_shape *shape=&layout->reports[i];
+        if(shape->type==HID_REPORT_OUTPUT && shape->id==report_id) {
+            if(output || shape->bits<5 || shape->bits>8) return SCOPED_GENI_INVALID_DESC;
+            output=true;
+        }
+    }
+    if(!keyboard || !output) return SCOPED_GENI_INVALID_DESC;
+    uint8_t packet[6];
+    if(i2c_hid_encode_output(d,report_id,&bits,1,packet,sizeof(packet))!=sizeof(packet) ||
+       (packet[0]|(packet[1]<<8))!=reg || packet[2]!=4 || packet[3] ||
+       packet[4]!=report_id || packet[5]!=bits) return SCOPED_GENI_INVALID_DESC;
+
+    struct guarded_bus guard;
+    struct geni_i2c engine;
+    uint32_t failure=0;
+    enum scoped_geni_hid_result result=start_transfer(config,lease,SCOPED_GENI_KEYBOARD,
+        &guard,&engine,false,0,&failure,first_denial);
+    if(result!=SCOPED_GENI_OK) return result;
+    /* start_transfer only virtualized the IRQ mask. There is no physical
+     * state to restore on deferral. Never consume a queued input here. */
+    if(!tool_owns(&guard)) return SCOPED_GENI_REFUSED_IO;
+    const int attention=lease->attention ? lease->attention(lease->owner,guard.target) : -1;
+    if(!tool_owns(&guard)) return SCOPED_GENI_REFUSED_IO;
+    if(attention==1) return SCOPED_GENI_LED_DEFERRED;
+    if(attention!=0) {
+        deny(&guard,SCOPED_GENI_DENY_INITIAL_GPIO);
+        return SCOPED_GENI_REFUSED_IO;
+    }
+    if(engine.tx_fifo_words<2) return SCOPED_GENI_UNREADY;
+    guard.control_word=(4u<<16)|reg;
+    guard.led_tail=(uint16_t)(report_id|((uint16_t)bits<<8));
+    failure=geni_i2c_write(&engine,guard.address,packet,sizeof(packet),0);
+    if(guard.denied) return SCOPED_GENI_REFUSED_IO;
+    if(failure!=GENI_I2C_OK || guard.commands!=1 || !guard.control_sent || !guard.led_sent)
+        return SCOPED_GENI_FAILED_TRANSFER;
+    return end_transfer(&guard,&engine);
 }
 
 // HID-over-I2C, SET_POWER(ON) or logical RESET only. Both use a

@@ -7,6 +7,7 @@ static void wipe(uint8_t *p,uint32_t n) {
 }
 void yoga_input_stop(struct yoga_input_session *s) {
     if(!s) return;
+    s->keyboard_leds=false;
     s->precision=(struct hid_ptp_layout){0};
     if(!s->online) return;
     s->online=false;
@@ -33,7 +34,8 @@ enum yoga_snap_result yoga_input_prepare(struct yoga_input_session *s,
         lease,target,work,cap,&s->report,&s->first_denial);
     if(status==YOGA_SNAP_OK) {
         const bool bound=target==YOGA_SNAP_KEYBOARD?
-            yoga_physical_bind_keyboard(&s->route,work,s->report.descriptor.rdesc_length):
+            yoga_physical_bind_keyboard_detail(&s->route,work,s->report.descriptor.rdesc_length,
+                                               &s->keyboard_leds):
             yoga_physical_bind_pointer(&s->route,work,s->report.descriptor.rdesc_length);
         if(!bound) status=YOGA_SNAP_INVALID_DESC;
         else if(target==YOGA_SNAP_TOUCHPAD) {

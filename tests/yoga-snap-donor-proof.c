@@ -37,7 +37,7 @@ static void publisher_stop(void *p) { ((struct mock_pub *)p)->stops++; }
 
 struct lease_mock {
     bool owner;
-    bool fail_on_tx;
+    bool fail_on_tx, fail_led_tail;
     bool deny_clocks, irq_held, lose_irq_on_tx, flip_irq_on_tx;
     unsigned reads;
     unsigned writes;
@@ -60,7 +60,7 @@ static bool yoga_lab_write(void *v,uint32_t off,uint32_t value) {
     CHECK(o->owner && off!=GENI_M_IRQ_EN && off!=GENI_M_CMD_CTRL);
     ++o->writes;
     if(off==GENI_M_CMD0)++o->commands;
-    if(off==GENI_TX_FIFO && o->fail_on_tx) {
+    if(off==GENI_TX_FIFO && (o->fail_on_tx || (o->fail_led_tail && M.tx_len==6 && M.txn==1))) {
         o->owner=false;
         return false;
     }
@@ -102,8 +102,56 @@ static void stream_scroll(void *v,int32_t wheel,int32_t horizontal) {
 static uint64_t mono(void *v) {(void)v;return M.now_ns/1000u;}
 static void pause_fn(void *v,uint32_t us) {(void)v;advance_us(us);}
 #include "yoga-geni-fixture.h"
+static void led_tests(void) {
+    uint8_t descriptor[4096];
+    struct yoga_snap_report report;
+    struct lease_mock model={.owner=true};
+    struct yoga_snap_lease bus={&model,0x00b80000u,owns,yoga_lab_read,yoga_lab_write,
+                                mono,pause_fn,clocks,irq_held,yoga_attention};
+    setup(); setup_qtec();
+    kd[20]=0x8d; kd[21]=4; kd[22]=0x87; kd[23]=0x89;
+    dev_init(&KBD,0x3a,kd,qtec_kbd,sizeof(qtec_kbd));
+    KBD.powered=1; KBD.reg_desc=1;
+    CHECK(yoga_snap_probe_one(&bus,YOGA_SNAP_KEYBOARD,descriptor,sizeof(descriptor),&report)==YOGA_SNAP_OK);
+    struct yoga_physical_input route={0};
+    bool led=false;
+    CHECK(yoga_physical_bind_keyboard_detail(&route,descriptor,sizeof(qtec_kbd),&led) && led);
+    /* Identical report ID and size, but a non-LED usage page. */
+    CHECK(descriptor[30]==5 && descriptor[31]==8);
+    descriptor[31]=9;
+    route=(struct yoga_physical_input){0};
+    CHECK(yoga_physical_bind_keyboard_detail(&route,descriptor,sizeof(qtec_kbd),&led) && !led);
+    const unsigned reads=model.reads,writes=model.writes,commands=model.commands;
+    uint32_t denial=0;
+    struct yoga_snap_report bad=report;
+    bad.descriptor.product_id++;
+    CHECK(yoga_snap_write_leds(&bus,&bad,2,&denial)==YOGA_SNAP_INVALID_DESC);
+    bad=report; bad.descriptor.output_register=bad.descriptor.command_register;
+    CHECK(yoga_snap_write_leds(&bus,&bad,2,&denial)==YOGA_SNAP_INVALID_DESC);
+    bad=report; bad.descriptor.max_output=3;
+    CHECK(yoga_snap_write_leds(&bus,&bad,2,&denial)==YOGA_SNAP_INVALID_DESC);
+    bad=report;
+    for(unsigned i=0;i<bad.layout.nreports;++i)
+        if(bad.layout.reports[i].type==HID_REPORT_OUTPUT) bad.layout.reports[i].id=0x36;
+    CHECK(yoga_snap_write_leds(&bus,&bad,2,&denial)==YOGA_SNAP_INVALID_DESC);
+    CHECK(yoga_snap_write_leds(&bus,&report,0x20,&denial)==YOGA_SNAP_INVALID_DESC);
+    CHECK(model.reads==reads && model.writes==writes && !denial);
+    model.deny_clocks=true;
+    CHECK(yoga_snap_write_leds(&bus,&report,2,&denial)==YOGA_SNAP_UNREADY);
+    CHECK(denial==SCOPED_GENI_DENY_CLOCK_SOURCE && model.writes==writes);
+    model.deny_clocks=false;
+    M.irq_en=0x33c0007e; M.regs[GENI_I2C_SCL_COUNTERS/4]=0x702818;
+    CHECK(yoga_snap_write_leds(&bus,&report,2,&denial)==YOGA_SNAP_UNREADY);
+    CHECK(denial==SCOPED_GENI_DENY_IRQ_LEASE && model.writes==writes);
+    model.irq_held=true; model.fail_led_tail=true;
+    CHECK(yoga_snap_write_leds(&bus,&report,2,&denial)==YOGA_SNAP_REFUSED_IO);
+    CHECK(denial==YOGA_DENY_WRITE_CALLBACK && !model.owner && model.commands==commands+1);
+    CHECK(!KBD.outputs && !TPAD.outputs && M.active && M.txn==1);
+    puts("PASS keyboard LED identity, shape, page, register, clock, IRQ and revoked second FIFO word");
+}
 int main(void) {
     CHECK(existing_snapintosh_donor_test()==0);
+    led_tests();
     uint8_t descriptor[4096];
     struct yoga_snap_report report;
     struct lease_mock model={.owner=true};

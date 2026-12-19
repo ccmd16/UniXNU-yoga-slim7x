@@ -18,6 +18,7 @@ extern "C" __attribute__((weak,noinline)) uint64_t yoga_keyboard_handshake() { r
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_input_stage_snapshot(unsigned) { return 0; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_ptp_stage_snapshot() { return 0; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_key_edges() { return UINT64_MAX; }
+extern "C" __attribute__((weak,noinline)) uint64_t yoga_led_snapshot() { return 0; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_key_poll_snapshot() { return 0; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_key_attention_snapshot() { return 0; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_data_health() { return UINT64_MAX; }
@@ -288,6 +289,10 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
         literal(" ykb_init_rc="); decimal((init>>16)&65535);
         literal(" ykb_open="); decimal(init>>32);
         literal(" yinput_ticks="); decimal(yoga_input_ticks());
+        const uint64_t leds=yoga_led_snapshot();
+        literal(" ykb_led="); decimal(leds&65535); literal("/");
+        decimal((leds>>16)&65535); literal("/"); decimal((leds>>32)&65535);
+        literal("/"); decimal(leds>>48);
         const auto edges=yoga_key_edges();
         const auto drops=yoga_key_poll_snapshot();
         literal(" ykb_cancel="); decimal(drops&65535);

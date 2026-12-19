@@ -36,6 +36,8 @@ struct NativeKeyboardTransport {
     struct yoga_snap_lease lease{};
     bool everWrote=false, retired=false;
     uint32_t controlWord=0, initStep=0, resetAck=0;
+    uint16_t ledRegister=0, ledTail=0;
+    unsigned ledPhase=0;
     uint64_t deadline=0;
     bool sawEmpty=false, initPublished=false;
     Acquire lastClaim=Acquire::Disabled;
@@ -102,6 +104,13 @@ struct NativeKeyboardTransport {
                     input.first_denial=SCOPED_GENI_DENY_CLOCK_SOURCE;
                 return false;
             }
+            if(x->ledTail) {
+                if(x->ledPhase!=1 || x->controlWord ||
+                   dev!=(YOGA_BOARD_KBD_ADDRESS<<GENI_I2C_ADDR_SHIFT) ||
+                   value!=((GENI_I2C_OP_WRITE<<GENI_OPCODE_SHIFT)|dev)) return false;
+                x->ledPhase=2;
+                break;
+            }
             if(x->controlWord) {
                 if(dev!=(YOGA_BOARD_KBD_ADDRESS<<GENI_I2C_ADDR_SHIFT) ||
                    value!=((GENI_I2C_OP_WRITE<<GENI_OPCODE_SHIFT)|dev)) return false;
@@ -115,13 +124,25 @@ struct NativeKeyboardTransport {
             if(!value || (value & ~GENI_IRQ_EVENTS)) return false;
             break;
         case GENI_I2C_TX_TRANS_LEN:
+            if(x->ledTail) {
+                if(x->ledPhase==0 && value==6) x->ledPhase=1;
+                else if(x->ledPhase!=4 || value!=x->origTx) return false;
+                break;
+            }
             if(value!=(x->controlWord?4u:2u) && value!=x->origTx) return false;
             break;
         case GENI_I2C_RX_TRANS_LEN:
+            if(x->ledTail && (x->ledPhase!=4 || value!=x->origRx)) return false;
             if(!value && value!=x->origRx) return false;
             if(value>I2C_HID_MAX_RDESC && value!=x->origRx) return false;
             break;
         case GENI_TX_FIFO:
+            if(x->ledTail) {
+                if(x->ledPhase==2 && value==((4u<<16)|x->ledRegister)) x->ledPhase=3;
+                else if(x->ledPhase==3 && value==x->ledTail) x->ledPhase=4;
+                else return false;
+                break;
+            }
             if(x->controlWord ? value!=x->controlWord : value>UINT16_MAX) return false;
             break;
         default:return false;
@@ -193,6 +214,7 @@ struct NativeKeyboardTransport {
                             yoga_event_keyboard_deliver,yoga_event_keyboard_stop};
 #endif
         auto result=yoga_keyboard_worker_start(&worker,&lease,&pub,descriptor,sizeof(descriptor));
+        if(result==YOGA_SNAP_OK) ledRegister=worker.input.report.descriptor.output_register;
 #if defined(YOGA_RELATIVE_EVENT_TRIAL)
         if(result==YOGA_SNAP_OK && usePointer) {
             pair.selected=YOGA_SNAP_TOUCHPAD;
@@ -202,6 +224,35 @@ struct NativeKeyboardTransport {
         }
 #endif
         if(result!=YOGA_SNAP_OK) stopSerialized(false);
+        return result;
+    }
+    // Only the existing serialized bus owner may call this. Keep the LED
+    // envelope separate from firmware handoff and keyboard control commands.
+    enum yoga_snap_result writeLeds(uint8_t bits,uint32_t *firstDenial) {
+        if(firstDenial) *firstDenial=0;
+        auto &input=worker.input;
+        if(retired || !input.online || !input.route.keyboard_ready || input.owner!=&lease ||
+           input.target!=YOGA_SNAP_KEYBOARD || controlWord || ledTail || !exclusive(this))
+            return YOGA_SNAP_UNOWNED;
+        if(!input.keyboard_leds || ledRegister!=input.report.descriptor.output_register ||
+           (bits&~0x1fu))
+            return YOGA_SNAP_INVALID_DESC;
+#if defined(YOGA_RELATIVE_EVENT_TRIAL)
+        if(usePointer && (!pointer.input.online || pair.retired || initStep<4))
+            return YOGA_SNAP_UNOWNED;
+        const auto prior=pair.selected;
+        pair.selected=YOGA_SNAP_KEYBOARD;
+#endif
+        ledPhase=0;
+        ledTail=uint16_t(YOGA_QTEC_LED_ID | (uint16_t(bits)<<8));
+        auto result=yoga_snap_write_leds(&lease,&input.report,bits,firstDenial);
+        if(result==YOGA_SNAP_OK && ledPhase!=4) result=YOGA_SNAP_FAILED_TRANSFER;
+        ledTail=0;
+        ledPhase=0;
+#if defined(YOGA_RELATIVE_EVENT_TRIAL)
+        if(result==YOGA_SNAP_OK || result==YOGA_SNAP_INVALID_DESC ||
+           result==YOGA_SNAP_LED_DEFERRED) pair.selected=prior;
+#endif
         return result;
     }
     yoga_input_session &currentInput() {

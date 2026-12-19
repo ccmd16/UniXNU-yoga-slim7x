@@ -5,6 +5,8 @@
 using UInt32=uint32_t;
 using SInt32=int32_t;
 using IOOptionBits=uint32_t;
+using IOReturn=int;
+enum { kIOReturnSuccess=0,kIOReturnUnsupported=1,kIOReturnBadArgument=2,kIOReturnNotReady=3 };
 constexpr unsigned kIOServiceSynchronous=1,kIOServiceRegisteredState=2;
 static constexpr const char *kIOHIDBuiltInKey="Built-In";
 inline bool kOSBooleanTrue=true;
@@ -13,6 +15,8 @@ struct Model {
     unsigned attach=0, starts=0, stops=0, reg=0, n=0;
     uint64_t clock=0;
     bool allowStart=true, delayed=true, suppress=false;
+    bool initialLED=false;
+    unsigned forwarded=0;
     bool *revokeOnStart=nullptr;
     ModelEvent events[16]{};
 };
@@ -31,6 +35,7 @@ struct OSDictionary {
 class IOWorkLoop {};
 class IOService {
     IOService *provider=nullptr;
+    unsigned refs=1;
     unsigned state=0;
     bool inactive=false,pending=false;
 public:
@@ -41,9 +46,9 @@ public:
     virtual void stop(IOService *) {}
     bool attach(IOService *p) {assert(p && !provider);provider=p;++model.attach;return true;}
     void detach(IOService *p) {assert(provider==p);provider=nullptr;--model.attach;}
-    bool isInactive() const {return inactive;}
+    bool isInactive() const {return __atomic_load_n(&inactive,__ATOMIC_ACQUIRE);}
     bool terminate(unsigned policy) {
-        assert(policy==kIOServiceSynchronous && provider); inactive=true;
+        assert(policy==kIOServiceSynchronous && provider); __atomic_store_n(&inactive,true,__ATOMIC_RELEASE);
         stop(provider);detach(provider);return true;
     }
     unsigned getState() const {return state;}
@@ -54,11 +59,12 @@ public:
         else state|=kIOServiceRegisteredState;
     }
     void finishMatching() {
-        assert(pending && !inactive);
+        assert(pending && !isInactive());
         pending=false;
         state|=kIOServiceRegisteredState;
     }
-    void release() {delete this;}
+    void retain() {++refs;}
+    void release() {assert(refs);if(!--refs) delete this;}
 };
 class IOHIDEventService : public IOService {
 protected:
@@ -82,6 +88,10 @@ protected:
         assert(!opts && !axis2 && !axis3 && model.n<16);model.events[model.n++]={1,t,axis1,0,0};
     }
 public:
+    virtual IOReturn setElementValue(UInt32,UInt32,UInt32) {
+        ++model.forwarded;
+        return kIOReturnUnsupported;
+    }
     bool init(OSDictionary *properties) {return properties;}
     bool start(IOService *p) override {
         assert(getWorkLoop() && (getPrimaryUsage()==2 || getPrimaryUsage()==6) && getPrimaryUsagePage()==1 &&
@@ -90,6 +100,7 @@ public:
         // The pinned EventService base requests asynchronous registration.
         // The registered state may be observable only after start returns.
         if(!model.suppress) registerService();
+        if(model.initialLED) assert(setElementValue(8,2,1)==kIOReturnSuccess);
         if(model.revokeOnStart) *model.revokeOnStart=false;
         ++model.starts;return true;
     }

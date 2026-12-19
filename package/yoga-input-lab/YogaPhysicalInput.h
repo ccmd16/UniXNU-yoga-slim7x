@@ -13,6 +13,8 @@ struct yoga_physical_input {
 };
 /* Actual hardware descriptor required. No I²C I/O or input registration. */
 bool yoga_physical_bind_keyboard(struct yoga_physical_input *, const uint8_t *, uint32_t);
+bool yoga_physical_bind_keyboard_detail(struct yoga_physical_input *,const uint8_t *,uint32_t,
+                                        bool *keyboard_leds);
 bool yoga_physical_bind_pointer(struct yoga_physical_input *, const uint8_t *, uint32_t);
 /* Wire frames include a two-byte little-endian length. Events go only to a
  * separately verified physical input publisher; never print report bytes. */

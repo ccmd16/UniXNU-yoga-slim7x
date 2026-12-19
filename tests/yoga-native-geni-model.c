@@ -11,7 +11,7 @@ void fixture_reset(void) {
     M.irq_en=0x33c0007e;
     M.regs[GENI_I2C_SCL_COUNTERS/4]=0x702818;
     setup_qtec();
-    kd[20]=0x8d;kd[21]=0x04;
+    kd[20]=0x8d;kd[21]=0x04;kd[22]=0x87;kd[23]=0x89;
     dev_init(&KBD,0x3a,kd,qtec_kbd,sizeof(qtec_kbd));
     KBD.powered=1;KBD.reg_desc=1;
 }
@@ -37,6 +37,15 @@ uint32_t fixture_line(int pointer) {
 void fixture_controls(void) {
     CHECK(KBD.power_on==2 && KBD.resets==1 && !KBD.power_sleep);
     CHECK(!TPAD.power_on && !TPAD.resets && !TPAD.power_sleep);
+}
+void fixture_led(unsigned count,unsigned mask) {
+    CHECK(KBD.outputs==count && !TPAD.outputs && !KBD.resets && !KBD.power_on);
+    CHECK(!M.active && !M.txn && !M.rxn && M.irq_en==0x33c0007e);
+    /* The donor's KBD.leds only models its A16 report ID 0x36. Inspect
+     * the actual wire bytes consumed by the modeled GENI engine instead. */
+    CHECK(M.addr==0x3a && !M.stretch && M.done_bytes==6 &&
+          le16(M.wbuf)==KBD.reg_output && le16(M.wbuf+2)==4 &&
+          M.wbuf[4]==0x32 && M.wbuf[5]==mask);
 }
 uint32_t fixture_read(uint32_t off) {return io_read32(&M,off);}
 void fixture_write(uint32_t off,uint32_t v) {

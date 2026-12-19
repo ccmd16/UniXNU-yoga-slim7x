@@ -38,7 +38,8 @@ struct scoped_geni_hid_lease {
 enum scoped_geni_hid_result {
     SCOPED_GENI_OK=0, SCOPED_GENI_UNOWNED, SCOPED_GENI_UNREADY,
     SCOPED_GENI_FAILED_TRANSFER, SCOPED_GENI_INVALID_DESC, SCOPED_GENI_REFUSED_IO,
-    SCOPED_GENI_NOT_QUIESCENT, SCOPED_GENI_ALREADY_ATTEMPTED, SCOPED_GENI_NO_ATTENTION
+    SCOPED_GENI_NOT_QUIESCENT, SCOPED_GENI_ALREADY_ATTEMPTED, SCOPED_GENI_NO_ATTENTION,
+    SCOPED_GENI_LED_DEFERRED
 };
 /* Successful idle outcomes have no refusal; report where GPIO went inactive. */
 enum scoped_geni_hid_idle {
@@ -54,6 +55,12 @@ struct scoped_geni_hid_report {
 enum scoped_geni_hid_result
 scoped_geni_keyboard_control(const struct scoped_geni_hid_config *,const struct scoped_geni_hid_lease *,
                              const struct i2c_hid_desc *, bool reset, uint32_t *first_denial);
+/* Only a board-authorized, numbered keyboard LED output. DEFERRED means
+ * input had priority, with no command or transfer-length write issued. */
+enum scoped_geni_hid_result
+scoped_geni_keyboard_leds(const struct scoped_geni_hid_config *,const struct scoped_geni_hid_lease *,
+                         const struct scoped_geni_hid_report *,uint8_t report_id,
+                         uint8_t bits,uint32_t *first_denial);
 /* Same operation with a caller-owned first-failure code. No report ABI change. */
 enum scoped_geni_hid_result
 scoped_geni_hid_probe_diagnostic(const struct scoped_geni_hid_config *,const struct scoped_geni_hid_lease *,

@@ -62,6 +62,34 @@ inline uint64_t xr10FlushBytes(uintptr_t address, uint64_t mapped, uint64_t allo
     return mapped;
 }
 
+// b3a8 colour is BGR10_XR. Match the 83ED GOP reference transfer
+// (sqlsec/Snapdragon-Hackintosh X1EGopDisplay.cpp, 5057ceb0).
+// Clamp headroom and footroom before packing to the 8-bit SDR raster.
+constexpr uint32_t xr10Byte(uint32_t x) {
+    return x<=384 ? 0 : x>=894 ? 255 : (x-384)/2;
+}
+struct Xr10Levels {
+    // Each entry represents a pair of XR codes. Pre-position each channel
+    // once at compile time, including opaque alpha. One shared 6 KiB table.
+    uint32_t blue[512]{}, green[512]{}, red[512]{};
+    constexpr Xr10Levels() {
+        for(unsigned i=0;i<512;++i) {
+            const uint32_t v=xr10Byte(2*i);
+            blue[i]=v;
+            green[i]=v<<8;
+            red[i]=0xff000000u|(v<<16);
+        }
+    }
+};
+inline constexpr Xr10Levels xr10Levels{};
+inline uint32_t xr10Pixel(uint32_t p) {
+    return xr10Levels.red[(p>>21)&511u] | xr10Levels.green[(p>>11)&511u] |
+           xr10Levels.blue[(p>>1)&511u];
+}
+inline uint64_t xr10Pair(uint64_t p) {
+    return xr10Pixel(uint32_t(p)) | (uint64_t(xr10Pixel(uint32_t(p>>32)))<<32);
+}
+
 // The shadow stores the last pixels written to the same GOP surface.
 // Keep the volatile, 32-bit stores used by the original scanout mapping.
 inline uint64_t copyXr10Rows(volatile uint32_t *destination, uint64_t destinationBytes,
@@ -86,10 +114,7 @@ inline uint64_t copyXr10Rows(volatile uint32_t *destination, uint64_t destinatio
         if (shadowValid) {
             for (; width - x >= 2; x += 2) {
                 const uint64_t p = uint64_t(in[x]) | (uint64_t(in[x + 1]) << 32);
-                const uint64_t colors = 0xff000000ff000000ull |
-                    ((p >> 2) & 0x000000ff000000ffull) |
-                    ((p >> 4) & 0x0000ff000000ff00ull) |
-                    ((p >> 6) & 0x00ff000000ff0000ull);
+                const uint64_t colors = xr10Pair(p);
                 const uint64_t old = uint64_t(prior[x]) | (uint64_t(prior[x + 1]) << 32);
                 const uint64_t delta = old ^ colors;
                 if (!delta) continue;
@@ -107,8 +132,7 @@ inline uint64_t copyXr10Rows(volatile uint32_t *destination, uint64_t destinatio
         }
         for (; x < width; ++x) {
             const uint32_t p = in[x];
-            const uint32_t color = 0xff000000u | ((p >> 2) & 0xffu) |
-                                   ((p >> 4) & 0xff00u) | ((p >> 6) & 0xff0000u);
+            const uint32_t color = xr10Pixel(p);
             if (shadowValid && prior[x] == color) continue;
             out[x] = color;
             if (prior) prior[x] = color;
@@ -137,8 +161,8 @@ struct Xr10ShadowLayout {
 };
 
 // Alternative shadow representation: store packed XR10, not the converted
-// BGRA. The mask excludes component low bits and the unused top two bits,
-// making a zero delta exactly equivalent to unchanged BGRA output.
+// BGRA. The mask excludes only the lowest bit per component and the unused top two bits,
+// so zero delta guarantees unchanged BGRA. Clipped values may be rewritten.
 template <bool denseHint>
 inline uint64_t copyXr10RawShadowImpl(volatile uint32_t *destination, uint64_t destinationBytes,
                                   uint64_t destinationStride, const uint32_t *source,
@@ -149,7 +173,7 @@ inline uint64_t copyXr10RawShadowImpl(volatile uint32_t *destination, uint64_t d
         (reinterpret_cast<uintptr_t>(source) & 3u) ||
         !xr10RowLayout(destinationStride, destinationBytes, width, height) ||
         !xr10RowLayout(sourceStride, sourceBytes, width, height)) return UINT64_MAX;
-    constexpr uint32_t mask = (0x3fcu << 20) | (0x3fcu << 10) | 0x3fcu;
+    constexpr uint32_t mask = (0x3feu << 20) | (0x3feu << 10) | 0x3feu;
     constexpr uint64_t maskPair = uint64_t(mask) * 0x100000001ull;
     uint64_t stored = 0;
     for (uint32_t y = 0; y < height; ++y) {
@@ -166,16 +190,12 @@ inline uint64_t copyXr10RawShadowImpl(volatile uint32_t *destination, uint64_t d
 #endif
         };
         auto write = [&](uint32_t x, uint32_t p) {
-            out[x] = 0xff000000u | ((p >> 2) & 0xffu) |
-                      ((p >> 4) & 0xff00u) | ((p >> 6) & 0xff0000u);
+            out[x] = xr10Pixel(p);
             prior[x] = p;
             ++stored;
         };
         auto writePair = [&](uint32_t x, uint64_t p) {
-            const uint64_t c = 0xff000000ff000000ull |
-                ((p >> 2) & 0x000000ff000000ffull) |
-                ((p >> 4) & 0x0000ff000000ff00ull) |
-                ((p >> 6) & 0x00ff000000ff0000ull);
+            const uint64_t c = xr10Pair(p);
             out[x]=uint32_t(c);
             out[x+1]=uint32_t(c>>32);
             prior[x]=uint32_t(p);
@@ -234,7 +254,7 @@ inline bool xr10LooksDense(const uint32_t *in,const uint32_t *prior) {
     unsigned changed=0;
     for(unsigned i=0;i<23;++i) {
         const auto at=(i*80+40)*2944+1472;
-        if(((in[at]^prior[at])&0x3fcff3fcu) && ++changed>=6) return true;
+        if(((in[at]^prior[at])&0x3feffbfeu) && ++changed>=6) return true;
     }
     return false;
 }
@@ -243,7 +263,7 @@ inline bool xr10LooksDense(const uint32_t *in,const uint32_t *prior) {
 // changed. This is an optimization hint, never a correctness predicate.
 inline bool xr10NearFullStripe(const uint32_t *src,const uint32_t *prior) {
     constexpr unsigned width=2944, rows=80, count=width*rows, samples=192;
-    constexpr uint32_t visible=0x3fcff3fcu;
+    constexpr uint32_t visible=0x3feffbfeu;
     for(unsigned i=0;i<samples;++i) {
         const unsigned offset=i*(count/samples)+((i*1171u)%(count/samples));
         if (!((src[offset]^prior[offset])&visible)) return false;

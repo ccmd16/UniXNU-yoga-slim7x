@@ -12,7 +12,7 @@ inline bool xr10SamplesMatch(const volatile uint32_t *pixels,uint64_t pitch,cons
     if(!pixels || !prior || pitch<2944*4 || pitch>UINT32_MAX || (pitch&3)) return false;
     for(unsigned i=0;i<23;++i) {
         const unsigned y=i*80+40;
-        if((pixels[y*(pitch/4)+1472]^prior[y*2944+1472])&0x3fcff3fcu) return false;
+        if((pixels[y*(pitch/4)+1472]^prior[y*2944+1472])&0x3feffbfeu) return false;
     }
     return true;
 }

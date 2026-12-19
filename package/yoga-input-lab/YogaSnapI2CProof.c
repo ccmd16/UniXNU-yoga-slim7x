@@ -8,6 +8,18 @@
 #include "../ScopedGeniHid/ScopedGeniHidTransport.c"
 
 enum yoga_snap_result
+yoga_snap_write_leds(const struct yoga_snap_lease *lease,const struct yoga_snap_report *report,
+                     uint8_t bits,uint32_t *first_denial) {
+    if(first_denial) *first_denial=0;
+    /* 83ED QTEC0001 keyboard TLC, HID Usage Page 8, usages 1..5.
+     * Do not reuse the A16 fixture's VID/PID or report ID. */
+    if(!report || report->descriptor.vendor_id!=0x048du ||
+       report->descriptor.product_id!=0x8987u) return YOGA_SNAP_INVALID_DESC;
+    return scoped_geni_keyboard_leds(&yoga_qup_board_config,lease,report,
+                                    YOGA_QTEC_LED_ID,bits,first_denial);
+}
+
+enum yoga_snap_result
 yoga_snap_probe_one_diagnostic(const struct yoga_snap_lease *lease,enum yoga_snap_hid_target target,
                     uint8_t *desc,uint32_t cap,struct yoga_snap_report *out,uint32_t *phase) {
     return scoped_geni_hid_probe_diagnostic(&yoga_qup_board_config,lease,target,desc,cap,out,phase);

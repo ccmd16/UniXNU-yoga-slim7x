@@ -26,6 +26,8 @@
 #define YOGA_SNAP_NOT_QUIESCENT SCOPED_GENI_NOT_QUIESCENT
 #define YOGA_SNAP_ALREADY_ATTEMPTED SCOPED_GENI_ALREADY_ATTEMPTED
 #define YOGA_SNAP_NO_ATTENTION SCOPED_GENI_NO_ATTENTION
+#define YOGA_SNAP_LED_DEFERRED SCOPED_GENI_LED_DEFERRED
+#define YOGA_QTEC_LED_ID 0x32u
 #define YOGA_DENY_NONE SCOPED_GENI_DENY_NONE
 #define YOGA_DENY_GUARD_READ SCOPED_GENI_DENY_GUARD_READ
 #define YOGA_DENY_WRITE_POLICY SCOPED_GENI_DENY_WRITE_POLICY
@@ -38,6 +40,9 @@
 #define YOGA_DENY_WRITE_CALLBACK SCOPED_GENI_DENY_WRITE_CALLBACK
 #define YOGA_DENY_TIMEOUT_GUARD SCOPED_GENI_DENY_TIMEOUT_GUARD
 
+enum yoga_snap_result
+yoga_snap_write_leds(const struct yoga_snap_lease *,const struct yoga_snap_report *,
+                     uint8_t bits,uint32_t *first_denial);
 enum yoga_snap_result
 yoga_snap_probe_one_diagnostic(const struct yoga_snap_lease *,enum yoga_snap_hid_target,
                      uint8_t *,uint32_t,struct yoga_snap_report *,uint32_t *);

@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "YogaQup0KeyboardNative.h"
+#include "YogaLedPump.h"
 #include <IOKit/IOCommandGate.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOWorkLoop.h>
@@ -22,7 +23,10 @@ static uint32_t gYogaKbdFrames=0;
 static uint64_t gYogaKeyPoll;
 static uint64_t gYogaKeyAttention;
 static uint32_t keyboardInit,openFrames;
-static uint64_t pairTicks;
+static uint64_t pairTicks,ledStats;
+extern "C" uint64_t yoga_led_snapshot() {
+    return __atomic_load_n(&ledStats,__ATOMIC_ACQUIRE);
+}
 extern "C" uint64_t yoga_input_ticks() {
     return __atomic_load_n(&pairTicks,__ATOMIC_ACQUIRE);
 }
@@ -73,6 +77,26 @@ class YogaQup0KeyboardOwner final : public IOService {
     IOCommandGate *command=nullptr;
     bool timerAdded=false,commandAdded=false,attempted=false,stopping=false;
     unsigned activeTicks=0;
+#if defined(YOGA_RELATIVE_EVENT_TRIAL)
+    YogaLedPump leds;
+    bool pumpLeds() {
+        if(!device.usePointer || !device.worker.device || device.initStep!=6) return true;
+        uint8_t bits=0;
+        const bool change=yoga_take_pending_leds(device.worker.device,&bits);
+        if(!change && !leds.attempts) return true;
+        auto &key=device.worker.input;
+        const unsigned result=leds.tick(change,bits,[&](uint8_t value) {
+            return device.writeLeds(value,&key.first_denial);
+        },YOGA_SNAP_OK,YOGA_SNAP_LED_DEFERRED,YOGA_SNAP_INVALID_DESC);
+        __atomic_store_n(&ledStats,leds.counters(),__ATOMIC_RELEASE);
+        if(result==YOGA_SNAP_OK) return true;
+        device.pair.selected=YOGA_SNAP_KEYBOARD;
+        device.pair.retired=true;
+        key.retire_reason=uint32_t(YOGA_IR_TRANSPORT)+result;
+        device.stopSerialized(false);
+        return false;
+    }
+#endif
 
     void recordInputStages() {
         __atomic_store_n(&inputStage[0],yoga_input_counts_snapshot(&device.worker.input),__ATOMIC_RELEASE);
@@ -132,7 +156,10 @@ class YogaQup0KeyboardOwner final : public IOService {
                 }
                 return;
             }
-            const auto result=owner->device.pollSerialized();
+            auto result=owner->device.pollSerialized();
+#if defined(YOGA_RELATIVE_EVENT_TRIAL)
+            if(result!=YOGA_INPUT_RETIRED && !owner->pumpLeds()) result=YOGA_INPUT_RETIRED;
+#endif
             __atomic_add_fetch(&pairTicks,1,__ATOMIC_RELEASE);
             owner->recordInputStages();
             const auto &k=owner->device.worker.input;

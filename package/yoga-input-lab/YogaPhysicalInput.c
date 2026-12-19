@@ -13,10 +13,10 @@ struct globals {
 };
 struct locals {
     uint32_t min, max, mask, count, first;
-    bool ranged, range_ended, on_page;
+    bool ranged, range_ended, on_page, bad_led_order;
 };
 
-static bool key_layout(const uint8_t *d, uint32_t len) {
+static bool key_layout(const uint8_t *d, uint32_t len,bool *keyboard_leds) {
     struct hid_rdesc_info info;
     if (hid_rdesc_parse(d,len,&info)!=HID_RDESC_OK ||
         hid_rdesc_report_bytes(&info,HID_REPORT_INPUT,YOGA_KEY_ID)!=YOGA_KEY_BYTES)
@@ -25,6 +25,8 @@ static bool key_layout(const uint8_t *d, uint32_t len) {
     struct locals local={.on_page=true};
     unsigned depth=0, sp=0, field=0;
     bool in_keyboard=false;
+    unsigned led_bits=0;
+    bool led_ok=hid_rdesc_report_bytes(&info,HID_REPORT_OUTPUT,YOGA_KEY_ID)==2;
     for (unsigned i=0; i<len;) {
         const unsigned pre=d[i++], typ=(pre>>2)&3u, tag=pre>>4;
         if (pre==0xfe) return false;
@@ -48,6 +50,7 @@ static bool key_layout(const uint8_t *d, uint32_t len) {
             if(tag==0) {
                 if (!local.count) local.first=v;
                 ++local.count;
+                if (v!=led_bits+local.count) local.bad_led_order=true;
                 if (v<0xe0u || v>0xe7u || v!=0xdfu+local.count) local.on_page=false;
                 else local.mask|=1u<<(v-0xe0u);
             } else if(tag==1) {local.min=v;local.ranged=true;}
@@ -60,6 +63,22 @@ static bool key_layout(const uint8_t *d, uint32_t len) {
             } else if(tag==12) {
                 if (!depth) return false;
                 if (!--depth) in_keyboard=false;
+            } else if(tag==9 && g.report==YOGA_KEY_ID && led_ok) {
+                /* An Output of the right length may be vendor data. Only
+                 * accept ordered LED usages 1..5 then optional padding.
+                 * Unsupported output must never suppress keyboard input. */
+                if(!in_keyboard || !g.size || !g.count || g.size>8 || g.count>8 ||
+                   g.size*g.count>8-led_bits) led_ok=false;
+                else if(v&1u) led_ok=led_bits>=5;
+                else {
+                    const bool range=local.ranged && local.range_ended && !local.count &&
+                        local.min==led_bits+1 && local.max==led_bits+g.count;
+                    const bool list=!local.ranged && !local.range_ended &&
+                        local.count==g.count && !local.bad_led_order;
+                    led_ok=v==2 && g.page==8 && g.size==1 && !g.min && g.max==1 &&
+                           led_bits+g.count<=5 && (range || list);
+                }
+                if(led_ok) led_bits+=g.size*g.count;
             } else if(tag==8 && g.report==YOGA_KEY_ID) {
                 if(!in_keyboard) return false;
                 if(field==0) {
@@ -82,12 +101,21 @@ static bool key_layout(const uint8_t *d, uint32_t len) {
             local=(struct locals){.on_page=true};
         }
     }
-    return depth==0 && sp==0 && field==3;
+    if(depth || sp || field!=3) return false;
+    if(keyboard_leds) *keyboard_leds=led_ok && led_bits>=5;
+    return true;
 }
 
 bool yoga_physical_bind_keyboard(struct yoga_physical_input *state,const uint8_t *d,uint32_t len) {
+    return yoga_physical_bind_keyboard_detail(state,d,len,0);
+}
+
+bool yoga_physical_bind_keyboard_detail(struct yoga_physical_input *state,const uint8_t *d,
+                                        uint32_t len,bool *keyboard_leds) {
     /* The caller must release current held keys before rebinding or detaching. */
-    if(!state || state->keyboard_ready || !d || !len || len>I2C_HID_MAX_RDESC || !key_layout(d,len)) return false;
+    if(keyboard_leds) *keyboard_leds=false;
+    if(!state || state->keyboard_ready || !d || !len || len>I2C_HID_MAX_RDESC ||
+       !key_layout(d,len,keyboard_leds)) return false;
     state->keys=(struct hid_kbd_state){0};
     state->keyboard_ready=true;
     return true;

@@ -27,11 +27,11 @@ int main() {
     assert(!yoga::queryColour(nullptr).valid(2944,1840,n));
     static uint32_t src[1840*3072],prior[1840*2944];
     constexpr unsigned row=1800;
-    src[row*3072+1472]=3;
+    src[row*3072+1472]=1;
     assert(yoga::xr10SamplesMatch(src,12288,prior));
-    src[row*3072+1472]=4;
+    src[row*3072+1472]=2;
     assert(!yoga::xr10SamplesMatch(src,12288,prior));
-    prior[row*2944+1472]=4;
+    prior[row*2944+1472]=2;
     assert(yoga::xr10SamplesMatch(src,12288,prior));
     assert(!yoga::xr10SamplesMatch(src,11775,prior));
     std::puts("PASS b3a8 base, plane offset, padded pitch, truncation, no inferred stride");

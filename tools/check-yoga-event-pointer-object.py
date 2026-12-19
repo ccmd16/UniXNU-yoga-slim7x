@@ -66,6 +66,9 @@ def verify(obj,witness,receipt,profile_name):
                        "expected native dispatch slot is intercepted")
     own={index for index,(name,_) in enumerate(actual) if "22YogaNativeEventPointer" in name}
     ABI["require"](own and relative not in own and wheel not in own,"unexpected override in pointing dispatch")
+    ABI["require"](len(own)==16 and actual[285]==("__ZN22YogaNativeEventPointer15setElementValueEjjj",0xe604)
+                   and actual[286]==("__ZN17IOHIDEventService15getElementValueEjj",0x8660),
+                   "wrong keyboard LED hook or inherited query")
     controls={str(i):actual[i][0] for i in profile["inheritance_controls"]}
     ABI["require"](not own.intersection(profile["inheritance_controls"]),
                    "unexpected local override in inherited controls")

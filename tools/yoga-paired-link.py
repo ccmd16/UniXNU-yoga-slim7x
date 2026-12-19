@@ -153,6 +153,13 @@ def verify(data, record, audit, plan):
     keys={"_yoga_event_keyboard_"+op for op in ("start","deliver","stop")}
     need(report.get("event_keyboard_callbacks")==sorted(keys) and
          symbols(data,kernel,keys).keys()==keys, "missing event keyboard callbacks")
+    led="_yoga_take_pending_leds"
+    method="__ZN22YogaNativeEventPointer15setElementValueEjjj"
+    stock_led="__ZN17IOHIDEventService15setElementValueEjjj"
+    led_targets=symbols(data,kernel,{led,method})
+    need(report.get("event_led_callback")==led and led in report["owner_imports"]
+         and set(led_targets)=={led,method} and all(v[1]==b"__TEXT_EXEC" for v in led_targets.values())
+         and stock_led in plan["event_bindings"], "LED callbacks or base fallback missing")
     callbacks = {n for row in report["paired_callbacks"].values() for n in row.values()}
     need(len(callbacks) == 6 and symbols(data,kernel,callbacks).keys() == callbacks, "missing paired callbacks")
     origin = next(unpack_from("<Q", raw, 24)[0] for cmd, raw in mach["commands"](data, 0)
@@ -165,6 +172,11 @@ def verify(data, record, audit, plan):
         native = words(data,kernel,name,count)
         parent = words(data,hid,base,count)
         slots = abi["slots"](obj.read_bytes(),count,table=name)
+        if name==pointer:
+            need(slots[285]==(method,0xe604) and
+                 (native[285]&0x3fffffff)+origin==led_targets[method][0] and
+                 (parent[285]&0x3fffffff)+origin==int(plan["event_bindings"][stock_led],16),
+                 "wrong paired LED implementation or parent target")
         methods = {n for n,_ in slots if name[5:] not in n}
         targets = symbols(data,kernel,methods)
         # Format 8 chain deltas depend on the table location.
@@ -182,4 +194,4 @@ def verify(data, record, audit, plan):
                 need((child ^ inherited) & 0x3fffffff == 0, f"{name} inherited {i}: {n}")
         print(f"Verified {name}: {count} slots, including native Dispatch at 16")
     return dict(paired_dispatch_verified=True, paired_callbacks=6, event_keyboard_callbacks=3, event_slots=326,
-                event_branches=58, plane_getters=len(PLANE), runtime_qualified=False)
+                event_led_slot=285, event_branches=58, plane_getters=len(PLANE), runtime_qualified=False)

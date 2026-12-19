@@ -4,10 +4,69 @@
 #include "YogaNativeEventPointer.h"
 #include <cstdio>
 #include <cstring>
+#include <atomic>
+#include <thread>
 
 Model model;
 extern "C" uint64_t yoga_key_edges();
 bool owns(void *p) {return p && *static_cast<bool *>(p);}
+
+static IOHIDEventService *event(void *device) {
+    return static_cast<IOHIDEventService *>(static_cast<IOService *>(device));
+}
+
+static void testLeds(IOService &owner,yoga_input_session &s) {
+    model=Model{};
+    s.online=false;
+    s.report.descriptor.vendor_id=0x048d;
+    s.report.descriptor.product_id=0x8986;
+    auto *other=yoga_event_keyboard_start(&owner,&s);
+    uint8_t bits=0xee;
+    assert(other && event(other)->setElementValue(8,2,1)==kIOReturnUnsupported);
+    assert(!yoga_take_pending_leds(other,&bits) && bits==0xee);
+    yoga_event_keyboard_stop(other);
+    model.initialLED=true;
+    s.report.descriptor.product_id=0x8987;
+    auto *d=yoga_event_keyboard_start(&owner,&s);
+    auto *kbd=event(d);
+    assert(d && !yoga_take_pending_leds(nullptr,&bits) && !yoga_take_pending_leds(&owner,&bits));
+    assert(!yoga_take_pending_leds(d,nullptr) && yoga_take_pending_leds(d,&bits) && bits==2);
+    assert(!yoga_take_pending_leds(d,&bits));
+    assert(kbd->setElementValue(7,2,1)==kIOReturnUnsupported && model.forwarded==1);
+    assert(kbd->setElementValue(8,0,1)==kIOReturnBadArgument);
+    assert(kbd->setElementValue(8,6,1)==kIOReturnBadArgument);
+    assert(kbd->setElementValue(8,2,2)==kIOReturnBadArgument);
+    assert(!yoga_take_pending_leds(d,&bits));
+    // IOHIDKeyboard may send an initial resync followed by the true value.
+    assert(kbd->setElementValue(8,1,1)==kIOReturnSuccess);
+    assert(kbd->setElementValue(8,2,0)==kIOReturnSuccess);
+    assert(kbd->setElementValue(8,2,1)==kIOReturnSuccess);
+    assert(yoga_take_pending_leds(d,&bits) && bits==3 && !yoga_take_pending_leds(d,&bits));
+    assert(kbd->setElementValue(8,2,0)==kIOReturnSuccess);
+    assert(yoga_take_pending_leds(d,&bits) && bits==1);
+    assert(kbd->setElementValue(8,1,0)==kIOReturnSuccess);
+    assert(yoga_take_pending_leds(d,&bits) && bits==0);
+    std::thread producers[5];
+    for(unsigned i=0;i<5;++i) producers[i]=std::thread([kbd,i] {
+        for(unsigned n=0;n<512;++n) assert(kbd->setElementValue(8,i+1,n&1)==kIOReturnSuccess);
+    });
+    for(auto &t:producers) t.join();
+    assert(yoga_take_pending_leds(d,&bits) && bits==31);
+    // The callout holds its own reference while owner teardown runs.
+    kbd->retain();
+    std::atomic<bool> ready{false};
+    std::thread writer([&] {
+        assert(kbd->setElementValue(8,2,0)==kIOReturnSuccess);
+        ready.store(true);
+        while(kbd->setElementValue(8,2,1)==kIOReturnSuccess) std::this_thread::yield();
+    });
+    while(!ready.load()) std::this_thread::yield();
+    yoga_event_keyboard_stop(d);
+    writer.join();
+    assert(kbd->setElementValue(8,2,1)==kIOReturnNotReady && !yoga_take_pending_leds(d,&bits));
+    kbd->release();
+    assert(!model.n && !model.attach && model.stops==2);
+}
 
 int main()
 {
@@ -52,6 +111,9 @@ int main()
     auto *dev=yoga_event_pointer_start(&owner,&s);
     assert(dev && model.attach && model.starts==1 && model.reg==1);
     auto *service=static_cast<IOService *>(dev);
+    uint8_t bits=0xee;
+    assert(event(dev)->setElementValue(8,2,1)==kIOReturnUnsupported);
+    assert(!yoga_take_pending_leds(dev,&bits) && bits==0xee);
     assert(!(service->getState()&kIOServiceRegisteredState));
     service->finishMatching();
     assert((service->getState()&kIOServiceRegisteredState) && model.reg==1);
@@ -127,6 +189,8 @@ int main()
     assert(yoga_key_edges()==((8ull<<32)|8));
     assert(model.n==8 && model.events[6].x==0xe0 && !model.events[6].y &&
            model.events[7].x==5 && !model.events[7].y && !model.attach);
+    testLeds(owner,s);
+    std::puts("PASS QTEC LED start, usage validation, coalescing, concurrent producers and stop");
     std::puts("PASS physical keyboard transitions, role separation and stop");
     std::puts("PASS single base registration (immediate, pending, suppressed), lease loss during start, move/click, scroll-only, rejected frames, release before stop (host model)");
 }

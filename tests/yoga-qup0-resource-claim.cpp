@@ -70,6 +70,7 @@ static bool PE_parse_boot_argn(const char*k,void *v,unsigned s) {
 extern "C" {
 void fixture_reset();
 void fixture_controls();
+void fixture_led(unsigned,unsigned);
 void fixture_reset_marker(int);
 void fixture_enqueue_empty(int);
 void fixture_queue(int,int);
@@ -316,12 +317,28 @@ int main() {
     if(!strcmp(argv[1],"init-preserve")) {
         assert(live.initializeKeys(startupWait,true)==YOGA_SNAP_OK);
         assert(!startupWait && live.initStep==6 && !live.resetAck && before==writes);
+        uint32_t denial=0;
+        const auto reg=desc.output_register;
+        desc.output_register=0x4321;
+        assert(live.writeLeds(2,&denial)==YOGA_SNAP_INVALID_DESC && writes==before);
+        desc.output_register=reg;
+        assert(live.writeLeds(0x80,&denial)==YOGA_SNAP_INVALID_DESC && writes==before);
+        assert(live.writeLeds(2,&denial)==YOGA_SNAP_OK && !denial);
+        fixture_led(1,2);
         fixture_queue(1,1);
         fixture_queue(0,1);
+        const auto queued=writes;
+        assert(live.writeLeds(0,&denial)==YOGA_SNAP_LED_DEFERRED && !denial && writes==queued);
         assert(live.pollSerialized()==YOGA_INPUT_FRAME);
         assert(keys==2 && pointers==1);
         assert(live.pollSerialized()==YOGA_INPUT_IDLE);
         assert(keys==2 && pointers==2);
+        assert(live.writeLeds(0,&denial)==YOGA_SNAP_OK && !denial);
+        fixture_led(2,0);
+        const auto after=writes;
+        live.stopSerialized();
+        assert(live.writeLeds(2,&denial)==YOGA_SNAP_UNOWNED && after==writes);
+        puts("PASS physical LED packet, input priority, paired down/up, LED off and no access after stop");
         puts("PASS firmware handoff, no control writes; down/up plus pointer");
     } else if(!strcmp(argv[1],"init-foreign")) {
         desc.vendor_id=0x6243;
