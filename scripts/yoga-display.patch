@@ -1,0 +1,349 @@
+Copyright (c) 2026, ArmVirtPlatform contributors. All rights reserved.
+
+SPDX-License-Identifier: BSD-2-Clause-Patent
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice,
+   this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+Subject to the terms and conditions of this license, each copyright holder
+and contributor hereby grants to those receiving rights under this license
+a perpetual, worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+(except for failure to satisfy the conditions of this license) patent
+license to make, have made, use, offer to sell, sell, import, and otherwise
+transfer this software, where such license applies only to those patent
+claims, already acquired or hereafter acquired, licensable by such copyright
+holder or contributor that are necessarily infringed by:
+
+(a) their Contribution(s) (the licensed copyrights of copyright holders and
+    non-copyrightable additions of contributors, in source or binary form)
+    alone; or
+
+(b) combination of their Contribution(s) with the work of authorship to
+    which such Contribution(s) was added by such copyright holder or
+    contributor, if, at the time the Contribution is added, such addition
+    causes such combination to be necessarily infringed. The patent license
+    shall not apply to any other combinations which include the
+    Contribution.
+
+Except as expressly stated above, no rights or licenses from any copyright
+holder or contributor is granted under this license, whether expressly, by
+implication, estoppel or otherwise.
+
+DISCLAIMER
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
+LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.
+
+Board integration changes to UniXNU/GopFramebuffer 2bb3503f. No change to the upstream checkout.
+
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -1,3 +1,20 @@
++#include "YogaXr10Scanout.h"
++#include "../yoga-display/YogaXr10Frame.h"
++extern "C" void yoga_colour_observed(uint64_t,uint64_t,uint64_t,uint64_t,bool);
++extern "C" bool yoga_flush_stripes(uintptr_t,uint64_t,void (*)(uintptr_t,unsigned));
++extern "C" bool yoga_copy_stripes(uintptr_t,uint64_t,void (*)(void *,unsigned),void *);
++extern "C" unsigned yoga_scanout_generation();
++extern "C" void yoga_gop_mapped(bool);
++extern "C" void yoga_xr10_unstable();
++extern "C" void yoga_xr10_fence(unsigned);
++extern "C" void yoga_gop_wake(unsigned);
++extern "C" void yoga_xr10_presented(unsigned,uint64_t,int,const uint32_t *);
++extern "C" void yoga_xr10_copy_observed(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, bool);
++static inline uint64_t yogaXrTicks() {
++    uint64_t ticks;
++    __asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(ticks)::"memory");
++    return ticks;
++}
+ #define NATIVE_GPU_TRACE_OPTIONAL
+ #include "NativeGpuTrace.h"
+ #include "NativeLegacyRequest.h"
+@@ -380,7 +397,17 @@
+ // 64-bit RGBA half float ('RGhA', one plane): iPadOS 27's render server picks it for this panel's framebuffer once a Metal device renders
+ // (every Metal frame was refused while only BGRA was taken). The copy converts it to the scanout's BGRA (convertHalfRows below).
+ static inline bool nativeHalf(uint32_t format,uint32_t planes) {return format==0x52476841 && !planes;}
+-static inline bool nativeScanoutFormat(uint32_t format,uint32_t planes) {return nativeBgra(format,planes) || nativeHalf(format,planes);}
++static inline bool nativeXr10(uint32_t format,uint32_t planes) {return format==0x62336138 && planes==2;}
++static inline uint64_t nativeSourcePitch(OSObject *s,uint32_t fmt,uint32_t planes,yoga::ColourPlane &p) {
++    if(!nativeXr10(fmt,planes))return native_legacy_surface_stride(s);
++    p=yoga::queryColour(s);
++    const bool ok=p.valid(native_legacy_surface_width(s),native_legacy_surface_height(s),
++                          native_legacy_surface_allocation(s));
++    yoga_colour_observed(p.base,p.offset,p.stride,p.element,ok);
++    return ok?p.stride:0;
++}
++static inline bool nativeScanoutFormat(uint32_t format,uint32_t planes) {return nativeBgra(format,planes) || nativeHalf(format,planes) || nativeXr10(format,planes);}
++
+ // One byte per positive half bit pattern (32768); negative values and NaNs give 0, values of 1.0 and above 255.
+ static uint8_t *halfTable() {
+     static uint8_t *table;
+@@ -446,6 +473,8 @@
+     OSDeclareDefaultStructors(NativeLegacyDisplay)
+     IOMemoryMap *bootMapping=nullptr;
+     void *shadow=nullptr;uint64_t shadowBytes=0;bool shadowValid=false;
++    yoga::Xr10ShadowLayout xr10ShadowLayout{};bool xr10RawEnabled=false;
++    unsigned shadowGeneration=0;
+     bool primary=false;
+     bool logicalPM=false;
+     bool transferred=false;
+@@ -998,7 +1027,8 @@
+             const bool useSurf=gopSurfaceFence && e1HaveSurf && !(e1Flags&((1u<<0)|(1u<<4)));
+             fenceWatchArmed=true;
+             native_adreno_arm_display_watch(e1SurfTarget[0],e1SurfTarget[1],fenceTarget,useSurf);
+-            fenceTimer->setTimeoutUS(12000);
++            if(!directOn)yoga_gop_wake(1);
++            fenceTimer->setTimeoutUS(directOn?12000:1000);
+         } else {
+             fenceTimer->setTimeoutUS(200);
+         }
+@@ -1006,6 +1036,10 @@
+     }
+     static void fenceFired(OSObject *owner,IOTimerEventSource *) {static_cast<NativeLegacyDisplay *>(owner)->fenceTick(false);}
+     void fenceTick(bool fromIrq=false) {
++        if(!directOn) {
++            if(!fenceFor || (fromIrq && !fenceWatchArmed))return;
++            if(fenceWatchArmed)yoga_gop_wake(fromIrq?2:3);
++        }
+         if(!fenceFor && !stagedRequest && !transferred)return;
+         if(fromIrq) {
+             if(fenceTimer)fenceTimer->cancelTimeout();
+@@ -1366,7 +1400,9 @@
+         };
+         if(loop)loop->runAction(action,this,&args);else finishGpuSwap(status);
+     }
+-    void free() override {stopVsync();if(logicalPM){PMstop();logicalPM=false;}primary=false;OSSafeReleaseNULL(bootMapping);IOMobileFramebufferLegacy::free();}
++    void free() override {stopVsync();if(logicalPM){PMstop();logicalPM=false;}primary=false;OSSafeReleaseNULL(bootMapping);
++        if(shadow) {IOFreeAligned(shadow,shadowBytes);shadow=nullptr;shadowBytes=0;}
++        IOMobileFramebufferLegacy::free();}
+     void stop(IOService *provider) override {
+         stopVsync();
+         transferred=false;for(unsigned i=0;i<8;++i){validated[i]=nullptr;validatedAt[i]=0;validatedAtMach[i]=0;traceRequestIds[i]=0;}
+@@ -1397,7 +1433,7 @@
+         }
+         if(auto *loop=getWorkLoop())loop->runAction(revoke,this);
+         else revoke(this,nullptr,nullptr,nullptr,nullptr);
+-        if(&native_adreno_register_display_wake)native_adreno_register_display_wake(nullptr,nullptr);
++        if(fenceWakeSource && &native_adreno_register_display_wake)native_adreno_register_display_wake(nullptr,nullptr);
+         if(fenceWakeSource){fenceWakeSource->disable();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(fenceWakeSource);OSSafeReleaseNULL(fenceWakeSource);}
+         if(fenceTimer){fenceTimer->cancelTimeout();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(fenceTimer);OSSafeReleaseNULL(fenceTimer);}
+         if(latchTimer){latchTimer->cancelTimeout();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(latchTimer);OSSafeReleaseNULL(latchTimer);}
+@@ -1435,7 +1471,39 @@
+         gopLatch2Stage=(gopVsyncPll && latch2Stage!=0);
+         unsigned tpMode=0;PE_parse_boot_argn("gop-timed-present",&tpMode,sizeof(tpMode));
+         gopTimedPresent=(tpMode!=0);
+-        startVsync();startDirect();return true;
++        unsigned raw=0;PE_parse_boot_argn("fb-xr10-raw-shadow",&raw,sizeof(raw));
++        xr10RawEnabled=(raw==1);
++        startVsync();startDirect();
++        // The GOP consumer also waits on Adreno. Keep the existing
++        // retry timer even if completion notifications are unavailable.
++        if(!directOn && !fenceTimer && (&native_adreno_fences || &native_adreno_fences_detail)) {
++            if(auto *wl=getWorkLoop()) {
++                fenceTimer=IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::fenceFired);
++                if(fenceTimer && wl->addEventSource(fenceTimer)!=kIOReturnSuccess) {
++                    OSSafeReleaseNULL(fenceTimer);
++                }
++            }
++        }
++        if(primary && bootMapping && !directOn && fenceTimer && !fenceWakeSource &&
++           &native_adreno_arm_display_watch && &native_adreno_disarm_display_watch &&
++           &native_adreno_register_display_wake) {
++            if(auto *loop=getWorkLoop()) {
++                unsigned enabled=1;
++                PE_parse_boot_argn("gop-fence-irq",&enabled,sizeof(enabled));
++                if(enabled) {
++                    fenceWakeSource=IOInterruptEventSource::interruptEventSource(this,&NativeLegacyDisplay::fenceWakeFired);
++                    if(fenceWakeSource) {
++                        if(loop->addEventSource(fenceWakeSource)==kIOReturnSuccess) {
++                            fenceWakeSource->enable();
++                            native_adreno_register_display_wake(&NativeLegacyDisplay::fenceWakeCallback,this);
++                            gopFenceIrq=true;
++                            yoga_gop_wake(0);
++                        } else OSSafeReleaseNULL(fenceWakeSource);
++                    }
++                }
++            }
++        }
++        return true;
+     }
+     // CoreAnimation reads how many layers the display scans out from IOMFBNumLayers (MaxNumLayers). Without the property it may hand a
+     // full-screen layer (an app's Metal layer) to the display as a detached layer of its own, copied through the IOSurfaceAccelerator
+@@ -1581,7 +1649,8 @@
+         PE_Video video={};
+         uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
+         uint64_t length=(uint64_t)width*height*4;
+-        uint64_t sourceStride=native_legacy_surface_stride(surface);
++        yoga::ColourPlane colour{};
++        uint64_t sourceStride=nativeSourcePitch(surface,native_legacy_surface_format(surface),native_legacy_surface_planes(surface),colour);
+         uint64_t allocation=native_legacy_surface_allocation(surface);
+         if(!memory || !memory->metaCast("IOMemoryDescriptor") || !native_legacy_surface_bounds(width,height,sourceStride,allocation,memory->getLength()) ||
+            native_legacy_surface_width(surface)<width || native_legacy_surface_height(surface)<height ||
+@@ -1599,6 +1668,26 @@
+         noteSurface(surface,memory);
+         const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);
+         const bool half=nativeHalf(format,planes);
++        const bool xr10=nativeXr10(format,planes);
++        const auto generation=xr10?yoga_scanout_generation():0u;
++        if(!xr10)xr10ShadowLayout.forOrdinary(shadowValid);
++        if(xr10) {
++            const bool globalFence=&native_adreno_fences || &native_adreno_fences_detail;
++            const bool first=fenceFor!=request;
++            const auto decision=yoga::xr10GopFence(globalFence || &native_adreno_surface_fence,
++                globalFence,fenceTimer!=nullptr,[&]{return gpuWrote(request);});
++            if(decision==yoga::Xr10FenceDecision::NoRetry) {
++                yoga_xr10_fence(0);
++                native_legacy_transfer_observed(kIOReturnNotReady,request,0);
++                return;
++            }
++            if(decision==yoga::Xr10FenceDecision::Waiting) {
++                if(first)yoga_xr10_fence(1);
++                transferred=true;
++                return;
++            }
++            if(decision==yoga::Xr10FenceDecision::Ready)yoga_xr10_fence(2);
++        }
+         if(half) {
+             // Every 32nd half-float frame: the centre pixel's four raw components and the sample count, for the boot log. They tell
+             // whether a compositor writes linear or encoded values (a mid grey is 0.214 linear and 0.5 encoded).
+@@ -1622,7 +1711,7 @@
+             }
+             obsSet(6,format);obsSet(7,planes);
+         }
+-        if(directOn && !half && !gpuBypass && !latchRequest) {
++        if(directOn && !half && !xr10 && !gpuBypass && !latchRequest) {
+             const int slot=directSlot(surface,memory);
+             if(!gpuWrote(request,slot>=0?&directSlots[slot]:nullptr,&pendingE1)) {transferred=true;return;}
+             if(slot>=0) {
+@@ -1656,7 +1745,7 @@
+         directToBoot();
+         noteScanTaken(request,&scanBlank);
+         stat(7);note(7,-1,request);
+-        if(!gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {
++        if(!gpuBypass && !xr10 && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {
+             // The GPU writes the scanout memory behind the CPU's back: the differential copy's picture of it is stale from now on.
+             native_legacy_swap_stage(1);countFormat(half?7:6);
+             obsPath(half?3:2);
+@@ -1673,11 +1762,38 @@
+         }
+         // Surfaces may be write-combined (iPadOS 27 display surfaces are): reading them uncached costs seconds per frame. Read through
+         // a cacheable view, after cleaning and invalidating it so lines from the previous frame are not reused.
++        const uint64_t mapStart=xr10?yogaXrTicks():0;
+         IOMemoryMap *source=memory->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache);
++        const uint64_t mapEnd=xr10?yogaXrTicks():0;
+         if(!source || !source->getVirtualAddress() || source->getLength()<allocation) {
+             OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNoMemory,request,0);return;
+         }
+-        flush_dcache64((addr64_t)source->getVirtualAddress(),(unsigned)source->getLength(),false);
++        const uint64_t mappedBytes=source->getLength();
++        const uintptr_t mapVA=source->getVirtualAddress();
++        if(xr10 && (!sourceStride || !colour.mapped(mapVA,mappedBytes,allocation))) {
++            shadowValid=false;
++            OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
++        }
++        const uint64_t skip=xr10 ? colour.base+colour.offset : 0;
++        const uintptr_t baseVA=mapVA+skip;
++        uint64_t flushBytes=mappedBytes;
++        if(xr10) {
++            unsigned fullFlush=0;
++            PE_parse_boot_argn("fb-xr10-full-flush",&fullFlush,sizeof(fullFlush));
++            if(!fullFlush && !skip) flushBytes=yoga::xr10FlushBytes(mapVA,
++                mappedBytes,allocation,sourceStride,width,height);
++        }
++        const uint64_t flushStart=xr10?yogaXrTicks():0;
++        // Only the validated, tightly packed colour plane can take this path.
++        // Keep the mapping retained through the join and preserve full-flush diagnostics.
++        if(flushBytes==mappedBytes || !yoga_flush_stripes(baseVA,flushBytes,
++            [](uintptr_t a,unsigned n) {flush_dcache64((addr64_t)a,n,false);}))
++            flush_dcache64((addr64_t)mapVA,(unsigned)flushBytes,false);
++        const uint64_t flushEnd=xr10?yogaXrTicks():0;
++        if(xr10) {
++#include "../yoga-display/YogaXr10Transfer.inc"
++            return;
++        }
+         if(half) {
+             if(!native_legacy_prepare_scanout()) {OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
+             uint64_t copyStart;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyStart));
+@@ -1993,10 +2109,12 @@
+                     // A surface larger than the display (rows or lines padded to the GPU's alignment) is accepted: only the visible rectangle,
+                     // which the request's rectangles already name as the whole display, is copied.
+                     const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);
++                    yoga::ColourPlane candidatePlane{};
++                    const uint64_t effStride=nativeSourcePitch(surface,format,planes,candidatePlane);
+                     if(native_legacy_surface_width(surface)>=width && native_legacy_surface_height(surface)>=height &&
+                        nativeScanoutFormat(format,planes) &&
+                        memory && memory->metaCast("IOMemoryDescriptor") &&
+-                       native_legacy_surface_bounds(width,height,native_legacy_surface_stride(surface),
++                       native_legacy_surface_bounds(width,height,effStride,
+                            native_legacy_surface_allocation(surface),memory->getLength())) {
+                         reason=0;accepted=true;
+                         countFormat(nativeHalf(format,planes)?2:format==0x26424741?1:0);
+@@ -2075,7 +2193,11 @@
+            !video.v_width || !video.v_height || video.v_depth!=32 || video.v_rotate ||
+            video.v_width>16384 || video.v_height>16384 || video.v_rowBytes<video.v_width*4 ||
+            video.v_rowBytes>UINT64_MAX/video.v_height)return false;
+-        IOMemoryMap *mapping=provider->mapDeviceMemoryWithIndex(0,kIOMapInhibitCache);
++        IOMemoryMap *mapping=nullptr;
++        if(yoga::yogaGopRaster(video.v_baseAddr,video.v_rowBytes,video.v_width,video.v_height))
++            mapping=provider->mapDeviceMemoryWithIndex(0,kIOMapWriteCombineCache);
++        const bool yogaWc=(mapping!=nullptr);
++        if(!mapping)mapping=provider->mapDeviceMemoryWithIndex(0,kIOMapInhibitCache);
+         if(!mapping)return false;
+         bool valid=mapping->getVirtualAddress() && mapping->getPhysicalAddress()==video.v_baseAddr &&
+                    mapping->getLength()==video.v_rowBytes*video.v_height;
+@@ -2085,6 +2207,7 @@
+             valid=width==video.v_width && height==video.v_height;
+             if(valid) {
+                 OSSafeReleaseNULL(bootMapping);bootMapping=mapping;mapping=nullptr;primary=video.v_display==1;
++                yoga_gop_mapped(yogaWc);shadowValid=false;
+                 valid=native_legacy_gop_mapping_observed(this,bootMapping,width,height);
+ #if defined(NATIVE_LEGACY_DEFAULT_SURFACE) && NATIVE_LEGACY_DEFAULT_SURFACE
+                 // The family calls its void slot 316 after startHardware. Our backend supplies the client's default surface.
+@@ -2265,15 +2388,30 @@
+         NativeLegacyDisplay *self=static_cast<NativeLegacyDisplay *>(context);
+         const OSReturn loaded=OSKextLoadKextWithIdentifier("com.apple.iokit.IOGraphicsFamily");
+         OSObject *object=(loaded==kOSReturnSuccess || loaded==kOSKextReturnStartStopError)?OSMetaClass::allocClassWithName("IODisplay"):nullptr;
++
++        bool fallback=false;
++        if(!object && (loaded==kOSReturnSuccess || loaded==kOSKextReturnStartStopError)) {
++            fallback=true;
++            object=OSMetaClass::allocClassWithName("AppleDisplay");
++        }
+         IOService *display=OSDynamicCast(IOService,object);
++        if(display && !display->metaCast("IODisplay")) display=nullptr;
+         OSData *edid=OSDynamicCast(OSData,self->getProperty("NativeDisplayEDID"));
+         bool attached=false;
+-        if(display && edid && display->init()) {
++
++        const bool initialized=display && edid && edid->getLength()==256 && display->init();
++        IOLog("Yoga panel: fallback=%u allocated=%u display=%u edid=%u init=%u\n",
++              unsigned(fallback),unsigned(object!=nullptr),unsigned(display!=nullptr),
++              edid?unsigned(edid->getLength()):0u,unsigned(initialized));
++        if(initialized) {
+             const uint8_t *bytes=static_cast<const uint8_t *>(edid->getBytesNoCopy());
+             display->setProperty("IODisplayEDID",edid);
+             display->setProperty("DisplayVendorID",(unsigned long long)(bytes[8]<<8|bytes[9]),32);
+             display->setProperty("DisplayProductID",(unsigned long long)(bytes[10]|bytes[11]<<8),32);
+             display->setName("NativeDisplay");
++
++            OSObject *uuid=self->getProperty("IOMFBUUID");
++            if(uuid)display->setProperty("IOMFBUUID",uuid);
+             attached=display->attach(self);
+         }
+         IOLog("NativeLegacyDisplay: display object %s (kext %d)\n",attached?"attached":"not attached",(int)loaded);

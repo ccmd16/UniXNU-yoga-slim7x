@@ -26,7 +26,7 @@ struct Owner {
 enum class Status : uint8_t {
     NoOwner, Denied, BadGrant, ReadFailed, Revoked, Fingerprint, Unstable,
     Clock, First, TooEarly, Expired, RateMismatch, Ready, AlreadyStarted,
-    WrongGop, CountersOff
+    WrongGop, CountersOff, Waiting, Busy
 };
 struct Measurement {
     Status status;
@@ -127,6 +127,19 @@ inline Measurement discard(Status s) {
     first = {};
     return {s, 0, 0, 0};
 }
+
+// Common to startup and runtime sampling. Neither a software timer nor
+// elapsed time alone can stand in for advancement of INTF_FRAME_COUNT.
+inline Measurement measure(uint32_t hz, uint32_t frames, uint64_t elapsed) {
+    if (elapsed < kSecond) return {Status::TooEarly, 0, 0, elapsed};
+    if (elapsed > 2 * kSecond) return {Status::Expired, 0, 0, elapsed};
+    if (!frames || frames > 181) return {Status::RateMismatch, 0, frames, elapsed};
+    const auto mhz = uint32_t((1000000000000ull * frames + elapsed / 2) / elapsed);
+    const auto target = hz * 1000u;
+    // Integer frame quantization plus at most 1 ms of read skew.
+    const bool valid = mhz + 1200u >= target && mhz <= target + 1200u;
+    return {valid ? Status::Ready : Status::RateMismatch, mhz, frames, elapsed};
+}
 } // namespace panel
 
 // Serialize binding, sampling, cancellation and teardown on the display owner
@@ -182,22 +195,16 @@ inline Measurement sampleForStart(const Owner &owner) {
         return {Status::First, 0, 0, 0};
     }
     if (current.ns <= first.ns) return discard(Status::Clock);
-    const auto elapsed = current.ns - first.ns;
-    if (elapsed < kSecond) return {Status::TooEarly, 0, 0, elapsed};
-    if (elapsed > 2 * kSecond) return discard(Status::Expired);
-    const uint32_t frames = current.frame - first.frame; // 32-bit rollover
+    const auto m = measure(current.hz, current.frame - first.frame, current.ns - first.ns);
+    if (m.status == Status::TooEarly) return m;
+    if (m.status == Status::Expired) return discard(m.status);
     first = {};
-    if (!frames || frames > 181) return {Status::RateMismatch, 0, frames, elapsed};
-    const auto mhz = uint32_t((1000000000000ull * frames + elapsed / 2) / elapsed);
-    const auto target = current.hz * 1000u;
-    // Integer frame quantization plus at most 1 ms of read skew.
-    if (mhz + 1200u < target || mhz > target + 1200u)
-        return {Status::RateMismatch, mhz, frames, elapsed};
+    if (m.status != Status::Ready) return m;
     uint32_t empty = kBound;
     if (!__atomic_compare_exchange_n(&choice, &empty, kBound | current.hz, false,
                                      __ATOMIC_RELEASE, __ATOMIC_RELAXED))
         return discard(Status::AlreadyStarted);
-    return {Status::Ready, mhz, frames, elapsed};
+    return m;
 }
 
 inline unsigned rateForStart(unsigned boot) {

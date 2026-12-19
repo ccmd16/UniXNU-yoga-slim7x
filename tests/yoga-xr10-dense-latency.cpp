@@ -1,77 +1,100 @@
 // SPDX-License-Identifier: MIT
-// Host-only A/B on the same frame stream, not scanout FPS or click latency.
-#include "YogaXr10Scanout.h"
+// Exercise the production packed plane path. RAM timings are not panel FPS.
+#include "../yoga-display/YogaXr10Frame.h"
 #include <algorithm>
-#include <array>
 #include <cassert>
 #include <chrono>
 #include <cstdio>
-#include <cstdlib>
-#include <vector>
+#include <cstring>
 
 namespace {
-constexpr unsigned width=2944, height=1840, n=width*height;
-constexpr unsigned run=101, warm=10, maxMode=6;
-using Clock=std::chrono::steady_clock;
-uint32_t rand32(uint32_t &x) { x^=x<<13; x^=x>>17; return x^=x<<5; }
-void validateSmall()
-{
-    for(unsigned w=1;w<=33;++w) {
-        constexpr unsigned pitch=37,h=5;
-        uint32_t seed=17,in[pitch*h]{},out[2][pitch*h]{},shadow[2][33*h]{};
-        for(unsigned frame=0;frame<110;++frame) {
-            for(unsigned i=0;i<pitch*h;++i) {
-                const auto r=rand32(seed);
-                if(frame%4==0 || r%4) in[i]^=frame%7==0 ? 0xc0300c03u : r;
-            }
-            const bool valid=frame%19!=0;
-            auto a=yoga::copyXr10RawShadowImpl<false>(out[0],sizeof(out[0]),pitch*4,
-                in,sizeof(in),pitch*4,w,h,shadow[0],valid);
-            auto b=yoga::copyXr10RawShadowImpl<true>(out[1],sizeof(out[1]),pitch*4,
-                in,sizeof(in),pitch*4,w,h,shadow[1],valid);
-            assert(a==b && __builtin_memcmp(out[0],out[1],sizeof(out[0]))==0 &&
-                   __builtin_memcmp(shadow[0],shadow[1],sizeof(shadow[0]))==0);
-        }
+using namespace yoga::xr10;
+using Result=Frame::Result;
+alignas(4096) uint32_t src[pixels], dst[pixels], reference[pixels];
+alignas(4096) unsigned char mem[workspace];
+Frame f{src,planeBytes,dst,planeBytes,reinterpret_cast<uint32_t *>(mem),workspace};
+constexpr unsigned marker=width*40+368;
+enum Scenario { Ok, Incomplete, Moved };
+Scenario mode;
+bool reverse(uintptr_t p,uint64_t size,void (*task)(void *,unsigned),void *context) {
+    assert(p==uintptr_t(src) && size==planeBytes);
+    for(unsigned i=stripes;i>0;--i) {
+        if(mode==Incomplete && i==3) continue;
+        task(context,i-1);
     }
+    if(mode==Moved) src[marker]^=4;
+    return true;
 }
-void bench()
-{
-    std::vector<uint32_t> src(n),out[2]={std::vector<uint32_t>(n),std::vector<uint32_t>(n)};
-    std::vector<uint32_t> sh[2]={std::vector<uint32_t>(n),std::vector<uint32_t>(n)};
-    constexpr unsigned permille[maxMode]={0,50,250,950,999,1000};
-    const auto serial=[](uintptr_t,uint64_t,void (*job)(void *,unsigned),void *ctx) {
-        for(unsigned stripe=0;stripe<23;++stripe) job(ctx,stripe);
+void check() {
+    uint64_t stored;
+    int band;
+    const auto current=[] {return true;};
+    auto invalid=[&](Frame u) {
+        assert(u.present(false,reverse,current,stored,band)==Result::Invalid);
+        assert(!stored && band==-1);
+    };
+    auto u=f; u.dstBytes--; invalid(u);
+    u=f; u.rawBytes--; invalid(u);
+    u=f; u.srcBytes--; invalid(u);
+    u=f; u.raw=src; invalid(u);
+    u=f; u.dst=src+1; invalid(u);
+    u=f; u.raw=dst; invalid(u);
+    u=f; u.src=reinterpret_cast<const uint32_t *>(UINTPTR_MAX-7); invalid(u);
+    u=f; u.raw++; invalid(u);
+    std::fill(dst,dst+pixels,0x12345678u);
+    std::copy(dst,dst+pixels,reference);
+    for(unsigned i=0;i<pixels;++i) src[i]=i*2654435761u;
+    mode=Incomplete;
+    invalid(f);
+    mode=Moved;
+    assert(f.present(false,reverse,current,stored,band)==Result::Stale && !stored);
+    mode=Ok;
+    assert(f.present(false,reverse,[] {return false;},stored,band)==Result::Stale && !stored);
+    assert(!std::memcmp(dst,reference,sizeof(dst)));
+    // Even if the live source changes after the final check, publication
+    // must depend only on the captured image. No stripe can write early.
+    auto mutate=[] {
+        assert(!std::memcmp(dst,reference,sizeof(dst)));
+        yoga::copyXr10Rows(reference,planeBytes,pitch,src,planeBytes,pitch,width,height,nullptr,false);
+        src[pixels-1]^=4;
         return true;
     };
-    std::array<decltype(&yoga::copyDenseXr10<false>),2> copy={
-        yoga::copyDenseXr10<false>,yoga::copyDenseXr10<true>};
-    for(unsigned mode=0;mode<maxMode;++mode) {
-        uint32_t seed=31;
-        for(auto &x:src) x=rand32(seed);
-        for(unsigned i=0;i<2;++i) copy[i](out[i].data(),n*4,width*4,src.data(),n*4,width*4,width,height,sh[i].data(),false,serial);
-        std::array<int64_t,run> t[2]{};
-        for(unsigned j=0;j<warm+run;++j) {
-            for(auto &x:src) if(rand32(seed)%1000<permille[mode]) x^=0x3cc33454u;
-            uint64_t count[2]{};
-            for(unsigned k=0;k<2;++k) {
-                const unsigned i=(k+j)&1;
-                const auto a=Clock::now();
-                count[i]=copy[i](out[i].data(),n*4,width*4,src.data(),n*4,width*4,width,height,sh[i].data(),true,serial);
-                const auto b=Clock::now();
-                if(j>=warm) t[i][j-warm]=std::chrono::duration_cast<std::chrono::microseconds>(b-a).count();
-            }
-            assert(count[0]==count[1] && out[0]==out[1] && sh[0]==sh[1]);
+    assert(f.present(false,reverse,mutate,stored,band)==Result::Presented);
+    assert(stored==planeBytes && !std::memcmp(dst,reference,sizeof(dst)));
+    assert(f.present(true,nullptr,current,stored,band)==Result::Presented && stored==64);
+    for(auto &p:src) p^=0xc0300c03u;
+    assert(f.present(true,reverse,current,stored,band)==Result::Presented && stored==0);
+    for(unsigned frame=0;frame<32;++frame) {
+        // Every word boundary, first/last lane, sparse and dense damage.
+        unsigned step=frame%4==0?1024u:frame%4==1?1009u:frame%4==2?79u:1u;
+        for(unsigned i=(frame*31)%step;i<pixels;i+=step) src[i]^=0x30555aa4u;
+        assert(f.present(true,reverse,current,stored,band)==Result::Presented);
+        assert(stored<=planeBytes && !(stored%64));
+        yoga::copyXr10Rows(reference,planeBytes,pitch,src,planeBytes,pitch,width,height,nullptr,false);
+        assert(!std::memcmp(dst,reference,sizeof(dst)));
+    }
+}
+void bench() {
+    using Clock=std::chrono::steady_clock;
+    constexpr unsigned runs=31;
+    for(unsigned rows:{0u,1u,120u,920u,height}) {
+        long long us[runs]{};
+        for(auto &t:us) {
+            for(unsigned i=0;i<rows*width;i++) src[i]^=0x3fcff3fcu;
+            auto start=Clock::now();
+            int band;
+            uint64_t stores;
+            auto result=f.present(true,reverse,[]{ return true; },stores,band);
+            t=std::chrono::duration_cast<std::chrono::microseconds>(Clock::now()-start).count();
+            assert(result==Result::Presented && stores==uint64_t(rows)*pitch);
         }
-        for(auto &era:t) std::sort(era.begin(),era.end());
-        std::printf("%5.1f%% writes, raw p50/p95/p99 %lld/%lld/%lld us, dense %lld/%lld/%lld us\n",permille[mode]/10.0,
-            (long long)t[0][50],(long long)t[0][95],(long long)t[0][99],
-            (long long)t[1][50],(long long)t[1][95],(long long)t[1][99]);
+        std::sort(us,us+runs);
+        std::printf("host serial rows=%u p50/p95=%lld/%lld us\n",rows,us[15],us[29]);
     }
 }
 }
-int main(int argc,char**)
-{
-    validateSmall();
-    std::puts("PASS: dense lane parity, narrow/odd rows, padded stores and shadow refresh");
+int main(int argc,char **) {
+    check();
+    std::puts("PASS XR10 capture, stale and short jobs, ordered damage, parity and alias checks");
     if(argc==2) bench();
 }

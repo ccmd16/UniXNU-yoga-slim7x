@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Exercise Yoga's copy gate with the actual pinned GopFramebuffer methods."""
 import ast
+import runpy
 import os
 from pathlib import Path
 import subprocess
@@ -18,9 +19,20 @@ def pinned(path):
         ["git", "-C", str(upstream), "show", revision + ":" + path], text=True)
 actual = pinned("NativeLegacyDisplay.cpp")
 script = ast.parse(pinned(upstream_script))
-recipe = ast.parse((root/"scripts/build-yoga-display.py").read_text())
-gate, = (node.value for node in ast.walk(recipe) if isinstance(node, ast.Constant)
-         and isinstance(node.value, str) and "const auto decision=yoga::xr10GopFence(" in node.value)
+materialize = runpy.run_path(str(root/"scripts/yoga_display_source.py"))["materialize"]
+for retire in (False,True):
+    adapted = materialize(actual, retire=retire, provider=False)
+    assert "YogaXr10Transfer.inc" in adapted and "#define YOGA_IOSURFACE_PROVIDER" not in adapted
+for bad, enabled in ((actual+"// unknown revision", False), (actual, True)):
+    try:
+        materialize(bad, retire=False, provider=enabled)
+    except ValueError:
+        continue
+    raise AssertionError("accepted wrong source or profile")
+actual = materialize(actual, retire=True, provider=True)
+assert actual.startswith("#define YOGA_IOSURFACE_PROVIDER 1")
+gate = actual[actual.index("        const bool xr10=nativeXr10(format,planes);"):]
+gate = gate[:gate.index("        if(half) {")]
 harness, = (ast.literal_eval(node.value) for node in script.body
             if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
             and node.targets[0].id == "harness")
@@ -28,17 +40,10 @@ def exactly(text, old, new):
     assert text.count(old) == 1, old
     return text.replace(old, new)
 
-# Exercise the production timer, wake and detach transformations on this pin.
-anchors = ('fenceTimer->setTimeoutUS(12000);', 'if(!fenceFor && !stagedRequest && !transferred)return;',
-           'if(&native_adreno_register_display_wake)native_adreno_register_display_wake(nullptr,nullptr);')
-for anchor in anchors:
-    change, = (node for node in ast.walk(recipe) if isinstance(node, ast.Call)
-               and isinstance(node.func, ast.Name) and node.func.id == "once"
-               and isinstance(node.args[1], ast.Constant) and node.args[1].value.strip() == anchor)
-    actual = exactly(actual, change.args[1].value, ast.literal_eval(change.args[2]))
-start, = (node.value for node in ast.walk(recipe) if isinstance(node, ast.Constant)
-          and isinstance(node.value, str) and "startVsync();startDirect();\n" in node.value)
-start = start[start.index('        if(primary && bootMapping && !directOn'):]
+# Compile the injected timer, wake and detach code directly from the
+# native board profile rather than reproducing its transformation here.
+start = actual[actual.index("        if(primary && bootMapping && !directOn"):]
+start = start[:start.index("        return true;") + len("        return true;")]
 detach = actual[actual.index('        if(fenceWakeSource && &native_adreno_register_display_wake)'):]
 detach = detach[:detach.index('        if(fenceTimer)')]
 
@@ -125,6 +130,7 @@ fields = r'''
     void obsInc(unsigned){}
     uint64_t nowUs(){return clockNow/1000;}
     void clearStaged(){}
+    unsigned yoga_scanout_generation() { return 5; }
     bool shadowValid{};
     yoga::Xr10ShadowLayout xr10ShadowLayout{};
     unsigned copied{}, unready{}, gpuVote[3]{};
@@ -136,6 +142,7 @@ fields = r'''
     void offerXr10(const OriginalLegacySwapRequest *request){
         const bool xr10=true;
 #include "yoga-gate.inc"
+        assert(generation==5);
         ++copied;  // Stands in for mapping and writing the real GOP surface.
     }
 '''

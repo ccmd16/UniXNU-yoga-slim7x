@@ -2,7 +2,7 @@
 // Board lifecycle for UniXNU GopFramebuffer on macOS 26C5035r.
 // Based on UniXNU-sheng LegacyDisplayProbe.cpp, without the SM8550 DPU.
 #include "YogaXr10Scanout.h"
-#include "../yoga-dpu/YogaPanelClock.h"
+#include "../yoga-dpu/YogaDp3Monitor.h"
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IODeviceTreeSupport.h>
@@ -234,6 +234,7 @@ void native_legacy_surface_rejected(uint64_t w, uint64_t h, uint32_t fmt, uint32
 }
 void native_legacy_copy_timing_observed(uint64_t,uint64_t) {}
 void yoga_gop_mapped(bool requested) {
+    __atomic_add_fetch(&scanoutGeneration,1u,__ATOMIC_RELEASE);
     __atomic_store_n(&gopWcRequested, unsigned(requested), __ATOMIC_RELEASE);
 }
 void yoga_xr10_copy_observed(uint64_t ticks, uint64_t bytes, uint64_t mapTicks,
@@ -276,6 +277,7 @@ void yoga_xr10_fence(unsigned index) {
 // The sole GOP copy writer runs under the upstream command gate. Completion
 // measures source validation through the memory store, inclusive of GPU wait.
 void yoga_xr10_presented(unsigned waitUs,uint64_t validatedUs,int band,const uint32_t *rawShadow) {
+    yoga::dpu::dp3::observe(yoga_scanout_generation);
     __atomic_add_fetch(&fenceUs,waitUs,__ATOMIC_RELAXED);
     __atomic_add_fetch(&submitUs,validatedUs,__ATOMIC_RELAXED);
     if(waitUs>sample(fenceMax)) __atomic_store_n(&fenceMax,waitUs,__ATOMIC_RELAXED);
@@ -331,6 +333,12 @@ void yoga_display_sample(yoga::DisplaySample *out)
     out->striped=sample(stripedCopies);
     out->unstable=sample(unstableCopies);
     out->generations=sample(scanoutGeneration);
+    const auto dp3=yoga::dpu::dp3::snapshot(out->generations);
+    out->dp3[0]=dp3.status;
+    out->dp3[1]=dp3.frames;
+    out->dp3[2]=dp3.milliHz;
+    out->dp3[3]=dp3.samples;
+    out->dp3[4]=dp3.gaps;
     out->unavailable=sample(fenceStats[0]);
     out->waits=sample(fenceStats[1]);
     out->ready=sample(fenceStats[2]);
