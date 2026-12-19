@@ -5,6 +5,8 @@
 #ifndef YOGA_QUP0_HOST_TEST
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOWorkLoop.h>
+#include <IOKit/IOMessage.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <libkern/OSKextLib.h>
 #include <mach/kmod.h>
 
@@ -100,6 +102,7 @@ class YogaQup0KeyboardOwner final : public IOService {
     yoga::keylease::KeyHold held;
     yoga::keylease::KeyboardIrq irq;
     uint64_t nextOffer=0, releasedAt=0;
+    IONotifier *shutdownNotice=nullptr;
     void recordIrq() {
         __atomic_store_n(&keyIrq,irq.snapshot(),__ATOMIC_RELEASE);
     }
@@ -107,6 +110,28 @@ class YogaQup0KeyboardOwner final : public IOService {
         irq.disable(yoga::keylease::KeyboardIrq::Stopped);
         recordIrq();
         if(timer) timer->cancelTimeout();
+    }
+    static IOReturn halt(OSObject *self,void *,void *,void *,void *) {
+        auto *owner=static_cast<YogaQup0KeyboardOwner *>(self);
+        owner->stopping=true;
+        owner->stopInterrupts();
+        return kIOReturnSuccess;
+    }
+    static IOReturn powerMessage(void *target,void *,UInt32 type,IOService *,void *,vm_size_t) {
+        if(type!=kIOMessageSystemWillPowerOff && type!=kIOMessageSystemWillRestart)
+            return kIOReturnSuccess;
+        auto *owner=static_cast<YogaQup0KeyboardOwner *>(target);
+        // A permanently commissioned board owner need not receive stop()
+        // before poweroff. Quiesce synchronously, leave destruction to stop.
+        return owner->loop->runAction(halt,owner);
+    }
+    bool mayArmInterrupts() {
+        auto *nub=getProvider();
+        if(!nub || nub->isInactive()) return false;
+        if(!nub->getProperty(yoga::keylease::Gpio67Domain::property)) return true;
+        if(!shutdownNotice && IOService::getPMRootDomain())
+            shutdownNotice=registerPrioritySleepWakeInterest(powerMessage,this,nullptr);
+        return shutdownNotice && !stopping;
     }
     uint64_t lastPoll=0, peakGap=0, peakWork=0;
     uint32_t latePolls=0;
@@ -176,7 +201,7 @@ class YogaQup0KeyboardOwner final : public IOService {
         service(self,nullptr);
     }
     static void interrupted(OSObject *self,IOInterruptEventSource *sender,int) {
-        // XNU masks a level source before queuing this gated action. One
+        // ArmCpu or XNU masks the level source before this gated action. One
         // bounded drain is sufficient even when event counts coalesce.
         if(sender) service(self,sender);
     }
@@ -234,11 +259,15 @@ class YogaQup0KeyboardOwner final : public IOService {
             const auto start=dev.micros(&dev);
             if(!sender) {
                 using Irq=yoga::keylease::KeyboardIrq;
-                if(irq.state==Irq::Polling && start>=owner->nextOffer &&
+                if((irq.state==Irq::Polling || irq.state==Irq::PowerPending) &&
+                   start>=owner->nextOffer &&
                    dev.worker.input.report.descriptor.vendor_id==0x048d &&
                    dev.worker.input.route.keyboard_ready) {
                     owner->nextOffer=start+1000000;
-                    irq.offer(owner->getProvider(),owner,owner->loop,interrupted,start);
+                    if(owner->mayArmInterrupts()) {
+                        irq.state=Irq::Polling;
+                        irq.offer(dev.resource,owner,owner->loop,interrupted,start);
+                    } else irq.state=Irq::PowerPending;
                     owner->recordIrq();
                 }
                 // Unregister outside of the interrupt callback itself.
@@ -250,7 +279,7 @@ class YogaQup0KeyboardOwner final : public IOService {
             const bool recent=owner->releasedAt && start>=owner->releasedAt &&
                               start-owner->releasedAt<32000;
             if(!recent) owner->releasedAt=0;
-            auto result=dev.pollSerialized(sender!=nullptr || recent);
+            auto result=dev.pollSerialized(sender!=nullptr || recent || irq.draining);
 #if defined(YOGA_RELATIVE_EVENT_TRIAL)
             if(result!=YOGA_INPUT_RETIRED && !owner->pumpLeds()) result=YOGA_INPUT_RETIRED;
 #endif
@@ -303,7 +332,10 @@ class YogaQup0KeyboardOwner final : public IOService {
             delay=owner->cadence.delayMs(start,finish,frames || pointerReport || dev.initPublished,
                                           priorWithdrawn!=k.withdrawn || sender);
         }
-        if(owner->timer->setTimeoutMS(delay)!=kIOReturnSuccess) {
+        if(owner->stopping) return;
+        const auto scheduled=irq.draining ? owner->timer->setTimeoutUS(500) :
+                                            owner->timer->setTimeoutMS(delay);
+        if(scheduled!=kIOReturnSuccess) {
             owner->stopInterrupts();
             owner->device.stopSerialized();
             owner->recordInputStages();
@@ -320,6 +352,9 @@ class YogaQup0KeyboardOwner final : public IOService {
         return kIOReturnSuccess;
     }
     void disposeSources() {
+        // Notifier removal may wait for an outstanding power callback.
+        // Run it outside the work-loop gate, before releasing loop or timer.
+        if(shutdownNotice) {shutdownNotice->remove();shutdownNotice=nullptr;}
         irq.detach();
         if(timer) {
             timer->cancelTimeout();

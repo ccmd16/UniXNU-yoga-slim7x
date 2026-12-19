@@ -9,19 +9,21 @@
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSSymbol.h>
 #endif
+#include "YogaGpio67Domain.h"
 
 namespace yoga::keylease {
 // As in sqlsec/Snapdragon-Hackintosh b7eb8dd7 SnapI2CHID, deliver a
-// level assertion to the same work loop as polling. The interrupt owner
-// must supply an ALREADY demultiplexed line. The client never attaches a
-// raw GIC handler, claims the TLMM summary or configures any other GPIO.
+// level assertion to the same work loop as polling. A board domain or
+// previously registered dedicated interrupt service owns demultiplexing.
 //
 // Live handoff, not an ADT property: the QUP owner holds the controller
 // open, and an interrupt provider publishes an exclusive IOService object
 // there only after its interrupt domain is live. Revoke by masking at the
 // provider before withdrawing the object. No service means poll normally.
 struct KeyboardIrq {
-    enum State : uint16_t { Polling, Active, Rejected, Revoked, Storm, Missed, Stopped };
+    enum State : uint16_t { Polling, Active, Rejected, Revoked, Storm, Missed, Stopped,
+        DomainDenied=Gpio67Domain::Denied, ParentArmFailed=Gpio67Domain::ArmFailed,
+        PowerPending=15 };
     static constexpr const char *link = "yoga-keyboard-irq-service";
     static constexpr uint32_t gpio = YOGA_BOARD_KBD_GPIO;
     static constexpr unsigned sourceIndex = 0;
@@ -37,11 +39,12 @@ struct KeyboardIrq {
     State state=Polling;
     uint16_t wakes=0, reports=0, fallbacks=0;
     unsigned empty=0, missed=0;
-    uint64_t lastSignal=0;
+    uint64_t lastSignal=0, lastPinCheck=0;
     IOService *line=nullptr, *controller=nullptr, *client=nullptr;
     IOInterruptEventSource *source=nullptr;
     IOWorkLoop *loop=nullptr;
-    bool direct=false, opened=false, added=false;
+    bool direct=false, opened=false, added=false, draining=false;
+    Gpio67Domain domain;
 
     uint64_t snapshot() const {
         return uint64_t(state)|(uint64_t(wakes)<<16)|(uint64_t(reports)<<32)|
@@ -69,14 +72,18 @@ struct KeyboardIrq {
         return domains && domains->getCount()==1 && OSDynamicCast(OSSymbol,domains->getObject(sourceIndex)) &&
                specs && specs->getCount()==1 && matches(specs->getObject(sourceIndex),pinSpec);
     }
-    bool live() const { return opened && identity() && line->isOpen(client); }
+    bool live() const {
+        return domain.reserved ? domain.authorized() : opened && identity() && line->isOpen(client);
+    }
 
     // Work-loop gate only. Do not remove or release the currently executing
     // IOInterruptEventSource: XNU checks autoDisable again after the action.
     void disable(State why) {
         if(state!=Active) return;
         state=why;
+        draining=false;
         if(why!=Stopped) ++fallbacks;
+        if(!domain.close()) state=State(Gpio67Domain::Unrestored);
         source->disable();
     }
     void detach() {
@@ -89,10 +96,36 @@ struct KeyboardIrq {
         loop=nullptr;
     }
 
-    void offer(IOService *qup,IOService *owner,IOWorkLoop *wl,
+    void offer(ResourceClaim &claim,IOService *owner,IOWorkLoop *wl,
                IOInterruptEventSource::Action action,uint64_t now) {
+        auto *qup=claim.provider;
         if(state!=Polling || !qup || !owner || !wl || !action ||
            qup->isInactive() || !qup->isOpen(owner)) return;
+        if(qup->getProperty(Gpio67Domain::property)) {
+            state=DomainDenied;
+            if(qup->getProperty(link) || !Gpio67Domain::matches(claim)) return;
+            // Poll the existing FIFO before first admission. We may start
+            // with an actual key waiting. Do not clear any historical PDC
+            // or TLMM latch and never retry a failed MMIO transaction.
+            const int low=claim.attentionLevel();
+            if(low<0) return;
+            if(low) {state=Polling;return;}
+            loop=wl;
+            source=IOInterruptEventSource::interruptEventSource(owner,action);
+            if(!source || loop->addEventSource(source)!=kIOReturnSuccess) {detach();return;}
+            added=true;
+            source->enable();
+            const auto result=domain.open(claim,source);
+            if(result!=Gpio67Domain::Ok) {
+                state=State(domain.close()?result:Gpio67Domain::Unrestored);
+                source->disable();
+                detach();
+                return;
+            }
+            lastSignal=lastPinCheck=now;
+            state=Active;
+            return;
+        }
         auto *object=qup->copyProperty(link);
         if(!object) return;
         state=Rejected;
@@ -121,6 +154,10 @@ struct KeyboardIrq {
     bool begin(IOInterruptEventSource *sender) {
         if(state!=Active || sender!=source) return false;
         if(!live()) {disable(Revoked); return false;}
+        if(domain.reserved) {
+            const auto result=domain.begin();
+            if(result!=Gpio67Domain::Ok) {disable(State(result));return false;}
+        }
         if(wakes!=UINT16_MAX) ++wakes;
         return true;
     }
@@ -130,16 +167,36 @@ struct KeyboardIrq {
     void finish(bool signalled,unsigned frames,uint64_t now) {
         if(state!=Active) return;
         if(!live() || now<lastSignal) {disable(Revoked); return;}
-        if(signalled) {
-            lastSignal=now;
+        // Detect a silent remux or PDC handoff without waiting for another
+        // key. Each write and delivered IRQ still verifies it independently.
+        if(domain.reserved && !signalled && !draining && now-lastPinCheck>=16000) {
+            if(!domain.checkArmed()) {disable(Revoked);return;}
+            lastPinCheck=now;
+        }
+        if(signalled || draining) {
+            if(signalled) lastSignal=now;
             missed=0;
             reports=frames>unsigned(UINT16_MAX-reports)?UINT16_MAX:uint16_t(reports+frames);
             if(frames) empty=0;
             else if(++empty>=8) disable(Storm);
-        } else if(frames && now-lastSignal>=20000 && ++missed>=3) {
-            // Three independent polls found data with no recent wake, as
-            // in the X1E watchdog. Leave touchpad cadence unchanged.
-            disable(Missed);
+            if(domain.reserved) {
+                // SnapI2CHIDBus::step leaves the level masked until FIFO
+                // attention has dropped. Let the shared owner run another
+                // bounded pass instead of immediately taking the same IRQ.
+                const int low=domain.claim->attentionLevel();
+                if(low<0) {domain.uncertain=true;disable(Revoked);return;}
+                draining=low!=0;
+                if(draining) return;
+                const auto result=domain.arm();
+                if(result==Gpio67Domain::Drain) {draining=true;return;}
+                if(result!=Gpio67Domain::Ok) disable(State(result));
+                else lastPinCheck=now;
+            }
+        } else if(frames) {
+            // The timer may drain a real packet just before the queued
+            // level callback. Do not mistake that wake pair for a storm.
+            empty=0;
+            if(now-lastSignal>=20000 && ++missed>=3) disable(Missed);
         }
     }
 };

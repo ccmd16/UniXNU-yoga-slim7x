@@ -48,6 +48,7 @@ public:
   virtual void stop(IOService*){}
   virtual void free(){}
   virtual IOWorkLoop *getWorkLoop() const {return nullptr;}
+  static IOService *getPMRootDomain();
   void setProperty(const char*,unsigned,unsigned){}
   void setProperty(const char*,const OSObject*){}
   template<class T>void put(const char *k,const T &t){props.insert_or_assign(k,OSData(&t,sizeof(t)));}
@@ -58,11 +59,49 @@ static unsigned mmioReads=0;
 static int maps=0, mapsRO=0, mapsRW=0, liveMaps=0, reserves=0,releases=0;
 static uint64_t failMap=0, slowGcc=0;
 static uint32_t pointerCfg=0,pointerInput=1;
+#if defined(YOGA_NATIVE_TRANSPORT_TEST) && defined(YOGA_RELATIVE_EVENT_TRIAL)
+struct Gpio67Registers {
+    bool board=false, busy=false, revoked=false, masked=true, armFailure=false;
+    bool quiet=false, quietFailure=false, releaseFailure=false, clean=false;
+    uint32_t revision=0x30000, count=47u|(115u<<8), pdcBank=0x80000103, pdcConfig=8;
+    uint32_t cfg=0x60, status=0;
+    unsigned claims=0, releases=0, rearms=0, changes=0, acks=0, failWrite=0;
+    unsigned bankReads=0, alterBankAt=0;
+    bool stickyStatus=false, dropBank=false, raceAck=false, wrongMap=false, failRead=false;
+    bool separate() const {return (revision>>8)!=0x302;}
+    uint32_t pending() const {return separate()?16:32;}
+    bool enabled() const {return separate() ? bool(pdcBank&(1u<<24)) : bool(pdcConfig&8u);}
+    IOService *client=nullptr;
+    void *context=nullptr;
+    void (*notify)(void*)=nullptr;
+    void signal(bool own=true) {
+        assert(client && notify && context && !masked && !revoked);
+        if(cfg&16u) status=1;
+        if(own) pdcConfig|=pending();
+        masked=true;
+        notify(context);
+    }
+};
+static Gpio67Registers tlmm;
+using IOByteCount=uint64_t;
+static constexpr unsigned kIOMapCacheMask=2,kIOMemoryMapperNone=0x100;
+static constexpr uintptr_t kernel_task=1;
+#endif
 struct IOMemoryMap {
   uint64_t address,length;
-  IOMemoryMap(uint64_t a,uint64_t b):address(a),length(b){++liveMaps;}
+  unsigned flags;
+  IOMemoryMap(uint64_t a,uint64_t b,unsigned f):address(a),length(b),flags(f){++liveMaps;}
   uint64_t getVirtualAddress()const{return address;}
   uint64_t getLength()const{return length;}
+#if defined(YOGA_NATIVE_TRANSPORT_TEST) && defined(YOGA_RELATIVE_EVENT_TRIAL)
+  unsigned getMapOptions()const{return flags;}
+  uintptr_t getAddressTask()const{return kernel_task;}
+  uint64_t getPhysicalSegment(unsigned offset,IOByteCount *span,unsigned mapper)const {
+      assert(!offset && mapper==kIOMemoryMapperNone);
+      *span=length;
+      return (tlmm.wrongMap && address==0xb220000 && !(flags&kIOMapReadOnly))?address+4096:address;
+  }
+#endif
   void release(){--liveMaps;delete this;}
 };
 struct IODeviceMemory {
@@ -70,11 +109,16 @@ struct IODeviceMemory {
   uint64_t a,s;
   IOMemoryMap *map(IOOptionBits f){
     assert(currentlyOwned);
-    assert(a==0xb80000 || a==0xf143000 || a==0x142000 || a==0xf103000);
+    bool pdcWrite=false, pdcView=false;
+#if defined(YOGA_NATIVE_TRANSPORT_TEST) && defined(YOGA_RELATIVE_EVENT_TRIAL)
+    pdcWrite=tlmm.board && tlmm.client && a==0xb220000 && s==4096 && !(f&kIOMapReadOnly);
+    pdcView=tlmm.board && (a==0xb220000 || a==0xb221000) && s==4096 && (f&kIOMapReadOnly);
+#endif
+    assert(a==0xb80000 || a==0xf143000 || a==0x142000 || a==0xf103000 || pdcView || pdcWrite);
     ++maps;
     if(f&kIOMapReadOnly) ++mapsRO;
-    else {assert(a==0xb80000);++mapsRW;}
-    return a==failMap?nullptr:new IOMemoryMap(a,s);
+    else {assert(a==0xb80000 || pdcWrite);++mapsRW;}
+    return a==failMap?nullptr:new IOMemoryMap(a,s,f);
   }
   void release(){delete this;}
 };
@@ -145,6 +189,21 @@ extern "C" bool yoga_safe_mmio_rd32(const volatile uint32_t *v,uint32_t *out,uin
     if(sweep.active && mmioReads==sweep.failRead) return sweep.refuse();
     assert(!refusedProbe);
     const auto addr=reinterpret_cast<uint64_t>(v);
+#if defined(YOGA_RELATIVE_EVENT_TRIAL)
+    if(tlmm.board) {
+        switch(addr) {
+        case 0xb221000:*out=tlmm.revision;return true;
+        case 0xb22100c:*out=tlmm.count;return true;
+        case 0xb220270:*out=tlmm.pdcConfig;return !tlmm.failRead;
+        case 0xb220018:
+            assert(tlmm.separate());
+            if(++tlmm.bankReads==tlmm.alterBankAt) tlmm.pdcBank^=1u<<10;
+            *out=tlmm.pdcBank;return true;
+        case 0xf143008:*out=tlmm.cfg;return true;
+        case 0xf14300c:*out=tlmm.status;return true;
+        }
+    }
+#endif
     if(addr==0xf103004 || addr==0xf143004) {
       if(armed && fault==Fault::Drop) {*out=1;return true;}
       if(armed && fault==Fault::PostArm) return false; // unreadable, not deasserted
@@ -198,6 +257,27 @@ static void release(void*,IOService*c,uint32_t n) {
 #ifdef YOGA_NATIVE_TRANSPORT_TEST
 extern "C" bool yoga_safe_mmio_wr32(volatile uint32_t *p,uint32_t v,uint64_t*) {
   const auto addr=reinterpret_cast<uint64_t>(p);
+#if defined(YOGA_RELATIVE_EVENT_TRIAL)
+  if(tlmm.board && (addr==0xb220010 || addr==0xb220270)) {
+    assert(currentlyOwned && tlmm.client && !tlmm.revoked && !tlmm.busy && tlmm.masked);
+    if(++tlmm.changes==tlmm.failWrite) return false;
+    if(addr==0xb220010) {
+       assert(tlmm.separate() && (v^tlmm.pdcBank)==(1u<<24));
+       if(!tlmm.dropBank) tlmm.pdcBank=v;
+    } else {
+       const auto sts=tlmm.pending();
+       assert(!(v&~(tlmm.separate()?0x18u:0x38u)));
+       if((tlmm.pdcConfig&sts) && !(v&sts)) {
+           assert(fixture_line(0));
+           if(tlmm.stickyStatus) v|=sts;
+           if(tlmm.raceAck) {tlmm.raceAck=false;fixture_queue(0,0);v|=sts;}
+           ++tlmm.acks;
+       }
+       tlmm.pdcConfig=v;
+    }
+    return true;
+  }
+#endif
   assert(sim && currentlyOwned && addr>=0xb80000 && addr<0xb84000);
   assert(!refusedProbe);
   sweep.beforeAccess();
@@ -440,6 +520,7 @@ int main() {
 #ifdef YOGA_RELATIVE_EVENT_TRIAL
  if(argc==2 && !strcmp(argv[1],"sweep-release")) {
     exerciseKeyboardIrq(nub);
+    exerciseGpio67(nub);
     sweepRelease(nub);
     return 0;
  }

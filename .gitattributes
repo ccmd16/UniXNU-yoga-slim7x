@@ -6,3 +6,5 @@
 /scripts/yoga-display.patch text eol=lf
 /scripts/yoga-flip.patch text eol=lf
 /scripts/yoga-retirement.patch text eol=lf
+/patches/armcpu/yoga-tlmm-gpio67.patch text eol=lf
+/package/yoga-input-lab/YogaArmCpuDomain.h text eol=lf

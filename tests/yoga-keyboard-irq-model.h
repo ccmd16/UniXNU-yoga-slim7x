@@ -3,9 +3,33 @@
 // Linux test declarations for the production owner. Keep the same native
 // transport, wire model, lease and publishers as the release fault sweep.
 #define YOGA_IRQ_HOST_TEST 1
+static unsigned yogaKernelPageSize=4096;
+#define PAGE_SIZE yogaKernelPageSize
 #define OSDeclareDefaultStructors(x)
 #define OSDefineMetaClassAndStructors(x,y)
 using IOReturn=int;
+using UInt32=uint32_t;
+using vm_size_t=uintptr_t;
+constexpr UInt32 kIOMessageSystemWillRestart=1,kIOMessageSystemWillPowerOff=2;
+struct IONotifier {
+    using Action=IOReturn(*)(void *,void *,UInt32,IOService *,void *,vm_size_t);
+    bool ready=true,deny=false;
+    Action fn=nullptr;
+    void *target=nullptr;
+    void remove(){assert(fn);fn=nullptr;target=nullptr;}
+    void send(UInt32 type){assert(fn && !fn(target,nullptr,type,nullptr,nullptr,0));}
+};
+static IONotifier pm;
+IOService *IOService::getPMRootDomain() {
+    static IOService root;
+    return pm.ready?&root:nullptr;
+}
+static auto *registerPrioritySleepWakeInterest(IONotifier::Action fn,void *target,void *) {
+    assert(!pm.fn && pm.ready);
+    if(pm.deny) return static_cast<IONotifier*>(nullptr);
+    pm.fn=fn;pm.target=target;
+    return &pm;
+}
 constexpr int kIOReturnSuccess=0, kIOInterruptTypeLevel=1;
 static const OSObject *kOSBooleanTrue=nullptr;
 class OSSymbol final: public OSObject {};
@@ -26,9 +50,10 @@ public:
         auto *t=new IOTimerEventSource;
         t->client=c;t->action=fn;return t;
     }
-    int setTimeoutMS(unsigned ms){delay=ms;return fail ? -1 : 0;}
+    int setTimeoutMS(unsigned ms){delay=ms*1000;return fail ? -1 : 0;}
+    int setTimeoutUS(unsigned us){assert(us==500);delay=us;return fail ? -1 : 0;}
     void cancelTimeout(){delay=0;}
-    void tick(){assert(delay);fixture_delay(delay*1000);delay=0;action(client,this);}
+    void tick(){assert(delay);fixture_delay(delay);delay=0;action(client,this);}
     void release(){assert(!delay);delete this;}
 };
 class IOInterruptEventSource {
@@ -37,18 +62,24 @@ public:
     bool enabled=false, inAction=false;
     OSObject *owner=nullptr;
     Action fn=nullptr;
-    static auto *interruptEventSource(OSObject *o, Action action,IOService *line,int index) {
-        assert(index==0 && line->isOpen(static_cast<IOService*>(o)) && line->trigger==1);
+    unsigned queued=0;
+    static auto *interruptEventSource(OSObject *o, Action action,IOService *line=nullptr,int index=0) {
+        assert(index==0 && (!line || (line->isOpen(static_cast<IOService*>(o)) && line->trigger==1)));
         auto *s=new IOInterruptEventSource;
         s->owner=o;s->fn=action;return s;
     }
     void enable(){enabled=true;}
     void disable(){enabled=false;}
+    void interruptOccurred(void *,IOService *,int index) {
+        assert(index==0 && enabled && tlmm.context==this && tlmm.masked);
+        ++queued;
+    }
+    void deliver(){assert(queued);unsigned count=queued;queued=0;wake(int(count));}
     void wake(int count=1){
         assert(enabled && !inAction);
         inAction=true;fn(owner,this,count);inAction=false;
     }
-    void release(){assert(!enabled && !inAction);delete this;}
+    void release(){assert(!enabled && !inAction && tlmm.context!=this);delete this;}
 };
 class IOWorkLoop {
 public:
@@ -67,6 +98,39 @@ public:
 };
 extern "C" bool yoga_take_pending_leds(void*,uint8_t*) {return false;}
 #include "../package/yoga-input-lab/YogaQup0KeyboardOwner.cpp"
+#undef PAGE_SIZE
+
+extern "C" bool armcpu_yoga_gpio67_claim(IOService *client,void(*notify)(void *),void *context) {
+    assert(tlmm.board && currentlyOwned && !tlmm.client && tlmm.masked);
+    ++tlmm.claims;
+    if(tlmm.busy) return false;
+    tlmm.client=client;tlmm.notify=notify;tlmm.context=context;
+    return true;
+}
+extern "C" bool armcpu_yoga_gpio67_owned(IOService *c) {
+    return tlmm.client==c && currentlyOwned && !tlmm.revoked;
+}
+extern "C" bool armcpu_yoga_gpio67_rearm(IOService *c) {
+    assert(armcpu_yoga_gpio67_owned(c) && tlmm.masked && !tlmm.quiet && !(tlmm.cfg&1) &&
+           tlmm.enabled() && !(tlmm.pdcConfig&(tlmm.separate()?15u:23u)));
+    if(tlmm.armFailure) return false;
+    ++tlmm.rearms;
+    tlmm.masked=false;
+    return true;
+}
+extern "C" bool armcpu_yoga_gpio67_quiesce(IOService *c) {
+    assert(tlmm.client==c && !tlmm.quiet);
+    tlmm.quiet=true;
+    tlmm.masked=true;
+    return !tlmm.quietFailure;
+}
+extern "C" bool armcpu_yoga_gpio67_release(IOService *c,bool clean) {
+    assert(tlmm.client==c && tlmm.quiet && tlmm.masked);
+    tlmm.clean=clean && !tlmm.releaseFailure;
+    tlmm.client=nullptr;tlmm.notify=nullptr;tlmm.context=nullptr;
+    ++tlmm.releases;
+    return tlmm.clean;
+}
 
 static void exerciseKeyboardIrq(const IOPlatformDevice &board) {
     using Irq=yoga::keylease::KeyboardIrq;
@@ -178,4 +242,237 @@ static void exerciseKeyboardIrq(const IOPlatformDevice &board) {
                !nub.forClient && stops==2);
     }
     puts("PASS owner IRQ: 17 routes, live claim, short make/break, revoke, misses, storm, bounded polling burst");
+}
+
+// The real parent dispatcher is covered separately. This injects its
+// one-shot callback at the boundary and runs both production work-loop sources.
+static void exerciseGpio67(const IOPlatformDevice &board) {
+    using Irq=yoga::keylease::KeyboardIrq;
+    using Domain=yoga::keylease::Gpio67Domain;
+    enum Case { WrongTopology, NoWindow, WideWindow, Page16K, Legacy, NoOwner, WrongOwner, Conflict,
+        PdcMap, PdcInfo, PdcBank, PdcMode, PdcPending, PdcVersion, Pdc32Busy, PdcType, V27,
+        Spi, NoPin, NoParam, PdcRead, PinEnabled, RawPending, Pending, ParentBusy, BadPa, InitialFail,
+        ConfigFail, Ignored, SiblingRace, BankReadback, ArmFail, Ordinary, V31, V32, Raw, ForeignTarget,
+        Passthrough, NoPM, ColdKey, LatePM, Revoke, Remux, UnexpectedLatch, PdcChanged, ParentChanged, ChangedInfo, ReadFail,
+        FailAck, AckSticky, Rearm, Storm, PendingStop, TimerStop, Restart, Halt, Backlog, Mixed,
+        TimerFirst, QuietFail, ReleaseFail, IdleRemux, IdlePdc, SiblingChanged, AckRace, Count };
+    for(unsigned what=0;what<Count;++what) {
+        fixture_reset();
+        keys=stops=pointers=mmioReads=0;
+        tlmm=Gpio67Registers{};
+        tlmm.board=true;
+        pm.ready=what!=LatePM;
+        pm.deny=what==NoPM;
+        yogaKernelPageSize=what==Page16K?16384:4096;
+        IOPlatformDevice nub=board;
+        const uint32_t qup[]={2,67,8,373,88,563}, topo[]={2,67,8,208,88,563};
+        const uint32_t grant[]={88,2,24},deny[]={87,2,23};
+        const uint64_t wide[]={0xb220000,65536},pdc[]={0xb220000,8192};
+        if(what==WrongTopology) nub.put(Domain::property,qup);
+        else nub.put(Domain::property,topo);
+        if(what==WideWindow) nub.put("yoga-keyboard-pdc-ap",wide);
+        else if(what!=NoWindow) nub.put("yoga-keyboard-pdc-ap",pdc);
+        if(what==Legacy) nub.put("yoga-keyboard-pdc-ro",pdc);
+        if(what==WrongOwner) nub.put("yoga-keyboard-pdc-owner",deny);
+        else if(what!=NoOwner) nub.put("yoga-keyboard-pdc-owner",grant);
+        if(what==Conflict) nub.put(Irq::link,qup);
+        if(what==PdcMap) failMap=0xb220000;
+        if(what==PdcInfo) failMap=0xb221000;
+        if(what==PdcBank) tlmm.pdcBank|=1u<<24;
+        if(what==PdcMode) tlmm.pdcConfig|=4;
+        if(what==PdcType) tlmm.pdcConfig|=2;
+        if(what==PdcPending) tlmm.pdcConfig|=16;
+        if(what==PdcVersion) tlmm.revision=0;
+        if(what==Pdc32Busy || what==V32) {
+            tlmm.revision=0x30200;
+            tlmm.pdcConfig=what==V32?16:24;
+        }
+        if(what==V27) tlmm.revision=0x20700;
+        if(what==V31) tlmm.revision=0x30105;
+        if(what==Spi) tlmm.count=89|(73u<<8);
+        if(what==NoPin) tlmm.count=47|(41u<<8);
+        if(what==NoParam) tlmm.count=0;
+        if(what==PdcRead) tlmm.failRead=true;
+        if(what==ParentBusy) tlmm.busy=true;
+        if(what==ForeignTarget) tlmm.cfg=0;
+        if(what==PinEnabled) tlmm.cfg=0x71;
+        if(what==RawPending) {tlmm.cfg=0x70;tlmm.status=1;}
+        if(what==Pending) tlmm.status=1;
+        if(what==BadPa) tlmm.wrongMap=true;
+        if(what==InitialFail) tlmm.failWrite=1;
+        if(what==ConfigFail) tlmm.failWrite=2;
+        if(what==Ignored) tlmm.dropBank=true;
+        if(what==SiblingRace) tlmm.alterBankAt=4;
+        if(what==BankReadback) tlmm.alterBankAt=5;
+        if(what==ArmFail) tlmm.armFailure=true;
+        if(what==Raw) tlmm.cfg=0x70;
+        if(what==Passthrough) tlmm.pdcConfig=0;
+        const uint32_t original=tlmm.cfg,bank=tlmm.pdcBank,pdcConfig=tlmm.pdcConfig;
+        YogaQup0KeyboardOwner owner;owner.parent=&nub;
+        assert(owner.start(&nub));
+        auto *wl=owner.getWorkLoop();
+        wl->timer->tick();
+        const auto before=maps;
+        if(what==ColdKey) fixture_queue(1,0);
+        wl->timer->tick();
+        if(what==Page16K) assert(maps==before && !tlmm.claims);
+        failMap=0;
+        auto status=[]()->unsigned{return unsigned(yoga_key_irq_snapshot()&65535u);};
+        if(what==ColdKey) {
+            assert(keys==1 && !tlmm.claims && !tlmm.changes && !wl->irq && status()==Irq::Polling);
+            fixture_queue(0,0);wl->timer->tick();
+            assert(keys==2);
+            keys=0;
+            fixture_delay(1100000);wl->timer->tick();
+        }
+        if(what==LatePM || what==NoPM) {
+            assert(status()==Irq::PowerPending && !wl->irq && !tlmm.claims && !pm.fn);
+            fixture_queue(1,0);wl->timer->tick();
+            fixture_queue(0,0);wl->timer->tick();
+            assert(keys==2);
+            keys=0;
+            pm.ready=true;pm.deny=false;
+            fixture_delay(1100000);wl->timer->tick();
+        }
+        if(what<Ordinary) {
+            assert(!tlmm.client && !wl->irq && tlmm.masked && !tlmm.acks && tlmm.cfg==original);
+            if(what<=Conflict) assert(status()==Domain::Denied);
+            else if(what<=PdcRead || what==BadPa) assert(status()==Domain::PdcBusy);
+            else if(what==ParentBusy) assert(status()==Domain::ParentBusy);
+            else if(what<=Pending) assert(status()==Domain::PinBusy);
+            else if(what<ArmFail) assert(status()==Domain::Unrestored);
+            else assert(status()==Domain::ArmFailed);
+            if(what<ParentBusy) assert(!tlmm.claims);
+            if(what<InitialFail) assert(!tlmm.changes);
+            if(what==SiblingRace) assert(!tlmm.changes && tlmm.pdcBank==(bank^(1u<<10)));
+            if(what==BankReadback) assert(tlmm.changes==1 && tlmm.pdcBank==(bank^(1u<<10)^(1u<<24)));
+            if(what==ConfigFail) assert(tlmm.changes==2);
+            if(what==Ignored) assert(tlmm.changes==1 && tlmm.pdcBank==bank);
+            fixture_queue(1,0);wl->timer->tick();
+            fixture_queue(0,0);wl->timer->tick();
+            assert(keys==2);
+        } else {
+            assert(tlmm.client && !tlmm.masked && tlmm.cfg==original && tlmm.enabled() &&
+                   wl->irq && wl->irq->enabled && status()==Irq::Active);
+            const unsigned initial=(what==V32 || what==Passthrough)?1:2;
+            const unsigned idle=writes;
+            wl->timer->tick();
+            assert(!keys && writes==idle && tlmm.changes==initial);
+            const auto signal=[](bool own=true) {
+                const unsigned before=mmioReads,prior=writes+tlmm.changes;
+                tlmm.signal(own);
+                assert(mmioReads==before && writes+tlmm.changes==prior);
+            };
+            if(what<=LatePM) {
+                for(unsigned i=0;i<2;++i) {
+                    fixture_queue(1-i,0);
+                    signal(what!=Passthrough);
+                    assert(tlmm.masked && keys==i);
+                    wl->irq->deliver();
+                    assert(!tlmm.masked && tlmm.acks==(what==Passthrough?0u:i+1) && tlmm.rearms==i+2 &&
+                           tlmm.cfg==original && keys==i+1);
+                }
+                assert(yoga_key_irq_snapshot()==(1ull|(2ull<<16)|(2ull<<32)));
+            } else if(what==Backlog || what==Mixed) {
+                for(unsigned i=0;i<4;++i) fixture_queue(!(i&1),what==Mixed && i<2);
+                signal();wl->irq->deliver();
+                assert(keys==2 && pointers==unsigned(what==Mixed) && tlmm.masked &&
+                       tlmm.cfg==original && !tlmm.acks && wl->timer->delay==500);
+                wl->timer->tick();
+                assert(keys==4 && pointers==2u*unsigned(what==Mixed) && !tlmm.masked &&
+                       tlmm.cfg==original && tlmm.acks==1 && wl->timer->delay==1000);
+                assert(yoga_key_irq_snapshot()==(1ull|(1ull<<16)|(4ull<<32)));
+            } else if(what==AckRace) {
+                fixture_queue(1,0);
+                tlmm.raceAck=true;
+                signal();wl->irq->deliver();
+                assert(tlmm.masked && keys==1 && tlmm.acks==1 && wl->timer->delay==500);
+                wl->timer->tick();
+                assert(!tlmm.masked && keys==2 && tlmm.acks==2 && status()==Irq::Active);
+            } else if(what==SiblingChanged) {
+                tlmm.pdcBank^=1u<<10;
+            } else if(what==TimerFirst) {
+                for(unsigned i=0;i<12;++i) {
+                    fixture_queue(!(i&1),0);
+                    signal();wl->timer->tick();wl->irq->deliver();
+                    assert(status()==Irq::Active && !tlmm.masked && keys==i+1);
+                }
+            } else if(what==PendingStop) {
+                signal();
+                assert(wl->irq->queued==1);
+            } else if(what==ReleaseFail) {
+                tlmm.releaseFailure=true;
+                pm.send(kIOMessageSystemWillPowerOff);
+                assert(!tlmm.client && tlmm.masked && !tlmm.clean && !tlmm.context &&
+                       status()==Domain::Unrestored && !wl->irq->enabled &&
+                       tlmm.pdcConfig==pdcConfig && tlmm.pdcBank==bank);
+            } else if(what==QuietFail) {
+                tlmm.quietFailure=true;
+                pm.send(kIOMessageSystemWillRestart);
+                assert(!tlmm.client && tlmm.masked && tlmm.quiet && !tlmm.clean &&
+                       status()==Domain::Unrestored && !wl->irq->enabled && tlmm.changes==initial);
+            } else if(what==IdleRemux || what==IdlePdc) {
+                if(what==IdleRemux) tlmm.cfg=0x40;
+                else tlmm.pdcBank^=1u<<24;
+                fixture_delay(16000);wl->timer->tick();
+                assert(!tlmm.client && tlmm.quiet && tlmm.masked && !tlmm.clean &&
+                       status()==Domain::Unrestored && tlmm.changes==initial && !tlmm.acks);
+                fixture_queue(1,0);wl->timer->tick();
+                fixture_queue(0,0);wl->timer->tick();
+                assert(keys==2 && !wl->irq && tlmm.changes==initial);
+            } else if(what==Halt || what==Restart) {
+                pm.send(3);
+                assert(tlmm.client && !tlmm.masked);
+                signal();
+                pm.send(what==Halt?kIOMessageSystemWillPowerOff:kIOMessageSystemWillRestart);
+                assert(!tlmm.client && tlmm.masked && !wl->timer->delay &&
+                       status()==Irq::Stopped && !wl->irq->enabled && !keys);
+                pm.send(kIOMessageSystemWillPowerOff);
+                assert(tlmm.releases==1);
+            } else if(what==Storm) {
+                for(unsigned i=0;i<8;++i) {signal();wl->irq->deliver();}
+                assert(status()==Irq::Storm && !keys && !tlmm.client && tlmm.masked &&
+                       tlmm.cfg==original && tlmm.acks==8);
+            } else {
+                signal();
+                if(what==Revoke) tlmm.revoked=true;
+                if(what==Remux) tlmm.cfg=0x40;
+                if(what==UnexpectedLatch) tlmm.status=1;
+                if(what==PdcChanged) tlmm.pdcBank^=1u<<24;
+                if(what==ChangedInfo) ++tlmm.revision;
+                if(what==ParentChanged) nub.put("yoga-keyboard-pdc-owner",deny);
+                if(what==ReadFail) tlmm.failRead=true;
+                if(what==FailAck) tlmm.failWrite=3;
+                if(what==AckSticky) tlmm.stickyStatus=true;
+                if(what==Rearm) tlmm.armFailure=true;
+                if(what==TimerStop) wl->timer->fail=true;
+                wl->irq->deliver();
+                assert(!tlmm.client && tlmm.masked && !keys && !wl->irq->enabled);
+                if(what>=Revoke && what<=ReadFail)
+                    assert(status()==Domain::Unrestored && tlmm.changes==initial && !tlmm.acks);
+                if(what==FailAck) assert(status()==Domain::Unrestored && !tlmm.acks);
+                if(what==AckSticky) assert(status()==Domain::Unrestored && tlmm.acks==1);
+                if(what==Rearm) assert(status()==Domain::ArmFailed && tlmm.acks==1);
+                if(what==TimerStop) assert(status()==Irq::Stopped && !liveMaps);
+                if(what==Revoke || what==Rearm) {
+                    fixture_queue(1,0);wl->timer->tick();
+                    fixture_queue(0,0);wl->timer->tick();
+                    assert(keys==2 && !wl->irq && tlmm.masked && !tlmm.client);
+                }
+            }
+        }
+        owner.stop(&nub);owner.free();
+        assert(!pm.fn && !currentlyOwned && !liveMaps && !tlmm.client && !tlmm.context &&
+               tlmm.masked && !nub.forClient && stops==2);
+        assert(tlmm.releases==tlmm.claims-(what==ParentBusy?1u:0u));
+        if(what!=Remux && what!=IdleRemux) assert(tlmm.cfg==original);
+        if(what==Raw || what==RawPending || what==UnexpectedLatch) assert(tlmm.status==1);
+        if(tlmm.releases) assert(tlmm.quiet && tlmm.clean==(status()!=Domain::Unrestored));
+        if(status()!=Domain::Unrestored) {
+            assert(tlmm.pdcConfig==pdcConfig);
+            assert(tlmm.pdcBank==(what==SiblingChanged?(bank^(1u<<10)):bank));
+        }
+    }
+    tlmm=Gpio67Registers{};
+    printf("PASS owner GPIO67: %d routes, read-only TLMM, PDC88 bank2/alias, drain, revoke and stop\n",Count);
 }
