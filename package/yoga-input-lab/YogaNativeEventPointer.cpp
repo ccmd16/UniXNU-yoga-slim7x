@@ -99,21 +99,7 @@ protected:
     UInt32 getReportInterval() override {return 8000;}
 
 public:
-    IOReturn setElementValue(UInt32 page,UInt32 usage,UInt32 value) override {
-        if(page!=8) return IOHIDEventService::setElementValue(page,usage,value);
-        if(!keyboard || vendor!=0x048d || product!=0x8987) return kIOReturnUnsupported;
-        if(usage<1 || usage>5 || value>1) return kIOReturnBadArgument;
-        if(isInactive()) return kIOReturnNotReady;
-        const uint32_t mask=1u<<(usage-1);
-        uint32_t old=__atomic_load_n(&ledMailbox,__ATOMIC_ACQUIRE);
-        while(old&LedOpen) {
-            const uint32_t next=(old&~mask) | (value?mask:0u) | LedPending;
-            if(__atomic_compare_exchange_n(&ledMailbox,&old,next,false,
-                                            __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))
-                return kIOReturnSuccess; // queued, not confirmation from the EC
-        }
-        return kIOReturnNotReady;
-    }
+    IOReturn setElementValue(UInt32 page,UInt32 usage,UInt32 value) override;
     bool takeLeds(uint8_t *bits) {
         if(!bits || isInactive()) return false;
         // Retain the other LEDs' requested values across single-usage changes.
@@ -200,6 +186,22 @@ public:
     }
 };
 OSDefineMetaClassAndStructors(YogaNativeEventPointer,IOHIDEventService)
+
+IOReturn YogaNativeEventPointer::setElementValue(UInt32 page,UInt32 usage,UInt32 value) {
+    if(page!=8) return IOHIDEventService::setElementValue(page,usage,value);
+    if(!keyboard || vendor!=0x048d || product!=0x8987) return kIOReturnUnsupported;
+    if(usage<1 || usage>5 || value>1) return kIOReturnBadArgument;
+    if(isInactive()) return kIOReturnNotReady;
+    const uint32_t mask=1u<<(usage-1);
+    uint32_t old=__atomic_load_n(&ledMailbox,__ATOMIC_ACQUIRE);
+    while(old&LedOpen) {
+        const uint32_t next=(old&~mask) | (value?mask:0u) | LedPending;
+        if(__atomic_compare_exchange_n(&ledMailbox,&old,next,false,
+                                        __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))
+            return kIOReturnSuccess; // queued, not confirmation from the EC
+    }
+    return kIOReturnNotReady;
+}
 
 static void *eventStart(void *p,const yoga_input_session *s,bool keyboard)
 {

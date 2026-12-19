@@ -15,6 +15,7 @@ inputs = ["Lenovo Yoga Slim 7x (Qualcomm Snapdragon X Elite X1E-78-100, 12x Oryo
 configuration = ["Format 2 board.toml targets macos-27.3-26C5035r with yoga_slim7x_macos_defconfig and the verified source storage runtime."]
 procedure = ["Validate configuration with ./unixnu defconfig yoga_slim7x_macos_defconfig -D ../UniXNU-yoga-slim7x and porting-record.py check."]
 findings = [
+  "Use a fresh XR colour KEXT trial branch for the corrected event interface audit. Preserve the same source and recipient pins.",
   "Isolate the XR colour and keyboard LED test on a dedicated push branch with its own public receiver pin.",
   "Use a creation push to codex/yoga-83ed-desktop-io for the paired desktop trial. Preserve the exact XNU and IOKit prelink checks.",
   "Restrict the new paired profile to a creation push on codex/yoga-83ed-input-v2. Keep UniXNU 6f346bb4 and macOS 26C5035r with the original kernel and media arguments.",
@@ -88,6 +89,7 @@ inputs = ["Stock Lenovo ARM64 UEFI firmware with GOP 2944x1840 eDP scanout and e
 configuration = ["Boot UniXNU.efi / Payloads/DarwinBoot.efi directly from external USB ESP without modifying internal NVMe."]
 procedure = ["Build DarwinBoot.efi and verify UEFI handoff to EL1 kernel entry."]
 findings = [
+  "Reject any package missing the separate parent setter receipt. Require the complete paired callbacks and retained slot checks.",
   "Require the paired HID review to report the keyboard LED override at event slot 285 before staging. No bootloader change.",
   "No panel programming, firmware replacement or change to the existing external UEFI layout. Panel timing is still unmeasured in macOS.",
   "Keep the existing UEFI handoff, paired boot arguments and pinned GOP retirement transform.",
@@ -498,6 +500,7 @@ inputs = ["Built-in I2C-HID keyboard and precision touchpad on Yoga Slim 7x."]
 configuration = ["Staged for Stage 4 after Stage 2 userland bring-up."]
 procedure = ["Port I2C-HID keyboard and touchpad driver to UniXNU."]
 findings = [
+  "Build 125 compiled the paired publisher but lost only the direct parent setter import when slot 285 was overridden. Pin all 60 prior EventService identities, verify 59 imports including the parent vtable, and verify the parent setter separately.",
   "Keep the fixed historical event receipt (15 overrides, inherited setter) separate from current qualification and assert production rejects that object.",
   "Use the paired keyboard event service LED setter, not the inactive device path. Queue only the standard indicators, verify the QTEC report, ownership and pending input before a bounded work-loop transfer. Preserve firmware setup and pointer reads. Physical output is pending.",
   "Desktop trial #123 produced 252 pointer frames, no keyboard frames and no observed reset response. No confirmed physical typing sequence. Preserve firmware HID state on this paired route and accelerate polling for pointer-only activity. No LED or gesture claim.",
@@ -759,6 +762,7 @@ inputs = ["UniXNU Format 2 packaging and macos-26 GitHub Actions CI."]
 configuration = ["stage1-kernel.yml validates the porting record, signs and validates the pinned IPSW windows, prelinks the native EL1 4 KiB kernel, and packages it with the EFI loaders, verified policy bundle and Data seed."]
 procedure = ["Run stage1-kernel.yml and porting-record.yml on every push to main."]
 findings = [
+  "Require 57 direct event code targets and the authenticated parent and child setter addresses at slot 285. The official test account remains sealed to this trial receiver. No package was published by build 125.",
   "Replay of the pinned historical object checks the former hook shape independently. Production packaging still requires slot 285 of the paired publisher and the verified base fallback.",
   "Seal a fresh official RAM test account for the XR trial and require the new paired link receipt. Keep build 124 available separately for rollback.",
   "Use temporary official RAM test user and a fresh per-trial recipient. Preserve #123 as a separate external fallback. Hardware validation of this revision pending.",

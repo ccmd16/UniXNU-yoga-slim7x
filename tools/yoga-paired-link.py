@@ -96,19 +96,37 @@ def plane_targets(data):
     return {n:hex(row[0]) for n,row in table.items()}
 
 
+SETTER = "__ZN17IOHIDEventService15setElementValueEjjj"
+# Exact 26C5035r EventService interface in the #124 arm64e receipt. In
+# -fapple-kext a qualified base call uses the parent vtable. With our
+# slot 285 override the base setter is no longer a direct undefined name.
+EVENT_CONTRACT = "3905ea145e303567507000f0b60d09eb79bf39d9768efea558d5e899d1552fa8"
+
+
+def event_imports(report):
+    names = {n for n in report["pointer_imports"] if "17IOHIDEventService" in n}
+    contract = names | {SETTER}
+    fingerprint = sha(("\n".join(sorted(contract))+"\n").encode())
+    need(len(names)==59 and SETTER not in names and event in names and
+         fingerprint==EVENT_CONTRACT, "wrong paired KEXT EventService interface")
+    return names
+
+
 def prepare(data, audit, plan):
     plan["plane_bindings"] = plane_targets(data)
     pa = audit / "event"
     report = json.loads((pa / "report.json").read_text())
     for base in (event, device):
         check_dispatch(data, hid, base)
-    names = {n for n in report["pointer_imports"] if "17IOHIDEventService" in n}
-    stock = symbols(data, hid, names)
-    need(len(names) == 60 and names == stock.keys() and
+    names = event_imports(report)
+    contract = names | {SETTER}
+    stock = symbols(data, hid, contract)
+    need(contract == stock.keys() and
          all((v[1] == b"__TEXT_EXEC") == link["code_target"](n) for n, v in stock.items()),
          "unexpected EventService binding set")
-    need(not (names & plan["bindings"].keys()), "duplicate HID binding")
-    plan["event_bindings"] = {n: hex(v[0]) for n, v in stock.items()}
+    need(not (contract & plan["bindings"].keys()), "duplicate HID binding")
+    plan["event_parent_setter"] = hex(stock[SETTER][0])
+    plan["event_bindings"] = {n: hex(stock[n][0]) for n in sorted(names)}
     plan["event_receipt"] = sha((pa / "report.json").read_bytes())
     print("Verified both stock Dispatch entries and 60 EventService symbols")
 
@@ -143,6 +161,10 @@ def verify(data, record, audit, plan):
     print("Verified six retained IOSurface plane getters")
     pa = audit / "event"
     report = json.loads((pa / "report.json").read_text())
+    need(event_imports(report)==plan["event_bindings"].keys(), "event imports changed")
+    parent_setter = symbols(data,hid,{SETTER})
+    need(SETTER in parent_setter and parent_setter[SETTER][1]==b"__TEXT_EXEC" and
+         hex(parent_setter[SETTER][0])==plan["event_parent_setter"], "parent setter moved")
     stock = symbols(data, hid, plan["event_bindings"])
     need({n: hex(v[0]) for n,v in stock.items()} == plan["event_bindings"], "event targets moved")
     branches = {b["symbol"]: b["target"] for b in record["native_original_branches"]
@@ -155,11 +177,13 @@ def verify(data, record, audit, plan):
          symbols(data,kernel,keys).keys()==keys, "missing event keyboard callbacks")
     led="_yoga_take_pending_leds"
     method="__ZN22YogaNativeEventPointer15setElementValueEjjj"
-    stock_led="__ZN17IOHIDEventService15setElementValueEjjj"
+    event_code = {n for n in plan["event_bindings"] if link["code_target"](n)}
+    need(len(event_code)==57 and not (event_code - branches.keys()) and SETTER not in branches,
+         "unexpected direct event branches")
     led_targets=symbols(data,kernel,{led,method})
     need(report.get("event_led_callback")==led and led in report["owner_imports"]
          and set(led_targets)=={led,method} and all(v[1]==b"__TEXT_EXEC" for v in led_targets.values())
-         and stock_led in plan["event_bindings"], "LED callbacks or base fallback missing")
+         and event in plan["event_bindings"], "LED callbacks or base fallback missing")
     callbacks = {n for row in report["paired_callbacks"].values() for n in row.values()}
     need(len(callbacks) == 6 and symbols(data,kernel,callbacks).keys() == callbacks, "missing paired callbacks")
     origin = next(unpack_from("<Q", raw, 24)[0] for cmd, raw in mach["commands"](data, 0)
@@ -175,7 +199,7 @@ def verify(data, record, audit, plan):
         if name==pointer:
             need(slots[285]==(method,0xe604) and
                  (native[285]&0x3fffffff)+origin==led_targets[method][0] and
-                 (parent[285]&0x3fffffff)+origin==int(plan["event_bindings"][stock_led],16),
+                 (parent[285]&0x3fffffff)+origin==parent_setter[SETTER][0],
                  "wrong paired LED implementation or parent target")
         methods = {n for n,_ in slots if name[5:] not in n}
         targets = symbols(data,kernel,methods)
@@ -194,4 +218,4 @@ def verify(data, record, audit, plan):
                 need((child ^ inherited) & 0x3fffffff == 0, f"{name} inherited {i}: {n}")
         print(f"Verified {name}: {count} slots, including native Dispatch at 16")
     return dict(paired_dispatch_verified=True, paired_callbacks=6, event_keyboard_callbacks=3, event_slots=326,
-                event_led_slot=285, event_branches=58, plane_getters=len(PLANE), runtime_qualified=False)
+                event_led_slot=285, event_parent_setter_verified=True, event_branches=len(event_code), plane_getters=len(PLANE), runtime_qualified=False)

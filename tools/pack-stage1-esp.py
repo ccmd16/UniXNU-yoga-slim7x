@@ -243,9 +243,9 @@ def keyboard_lab_receipt(args,usb_root):
     paired = linked.get("paired_dispatch_verified") is True
     if paired and linked.get("plane_getters") != 6:
         raise ValueError("missing IOSurface plane link proof")
-    if paired and linked.get("event_led_slot") != 285:
+    if paired and (linked.get("event_led_slot") != 285 or linked.get("event_parent_setter_verified") is not True):
         raise SystemExit("Missing linked paired LED slot proof")
-    if paired and (linked.get("event_slots"),linked.get("paired_callbacks"),linked.get("event_branches"),linked.get("event_keyboard_callbacks")) != (326,6,58,3):
+    if paired and (linked.get("event_slots"),linked.get("paired_callbacks"),linked.get("event_branches"),linked.get("event_keyboard_callbacks")) != (326,6,57,3):
         raise ValueError("incomplete paired event receipt")
     return {"paired": paired, "stock_system_image_sha256":exact_os,"matching_candidates":candidates,
             "original_fileset_sha256":actual_sha,"runtime_qualified":False,
