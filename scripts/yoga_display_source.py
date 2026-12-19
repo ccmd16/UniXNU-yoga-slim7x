@@ -22,7 +22,10 @@ def materialize(text, *, retire, provider):
         path = Path(stage) / "NativeLegacyDisplay.cpp"
         path.write_bytes(text.encode())
         # Retain upstream 33e1ccbd's four queue changes on the paired profile.
-        for patch in (["gop-retire.patch"] if retire else []) + ["yoga-display.patch"]:
+        patches = (["gop-retire.patch"] if retire else []) + ["yoga-display.patch", "yoga-flip.patch"]
+        if provider:
+            patches.append("yoga-retirement.patch")
+        for patch in patches:
             subprocess.run(["git", "apply", "--no-index", "--whitespace=error", HERE / patch],
                            cwd=stage, check=True)
         result = path.read_text()

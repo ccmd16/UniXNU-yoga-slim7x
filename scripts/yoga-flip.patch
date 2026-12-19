@@ -1,0 +1,135 @@
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -1,5 +1,7 @@
+ #include "YogaXr10Scanout.h"
+ #include "../yoga-display/YogaXr10Frame.h"
++#include "../yoga-display/YogaScanoutChannel.h"
++#include "../yoga-dpu/YogaHamoaMdss.h"
+ extern "C" void yoga_colour_observed(uint64_t,uint64_t,uint64_t,uint64_t,bool);
+ extern "C" bool yoga_flush_stripes(uintptr_t,uint64_t,void (*)(uintptr_t,unsigned));
+ extern "C" bool yoga_copy_stripes(uintptr_t,uint64_t,void (*)(void *,unsigned),void *);
+@@ -1034,7 +1036,12 @@
+         }
+         return false;
+     }
+-    static void fenceFired(OSObject *owner,IOTimerEventSource *) {static_cast<NativeLegacyDisplay *>(owner)->fenceTick(false);}
++#include "../yoga-display/YogaNativeFlip.inc"
++    static void fenceFired(OSObject *owner,IOTimerEventSource *) {
++        auto *d=static_cast<NativeLegacyDisplay *>(owner);
++        if(d->yogaRequest) d->yogaPanelTick();
++        else d->fenceTick(false);
++    }
+     void fenceTick(bool fromIrq=false) {
+         if(!directOn) {
+             if(!fenceFor || (fromIrq && !fenceWatchArmed))return;
+@@ -1406,11 +1413,18 @@
+     void stop(IOService *provider) override {
+         stopVsync();
+-        transferred=false;for(unsigned i=0;i<8;++i){validated[i]=nullptr;validatedAt[i]=0;validatedAtMach[i]=0;traceRequestIds[i]=0;}
+-        gpuRequest=nullptr;gpuRetired=false;
+         // The timer and cancellation must take ownership of a request on the same work loop.
+         auto revoke=[](OSObject *owner,void *,void *,void *,void *)->IOReturn {
+             auto *d=static_cast<NativeLegacyDisplay *>(owner);
++            d->yogaStopping=true;
+             d->disarmFenceWatch();
++            d->yogaCancelFlip();
++            d->transferred=false;
++            d->gpuRequest=nullptr;
++            d->gpuRetired=false;
++            for(unsigned i=0;i<8;++i) {
++                d->validated[i]=nullptr;
++                d->validatedAt[i]=d->validatedAtMach[i]=d->traceRequestIds[i]=0;
++            }
+             d->directToBoot();
+             if(d->latchRequest && d->phase1){Phase1Write update;obsInc(4);}
+             d->latchRequest=nullptr;d->pendingSlot=-1;d->pendingE1={};
+@@ -1433,6 +1447,7 @@
+         }
+         if(auto *loop=getWorkLoop())loop->runAction(revoke,this);
+         else revoke(this,nullptr,nullptr,nullptr,nullptr);
++        yogaReleaseDrain();
+         if(fenceWakeSource && &native_adreno_register_display_wake)native_adreno_register_display_wake(nullptr,nullptr);
+         if(fenceWakeSource){fenceWakeSource->disable();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(fenceWakeSource);OSSafeReleaseNULL(fenceWakeSource);}
+         if(fenceTimer){fenceTimer->cancelTimeout();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(fenceTimer);OSSafeReleaseNULL(fenceTimer);}
+@@ -1473,7 +1488,7 @@
+         gopTimedPresent=(tpMode!=0);
+         unsigned raw=0;PE_parse_boot_argn("fb-xr10-raw-shadow",&raw,sizeof(raw));
+         xr10RawEnabled=(raw==1);
+-        startVsync();startDirect();
++        startVsync(); // The UFS-backed smartphone DPU is not the X1E controller.
+         // The GOP consumer also waits on Adreno. Keep the existing
+         // retry timer even if completion notifications are unavailable.
+         if(!directOn && !fenceTimer && (&native_adreno_fences || &native_adreno_fences_detail)) {
+@@ -1546,8 +1561,19 @@
+         if(!logicalPM)return IOMobileFramebufferLegacy::setPowerState(ordinal,device);
+         if(ordinal>1 || !bootMapping){native_legacy_pm_observed(3,kIOReturnUnsupported,ordinal);return kIOReturnUnsupported;}
+         native_legacy_pm_observed(3,kIOReturnSuccess,ordinal);
++        auto panelPower=[&](bool on) {
++            auto action=[](OSObject *owner,void *arg,void *,void *,void *)->IOReturn {
++                static_cast<NativeLegacyDisplay *>(owner)->yogaPower(*static_cast<bool *>(arg));
++                return kIOReturnSuccess;
++            };
++            if(auto *loop=getWorkLoop()) loop->runAction(action,this,&on);
++        };
++        if(!ordinal && primary && PanelQueue::attached()) panelPower(false);
+         IOReturn status=IOMobileFramebufferLegacy::setPowerState(ordinal,device);
+-        native_legacy_pm_observed(4,status,ordinal);return status;
++        native_legacy_pm_observed(4,status,ordinal);
++        if(ordinal && status==kIOReturnSuccess && __atomic_load_n(&yogaPaused,__ATOMIC_ACQUIRE))
++            panelPower(true);
++        return status;
+     }
+     // The explicit offline system-client experiment publishes only the real
+     // GOP mode. Unknown backend calls retain their stop-with-caller guards.
+@@ -1597,6 +1623,7 @@
+         unsigned enabled=0;PE_parse_boot_argn("offline-legacy-transfer",&enabled,sizeof(enabled));
+         stat(1);
+         if(enabled!=1 || !logicalPM || !bootMapping || !primary){stat(3);return;}
++        if(yogaStopping || yogaPaused)return;
+         if(transferred) {
+             if(gopDirectPipeline && directOn && latchRequest && !stagedRequest) {
+                 tryStageNext();
+@@ -1616,6 +1643,7 @@
+         // synchronous CPU surfaces, with no GPU or display fence fabricated.
+         OSObject *surface=nullptr;
+         memcpy(&surface,reinterpret_cast<const unsigned char *>(request)+kRequestSurfaces,sizeof(surface));
++        if((!surface || yogaAbandoned) && yogaNeedFirmware(request))return;
+         if(!surface) {
+             // Validated blank swap (all layers disabled over black): solid-fill the actual GOP.
+             PE_Video blank={};
+@@ -1688,6 +1716,7 @@
+             }
+             if(decision==yoga::Xr10FenceDecision::Ready)yoga_xr10_fence(2);
+         }
++        if(!xr10 && yogaNeedFirmware(request))return;
+         if(half) {
+             // Every 32nd half-float frame: the centre pixel's four raw components and the sample count, for the boot log. They tell
+             // whether a compositor writes linear or encoded values (a mid grey is 0.214 linear and 0.5 encoded).
+@@ -1791,6 +1820,19 @@
+             flush_dcache64((addr64_t)mapVA,(unsigned)flushBytes,false);
+         const uint64_t flushEnd=xr10?yogaXrTicks():0;
+         if(xr10) {
++            if(const auto ticket=PanelQueue::ticket()) {
++                const bool eligible=traceGpuComplete && !directOn && !gpuBypass && fenceTimer &&
++                    !fenceFor && width==yoga::xr10::width && height==yoga::xr10::height &&
++                    sourceStride==yoga::xr10::pitch && video.v_rowBytes==yoga::xr10::pitch;
++                const auto step=eligible?yogaSubmit(ticket,request,generation,video.v_baseAddr,
++                    reinterpret_cast<const uint32_t *>(baseVA),mappedBytes-skip,yoga_copy_stripes):
++                    PanelQueue::restore(ticket);
++                if(step!=PanelStep::Firmware) {
++                    OSSafeReleaseNULL(source);
++                    yogaAwait(request,generation,step,ticket);
++                    return;
++                }
++            }
+ #include "../yoga-display/YogaXr10Transfer.inc"
+             return;
+         }
+@@ -1919,6 +1961,7 @@
+     // request (finishGpuSwap), a request the family cancelled is no longer its queue's head, so nothing completes twice and the next
+     // frame is not held behind the cancelled one. The family only logs the result; the slot used to be a guard that panicked.
+     bool cancelSwapsAfterTimeout() override {
++        yogaCancelFlip();
+         native_legacy_swap_timeouts=native_legacy_swap_timeouts+1;
+         disarmFenceWatch();
+         if(fenceTimer)fenceTimer->cancelTimeout();

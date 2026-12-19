@@ -4,3 +4,5 @@
 /tests/yoga-114-host.sh text eol=lf
 /scripts/gop-retire.patch text eol=lf
 /scripts/yoga-display.patch text eol=lf
+/scripts/yoga-flip.patch text eol=lf
+/scripts/yoga-retirement.patch text eol=lf

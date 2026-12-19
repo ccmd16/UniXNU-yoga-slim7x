@@ -310,11 +310,13 @@ ctx['run'](['xcrun', 'ar', 'rcs', archive, ctx['late'], out / 'original-bindings
             out / 'original-addresses.o', out / 'LegacyDisplayProbe.o', out / 'LegacyDisplaySupport27.o',
             *extra_objects])
 sources = [builder, abi_path, probe, probe.with_name('YogaXr10Scanout.h'), probe.with_name('YogaColourPlane.h'),
+           device / 'package/yoga-metal/YogaB3A8.h',
            *sorted((device / 'package/yoga-dpu').glob('*.h')),
            display_scripts / 'yoga_display_source.py', display_scripts / 'yoga-display.patch',
+           display_scripts / 'yoga-flip.patch', display_scripts / 'yoga-retirement.patch',
            *([display_scripts / 'gop-retire.patch'] if paired else []),
-           device / 'package/yoga-display/YogaXr10Frame.h',
-           device / 'package/yoga-display/YogaXr10Transfer.inc',
+           *sorted((device / 'package/yoga-display').glob('*.h')),
+           *sorted((device / 'package/yoga-display').glob('*.inc')),
            driver, compiler, staged, Path(__file__).resolve(), *extra_sources,
            *sorted((tree / 'drivers/GopFramebuffer').glob('*.h')),
            tree / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp']

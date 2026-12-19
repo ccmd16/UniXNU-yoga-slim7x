@@ -13,14 +13,19 @@ if len(sys.argv) != 2:
     raise SystemExit("tests/yoga-dpu-dp3.py SQLSEC_NATIVE_DISPLAY")
 board = HERE.parent
 donor = Path(sys.argv[1]).resolve()
-pinned = "16720f68ae025b7060e7c782ac59be77ac1858c1ef3568990c7810a94a466a7a"
-if hashlib.sha256((donor / "X1EDpuTiming.h").read_bytes().replace(b"\r\n", b"\n")).hexdigest() != pinned:
-    raise SystemExit("Unexpected donor timing source")
+pinned = {
+    "X1EDpuTiming.h": "16720f68ae025b7060e7c782ac59be77ac1858c1ef3568990c7810a94a466a7a",
+    "X1EDpu10Bit.h": "29173d4cfe307163e89bd0bbac26b2871197b6295bb8b59f6c22e9c5fb998607",
+}
+for name, wanted in pinned.items():
+    if hashlib.sha256((donor / name).read_bytes().replace(b"\r\n", b"\n")).hexdigest() != wanted:
+        raise SystemExit("Unexpected donor header " + name)
 src = HERE / "yoga-dpu-dp3.cpp"
+hamoa = HERE / "yoga-dpu-hamoa.cpp"
 usb = board / "package/yoga-usb"
 base = ["clang++", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
         "-I", board / "package/yoga-dpu", "-I", usb]
-test = [*base, src, "-DPORT_TEST", "-pthread", "-I", donor]
+test = [*base, "-DPORT_TEST", "-pthread", "-I", donor]
 nm = shutil.which("llvm-nm") or shutil.which("llvm-nm-18")
 if not nm:
     raise SystemExit("llvm-nm required")
@@ -62,15 +67,35 @@ with tempfile.TemporaryDirectory(prefix="yoga-dp3-") as temp:
     app = build / "fixture"
     consumer = build / "display.cpp"
     consumer.write_text(consumer_source())
-    run(*test, consumer, "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-o", app)
-    run(app)
-    run(*test, consumer, "--target=aarch64-linux-gnu", "-static", "-o", app)
-    run("qemu-aarch64", app)
+    for path in (src, hamoa):
+        run(*test, path, consumer, "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-o", app)
+        run(app)
+        run(*test, path, consumer, "--target=aarch64-linux-gnu", "-static", "-o", app)
+        run("qemu-aarch64", app)
+    # Both halves use the same channel. Exercise template instantiation,
+    # PAC and linker coalescing independently of the fake IOService workloop.
+    attach = build / "attach.cpp"
+    queue = build / "queue.cpp"
+    interface = """#include "../yoga-display/YogaPanelSession.h"
+using namespace yoga::scanout;
+using Device = yoga::dpu::hamoa::Provider;
+using Queue = Channel<Device>;
+"""
+    attach.write_text(interface + """
+bool attach(Device &d, const Backing &b) { return Queue::attach(d,b); }
+bool disconnect(PanelSession &s, uint64_t generation) { return s.disconnect(generation); }
+""")
+    queue.write_text(interface + """
+Step submit(uint64_t console, const uint32_t *s, uint64_t n, yoga::xr10::Dispatch dispatch,
+            bool (*current)()) { return Queue::queue(console,s,n,dispatch,current); }
+Step progress() { return Queue::poll(); }
+Step reset() { return Queue::restore(); }
+""")
     objects = []
-    for path in (src, consumer):
+    for path in (src, hamoa, consumer, attach, queue):
         obj = build / (path.stem + ".o")
         run(*base, path, "-target", "arm64e-apple-ios27.0", "-ffreestanding", "-fno-exceptions",
-            "-fno-rtti", "-nostdinc++", "-c", "-o", obj)
+            "-fno-rtti", "-nostdinc++", "-mgeneral-regs-only", "-c", "-o", obj)
         imports = subprocess.check_output([nm, "-u", obj], text=True).strip()
         if imports:
             raise SystemExit("Unexpected imports: " + imports)
@@ -88,4 +113,7 @@ with tempfile.TemporaryDirectory(prefix="yoga-dp3-") as temp:
         for name in ("state", "service", "displayId", "history"):
             if symbols.count("yoga::dpu::dp3::monitor::" + name) != 1:
                 raise SystemExit("Expected shared " + name + " in arm64e link\n" + symbols)
-        print("PASS standalone arm64e link with a single shared DP3 registration")
+        for name in ("ring", "busy", "registered"):
+            if symbols.count("yoga::scanout::Channel<yoga::dpu::hamoa::Provider>::" + name) != 1:
+                raise SystemExit("Expected one shared scanout channel member " + name)
+        print("PASS standalone arm64e link with one shared DP3 registration and slot channel")

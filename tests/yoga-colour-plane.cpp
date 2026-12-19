@@ -73,6 +73,13 @@ int main() {
     yoga::ColourPlane p{0,0,11776,2944,1840,4};
     assert(p.valid(2944,1840,n) && p.mapped(4096,n,n));
     assert(!p.valid(2944,1840,n-1) && !p.valid(2943,1840,n));
+    p.alphaOffset=n-4;
+    assert(!p.valid(2944,1840,n+8192));
+    p.alphaOffset=n;
+    assert(p.valid(2944,1840,n+8192));
+    p.alphaOffset=n+8193;
+    assert(!p.valid(2944,1840,n+8192));
+    p.alphaOffset=0;
     p.base=4096;
     p.offset=4096;
     assert(p.valid(2944,1840,n+8192) && !p.valid(2944,1840,n+8191));

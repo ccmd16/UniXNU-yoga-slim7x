@@ -1,0 +1,368 @@
+// SPDX-License-Identifier: MIT
+// Internal panel only. Hamoa DPU 9.2 register descriptions and 83ED
+// assumptions are documented in docs/yoga-dpu-dp3.md. No MMIO discovery,
+// address translation, power voting, interrupt enables or mode changes here.
+#pragma once
+#include "YogaDp3Monitor.h"
+
+namespace yoga::dpu::hamoa {
+enum class Flip : uint8_t { Refused, Pending, Latched, Lost };
+enum class Use : uint8_t { Observe, Inspect, Program, Verify };
+constexpr uint32_t kPitch = 2944 * 4, kBytes = kPitch * 1840;
+static_assert(kBytes % 4096 == 0);
+
+// A platform session retains all mappings including the boot framebuffer
+// up to detach. Only an in-kernel owner can supply this binding. The masks
+// below describe its live obligations and are never read from DT/boot args.
+enum : uint32_t {
+    PanelLen8ac2 = 1, Dp3OnIntf5 = 2, LinkPhy = 4, LinkPixelClocks = 8,
+    MdpClocks = 16, MdssPower = 32, Mmcx = 64, Interconnects = 128,
+    ExclusiveCtl0Vig01 = 256, DisplaySmmu = 512, LinearBgra = 1024,
+    TimingOnly = PanelLen8ac2 | Dp3OnIntf5 | LinkPhy | LinkPixelClocks |
+                 MdpClocks | MdssPower | Mmcx | Interconnects,
+    Present = TimingOnly | ExclusiveCtl0Vig01 | DisplaySmmu | LinearBgra
+};
+struct Surface {
+    uint32_t iova, length;
+};
+struct Binding {
+    uint64_t display, epoch;
+    uint32_t held, pixelHz;
+    Surface boot, slot[3]; // display-domain IOVAs, not CPU addresses
+};
+
+// pin must hold the display session, route, resources and power steady
+// until unpin. For Program it also attests producer completion, cache
+// maintenance and independent, immutable, readable scanout mappings.
+// Revocation blocks new pins BEFORE clocks/mappings change. Every callback
+// is nonblocking, including the final current test on unpin.
+struct Platform {
+    void *ctx;
+    bool (*pin)(void *,const Binding &,Use,uint32_t target);
+    bool (*current)(void *,uint64_t epoch);
+    bool (*unpin)(void *,uint64_t epoch);
+    uint64_t (*nowNs)(void *);
+    bool (*fetchStopped)(void *,uint64_t epoch);
+};
+
+// SDK constants are supplied by the IOKit caller. The three IOMemoryMaps
+// must remain retained by the platform. The provider never constructs a
+// physical descriptor from a guessed address or accepts a larger mapping.
+struct MapOptions {
+    uint32_t cacheMask, inhibitCache, readOnly, mapperNone;
+};
+
+class Provider final {
+    static constexpr uint32_t kMdp = 0x0ae01000, kAhb = 0x0aea0000, kLink = 0x0aea0400;
+    static constexpr uint32_t kMdpBytes = 0x8f000, kAhbBytes = 0x200, kLinkBytes = 0xc00;
+    static constexpr uint32_t kCtlFlush = 0x15018, kFetch = 0x150fc;
+    static constexpr uint32_t kLeft = 0x4000, kRight = 0x6000, kAddress = 0x14;
+    static constexpr uint32_t kFrame = 0x390ac;
+    static constexpr uint64_t kTimeout = 100000000ull;
+    static constexpr uint32_t kPipes = 3;
+    struct Views {
+        volatile uint32_t *mdp;
+        const volatile uint32_t *ahb, *link;
+    };
+    Views view{};
+    Binding board{};
+    Platform owner{};
+    uint64_t registration{}, nextToken{}, deadline{};
+    uint32_t guard{}, active{}, pending{}, postFrame{}, hz{};
+    bool lost{};
+
+    static bool valid(const Binding &b) {
+        if (!b.display || !b.epoch || b.pixelHz != 522540000) return false;
+        if (b.held != TimingOnly && b.held != Present) return false;
+        const Surface planes[] = {b.boot,b.slot[0],b.slot[1],b.slot[2]};
+        for (unsigned i = 0; i < 4; ++i) {
+            const auto &s = planes[i];
+            if (b.held == TimingOnly) {
+                if (s.iova || s.length) return false;
+                continue;
+            }
+            if (!s.iova || (s.iova & 4095u) || s.length != kBytes ||
+                uint64_t(s.iova) + kBytes > (1ull << 32)) return false;
+            for (unsigned j = 0; j < i; ++j)
+                if (uint64_t(planes[j].iova) + kBytes > s.iova &&
+                    uint64_t(s.iova) + kBytes > planes[j].iova) return false;
+        }
+        return true;
+    }
+
+    template<class Map,class Task>
+    static volatile uint32_t *check(Map *map,Task task,MapOptions options,
+                                    uint32_t pa,uint32_t bytes,bool writable) {
+        if (!map || !task || map->getAddressTask() != task || map->getLength() != bytes) return nullptr;
+        const auto flags = map->getMapOptions();
+        if ((flags & options.cacheMask) != options.inhibitCache ||
+            bool(flags & options.readOnly) == writable) return nullptr;
+        auto span = map->getLength();
+        if (map->getPhysicalSegment(0,&span,options.mapperNone) != pa || span < bytes)
+            return nullptr;
+        const uintptr_t va = map->getVirtualAddress();
+        if (!va || va > UINTPTR_MAX - bytes || ((va ^ pa) & 4095u)) return nullptr;
+        return reinterpret_cast<volatile uint32_t *>(va);
+    }
+    static bool overlap(const volatile uint32_t *a,uint32_t n,
+                        const volatile uint32_t *b,uint32_t m) {
+        return uintptr_t(a) + n > uintptr_t(b) && uintptr_t(b) + m > uintptr_t(a);
+    }
+    enum class Enter { Busy, Denied, Held };
+    Enter enter(Use use,uint32_t target) {
+        uint32_t expected = 0;
+        if (!__atomic_compare_exchange_n(&guard,&expected,1u,false,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED))
+            return Enter::Busy;
+        if (nextToken == UINT64_MAX || !owner.pin(owner.ctx,board,use,target)) {
+            __atomic_store_n(&guard,0u,__ATOMIC_RELEASE);
+            return Enter::Denied;
+        }
+        ++nextToken;
+        return Enter::Held;
+    }
+    bool leave() {
+        const bool ok = owner.unpin(owner.ctx,board.epoch);
+        __atomic_store_n(&guard,0u,__ATOMIC_RELEASE);
+        return ok;
+    }
+    bool current() const { return owner.current(owner.ctx,board.epoch); }
+
+    // No unrestricted byte offset is exposed to a data producer.
+    static bool readTiming(void *ctx,uint64_t token,uint64_t epoch,dp3::Word w,uint32_t *out) {
+        auto &p = *static_cast<Provider *>(ctx);
+        if (token != p.nextToken || epoch != p.board.epoch || !p.current()) return false;
+        const auto *base = w.region == dp3::Region::Mdp0 ? p.view.mdp :
+                           w.region == dp3::Region::Dp3Ahb0 ? p.view.ahb : p.view.link;
+        // Only dp3::decode feeds this private callback.
+        *out = base[w.byte / 4];
+        return true;
+    }
+    static uint64_t now(void *ctx) {
+        auto &p = *static_cast<Provider *>(ctx);
+        return p.owner.nowNs(p.owner.ctx);
+    }
+    dp3::Service service() {
+        return {this,
+            [](void *ctx,uint64_t id,dp3::Lease *out) {
+                auto &p = *static_cast<Provider *>(ctx);
+                if (id != p.board.display || p.enter(Use::Observe,0) != Enter::Held) return false;
+                *out = {id,p.nextToken,p.board.epoch,kMdpBytes,kAhbBytes,kLinkBytes,
+                        2944,1840,kPitch,p.board.pixelHz,5,3,true,true,true,true};
+                return true;
+            },
+            readTiming, now,
+            [](void *ctx,uint64_t token,uint64_t epoch) {
+                auto &p = *static_cast<Provider *>(ctx);
+                const bool ok = token == p.nextToken && epoch == p.board.epoch;
+                return p.leave() && ok;
+            }};
+    }
+
+    // Reuse the same bracketed timing validation under our existing pin.
+    Status beam(Beam &b) {
+        const Owner o{this,nullptr,
+            [](void *ctx,uint64_t epoch,Window win,uint32_t off,uint32_t *out) {
+                auto &p = *static_cast<Provider *>(ctx);
+                dp3::Word w{};
+                return dp3::decode(win,off,w) && readTiming(ctx,p.nextToken,epoch,w,out);
+            },now,nullptr};
+        const Grant g{board.epoch,0x39174,0x42c,2944,1840,kPitch,board.pixelHz,5,true,true,true};
+        return panel::capture(o,g,b);
+    }
+    bool read(uint32_t off,uint32_t &out) const {
+        if (!current()) return false;
+        out = view.mdp[off / 4];
+        return true;
+    }
+    bool is(uint32_t off,uint32_t expected) const {
+        uint32_t value;
+        return read(off,value) && value == expected;
+    }
+    bool pipe(uint32_t off,uint32_t x,uint32_t address) const {
+        constexpr uint32_t half = (1840u << 16) | 1472u;
+        // No scaling, overlays, color conversion, UBWC or alternate layouts.
+        return is(off,half) && is(off+8,x) && is(off+0xc,half) &&
+            is(off+kAddress,address) && is(off+0x24,kPitch) &&
+            is(off+0x30,0x000237ff) && is(off+0x34,0x03020001) && is(off+0x38,0x80000000);
+    }
+    bool planes(uint32_t address) const {
+        return is(kFetch,0x30000) && pipe(kLeft,0,address) && pipe(kRight,1472,address);
+    }
+    static void barrier() {
+#if defined(__aarch64__)
+        __asm__ volatile("dsb sy" ::: "memory");
+#else
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+    }
+    Flip fail() { lost = true; return Flip::Lost; }
+
+    Flip program(uint64_t generation,uint32_t address) {
+        if (lost) return Flip::Lost;
+        if (!registration || board.held != Present) return Flip::Refused;
+        if (generation != board.epoch) return fail();
+        if (pending || address == active) return Flip::Refused;
+        const auto state = enter(Use::Program,address);
+        if (state != Enter::Held) return state == Enter::Busy ? Flip::Refused : fail();
+        Beam b{};
+        const auto status = beam(b);
+        uint32_t before = 0;
+        const bool observed = status == Status::Ready && b.hz == hz &&
+            is(kCtlFlush,0) && planes(active) && read(kFrame,before);
+        if (!observed || before != b.frame || !current()) {
+            const bool valid = leave();
+            // A boundary between the timing probe and the final guard is
+            // harmless. No stores have happened yet. Keep the old scanout.
+            return valid && (status == Status::Unstable || (observed && before != b.frame))
+                ? Flip::Refused : fail();
+        }
+        // No change to stride, mode, blending, CTL layers, or the SMMU.
+        // Once either pipe has changed, only a confirmed latch or a stopped
+        // fetch can release the backing stores. Never try a blind rollback.
+        pending = address;
+        view.mdp[(kLeft+kAddress)/4] = address;
+        bool ok = current();
+        if (ok) {
+            view.mdp[(kRight+kAddress)/4] = address;
+            barrier();
+            if ((ok = current())) {
+                view.mdp[kCtlFlush/4] = kPipes;
+                barrier();
+                // Never infer success from seeing zero after an ignored
+                // write. Even a missed fast latch has to be quarantined.
+                ok = is(kCtlFlush,kPipes) && read(kFrame,postFrame);
+            }
+        }
+        if (ok) {
+            const uint64_t ns = now(this);
+            ok = ns >= b.ns && ns <= UINT64_MAX - kTimeout && ns - b.ns < kTimeout;
+            deadline = ns + kTimeout;
+        }
+        return leave() && ok ? Flip::Pending : fail();
+    }
+
+public:
+    Provider() = default;
+    Provider(const Provider &) = delete;
+    Provider &operator=(const Provider &) = delete;
+
+    // Call on the one owner workloop after bindGop. Keep the maps, callback
+    // context, power references and all surfaces until detach succeeds.
+    // A timing-only session requires read-only MDP and no IOVAs.
+    template<class Map,class Task>
+    bool acquire(const Binding &b,const Platform &p,Map *mdp,Map *ahb,Map *link,
+                 Task kernelTask,MapOptions options) {
+        if (registration || b.epoch <= board.epoch || !valid(b) ||
+            !(__atomic_load_n(&panel::choice,__ATOMIC_ACQUIRE) & panel::kBound) ||
+            !p.ctx || !p.pin || !p.current || !p.unpin || !p.nowNs ||
+            (b.held == Present && !p.fetchStopped) ||
+            !options.inhibitCache || !options.readOnly ||
+            (options.cacheMask & options.inhibitCache) != options.inhibitCache ||
+            (options.cacheMask & options.readOnly)) return false;
+        const auto previous = board.epoch;
+        lost = false;
+        board = b;
+        owner = p;
+        bool accepted = false;
+        if (enter(Use::Inspect,b.boot.iova) == Enter::Held) {
+            const bool flip = b.held == Present;
+            if (current()) view.mdp = check(mdp,kernelTask,options,kMdp,kMdpBytes,flip);
+            if (view.mdp && current()) view.ahb = check(ahb,kernelTask,options,kAhb,kAhbBytes,false);
+            if (view.ahb && current()) view.link = check(link,kernelTask,options,kLink,kLinkBytes,false);
+            Beam probe{};
+            accepted = view.link &&
+                !overlap(view.mdp,kMdpBytes,view.ahb,kAhbBytes) &&
+                !overlap(view.mdp,kMdpBytes,view.link,kLinkBytes) &&
+                !overlap(view.ahb,kAhbBytes,view.link,kLinkBytes) &&
+                beam(probe) == Status::Ready &&
+                (!flip || (is(kCtlFlush,0) && planes(b.boot.iova) && is(kFrame,probe.frame)));
+            hz = probe.hz;
+            accepted = leave() && accepted;
+        }
+        if (accepted) registration = dp3::attach(service(),b.display);
+        if (!registration) {
+            board = {};
+            board.epoch = previous;
+            owner = {};
+            view = {};
+            return false;
+        }
+        active = b.boot.iova;
+        return true;
+    }
+    uint64_t epoch() const { return registration ? board.epoch : 0; }
+    uint32_t bootIova() const { return registration ? board.boot.iova : 0; }
+    uint32_t slotIova(unsigned idx) const {
+        return registration && idx < 3 ? board.slot[idx].iova : 0;
+    }
+    Measurement sampleForStart() {
+        if (!registration || lost) return {Status::NoOwner,0,0,0};
+        return dp3::ReadPort(service(),board.display).sample();
+    }
+    Flip submit(uint64_t generation,uint32_t address,uint32_t pitch) {
+        if (lost) return Flip::Lost;
+        if (!address || pitch != kPitch ||
+            (address != slotIova(0) && address != slotIova(1) && address != slotIova(2)))
+            return Flip::Refused;
+        return program(generation,address);
+    }
+    Flip restore(uint64_t generation) {
+        if (lost) return Flip::Lost;
+        if (!registration || board.held != Present) return Flip::Refused;
+        if (generation != board.epoch) return fail();
+        if (pending) return Flip::Refused;
+        if (active != bootIova()) return program(generation,bootIova());
+        const auto state = enter(Use::Verify,active);
+        if (state != Enter::Held) return state == Enter::Busy ? Flip::Refused : fail();
+        const bool ok = is(kCtlFlush,0) && planes(active);
+        return leave() && ok ? Flip::Latched : fail();
+    }
+    Flip latch(uint64_t generation,uint32_t address) {
+        if (!registration) return Flip::Lost;
+        if (lost || generation != board.epoch || !pending || pending != address) return fail();
+        const auto state = enter(Use::Verify,address);
+        if (state != Enter::Held) return state == Enter::Busy ? Flip::Pending : fail();
+        Beam b{};
+        const auto status = beam(b);
+        uint32_t flush = 0;
+        const auto ns = now(this);
+        bool ok = ns >= deadline - kTimeout && ns < deadline;
+        bool ready = false;
+        if (ok && status != Status::Unstable) {
+            const uint64_t elapsed = ns - (deadline - kTimeout);
+            const uint64_t delta = b.frame - postFrame; // modulo 2^32
+            // One tick of phase uncertainty, up to 1 ms bracket skew.
+            // Reject implausible jumps or an edge under a frozen clock.
+            ok = status == Status::Ready && b.hz == hz && (!delta || elapsed) &&
+                 delta * panel::kSecond <= panel::kSecond + (elapsed + 1000000ull) * hz &&
+                 read(kCtlFlush,flush) && !(flush & ~kPipes);
+            if (ok && !flush && b.frame != postFrame) {
+                barrier();
+                ok = planes(address) && is(kCtlFlush,0);
+                uint32_t after = 0;
+                if (ok) ok = read(kFrame,after);
+                ready = ok && after == b.frame;
+            }
+        }
+        if (!leave() || !ok) return fail();
+        if (!ready) return Flip::Pending;
+        active = pending;
+        pending = 0;
+        return Flip::Latched;
+    }
+    // Workloop-only. Never let a timeout or a missing callback free memory
+    // that can still be fetched. The platform must positively prove quiescence.
+    bool detach(uint64_t generation) {
+        if (!registration || generation != board.epoch) return false;
+        if (board.held == Present && (pending || active != bootIova() || lost) &&
+            !owner.fetchStopped(owner.ctx,generation)) return false;
+        if (!dp3::detach(registration)) return false;
+        registration = 0;
+        view = {};
+        owner = {};
+        pending = active = 0;
+        lost = false;
+        return true;
+    }
+};
+} // namespace yoga::dpu::hamoa

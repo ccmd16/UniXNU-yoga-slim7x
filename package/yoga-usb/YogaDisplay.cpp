@@ -3,6 +3,9 @@
 // Based on UniXNU-sheng LegacyDisplayProbe.cpp, without the SM8550 DPU.
 #include "YogaXr10Scanout.h"
 #include "../yoga-dpu/YogaDp3Monitor.h"
+#include "../yoga-display/YogaPanelSession.h"
+#include <IOKit/IOMemoryDescriptor.h>
+#include <kern/task.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IODeviceTreeSupport.h>
@@ -30,7 +33,7 @@ unsigned offered, retired, copied, rejected, faults, clients, stage, lastHz;
 unsigned opens, validated, invalidSurfaces, powerEvents, vsyncs, missed;
 unsigned lastPower = UINT32_MAX;
 unsigned scanoutGeneration, stripedCopies, unstableCopies;
-unsigned fenceStats[3], planeBad;
+unsigned fenceStats[6], planeBad;
 uint64_t planeBase,planeOffset,planePitch,planeElement;
 uint64_t xr10FirstUs, xr10Copies, xr10Ticks, xr10StoredBytes;
 uint64_t xr10TotalTicks, xr10Changed, xr10Slow, xr10MapTicks, xr10FlushTicks;
@@ -54,6 +57,25 @@ bool valid(const PE_Video &v) {
 unsigned count(unsigned &counter) { return __atomic_add_fetch(&counter, 1u, __ATOMIC_RELAXED); }
 unsigned sample(const unsigned &counter) { return __atomic_load_n(&counter, __ATOMIC_RELAXED); }
 }
+
+// Native platform handoff only. The owner must already hold the route,
+// kernel mappings and power references. Neither the IOCatalogue nor GOP
+// geometry alone authorizes these operations.
+namespace yoga::scanout {
+static PanelSession session;
+bool bindPanel(const dpu::hamoa::Binding &binding,const dpu::hamoa::Platform &platform,
+               IOMemoryMap *mdp,IOMemoryMap *ahb,IOMemoryMap *link,const Backing *backing) {
+    PE_Video v{};
+    if(PE_current_console(&v) || !valid(v) || v.v_baseAddr!=panel.v_baseAddr ||
+       v.v_width!=xr10::width || v.v_height!=xr10::height || v.v_rowBytes!=xr10::pitch ||
+       v.v_display!=1) return false;
+    const dpu::hamoa::MapOptions options{uint32_t(kIOMapCacheMask),uint32_t(kIOMapInhibitCache),
+        uint32_t(kIOMapReadOnly),uint32_t(kIOMemoryMapperNone)};
+    return session.connect(binding,platform,mdp,ahb,link,kernel_task,options,v.v_baseAddr,backing);
+}
+uint64_t boundEpoch() {return session.epoch();}
+bool unbindPanel(uint64_t epoch) {return session.disconnect(epoch);}
+} // namespace yoga::scanout
 
 extern "C" {
 bool yoga_flush_stripes(uintptr_t address,uint64_t bytes,yoga::FlushPool::Flush op) {
@@ -272,7 +294,7 @@ void yoga_gop_wake(unsigned index) {
     if(index<4) count(wakeStats[index]);
 }
 void yoga_xr10_fence(unsigned index) {
-    if(index<3) __atomic_add_fetch(&fenceStats[index],1u,__ATOMIC_RELAXED);
+    if(index<6) __atomic_add_fetch(&fenceStats[index],1u,__ATOMIC_RELAXED);
 }
 // The sole GOP copy writer runs under the upstream command gate. Completion
 // measures source validation through the memory store, inclusive of GPU wait.
@@ -333,6 +355,9 @@ void yoga_display_sample(yoga::DisplaySample *out)
     out->striped=sample(stripedCopies);
     out->unstable=sample(unstableCopies);
     out->generations=sample(scanoutGeneration);
+    static_assert(sizeof(out->flips)/sizeof(out->flips[0])==yoga::scanout::Count);
+    for(unsigned i=0;i<yoga::scanout::Count;++i)
+        out->flips[i]=yoga::scanout::read(yoga::scanout::Metric(i));
     const auto dp3=yoga::dpu::dp3::snapshot(out->generations);
     out->dp3[0]=dp3.status;
     out->dp3[1]=dp3.frames;
@@ -342,6 +367,7 @@ void yoga_display_sample(yoga::DisplaySample *out)
     out->unavailable=sample(fenceStats[0]);
     out->waits=sample(fenceStats[1]);
     out->ready=sample(fenceStats[2]);
+    for(unsigned i=0;i<3;++i) out->retirement[i]=sample(fenceStats[3+i]);
     out->planeBad=sample(planeBad);
     out->gopWcRequested=sample(gopWcRequested);
     out->largeCopies=__atomic_load_n(&largeCopies,__ATOMIC_ACQUIRE);

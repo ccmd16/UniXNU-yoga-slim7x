@@ -22,6 +22,7 @@ script = ast.parse(pinned(upstream_script))
 materialize = runpy.run_path(str(root/"scripts/yoga_display_source.py"))["materialize"]
 for retire in (False,True):
     adapted = materialize(actual, retire=retire, provider=False)
+    assert "yoga_adreno_retirement" not in adapted
     assert "YogaXr10Transfer.inc" in adapted and "#define YOGA_IOSURFACE_PROVIDER" not in adapted
 for bad, enabled in ((actual+"// unknown revision", False), (actual, True)):
     try:
@@ -32,7 +33,7 @@ for bad, enabled in ((actual+"// unknown revision", False), (actual, True)):
 actual = materialize(actual, retire=True, provider=True)
 assert actual.startswith("#define YOGA_IOSURFACE_PROVIDER 1")
 gate = actual[actual.index("        const bool xr10=nativeXr10(format,planes);"):]
-gate = gate[:gate.index("        if(half) {")]
+gate = gate[:gate.index("        if(!xr10 && yogaNeedFirmware(request))")]
 harness, = (ast.literal_eval(node.value) for node in script.body
             if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
             and node.targets[0].id == "harness")
@@ -57,6 +58,15 @@ struct NativeAdrenoSurfaceFenceInfo {
     uint32_t surf_target[2], recovery_epoch, flags;
 };
 [[maybe_unused]] static bool (*surfaceQuery)(uint64_t,uint64_t,uint64_t,NativeAdrenoSurfaceFenceInfo*) = nullptr;
+static bool lag, busy;
+static uint32_t visible, epoch=3, fault=0;
+static bool yoga_adreno_retirement(uint32_t *issued,uint32_t *retired,uint32_t *e,uint32_t *f) {
+    if(!queryKnown || busy) return false;
+    *issued=querySubmitted;
+    *retired=lag?visible:queryRetired;
+    *e=epoch; *f=fault;
+    return true;
+}
 static unsigned armed, disarmed, target, wake[4];
 static void (*callback)(void *);
 static void *context;
@@ -130,11 +140,12 @@ fields = r'''
     void obsInc(unsigned){}
     uint64_t nowUs(){return clockNow/1000;}
     void clearStaged(){}
+    void yogaCancelFlip(){} // No native display grant in this GOP fence fixture.
     unsigned yoga_scanout_generation() { return 5; }
     bool shadowValid{};
     yoga::Xr10ShadowLayout xr10ShadowLayout{};
-    unsigned copied{}, unready{}, gpuVote[3]{};
-    void yoga_xr10_fence(unsigned mode){ assert(mode<3); ++gpuVote[mode]; }
+    unsigned copied{}, unready{}, gpuVote[6]{};
+    void yoga_xr10_fence(unsigned mode){ assert(mode<6); ++gpuVote[mode]; }
     enum { kIOReturnNotReady=123 };
     void native_legacy_transfer_observed(int code,const OriginalLegacySwapRequest *,unsigned bytes){
         assert(code==kIOReturnNotReady && !bytes); ++unready;
@@ -167,7 +178,7 @@ harness = exactly(harness, '    std::puts("PASS:', r'''
     yoga.fenceTimer=nullptr; yoga.offerXr10(&a);
     assert(yoga.unready==1 && yoga.gpuVote[0]==1 && yoga.copied==1);
     queryDetail=nullptr; yoga.offerXr10(&a);
-    assert(yoga.unready==1 && yoga.copied==2); // True CPU-only path.
+    assert(yoga.unready==2 && yoga.copied==1); // Paired reader requires both interfaces.
     queryDetail=detail;
     Display irq;
     assert(irq.attach() && callback && context==&irq && wake[0]==1);
@@ -206,15 +217,46 @@ harness = exactly(harness, '    std::puts("PASS:', r'''
         assert(fallback.timer.delay==200 && !fallback.copied);
         fallback.detach();
     }
+    allowWake=true;
+    Display wait;
+    assert(wait.attach() && wait.fenceWakeSource);
+    const unsigned before=armed;
+    lag=true; busy=true; visible=204;
+    query(true,205,205); wait.offerXr10(&a);
+    assert(wait.gpuVote[3]==1 && !wait.copied && !wait.fenceCaptured);
+    busy=false; wait.fenceTick();
+    assert(wait.gpuVote[4]==1 && wait.fenceTarget==205 && !wait.copied);
+    assert(wait.timer.delay==200 && armed==before);
+    // Newer hardware completions must not move the original target.
+    query(true,212,211); wait.fenceTick();
+    assert(wait.fenceTarget==205 && !wait.copied && armed==before);
+    visible=205; wait.fenceTick();
+    assert(wait.copied==1 && !wait.fenceFor);
+    for(unsigned i=0;i<2;++i) {
+        wait.offerXr10(&b);
+        assert(wait.fenceTarget==212 && !wait.yogaInvalid);
+        i ? ++epoch : ++fault;
+        query(true,212,212); visible=212; wait.fenceTick();
+        assert(wait.copied==1 && wait.yogaInvalid && wait.gpuVote[5]==i+1 && !wait.timer.delay);
+        wait.cancelSwapsAfterTimeout();
+        visible=205;
+    }
+    query(true,0,0); visible=UINT32_MAX;
+    wait.offerXr10(&a);
+    assert(wait.copied==1 && wait.fenceCaptured && !wait.fenceTarget);
+    visible=0; wait.fenceTick();
+    assert(wait.copied==2 && !wait.fenceFor);
+    wait.detach();
+    std::puts("PASS: CPU read waits for hardware and software, no IRQ spin, fixed target, reset/fault and rollover");
     std::puts("PASS: GOP watcher, global target, lock contention, timer retry, cancellation and detach");
     std::puts("PASS:''')
-gpu_at = actual.index("    bool gpuWrote(")
+gpu_at = actual.index("    uint32_t yogaRecovery=")
 cancel_at = actual.index("    bool cancelSwapsAfterTimeout()")
 methods = (
     '    bool attach(){\n' + start + '\n    }\n    void detach(){\n' + detach + '\n    }',
     actual[actual.index('    void disarmFenceWatch()'):actual.index('    IOTimerEventSource *fenceTimer=')],
     actual[actual.index('    static void fenceWakeCallback('):actual.index('    bool presentNotDue(')],
-    actual[gpu_at:actual.index("    static void fenceFired(",gpu_at)],
+    actual[gpu_at:actual.index('#include "../yoga-display/YogaNativeFlip.inc"',gpu_at)],
     actual[actual.index('    void fenceTick('):actual.index('    void flipStagedNow(')],
     actual[cancel_at:actual.index("\n    }\n#endif",cancel_at)] + "\n    }"
 )

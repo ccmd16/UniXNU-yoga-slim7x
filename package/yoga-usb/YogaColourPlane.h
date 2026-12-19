@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <stdint.h>
+#define YOGA_B3A8_LAYOUT_ONLY
+#include "../yoga-metal/YogaB3A8.h"
+#undef YOGA_B3A8_LAYOUT_ONLY
 
 // Buffer-relative facts only. These do not grant permission to map a surface
 // into a display IOMMU or establish that the panel latched a frame.
@@ -30,12 +33,16 @@ inline bool xr10SamplesMatch(const volatile uint32_t *pixels,uint64_t pitch,cons
 
 struct ColourPlane {
     uint64_t base, offset, stride, width, height, element;
+    // Relative to the same base as offset. Zero also covers a missing
+    // second offset. Never infer a CPU pitch from a producer fallback.
+    uint64_t alphaOffset=0;
     bool valid(uint64_t w,uint64_t h,uint64_t allocation) const {
         if(!w || !h || width!=w || height!=h || element!=4 ||
            w>UINT32_MAX/4 || stride<w*4 || (stride&3) || stride>UINT32_MAX ||
            base>allocation || offset>allocation-base || ((base+offset)&3)) return false;
-        const uint64_t room=allocation-base-offset;
-        return room>=w*4 && (h-1)<=(room-w*4)/stride;
+        if(alphaOffset>allocation-base || (alphaOffset && alphaOffset==offset)) return false;
+        const uint64_t end=alphaOffset>offset ? alphaOffset : allocation-base;
+        return b3a8::fitsRows(end-offset,stride,h,w*4);
     }
     bool mapped(uintptr_t address,uint64_t length,uint64_t allocation) const {
         return address && !(address&3) && length>=allocation && length<=UINT32_MAX &&
@@ -59,7 +66,8 @@ namespace yoga {
 inline ColourPlane queryColour(const void *surface) {
 #if defined(YOGA_IOSURFACE_PROVIDER)
     return {yogaSurfaceBase(surface),yogaPlaneOffset(surface,0),yogaPlaneStride(surface,0),
-            yogaPlaneWidth(surface,0),yogaPlaneHeight(surface,0),yogaPlaneElement(surface,0)};
+            yogaPlaneWidth(surface,0),yogaPlaneHeight(surface,0),yogaPlaneElement(surface,0),
+            yogaPlaneOffset(surface,1)};
 #else
     (void)surface;
     return {};

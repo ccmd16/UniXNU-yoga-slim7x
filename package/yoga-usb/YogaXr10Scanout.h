@@ -37,7 +37,9 @@ struct DisplaySample {
     unsigned intervals[4], brightRises, shortPulses;
     unsigned washSamples, washTop, washBody, washBoth, washReturns;
     uint64_t washInput[WashInput::Count]; // low samples, high joint rises
+    uint32_t flips[5]; // attached, submitted, confirmed, GOP restored, refused
     uint32_t dp3[5]; // status, frames, milliHz, samples, gaps
+    unsigned retirement[3]; // unknown, hardware ahead, epoch mismatch
     unsigned wakes[4]; // registered, armed, completion work-loop kicks, timer fallbacks
 };
 
