@@ -270,6 +270,7 @@ inputs = ["Yoga right-side USB 1 SS2, the 26C5035r IPSW System and cryptex volum
 configuration = ["Use the right xHCI controller with 512-byte logical USB sectors, the verified System and cryptex windows, and a packed APFS Data seed held in RAM."]
 procedure = ["Build and verify the root windows, confirm the physical external USB sector ranges, and publish the System and Data devices from the native USB transport."]
 findings = [
+  "The publisher definition moves out of line to verify its linked symbol. The shared package still targets the same 2 GiB transient Data policy and does not enable persistence.",
   "Keep the current transient 2 GiB Data overlay and external media layout unchanged for comparison with build 124. No persistence claim.",
   "Desktop snapshot 2760 reached 448429 Data pages and a 4 KiB zone exhaustion panic. Batch payload backing in 128 KiB allocations, recycle zeroed seed holes, preserve short writes and the same wired memory cap. This is a pressure mitigation, not proof of the origin of every allocation.",
   "The paired image uses a fresh RAM Data seed. Verify the copied test user on the runner. This does not qualify persistent storage or normal first-run setup.",
