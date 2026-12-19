@@ -398,11 +398,12 @@ next_action = ["Check live sync times, raw record digest and replay on a second 
 id = "gpu"
 status = "planned"
 components = ["Adreno740", "AdrenoMetal", "ArmSmmu4K", "AdrenoPM4", "AdrenoFirmware", "Sm8550Platform"]
-paths = ["tests/yoga-metal-heap.py", "patches/xnu/yoga-mmio-guard.patch", "package/yoga-usb/YogaAdrenoRuntime.cpp", "package/yoga-usb/YogaGpuBringup.h", "package/yoga-usb/YogaCxVote.h", "package/yoga-usb/YogaPlatform.h", "package/yoga-usb/YogaAdreno.h", "package/yoga-usb/YogaUsbTransport.cpp", "scripts/build-yoga-adreno.py", "tools/fetch-yoga-gpu-fw.py", "board.toml", "package/*Adreno*"]
+paths = ["tests/yoga-pm4-sysmem.py", "tests/yoga-metal-heap.py", "patches/xnu/yoga-mmio-guard.patch", "package/yoga-usb/YogaAdrenoRuntime.cpp", "package/yoga-usb/YogaGpuBringup.h", "package/yoga-usb/YogaCxVote.h", "package/yoga-usb/YogaPlatform.h", "package/yoga-usb/YogaAdreno.h", "package/yoga-usb/YogaUsbTransport.cpp", "scripts/build-yoga-adreno.py", "tools/fetch-yoga-gpu-fw.py", "board.toml", "package/*Adreno*"]
 inputs = ["Qualcomm Adreno X1-85 (chip_id 0x43050c01, A7xx architecture)."]
 configuration = ["Target UniXNU/Adreno740 + UniXNU/AdrenoMetal (ADRENO_7XX_GEN2 lineage) with live EL1 X1E GMU/SMMU/GX bring-up."]
 procedure = ["Keep X1-85 GPUCC/SMMU-CB1/GMU/HFI/OOB GX live from EL1, hand off to Adreno740 SMMU CB0 + NativeAdrenoRing + NativeAdrenoSubmit + native_adreno_publish + AGXAccelerator (IOAccelerator), and pair with macOS 27.3 AdrenoMetal/Turnip bundle."]
 findings = [
+  "Check the earlier in-pass SYSMEM barrier with tests/yoga-pm4-sysmem.py. The host fixture exercises fetch and non-fetch paths across X1-85, A740 and A750.",
   "For X1-85 let NativeMetal choose flag-free layouts for reusable heap colour resources in both sizing and allocation. This avoids CPU flag initialization on in-flight aliases. Keep standalone allocations, the existing format conversion and the GPU completion gate. Check WindowServer modal transitions, menu bar damage and throughput independently.",
   "Port the small render-target layout and device-state cache changes from NativeMetal 3706d81e and 9c6b4ee1. Verify allocation equivalence when compression is disabled. Need hardware rendering and producer latency observations.",
   "Backport only the SYSMEM in-pass barrier dispatch hunk from UniXNU/NativeMetal 4e2c112afc2ea641b53ea24004e624b22f7c7294 on pinned aaaa1f9b. Host PM4 comparison changed 15 framebuffer-fetch cases across X1-85, A740 and A750. All 60 controls matched. Reproduce via tests/yoga-pm4-sysmem.py with the pinned source. No claim of a panel fix.",
