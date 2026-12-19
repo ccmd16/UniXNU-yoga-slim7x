@@ -171,6 +171,26 @@ Hamoa's DT describes static topology. It cannot create these live grants.
   from the owner before teardown. A stopped engine by itself does not
   restore the original mode. The platform must re-establish scanout.
 
+### Frame lifetime during power and producer transitions
+
+The platform retries calibration after a power transition during the
+initial 10 ms delay or the 1020 ms measurement window. A running DP3
+counter alone cannot enable flips. An active pair of VIGs, a valid DMA
+lease and three private buffers remain mandatory.
+
+A paired GPU publisher also gates the first BGRA frame. Each transfer
+rechecks the queue identity, power generation and producer before it
+exposes the prepared frame. A blank request carries the same queue
+identity. A changed GPU generation discards the copy. The display
+worker does not block the submitter. CPU writes outside the submission
+tracker still need independent synchronization.
+
+When recovering the firmware scanout address, the provider first
+copies the last confirmed slot and verifies its entire contents.
+A failed check leaves the held slots reserved. Firmware fallback uses
+a private staging buffer for paired BGRA and scalar XR10 conversion.
+That last copy to the active framebuffer still has a tearing risk.
+
 ## Offline checks
 
 Run from the device checkout with the pinned sqlsec
