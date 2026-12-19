@@ -15,6 +15,7 @@ inputs = ["Lenovo Yoga Slim 7x (Qualcomm Snapdragon X Elite X1E-78-100, 12x Oryo
 configuration = ["Format 2 board.toml targets macos-27.3-26C5035r with yoga_slim7x_macos_defconfig and the verified source storage runtime."]
 procedure = ["Validate configuration with ./unixnu defconfig yoga_slim7x_macos_defconfig -D ../UniXNU-yoga-slim7x and porting-record.py check."]
 findings = [
+  "Use a creation push to codex/yoga-83ed-desktop-io for the paired desktop trial. Preserve the exact XNU and IOKit prelink checks.",
   "Restrict the new paired profile to a creation push on codex/yoga-83ed-input-v2. Keep UniXNU 6f346bb4 and macOS 26C5035r with the original kernel and media arguments.",
   "Isolate the paired build on a fresh codex/yoga-83ed-present push. Retain native-keyboard-ram and the pinned feed set.",
   "Isolate paired event and stripe testing on codex/yoga-event-stripes with unchanged board pins.",
@@ -179,6 +180,7 @@ inputs = ["UEFI GOP framebuffer for 14.5-inch 2944x1840 OLED eDP panel."]
 configuration = ["Stage 1 uses macos-verbose-text-console (vc-text=1) on DarwinBoot GOP PE_state.video; GopFramebuffer is enabled for the IOBSD transition."]
 procedure = ["Confirm vc-text=1 kernel console renders on panel during Stage 1 boot."]
 findings = [
+  "The first desktop trial used 11776 bytes per row, 389 CPU copies and no invalid plane reports. Distinguish time without new copies from scanout rate; no hardware latch evidence.",
   "The measured 2944x1840 timing allows near 60 and 90 Hz. A mode list does not establish active scanout, buffer ownership, vblank or flip latch. Retain the GOP fallback and measure XR10 copy time independently.",
   "The #122 colour plane was 11776 bytes per row. Near-full GOP writes were still slow. Request write combining only on the aligned 2944x1840 firmware raster, with the original mapping as fallback. Compare sqlsec/Snapdragon-Hackintosh b7eb8dd7 X1EGopDisplay.cpp. Keep the existing GPU wait, shadow and barriers. gop_wc_req records the request, not the page-table attributes. No panel rate claim.",
   "Resolve six IOSurface getters from the selected profile. Validate the packed b3a8 colour plane against geometry, allocation and mapping. Apply both offsets and invalidate the raw shadow after an unstable sample or display generation change. No native DPU flip yet.",
@@ -263,6 +265,7 @@ inputs = ["Yoga right-side USB 1 SS2, the 26C5035r IPSW System and cryptex volum
 configuration = ["Use the right xHCI controller with 512-byte logical USB sectors, the verified System and cryptex windows, and a packed APFS Data seed held in RAM."]
 procedure = ["Build and verify the root windows, confirm the physical external USB sector ranges, and publish the System and Data devices from the native USB transport."]
 findings = [
+  "Desktop snapshot 2760 reached 448429 Data pages and a 4 KiB zone exhaustion panic. Batch payload backing in 128 KiB allocations, recycle zeroed seed holes, preserve short writes and the same wired memory cap. This is a pressure mitigation, not proof of the origin of every allocation.",
   "The paired image uses a fresh RAM Data seed. Verify the copied test user on the runner. This does not qualify persistent storage or normal first-run setup.",
   "The owner saw Manually Reformatted Disk Detected before account creation on #122. Use the upstream make-macos-data-seed.py temporary test account options and verify the copied Data home, user and login state. No changes to security policy, volume IDs, ISC or existing media. This skips initial setup and does not repair or validate Recovery or persistence.",
   "Keep the existing root image and Data contract. The ESP build alone does not exercise media or persistence.",
@@ -490,6 +493,7 @@ inputs = ["Built-in I2C-HID keyboard and precision touchpad on Yoga Slim 7x."]
 configuration = ["Staged for Stage 4 after Stage 2 userland bring-up."]
 procedure = ["Port I2C-HID keyboard and touchpad driver to UniXNU."]
 findings = [
+  "Desktop trial #123 produced 252 pointer frames, no keyboard frames and no observed reset response. No confirmed physical typing sequence. Preserve firmware HID state on this paired route and accelerate polling for pointer-only activity. No LED or gesture claim.",
   "Preserve the 768-byte input session prefix for the native publishers. Append report classification state for the 83ED precision collection. Keep mouse input on its legacy path and never synthesize gestures from precision packets. Require both publishers to compile with the pinned XNU flags and generated IOKit headers.",
   "On #122 the owner reported no usable keyboard. Counters stopped at 4 down / 3 up despite 14 reports. For a validated VID 048D keyboard only, run HID SET_POWER(ON), logical RESET, attention-gated ack, SET_POWER(ON) on the existing serialized timer. Compare Snapintosh a33e9de7 i2c-hid.c. Never touch GPIO configuration or issue a touchpad control. Hardware: NOT RUN.",
   "Release old modifier edges before asserting new ones. Preserve the last valid keys on HID POSTFail and ErrorUndefined. Host donor and paired provider tests cannot establish Setup Assistant input.",
@@ -643,6 +647,7 @@ inputs = ["GOP vc-text=1 framebuffer console and USB CDC serial logging."]
 configuration = ["Add vc-text=1 when on-screen kernel text and serial mirroring are needed."]
 procedure = ["Capture early DarwinBoot and XNU console output on screen and serial."]
 findings = [
+  "Report aggregate work loop polls as yinput_ticks. Compare with ykb_obs, ytp_obs and frame counts to distinguish timer starvation from idle lines. No input contents.",
   "Record aggregate keyboard and touchpad observations in the existing boot log. Accept prior records without the optional precision counters. Do not capture key values or contact coordinates.",
   "Compare ykb_init (4 complete, 5 unmatched), ykb_ack (1 zero length, 2 empty marker, 3 timeout), ykb_init_rc and ykb_open (reports with a client at poll completion only). xr10_large, xr10_large_ticks and xr10_large_bytes count updates writing at least 90 percent of the panel, independently of cursor movement. No input contents or panel FPS.",
   "The CRC-tested writer records p0_base, p0_offset, p0_pitch, p0_elem and p0_bad without recording pixel values. USB port census remains diagnostic.",
@@ -746,6 +751,7 @@ inputs = ["UniXNU Format 2 packaging and macos-26 GitHub Actions CI."]
 configuration = ["stage1-kernel.yml validates the porting record, signs and validates the pinned IPSW windows, prelinks the native EL1 4 KiB kernel, and packages it with the EFI loaders, verified policy bundle and Data seed."]
 procedure = ["Run stage1-kernel.yml and porting-record.yml on every push to main."]
 findings = [
+  "Use temporary official RAM test user and a fresh per-trial recipient. Preserve #123 as a separate external fallback. Hardware validation of this revision pending.",
   "Use only the pinned UniXNU Data builder for a disposable desktop test. Read back login metadata before packaging. Keep the test archive encrypted for its local recipient and bound to the source commit.",
   "The independent paired test profile uses a random RAM-only login supplied on stdin. Seal its entire ESP archive to a one-time recipient before upload. Never upload unsealed test Data. The local USB image logs in automatically; keep it private. No deployment or hardware claim from CI.",
   "Require all six original IOSurface targets at final paired link in addition to IOHIDDevice and IOHIDEventService dispatch proofs. Hardware: NOT RUN.",

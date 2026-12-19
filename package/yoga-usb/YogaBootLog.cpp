@@ -13,6 +13,7 @@ extern "C" unsigned yoga_paced_opens(void);
 // kernel without the optional owner; the owned archive supplies the strong one.
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_kbd_snapshot() { return 0; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_input_pair_snapshot() { return 0; }
+extern "C" __attribute__((weak,noinline)) uint64_t yoga_input_ticks() { return 0; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_keyboard_handshake() { return 0; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_input_stage_snapshot(unsigned) { return 0; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_ptp_stage_snapshot() { return 0; }
@@ -286,6 +287,7 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
         literal(" ykb_ack="); decimal((init>>8)&255);
         literal(" ykb_init_rc="); decimal((init>>16)&65535);
         literal(" ykb_open="); decimal(init>>32);
+        literal(" yinput_ticks="); decimal(yoga_input_ticks());
         const auto edges=yoga_key_edges();
         const auto drops=yoga_key_poll_snapshot();
         literal(" ykb_cancel="); decimal(drops&65535);

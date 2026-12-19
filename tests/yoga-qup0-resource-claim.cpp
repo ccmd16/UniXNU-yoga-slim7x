@@ -313,7 +313,17 @@ int main() {
  if(paired && argc==2 && !strncmp(argv[1],"init-",5)) {
     const auto before=writes;
     auto &desc=live.worker.input.report.descriptor;
-    if(!strcmp(argv[1],"init-foreign")) {
+    if(!strcmp(argv[1],"init-preserve")) {
+        assert(live.initializeKeys(startupWait,true)==YOGA_SNAP_OK);
+        assert(!startupWait && live.initStep==6 && !live.resetAck && before==writes);
+        fixture_queue(1,1);
+        fixture_queue(0,1);
+        assert(live.pollSerialized()==YOGA_INPUT_FRAME);
+        assert(keys==2 && pointers==1);
+        assert(live.pollSerialized()==YOGA_INPUT_IDLE);
+        assert(keys==2 && pointers==2);
+        puts("PASS firmware handoff, no control writes; down/up plus pointer");
+    } else if(!strcmp(argv[1],"init-foreign")) {
         desc.vendor_id=0x6243;
         assert(live.initializeKeys(startupWait)==YOGA_SNAP_OK);
         assert(!startupWait && live.initStep==5 && before==writes);

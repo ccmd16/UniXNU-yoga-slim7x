@@ -124,7 +124,7 @@ def main():
                            check=True, timeout=60)
             subprocess.run([str(probe)], check=True, timeout=120)
             if flags:
-                for name in ('foreign','alias','denied','timeout','early','empty'):
+                for name in ('foreign','alias','denied','timeout','early','empty','preserve'):
                     subprocess.run([str(probe),'init-'+name],check=True,timeout=20)
                 print("PASS keyboard control identity, command alias, denial quarantine and ack timeout")
             subprocess.run([str(probe),'publisher-count'],check=True,timeout=20)

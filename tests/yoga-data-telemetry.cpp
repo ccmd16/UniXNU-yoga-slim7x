@@ -626,8 +626,41 @@ int main() {
     assert(io(true, seed.bytes - 512, 512) == 17);
     assert(io(false, seed.bytes - 512, 512) == 512 && b.data[16] == 42 && !b.data[17]);
     assert(!io(true, seed.bytes - 1, 2) && !io(false, UINT64_MAX, 1));
+    // Drain the first batch. Allocation failure at the next boundary
+    // must leave existing data readable and the new slot unmodified.
+    memset(b.data, 7, sizeof(b.data));
+    b.available = sizeof(b.data);
+    for (unsigned i=2;i<30;++i) assert(io(true,i*4096,4096)==4096);
     budget = 0;
-    assert(!io(true, 12288, 512) && oom);
+    assert(!io(true, 30*4096, 512) && oom);
+    assert(io(false,30*4096,512)==512 && !b.data[0]);
+    assert(io(false,29*4096,512)==512 && b.data[0]==7);
+    oom=false;
+    memset(b.data,0,sizeof(b.data));
+    const auto charged=d.resident;
+    assert(io(true, 4096, 4096)==4096);
+    assert(io(true, 0, 4096)==4096);
+    assert(io(false,0,8192)==8192 && !b.data[0] && !b.data[4096]);
+    assert(seed.first[0]==42);
+    memset(b.data,5,512);
+    assert(io(true,30*4096,512)==512 && !oom && d.resident==charged);
+    assert(io(false,30*4096,4096)==4096 && b.data[0]==5 && b.data[511]==5 && !b.data[512]);
+    d.clear();
+    assert(!allocated);
+    budget=500;
+    memset(b.data,0,sizeof(b.data));
+    for(unsigned i=1;i<=4096;++i) assert(io(true,i*4096,4096)==4096);
+    assert(d.resident==4096 && allocated==1);
+    memset(b.data,9,4096);
+    for(unsigned i=1;i<=4096;++i) assert(io(true,i*4096,4096)==4096);
+    assert(allocated<150 && !oom && d.resident<=d.limit);
+    for(unsigned i=1;i<=4096;++i) {
+        assert(io(false,i*4096,4096)==4096 && b.data[0]==9 && b.data[4095]==9);
+    }
+    printf("PASS pooled Data: 4096 payloads, %d allocations, %llu bytes\n",allocated,(unsigned long long)d.resident);
+    d.clear();
+    d.limit=4*4096;
+    assert(!io(true,4096,4096) && oom && d.resident<=d.limit);
     d.clear();
     assert(!allocated && !d.resident);
     int dc;

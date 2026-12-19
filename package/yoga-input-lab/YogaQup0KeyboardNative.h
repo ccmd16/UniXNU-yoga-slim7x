@@ -213,7 +213,8 @@ struct NativeKeyboardTransport {
     // Paired startup only. The two devices have already passed the full
     // descriptor checks, but no input has been delivered. Leave the pointer
     // in firmware mode. The owner timer supplies all long delays.
-    enum yoga_snap_result initializeKeys(unsigned &delayMs) {
+    enum yoga_snap_result initializeKeys(unsigned &delayMs, bool preserveFirmware=false) {
+        (void)preserveFirmware;
         delayMs=0;initPublished=false;
 #if defined(YOGA_RELATIVE_EVENT_TRIAL)
         if(!usePointer || initStep>=4) return YOGA_SNAP_OK;
@@ -226,6 +227,12 @@ struct NativeKeyboardTransport {
         // vendor 6243 extra wakeup, or issue controls to an unknown device.
         if(d.vendor_id!=0x048d || !s.route.keyboard_ready) {
             initStep=5;
+            return YOGA_SNAP_OK;
+        }
+        // This Yoga handed over a running keyboard before the reset trial.
+        // No unsolicited control writes in the paired desktop configuration.
+        if(preserveFirmware && initStep==0) {
+            initStep=6;
             return YOGA_SNAP_OK;
         }
         if(initStep==2) {

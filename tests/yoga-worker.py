@@ -62,6 +62,7 @@ extern "C" uint64_t yoga_input_pair_snapshot() {
     return getenv("YOGA_TEST_RETIRED") ? (2ull << 32) | 17u : 0;
 }
 extern "C" uint32_t yoga_input_first_denial() { return 13; }
+extern "C" uint64_t yoga_input_ticks() {return 65000;}
 extern "C" uint64_t yoga_keyboard_handshake() {return (2ull<<32)|0x104u;}
 extern "C" uint64_t yoga_input_stage_snapshot(unsigned endpoint) {
  if(endpoint) return 0;
@@ -88,6 +89,7 @@ extern "C" unsigned test_yoga_bootstrap_count() { return calls; }
     _, _, strong = read_log(strong_log.read_bytes())
     assert b" ykb_state=32 ykb_frames=3" in strong and b" ykb_why=" not in strong
     assert b" ykb_down=3 ykb_up=2" in strong
+    assert b"yinput_ticks=65000" in strong
     assert b"ykb_init=4 ykb_ack=1 ykb_init_rc=0 ykb_open=2" in strong
     assert b" ykb_obs=4/3/2/1/3/4 " in strong and b"ytp_obs=" not in strong
     assert b"ytp_ptp=" not in strong

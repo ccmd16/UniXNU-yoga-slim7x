@@ -22,6 +22,10 @@ static uint32_t gYogaKbdFrames=0;
 static uint64_t gYogaKeyPoll;
 static uint64_t gYogaKeyAttention;
 static uint32_t keyboardInit,openFrames;
+static uint64_t pairTicks;
+extern "C" uint64_t yoga_input_ticks() {
+    return __atomic_load_n(&pairTicks,__ATOMIC_ACQUIRE);
+}
 static uint64_t inputStage[2],precisionStage;
 extern "C" uint64_t yoga_ptp_stage_snapshot() {
     return __atomic_load_n(&precisionStage,__ATOMIC_ACQUIRE);
@@ -109,7 +113,7 @@ class YogaQup0KeyboardOwner final : public IOService {
         } else {
             unsigned wait=0;
             auto &dev=owner->device;
-            const auto init=dev.initializeKeys(wait);
+            const auto init=dev.initializeKeys(wait,true);
             owner->recordKeyFrames(dev.initPublished?1u:0u);
             owner->recordInputStages();
             __atomic_store_n(&keyboardInit,dev.initStep|(dev.resetAck<<8)|(uint32_t(init)<<16),__ATOMIC_RELEASE);
@@ -129,6 +133,7 @@ class YogaQup0KeyboardOwner final : public IOService {
                 return;
             }
             const auto result=owner->device.pollSerialized();
+            __atomic_add_fetch(&pairTicks,1,__ATOMIC_RELEASE);
             owner->recordInputStages();
             const auto &k=owner->device.worker.input;
             auto sat=[](uint32_t n)->uint64_t {return n>65535?65535:n;};
@@ -140,6 +145,9 @@ class YogaQup0KeyboardOwner final : public IOService {
 #if defined(YOGA_RELATIVE_EVENT_TRIAL)
             if(owner->device.usePointer) {
                 const auto &pair=owner->device.pair;
+                // Pointer-only activity needs the same short burst as keys.
+                if(pair.pointer_frames!=__atomic_load_n(&gYogaPointerFrames,__ATOMIC_RELAXED))
+                    owner->activeTicks=125;
                 __atomic_store_n(&gYogaPointerFrames,pair.pointer_frames,__ATOMIC_RELAXED);
                 frames=pair.key_published;
                 if(pair.retired)
