@@ -24,6 +24,7 @@ extern "C" __attribute__((weak,noinline)) uint64_t yoga_gesture_snapshot() { ret
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_poll_timing() { return 0; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_key_poll_snapshot() { return 0; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_key_sync_snapshot() { return 0; }
+extern "C" __attribute__((weak,noinline)) uint64_t yoga_key_irq_snapshot() { return 0; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_key_hold_snapshot() { return UINT64_MAX; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_key_attention_snapshot() { return 0; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_data_health() { return UINT64_MAX; }
@@ -259,6 +260,8 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
         literal(" fb_wash="); decimal(display.washSamples); literal("/"); decimal(display.washTop);
         literal("/"); decimal(display.washBody); literal("/"); decimal(display.washBoth);
         literal("/"); decimal(display.washReturns);
+        literal(" fb_flip="); decimal(display.flips[0]);
+        for(unsigned i=1;i<5;++i) {literal("/"); decimal(display.flips[i]);}
         literal(" fb_dp3="); decimal(display.dp3[0]);
         for(unsigned i=1;i<5;++i) {literal("/"); decimal(display.dp3[i]);}
         literal(" fb_keys=");
@@ -267,6 +270,8 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
             decimal(uint32_t(display.washInput[i]));
             literal("/"); decimal(display.washInput[i]>>32);
         }
+        literal(" gpu_sw="); decimal(display.retirement[0]);
+        for(unsigned i=1;i<3;++i) {literal("/"); decimal(display.retirement[i]);}
         literal(" gpu_wake="); decimal(display.wakes[0]);
         for(unsigned i=1;i<4;++i) {literal("/"); decimal(display.wakes[i]);}
     }
@@ -347,6 +352,9 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
             decimal((at>>16)&65535); literal("/"); decimal((at>>32)&65535);
             literal(" ykb_tail="); decimal(at>>48);
         }
+        const auto irq=yoga_key_irq_snapshot();
+        literal(" ykb_irq="); decimal(irq&65535);
+        for(unsigned i=1;i<4;++i) {literal("/"); decimal((irq>>(16*i))&65535);}
         const auto sync=yoga_key_sync_snapshot();
         if(sync) {
             literal(" ykb_sync="); decimal(sync&65535); literal("/");

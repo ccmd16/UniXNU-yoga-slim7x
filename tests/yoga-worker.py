@@ -32,11 +32,12 @@ with tempfile.TemporaryDirectory() as temp:
                         display.index("void native_legacy_retirement_observed(")]
     (work / "display-sample.cpp").write_text("""
 #include "../yoga-dpu/YogaDp3Monitor.h"
+#include "../yoga-display/YogaScanoutChannel.h"
 namespace display_test {
 static unsigned yoga_scanout_generation() { return 2; }
 unsigned validated, retired, rejected, faults, vsyncs, missed;
 unsigned stripedCopies=1, unstableCopies=1, scanoutGeneration=2;
-unsigned fenceStats[3]={0,1,3}, planeBad;
+unsigned fenceStats[6]={0,1,3,9,4,1}, planeBad;
 uint64_t planeBase,planeOffset,planePitch,planeElement;
 unsigned count(unsigned &v) { return __atomic_add_fetch(&v,1u,__ATOMIC_RELAXED); }
 unsigned sample(const unsigned &v) { return __atomic_load_n(&v, __ATOMIC_RELAXED); }
@@ -97,6 +98,7 @@ extern "C" uint64_t yoga_key_edges() {
     return ((getenv("YOGA_TEST_UP") ? 3ull : 2ull) << 32) | 3;
 }
 extern "C" uint32_t yoga_isc_errors() { return 7; }
+extern "C" uint64_t yoga_key_irq_snapshot() {return 0x30005000a0001ull;}
 extern "C" uint64_t yoga_key_poll_snapshot() {return 0x4000300020001ull;}
 extern "C" uint64_t yoga_key_hold_snapshot() {
     if (getenv("YOGA_TEST_BEFORE") || getenv("YOGA_TEST_UP")) return 0;
@@ -145,6 +147,9 @@ extern "C" unsigned test_yoga_bootstrap_count() { return calls; }
         counts[index] = b"3/1"
         assert b" fb_keys=" + b"/".join(counts) + b" " in packet
     assert b"ykb_cancel=1 ykb_empty=2 ykb_invalid=3 ykb_filtered=4 ykb_cancel_stage=0/0/1 ykb_tail=19 " in strong
+    assert b" fb_flip=0/0/0/0/0 " in strong
+    assert b" gpu_sw=9/4/1 " in strong
+    assert b" ykb_irq=1/10/5/3 " in strong
     assert b" fb_dp3=0/0/0/0/0 " in strong
     assert b"root_err=0 ram_err=0 isc_err=7" in strong
     assert b" data_pages=42 data_reason=3 data_short=1" in strong

@@ -23,7 +23,7 @@ def run_suite(label, commands):
             return False
         print('\n'.join(line for line in p.stdout.splitlines() if
                         line.startswith(("PASS", "test result:", "test-snap", "Yoga panel", "QEMU",
-                                         "Standalone", "arm64e", "XR10", "Release sweep"))), flush=True)
+                                         "KNOWN LEAK:", "Standalone", "arm64e", "XR10", "Release sweep"))), flush=True)
     return True
 
 
@@ -32,6 +32,7 @@ def main():
     for dep in ("framework", "snapintosh", "sql_display", "gop", "metal"):
         cli.add_argument(dep, type=Path)
     cli.add_argument("--layout-git", default="git", help="git.exe for a Windows worktree viewed from WSL")
+    cli.add_argument("--kits", type=Path, help="Pinned AdrenoPM4 and ArmSmmu4K checkout parent")
     args = cli.parse_args()
     core, snap, sql, gop, metal = (p.resolve(strict=True) for p in
                                    (args.framework, args.snapintosh, args.sql_display, args.gop, args.metal))
@@ -42,6 +43,8 @@ def main():
     os.environ.setdefault("LLVM_AR", "llvm-ar-18")
     with tempfile.TemporaryDirectory(prefix="yoga-offline-") as temp:
         d = Path(temp)
+        kits = args.kits.resolve(strict=True) if args.kits else core/"kits"
+        queue = [*PY, "tests/yoga-adreno-retire.py", core, "--kits", kits]
         suites = {
             "keyboard": [
                 [*PY, "tests/yoga-qup0-adt.py"],
@@ -54,6 +57,8 @@ def main():
                 [*PY, "tests/yoga-dpu-timing.py", gop, sql, "--qemu", "--link"],
                 [*PY, "tests/yoga-dpu-dp3.py", sql]],
             "gpu": [
+                [*queue, "--compare-fixture"],
+                ["env", "CXX=clang++ -static", "RUNNER=qemu-aarch64", "SANITIZE=0", *queue],
                 [*PY, "tests/yoga-metal-abi.py", metal, core/"drivers/Adreno740"],
                 [*PY, "tests/yoga-metal-heap.py", metal],
                 [*PY, "tests/yoga-pm4-sysmem.py", metal]],
@@ -62,9 +67,10 @@ def main():
                 [*PY, "tests/yoga-launch-policy.py", core],
                 ["bash", "tests/yoga-114-host.sh", snap/"Snapintosh/drivers/snap-i2c-hid/src"]],
         }
-        for name in ("yoga-xr10-dense-latency", "yoga-xr10-transfer", "yoga-flush-pool"):
+        for name in ("yoga-xr10-dense-latency", "yoga-xr10-transfer", "yoga-flush-pool",
+                     "yoga-colour-plane", "yoga-scanout"):
             build = ["clang++", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
-                     "-Ipackage/yoga-usb", f"tests/{name}.cpp", "-o", d/name]
+                     "-Ipackage/yoga-usb", "-Ipackage/yoga-dpu", "-I", sql, f"tests/{name}.cpp", "-o", d/name]
             suites["display"].extend([
                 [*build, "-fsanitize=address,undefined", "-fno-sanitize-recover=all"],
                 [d/name], [*build, "-static"], ["qemu-aarch64", d/name]])
@@ -73,7 +79,7 @@ def main():
             failed = [name for name, job in jobs.items() if not job.result()]
     if failed:
         raise SystemExit("FAILED: " + ", ".join(failed))
-    print("PASS four offline suites. No full kernel link or hardware run.")
+    print("PASS four offline functional suites. See separate fixture leak report. No full kernel link or hardware run.")
 
 
 if __name__ == "__main__":
