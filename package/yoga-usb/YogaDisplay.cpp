@@ -2,6 +2,7 @@
 // Board lifecycle for UniXNU GopFramebuffer on macOS 26C5035r.
 // Based on UniXNU-sheng LegacyDisplayProbe.cpp, without the SM8550 DPU.
 #include "YogaXr10Scanout.h"
+#include "../yoga-dpu/YogaPanelClock.h"
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IODeviceTreeSupport.h>
@@ -42,6 +43,7 @@ unsigned intervals[4], brightRises, shortPulses;
 yoga::Xr10Pulse pulse{};
 unsigned washSamples, washTop, washBody, washBoth, washReturns;
 unsigned wakeStats[4];
+uint64_t washInput[yoga::WashInput::Count];
 yoga::Xr10Wash wash{};
 bool valid(const PE_Video &v) {
     return v.v_baseAddr && v.v_width && v.v_height && v.v_depth == 32 &&
@@ -63,6 +65,7 @@ bool yoga_copy_stripes(uintptr_t address,uint64_t bytes,yoga::FlushPool::Task fn
     return true;
 }
 uint64_t xhci_now_us(void);
+unsigned yoga_wash_input_state();
 extern kmod_info_t g_kernel_kmod_info;
 extern kern_return_t OSKextLoadKextWithIdentifier(const char *);
 extern volatile int native_iogpu_load_status;
@@ -94,6 +97,14 @@ void native_legacy_display_probe(void) {
           (unsigned)panel.v_height, (unsigned)panel.v_rowBytes);
 }
 
+// Stable across startVsync, property publication and refresh queries.
+// No direct controller access on a firmware-framebuffer-only handoff.
+unsigned native_legacy_refresh_hz(void) {
+    unsigned hz=0;
+    PE_parse_boot_argn("vsync",&hz,sizeof(hz));
+    return yoga::dpu::rateForStart(hz);
+}
+
 void native_legacy_display_late_probe(void) {
     IOService *display = pending;
     if (!display) { IOLog("Yoga FB: no pending display at IOBSD\n"); return; }
@@ -112,6 +123,7 @@ void native_legacy_display_late_probe(void) {
         return;
     }
     root->release();
+    (void)yoga::dpu::bindGop(v.v_width,v.v_height,v.v_rowBytes,v.v_depth,v.v_rotate);
     stripes.start();
     IOLog("Yoga FB: %u cache workers\n",stripes.workers);
     // Report stock IOGPUFamily load status (AppleDisplayManager is not in the
@@ -282,6 +294,13 @@ void yoga_xr10_presented(unsigned waitUs,uint64_t validatedUs,int band,const uin
         return;
     }
     const auto flags=wash.next(now,yoga::Xr10LightFrame::sample(rawShadow));
+    const unsigned state=yoga_wash_input_state();
+    // One writer. Keep each denominator and event count coherent for the logger.
+    const uint64_t entry=__atomic_load_n(&washInput[state],__ATOMIC_RELAXED);
+    if (uint32_t(entry)!=UINT32_MAX) {
+        const uint64_t rise=(flags&yoga::Xr10Wash::Both)?(1ull<<32):0;
+        __atomic_store_n(&washInput[state],entry+1+rise,__ATOMIC_RELAXED);
+    }
     count(washSamples);
     if(flags&yoga::Xr10Wash::Top) count(washTop);
     if(flags&yoga::Xr10Wash::Body) count(washBody);
@@ -340,6 +359,8 @@ void yoga_display_sample(yoga::DisplaySample *out)
     for(unsigned i=0;i<4;++i) out->intervals[i]=sample(intervals[i]);
     out->brightRises=sample(brightRises);
     out->shortPulses=sample(shortPulses);
+    for (unsigned i=0;i<yoga::WashInput::Count;i++)
+        out->washInput[i]=__atomic_load_n(&washInput[i],__ATOMIC_RELAXED);
     out->washSamples=sample(washSamples);
     out->washTop=sample(washTop);
     out->washBody=sample(washBody);

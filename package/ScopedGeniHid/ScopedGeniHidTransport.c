@@ -28,7 +28,7 @@ struct guarded_bus {
     uint32_t *first_denial;
     /* Input: keep the proposed read length in software until the final
      * attention check. No physical write is issued for a cancelled poll. */
-    bool pending_rx, attempted_write, vanished, cancelled_rx;
+    bool pending_rx, attempted_write, vanished, cancelled_rx, quiet, deferred_query;
 };
 
 static void deny(struct guarded_bus *b,enum scoped_geni_hid_denial stage) {
@@ -135,6 +135,10 @@ static void donor_write(void *ctx,uint32_t reg,uint32_t value) {
         b->pending_rx=true;
         return;
     }
+    /* The key-query gate has validated a seven-byte GET_REPORT header.
+     * Defer even its length write until the command is ready to launch. */
+    if (b->key_query.id && !b->commands && reg==GENI_I2C_TX_TRANS_LEN &&
+        b->key_query.phase==1) return;
     if(reg==GENI_M_CMD0) {
         uint32_t clock;
         /* Own the controller first; hardware checks do not create a lease. */
@@ -146,7 +150,64 @@ static void donor_write(void *ctx,uint32_t reg,uint32_t value) {
             deny(b, SCOPED_GENI_DENY_CLOCK_SOURCE);
             return;
         }
+        if (b->key_query.id && !b->commands) {
+            /* Prefer an arriving physical report over the optional snapshot.
+             * Only a fully virtual command can be abandoned as deferred. */
+            if (b->key_query.phase!=2 || b->attempted_write || !b->lease->attention) {
+                deny(b,SCOPED_GENI_DENY_WRITE_POLICY);
+                return;
+            }
+            if (!tool_owns(b)) return;
+            const int ready=b->lease->attention(b->lease->owner,b->target);
+            if (!tool_owns(b)) return;
+            if (ready==1) {
+                b->deferred_query=true;
+                b->first_denial=NULL; /* virtual donor unwind is not a refusal */
+                b->denied=true;
+                return;
+            }
+            if (ready!=0) {
+                deny(b,SCOPED_GENI_DENY_PREFLIGHT_GPIO);
+                return;
+            }
+            b->attempted_write=true;
+            if (!b->lease->write(b->lease->owner,GENI_I2C_TX_TRANS_LEN,7)) {
+                deny(b,SCOPED_GENI_DENY_WRITE_CALLBACK);
+                return;
+            }
+            if (!checked_read(b,GENI_M_IRQ_EN,&actual) || actual!=b->expected_irq) {
+                deny(b,SCOPED_GENI_DENY_IRQ_CHANGED);
+                return;
+            }
+        }
         if (b->input_only) {
+            /* Prepare the keyboard controller *before* looking for a short
+             * active-low interval. The masked donor start and proposed RX
+             * length above are virtual. No physical write on a quiet line.
+             * Keep an independent arm check across the IRQ-mask read, and
+             * the original withdrawal/rollback check after staging RX. */
+            if (b->target==SCOPED_GENI_KEYBOARD) {
+                if (!b->pending_rx || !tool_owns(b)) {
+                    deny(b,SCOPED_GENI_DENY_WRITE_POLICY);
+                    return;
+                }
+                const int first=b->lease->attention(b->lease->owner,b->target);
+                if (!tool_owns(b)) return;
+                if (first==0 && !b->attempted_write) {
+                    b->quiet=true;
+                    b->first_denial=NULL;
+                    b->denied=true; /* inhibit all remaining donor callbacks */
+                    return;
+                }
+                if (first!=1) {
+                    deny(b,SCOPED_GENI_DENY_INITIAL_GPIO);
+                    return;
+                }
+                if (!checked_read(b,GENI_M_IRQ_EN,&actual) || actual!=b->expected_irq) {
+                    deny(b,SCOPED_GENI_DENY_IRQ_CHANGED);
+                    return;
+                }
+            }
             const int attention=b->lease->attention(b->lease->owner,b->target);
             if (!b->pending_rx || attention!=1) {
                 b->vanished=b->pending_rx && attention==0 && !b->attempted_write;
@@ -163,6 +224,19 @@ static void donor_write(void *ctx,uint32_t reg,uint32_t value) {
             }
             if (!checked_read(b,GENI_M_IRQ_EN,&actual) || actual!=b->expected_irq) {
                 deny(b,SCOPED_GENI_DENY_IRQ_CHANGED);
+                return;
+            }
+            if (b->target==SCOPED_GENI_KEYBOARD && b->lease->commit_keyboard_read) {
+                if (!tool_owns(b)) return;
+                const int commit=b->lease->commit_keyboard_read(b->lease->owner,value,b->expected_irq);
+                if (commit!=1) {
+                    b->cancelled_rx=commit==0;
+                    deny(b,commit==0 ? SCOPED_GENI_DENY_POST_ARM_GPIO : SCOPED_GENI_DENY_WRITE_CALLBACK);
+                    return;
+                }
+                ++b->commands;
+                b->pending_rx=false;
+                b->reading=true;
                 return;
             }
             const int armed_attention=b->lease->attention(b->lease->owner,b->target);
@@ -283,7 +357,11 @@ static enum scoped_geni_hid_result start_transfer(const struct scoped_geni_hid_c
     }
     guard->expected_irq=irq;
     if(!pristine_before_donor(guard))return guard->denied?SCOPED_GENI_REFUSED_IO:SCOPED_GENI_UNREADY;
-    if (input) {
+    if (input && !lease->attention) {
+        deny(guard,SCOPED_GENI_DENY_INITIAL_GPIO);
+        return SCOPED_GENI_REFUSED_IO;
+    }
+    if (input && target!=SCOPED_GENI_KEYBOARD) {
         const int attention=lease->attention ? lease->attention(lease->owner,target) : -1;
         if(attention<0) {
             deny(guard,SCOPED_GENI_DENY_INITIAL_GPIO);
@@ -571,6 +649,10 @@ scoped_geni_hid_read_detail(const struct scoped_geni_hid_config *config,
         return started;
     }
     failure=geni_i2c_read(&engine,guard.address,wire,report->descriptor.max_input);
+    if (guard.quiet && !guard.commands && !guard.attempted_write) {
+        if (idle) *idle=SCOPED_GENI_IDLE_START;
+        return SCOPED_GENI_NO_ATTENTION;
+    }
     if (guard.cancelled_rx) {
         if (!cancel_staged_rx(&guard)) return SCOPED_GENI_REFUSED_IO;
         if (first_denial) *first_denial=0;

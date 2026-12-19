@@ -136,6 +136,17 @@ int main(int argc, char **argv) {
     display_test::missed = 5;
     const unsigned events[]={0u,1u,2u,1u,3u,4u};
     for(unsigned event : events) display_test::yoga_gop_wake(event);
+    using Input = yoga::WashInput;
+    constexpr uint64_t pair=(1ull<<32)|1;
+    assert(Input::classify(32,0,0,0)==Input::BeforeFirst);
+    assert(Input::classify(32,pair,0,pair)==Input::Released);
+    assert(Input::classify(32,1,1|(999ull<<16),1)==Input::Down);
+    assert(Input::classify(32,1,1|(1000ull<<16),1)==Input::Held);
+    assert(Input::classify(32,1,1|(65535ull<<16)|(1ull<<48),1)==Input::Held);
+    assert(Input::classify(33,1,1,1)==Input::Unknown);
+    assert(Input::classify(32,1,0,pair)==Input::Unknown);
+    assert(Input::classify(32,1,0,1)==Input::Unknown);
+    assert(Input::classify(32,UINT64_MAX,0,UINT64_MAX)==Input::Unknown);
     const auto savedUs=mockNowUs;
     static uint32_t rawShadow[2944*1840];
     mockNowUs=1000;

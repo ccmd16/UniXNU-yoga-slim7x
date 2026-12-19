@@ -28,6 +28,9 @@ NATIVEMETAL_PIN = {
 SYSMEM_BARRIER_BACKPORT = '4e2c112afc2ea641b53ea24004e624b22f7c7294'
 SMALL_HEAP_BACKPORT = '3706d81e18c8f2231a36df77ab2efbd7463b0d53'
 COMMIT_STATE_BACKPORT = '9c6b4ee1a9205860037ab8a02e19c4bdc86687ee'
+# Reference for the alias lifetime bug. This pin lacks that revision's
+# ResourceRegistry + batch planner support for GPU-ordered UBWC flag init.
+HEAP_ALIAS_REFERENCE = '76d563d0354f72b1336e67c52d507fd36b90513a'
 
 PM4_SOURCES = (
     'src/ib_writer.cpp',
@@ -101,14 +104,8 @@ def replace_once(path: Path, old: str, new: str) -> None:
     path.write_text(text.replace(old, new, 1))
 
 
-def patch_heap_and_submit(objc: Path) -> None:
-    """Adapt two isolated NativeMetal frontend changes to the pinned backend."""
-    text = objc.read_text()
-    # Size queries and allocation must both reach the same layout selector.
-    if (text.count('nm_v2_heap_color_layout_for_desc(') != 3 or
-            text.count('nm_v2_heap_color_layout_for_desc(desc, fmt, sampleCount, mips, is3D, slices, chipId);') != 2 or
-            text.count('cb->_deviceState = st;') != 1):
-        raise SystemExit('Unexpected NativeMetal heap or command buffer contract')
+def patch_legacy_small_heap(objc: Path) -> None:
+    """Reproduce #129 for comparisons against an unmodified checkout."""
     # NativeMetal #75 (BSD-2-Clause-Patent): use TILE6_3 for small UI targets.
     # This pin initializes heap UBWC metadata via CPU. Only switch if both
     # layouts validate and the tiled allocation saves space at the same pitch.
@@ -128,6 +125,30 @@ def patch_heap_and_submit(objc: Path) -> None:
                 }
             }
             return NM_LAYOUT_UBWC_4;'''))
+
+
+def patch_heap_and_submit(objc: Path, *, protect_heap_aliases: bool = True) -> None:
+    """Apply the X1-85 heap policy and the separate command buffer state fix."""
+    text = objc.read_text()
+    # Size queries and allocation must both reach the same layout selector.
+    if (text.count('nm_v2_heap_color_layout_for_desc(') != 3 or
+            text.count('nm_v2_heap_color_layout_for_desc(desc, fmt, sampleCount, mips, is3D, slices, chipId);') != 2 or
+            text.count('cb->_deviceState = st;') != 1):
+        raise SystemExit('Unexpected NativeMetal heap or command buffer contract')
+    if protect_heap_aliases:
+        # At allocation a previous view can be gone while the GPU still uses
+        # its range. A CPU write to the next view's flag plane can then alter
+        # the in-flight image. The size query has no allocation history, so
+        # choose the same flag-free policy for every reusable X1-85 heap.
+        # Keep NativeMetal's own TILE6_3 validation and linear fallback, plus
+        # the original non-heap, depth/stencil and IOSurface paths.
+        replace_once(objc, '    const BOOL wantUbwc =\n        !sDisableHeapUbwc &&',
+                     '    const BOOL wantUbwc =\n'
+                     '        chipId != NM_ADRENO_X185_CHIP_ID && !sDisableHeapUbwc &&')
+        print(f'NativeMetal X1-85 heap colors: flag-free layouts (issue {HEAP_ALIAS_REFERENCE})', flush=True)
+    else:
+        patch_legacy_small_heap(objc)
+        print(f'NativeMetal small private RT: {SMALL_HEAP_BACKPORT}', flush=True)
     # NativeMetal #80: use the state retained at command buffer creation.
     # Keep the existing lookup for buffers without that reference.
     replace_once(objc, '    NMV2DeviceState *commitSt = nm_v2_state(_device);',
@@ -136,7 +157,7 @@ def patch_heap_and_submit(objc: Path) -> None:
                  '    if (runInline) {\n        NMV2DeviceState *st = commitSt;')
     replace_once(objc, '    BOOL hasShadowedPresent = NO;\n    NMV2DeviceState *st = nm_v2_state(_device);',
                  '    BOOL hasShadowedPresent = NO;\n    NMV2DeviceState *st = _deviceState ? _deviceState : nm_v2_state(_device);')
-    print(f'NativeMetal small private RT: {SMALL_HEAP_BACKPORT}, commit state: {COMMIT_STATE_BACKPORT}', flush=True)
+    print(f'NativeMetal commit state: {COMMIT_STATE_BACKPORT}', flush=True)
 
 
 def patch_nativemetal_for_x185(nm: Path) -> None:
@@ -548,7 +569,8 @@ def main():
         'driver': 'UniXNU/NativeMetal (NativeAdrenoMetalV2)',
         'nativemetal_commit': NATIVEMETAL_PIN['commit'],
         'sysmem_barrier_backport': SYSMEM_BARRIER_BACKPORT,
-        'small_heap_backport': SMALL_HEAP_BACKPORT,
+        'heap_color_policy': 'x185-flag-free-tiled-or-linear',
+        'heap_alias_reference': HEAP_ALIAS_REFERENCE,
         'commit_state_backport': COMMIT_STATE_BACKPORT,
         'mesa_compiler_commit': pins['mesa']['commit'],
         'chip_id': '0x43050c01',

@@ -42,6 +42,9 @@ struct yoga_input_session {
     struct hid_ptp_layout precision;
     /* Optional keyboard Output confirmation, outside the historic prefix. */
     bool keyboard_leds;
+    /* Set only around a synchronous, controller-first keyboard poll.
+     * An inactive first level in that mode was never an asserted IRQ. */
+    bool keyboard_ready_poll;
     uint16_t precision_checked, precision_rejected, precision_unqualified;
     uint16_t precision_hybrid_head, precision_zero_count;
     /* Installed only by a retained paired pointer worker. The callback

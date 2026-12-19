@@ -86,6 +86,8 @@ enum yoga_input_poll yoga_input_poll_marker(struct yoga_input_session *s,uint8_t
     if(status!=YOGA_SNAP_OK) {
         wipe(wire,n);
         if(status==YOGA_SNAP_NO_ATTENTION) {
+            if(s->target==YOGA_SNAP_KEYBOARD && s->keyboard_ready_poll &&
+               idle==SCOPED_GENI_IDLE_START) return YOGA_INPUT_IDLE;
             ++s->withdrawn;
             if(idle==SCOPED_GENI_IDLE_START) ++s->withdrawn_at_start;
             if(idle==SCOPED_GENI_IDLE_BEFORE_LENGTH) ++s->withdrawn_before_length;

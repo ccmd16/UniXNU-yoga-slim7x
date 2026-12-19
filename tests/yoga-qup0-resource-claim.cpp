@@ -88,6 +88,9 @@ void fixture_delay(unsigned);
 }
 static bool transientKey=false;
 static bool withdrawAfterSend=false;
+// Limit the GPIO assertion to a number of modeled MMIO reads following
+// the first level sample. This bounds work, not time on real hardware.
+static unsigned pulseLimit=0,pulseStart=0,pulseToCommand=0,queueAtSample=0;
 static bool sim=false,refusedProbe=false,hideAck=false;
 static unsigned waitedUs=0;
 static unsigned failCommand=0,probeCommands=0;
@@ -109,6 +112,12 @@ extern "C" bool yoga_safe_mmio_rd32(const volatile uint32_t *v,uint32_t *out,uin
       if(armed && fault==Fault::Drop) {*out=1;return true;}
       if(armed && fault==Fault::PostArm) return false; // unreadable, not deasserted
       if(transientKey && addr==0xf143004) {transientKey=false;*out=0;return true;}
+      if(addr==0xf143004 && queueAtSample && !--queueAtSample) fixture_queue(0,0);
+      if(addr==0xf143004 && pulseLimit && !fixture_line(0)) {
+        if(!pulseStart) pulseStart=mmioReads;
+        *out=mmioReads-pulseStart>=pulseLimit;
+        return true;
+      }
       if(hideAck && addr==0xf143004) {*out=1;return true;}
       *out=fixture_line(addr==0xf103004);return true;
     }
@@ -156,6 +165,11 @@ extern "C" bool yoga_safe_mmio_wr32(volatile uint32_t *p,uint32_t v,uint64_t*) {
   assert(!refusedProbe);
   ++writes;
   const auto off=addr-0xb80000;
+  if(off==GENI_M_CMD0 && pulseLimit) {
+    assert(pulseStart && mmioReads-pulseStart<pulseLimit);
+    pulseToCommand=mmioReads-pulseStart;
+    pulseLimit=0;
+  }
   if(off==GENI_M_CMD0 && failCommand && ++probeCommands==failCommand) {
     refusedProbe=true;
     return false;
@@ -401,6 +415,8 @@ int main() {
         // combined callback must reduce GIC leases without losing any
         // controller or GPIO samples, or changing command traffic.
         const auto combined=live.lease.irq_quiesced;
+        // Compare the same prepared path for both lease callbacks.
+        live.pair.ready_polls=256;
         live.lease.irq_quiesced=[](void *p) {return NativeKeyboardTransport::exclusive(p);};
         const auto r0=mmioReads,w0=writes,c0=maskedChecks;
         fixture_queue(1,0);
@@ -415,6 +431,41 @@ int main() {
                c1-c0,maskedChecks-c1,r1-r0,w1-w0);
         const auto w=writes;
         assert(cycle(0)==YOGA_INPUT_IDLE && w==writes && !live.retired);
+        assert(!live.pair.ready_polls);
+        // Cold admission misses a short pulse before the validated bus
+        // is ready. No read command, no writes and no wire delays.
+        const auto lost=k.withdrawn, waits=waitedUs;
+        pulseLimit=32; pulseStart=0;
+        fixture_queue(1,0);
+        assert(cycle(0)==YOGA_INPUT_IDLE && keys==12 && k.withdrawn==lost+1);
+        assert(pulseStart && mmioReads-pulseStart>=pulseLimit && !fixture_line(0));
+        const unsigned coldGap=mmioReads-pulseStart;
+        assert(live.pair.ready_polls==8 && writes==w && waitedUs==waits);
+        // Independent, equally short reassertion. Check the full make /
+        // hold / break lifecycle with no GET_REPORT or timeout release.
+        pulseStart=0;
+        assert(cycle(1000)==YOGA_INPUT_FRAME && keys==13 && pulseToCommand && !pulseLimit);
+        const auto makeGap=pulseToCommand;
+        const auto armedWrites=writes, armedWaits=waitedUs,armedReads=mmioReads;
+        for(unsigned quiet=0;quiet<16;++quiet)
+            assert(cycle(1000)==YOGA_INPUT_IDLE && keys==13 && !live.queries);
+        const unsigned quietReads=(mmioReads-armedReads)/16;
+        assert(quietReads && quietReads<96 && writes==armedWrites && waitedUs==armedWaits);
+        assert(k.withdrawn==lost+1 && k.route.keys.keys[0] && !k.first_denial && !live.retired);
+        // A different edge disappears while the board is verifying the
+        // live GCC state. The final sample must stop the read, restoring
+        // the RX length. Never turn this deassertion into a release.
+        const auto restored=k.withdrawn_restored_length;
+        pulseStart=pulseToCommand=0; pulseLimit=18;
+        fixture_queue(0,0);
+        assert(cycle(1000)==YOGA_INPUT_IDLE && keys==13 && !pulseToCommand && !fixture_line(0));
+        assert(k.withdrawn_restored_length==restored+1 && waitedUs==armedWaits);
+        assert(fixture_read(GENI_I2C_RX_TRANS_LEN)==live.origRx && !k.first_denial);
+        pulseStart=0; pulseLimit=32;
+        assert(cycle(1000)==YOGA_INPUT_FRAME && keys==14 && pulseToCommand && !pulseLimit);
+        assert(!k.route.keys.keys[0] && !live.queryReleased && !live.pair.ready_polls);
+        printf("PASS bounded GPIO pulse cold gap %u, make/break to CMD0 %u/%u, warm quiet %u reads no waits or writes\n",
+               coldGap,makeGap,pulseToCommand,quietReads);
         KeyHold held;
         hid_kbd_state state{};
         assert(held.observe(state,5000,YOGA_QUERY_NONE)==0);
@@ -476,6 +527,22 @@ int main() {
             fixture_snapshot(0);
             assert(cycle(0)==YOGA_INPUT_IDLE && live.queries==2 && live.quietProof && keys==1);
             assert(cycle(50000)==YOGA_INPUT_IDLE && live.queries==3 && live.queryReleased==1 && keys==2);
+            // #129: three empty snapshots cannot prove a break. Disabling
+            // that optional command must not stop the physical input path.
+            fixture_snapshot(2);
+            fixture_queue(1,0);
+            assert(cycle(1000)==YOGA_INPUT_FRAME && keys==3);
+            for(unsigned i=0;i<3;++i) {
+                transientKey=true;
+                assert(cycle(1100000)==YOGA_INPUT_IDLE && live.queries==3+i);
+                assert(cycle(1000)==YOGA_INPUT_IDLE && live.queries==4+i);
+                assert(keys==3 && k.route.keys.keys[0] && !live.quietProof);
+            }
+            assert(live.queryDisabled && !live.retired);
+            fixture_queue(0,0);
+            assert(cycle(1000)==YOGA_INPUT_FRAME && keys==4 && !k.route.keys.keys[0]);
+            assert(live.queryReleased==1 && live.queries==6 && !k.first_denial);
+            puts("PASS three empty GET_REPORTs preserve hold and next physical FIFO release");
         } else {
             assert(cycle(0)==YOGA_INPUT_IDLE && live.queryInvalid==2 && !live.quietProof);
             transientKey=true;
@@ -496,8 +563,16 @@ int main() {
         assert(cycle(1200000)==YOGA_INPUT_IDLE && live.quietProof && keys==1);
         assert(cycle(50000)==YOGA_INPUT_IDLE && live.queryReleased==1 && keys==2);
     } else if(!strcmp(test,"queue")) {
-        fixture_queue(0,0);
-        assert(cycle(60000)==YOGA_INPUT_FRAME && live.queries==1 && !live.queryReleased && keys==2);
+        // GPIO is idle during FIFO admission and the initial query
+        // precheck. An actual break asserts while the GET is preparing.
+        // No TX length or command may escape. Drain it on the next tick.
+        const auto w=writes, wait=waitedUs;
+        assert(live.pair.ready_polls && live.quietProof);
+        queueAtSample=3;
+        assert(cycle(60000)==YOGA_INPUT_IDLE && !queueAtSample && !fixture_line(0));
+        assert(writes==w && waitedUs==wait && !live.quietProof && !k.first_denial && live.queries==1 && keys==1);
+        assert(cycle(1000)==YOGA_INPUT_FRAME && live.queries==1 && !live.queryReleased && keys==2);
+        puts("PASS incoming FIFO release defers optional GET at CMD0 with zero TX writes");
     } else {
         assert(!strcmp(test,"ok") && live.quietProof);
         assert(cycle(40000)==YOGA_INPUT_IDLE && live.queries==2 && live.queryReleased==1 && keys==2);

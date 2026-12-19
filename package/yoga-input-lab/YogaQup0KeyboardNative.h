@@ -73,7 +73,7 @@ struct NativeKeyboardTransport {
 #if defined(YOGA_RELATIVE_EVENT_TRIAL)
     yoga_pointer_worker pointer{};
     bool usePointer=false;
-    yoga_shared_poll pair{YOGA_SNAP_KEYBOARD, false, false, 0};
+    yoga_shared_poll pair{YOGA_SNAP_KEYBOARD, false, 0, 0, 0};
     // Preserve ytp_evt numbering. State 1 now waits for actual legacy
     // reports. State 4 was the old pre-SET GET_REPORT success.
     enum ModeStage : uint8_t { Legacy=0,AwaitMouse,Select,Check,Already,Verified,
@@ -146,8 +146,25 @@ struct NativeKeyboardTransport {
         }
     }
     static bool write(void *p,uint32_t off,uint32_t value) {
+        return writeChecked(p,off,value,nullptr,0);
+    }
+    static int commitKeyboardRead(void *p,uint32_t cmd,uint32_t mask) {
+        bool withdrawn=false;
+        if(writeChecked(p,GENI_M_CMD0,cmd,&withdrawn,mask)) return 1;
+        return withdrawn ? 0 : -1;
+    }
+    static bool writeChecked(void *p,uint32_t off,uint32_t value,bool *withdrawn,uint32_t mask) {
         if(!exclusive(p)) return false;
         auto *x=self(p);
+        if(withdrawn) {
+            constexpr uint32_t cmd=(GENI_I2C_OP_READ<<GENI_OPCODE_SHIFT)|
+                                   (YOGA_BOARD_KBD_ADDRESS<<GENI_I2C_ADDR_SHIFT);
+            if(off!=GENI_M_CMD0 || value!=cmd || x->ledTail || x->controlWord ||
+               !x->worker.input.online || x->worker.input.owner!=&x->lease) return false;
+#if defined(YOGA_RELATIVE_EVENT_TRIAL)
+            if(x->pair.selected!=YOGA_SNAP_KEYBOARD || x->keyIO.id || x->modeIO.id) return false;
+#endif
+        }
         // Second hardware-boundary envelope. The audited donor also
         // checks lengths, descriptor pointer and command phase before it
         // calls here, and virtualizes its IRQ mask requests.
@@ -243,6 +260,28 @@ struct NativeKeyboardTransport {
             break;
         default:return false;
         }
+        if(withdrawn) {
+            // stableClock() above samples sixteen registers. Check the
+            // mask and GPIO here, not before that window. A definite high
+            // level permits RX-length rollback only; a fault must retire.
+            auto &input=x->worker.input;
+            uint32_t irq=0;
+            if(!read(p,GENI_M_IRQ_EN,&irq) || irq!=mask) {
+                if(!input.first_denial) input.first_denial=SCOPED_GENI_DENY_IRQ_CHANGED;
+                return false;
+            }
+            const int ready=attention(p,YOGA_SNAP_KEYBOARD);
+            if(!exclusive(p)) {
+                if(!input.first_denial) input.first_denial=SCOPED_GENI_DENY_LEASE;
+                return false;
+            }
+            if(ready!=1) {
+                *withdrawn=ready==0;
+                if(!*withdrawn && !input.first_denial)
+                    input.first_denial=SCOPED_GENI_DENY_POST_ARM_GPIO;
+                return false;
+            }
+        }
         if(!x->writeView->getVirtualAddress() || off>0xffc || (off&3u)) return false;
         auto *r=reinterpret_cast<volatile uint32_t *>(x->writeView->getVirtualAddress()+off);
         uint64_t esr=0;
@@ -303,7 +342,8 @@ struct NativeKeyboardTransport {
         if(!writeView || writeView->getLength()!=ResourceClaim::QupSize || !originals() || !safelyIdle()) {
             stopSerialized();return YOGA_SNAP_UNREADY;
         }
-        lease={this,ResourceClaim::QupAddress,exclusive,read,write,micros,pause,stableClock,exclusive,attention};
+        lease={this,ResourceClaim::QupAddress,exclusive,read,write,micros,pause,stableClock,
+               exclusive,attention,commitKeyboardRead};
         yoga_keyboard_publisher pub{ioserviceOwner,attachOutput,deliverOutput,detachOutput};
 #if defined(YOGA_RELATIVE_EVENT_TRIAL)
         if(usePointer) pub={ioserviceOwner,yoga_event_keyboard_start,
@@ -403,7 +443,11 @@ struct NativeKeyboardTransport {
         if((rc==YOGA_SNAP_OK || rc==SCOPED_GENI_QUERY_BAD_REPLY) && keyIO.phase!=8)
             rc=YOGA_SNAP_FAILED_TRANSFER;
         keyIO={};
-        if(rc==SCOPED_GENI_QUERY_DEFERRED) { quietProof=false; return true; }
+        if(rc==SCOPED_GENI_QUERY_DEFERRED) {
+            if(pair.ready_polls<8) pair.ready_polls=8;
+            quietProof=false;
+            return true;
+        }
         if(queryAttempts<6) ++queryAttempts;
         if(queryAttempts==6) beforeLost=k.withdrawn;
         ++queries;

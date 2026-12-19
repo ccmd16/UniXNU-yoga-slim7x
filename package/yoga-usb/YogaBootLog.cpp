@@ -31,6 +31,15 @@ extern "C" __attribute__((weak,noinline)) uint64_t yoga_data_shape() { return UI
 extern "C" __attribute__((weak,noinline)) uint32_t yoga_isc_errors() { return UINT32_MAX; }
 extern "C" __attribute__((weak,noinline)) uint32_t yoga_input_first_denial() { return 0; }
 extern "C" void yoga_display_sample(yoga::DisplaySample *) __attribute__((weak));
+// Display work loop, lock-free. The owner samples are numbers only.
+extern "C" unsigned yoga_wash_input_state() {
+    const uint64_t owner = yoga_kbd_snapshot();
+    const uint64_t before = yoga_key_edges();
+    const uint64_t hold = yoga_key_hold_snapshot();
+    const uint64_t after = yoga_key_edges();
+    return yoga::WashInput::classify(owner, before, hold, after);
+}
+
 static void storeByte(uint64_t index, char value);
 
 namespace {
@@ -257,6 +266,12 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
         literal(" fb_wash="); decimal(display.washSamples); literal("/"); decimal(display.washTop);
         literal("/"); decimal(display.washBody); literal("/"); decimal(display.washBoth);
         literal("/"); decimal(display.washReturns);
+        literal(" fb_keys=");
+        for (unsigned i=0;i<yoga::WashInput::Count;i++) {
+            if (i) literal("/");
+            decimal(uint32_t(display.washInput[i]));
+            literal("/"); decimal(display.washInput[i]>>32);
+        }
         literal(" gpu_wake="); decimal(display.wakes[0]);
         for(unsigned i=1;i<4;++i) {literal("/"); decimal(display.wakes[i]);}
     }

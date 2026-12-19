@@ -35,6 +35,11 @@ struct scoped_geni_hid_lease {
     /* Provider's verified per-endpoint attention line sampler: 1
      * asserted, 0 inactive, negative unavailable. No GPIO writes. */
     int (*attention)(void *owner, enum scoped_geni_hid_role target);
+    /* Optional board boundary for an already validated keyboard READ only.
+     * Apply the same CMD0 policy as write(), check the IRQ mask and sample
+     * the pin *after* any additional board clock checks. Return 1 on store,
+     * 0 only for a deassertion with no store, negative for any failure. */
+    int (*commit_keyboard_read)(void *owner, uint32_t cmd, uint32_t irq_mask);
 };
 
 enum scoped_geni_hid_result {

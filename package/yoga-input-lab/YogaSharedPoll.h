@@ -12,6 +12,7 @@ struct yoga_shared_poll {
     enum yoga_snap_hid_target selected;
     bool retired;
     uint8_t key_published;
+    uint16_t ready_polls;
     uint32_t pointer_frames;
 };
 
@@ -44,6 +45,8 @@ static inline enum yoga_input_poll yoga_poll_pair(
         keyboard->input.online && pointer->input.online) {
         const struct yoga_snap_lease *lease=keyboard->input.owner;
         uint64_t began=0;
+        const bool recent=pair->ready_polls!=0;
+        if(recent) --pair->ready_polls;
         for(unsigned i=0;i<4;++i) {
             if(i>=2) {
                 if(!lease->micros) break;
@@ -56,12 +59,30 @@ static inline enum yoga_input_poll yoga_poll_pair(
                 if(pending) break;
             }
             const uint32_t empty = keyboard->input.empty, malformed = keyboard->input.malformed;
-            const int ready = yoga_poll_attention(&keyboard->input);
+            /* Cold idle must not hit the controller. After a withdrawal,
+             * or while draining the device FIFO, qualify the bus first:
+             * the transport samples the GPIO immediately before arming.
+             * Neither branch ever launches from a cached assertion. */
+            const bool prepare=recent || i!=0;
+            const uint32_t lost=keyboard->input.withdrawn;
+            const int ready=prepare ? 1 : yoga_poll_attention(&keyboard->input);
             if(!i && ready==1 && lease->micros) began=lease->micros(lease->owner);
+            keyboard->input.keyboard_ready_poll=prepare;
             key=ready<0 ? YOGA_INPUT_RETIRED : ready==0 ? YOGA_INPUT_IDLE :
                 yoga_keyboard_worker_poll(keyboard,wire,capacity);
+            keyboard->input.keyboard_ready_poll=false;
+            // Limit the additional read-only work. A one-sample glitch
+            // buys eight future ticks. A verified make gives the physical
+            // break up to 256 ticks, ending promptly on a real all-up.
+            if(key==YOGA_INPUT_IDLE && lost!=keyboard->input.withdrawn &&
+               pair->ready_polls<8) pair->ready_polls=8;
             if(key==YOGA_INPUT_FRAME) {
                 ++pair->key_published;
+                const struct hid_kbd_state *state=&keyboard->input.route.keys;
+                bool down=state->modifiers || state->consumer;
+                for(unsigned j=0;j<sizeof(state->keys)/sizeof(state->keys[0]);++j)
+                    down=down || state->keys[j]!=0;
+                pair->ready_polls=down ? 256 : 0;
             } else if(key!=YOGA_INPUT_FILTERED || keyboard->input.empty!=empty ||
                       keyboard->input.malformed!=malformed) {
                 break;

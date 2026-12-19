@@ -107,7 +107,7 @@ static void led_tests(void) {
     struct yoga_snap_report report;
     struct lease_mock model={.owner=true};
     struct yoga_snap_lease bus={&model,0x00b80000u,owns,yoga_lab_read,yoga_lab_write,
-                                mono,pause_fn,clocks,irq_held,yoga_attention};
+                                mono,pause_fn,clocks,irq_held,yoga_attention,NULL};
     setup(); setup_qtec();
     kd[20]=0x8d; kd[21]=4; kd[22]=0x87; kd[23]=0x89;
     dev_init(&KBD,0x3a,kd,qtec_kbd,sizeof(qtec_kbd));
@@ -155,7 +155,7 @@ int main(void) {
     uint8_t descriptor[4096];
     struct yoga_snap_report report;
     struct lease_mock model={.owner=true};
-    struct yoga_snap_lease permission={&model,0x00b80000u,owns,yoga_lab_read,yoga_lab_write,mono,pause_fn,clocks,irq_held,yoga_attention};
+    struct yoga_snap_lease permission={&model,0x00b80000u,owns,yoga_lab_read,yoga_lab_write,mono,pause_fn,clocks,irq_held,yoga_attention,NULL};
 
     setup();
     permission.controller_phys=0x00b90000u;
@@ -492,7 +492,9 @@ int main(void) {
     dev_push(&KBD,tab,sizeof(tab));
     const unsigned before_cmd=model.commands, prior_rx=M.rx_len;
     for(unsigned i=0;i<32;++i) {
-        model.inject_at=model.attention_calls+4;
+        // A warm poll defers its first level sample until the controller
+        // is qualified. Inject the same post-RX, pre-CMD0 withdrawal.
+        model.inject_at=model.attention_calls+(pair.ready_polls ? 3 : 4);
         model.injected_level=0;
         CHECK(yoga_poll_pair(&pair,&shared_keyboard,&shared_pointer,frame,sizeof(frame))==YOGA_INPUT_IDLE);
         CHECK(!pair.retired && !shared_keyboard.input.first_denial &&

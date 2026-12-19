@@ -76,10 +76,18 @@ extern "C" uint64_t yoga_ptp_stage_snapshot() {
     return getenv("YOGA_TEST_RETIRED") ? 0xfffull | (1ull<<12) | (3ull<<24) |
         (4ull<<36) | (5ull<<48) | (3ull<<61) : 0;
 }
-extern "C" uint64_t yoga_key_edges() { return (2ull << 32) | 3; }
+extern "C" uint64_t yoga_key_edges() {
+    if (getenv("YOGA_TEST_BEFORE")) return 0;
+    return ((getenv("YOGA_TEST_UP") ? 3ull : 2ull) << 32) | 3;
+}
 extern "C" uint32_t yoga_isc_errors() { return 7; }
 extern "C" uint64_t yoga_key_poll_snapshot() {return 0x4000300020001ull;}
-extern "C" uint64_t yoga_key_hold_snapshot() {return 2ull|(480ull<<16)|(65535ull<<32)|(3ull<<48);}
+extern "C" uint64_t yoga_key_hold_snapshot() {
+    if (getenv("YOGA_TEST_BEFORE") || getenv("YOGA_TEST_UP")) return 0;
+    if (getenv("YOGA_TEST_HELD")) return 1ull | (1000ull<<16);
+    if (getenv("YOGA_TEST_DOWN")) return 1ull | (999ull<<16);
+    return 2ull|(480ull<<16)|(65535ull<<32)|(3ull<<48);
+}
 extern "C" uint64_t yoga_key_sync_snapshot() {return 6ull|(3ull<<16)|(1ull<<32)|(1ull<<48);}
 extern "C" uint64_t yoga_key_attention_snapshot() {return 1ull<<32;}
 extern "C" uint64_t yoga_data_health() { return (1ull << 32) | (3u<<24) | 42; }
@@ -97,6 +105,7 @@ extern "C" unsigned test_yoga_bootstrap_count() { return calls; }
     subprocess.run([str(with_keyboard), str(strong_log), "0"], timeout=15, check=True,
                    capture_output=True)
     _, _, strong = read_log(strong_log.read_bytes())
+    assert b" fb_keys=0/0/0/0/0/0/0/0/3/1 " in strong  # inconsistent count
     assert b" ykb_state=32 ykb_frames=3" in strong and b" ykb_why=" not in strong
     assert b" ykb_down=3 ykb_up=2" in strong
     assert b"yinput_ticks=65000" in strong
@@ -106,6 +115,14 @@ extern "C" unsigned test_yoga_bootstrap_count() { return calls; }
     assert b"ytp_ptp=" not in strong
     assert b"ykb_sync=6/3/1/1" in strong
     assert b" ykb_hold=2/480/65535/3 " in strong
+    for index, state in enumerate(("BEFORE", "UP", "DOWN", "HELD")):
+        sample = work / (state + ".bin")
+        subprocess.run([str(with_keyboard), str(sample), "0"], timeout=15, check=True,
+                       env={**os.environ, "YOGA_TEST_" + state: "1"}, capture_output=True)
+        _, _, packet = read_log(sample.read_bytes())
+        counts = [b"0/0"] * 5
+        counts[index] = b"3/1"
+        assert b" fb_keys=" + b"/".join(counts) + b" " in packet
     assert b"ykb_cancel=1 ykb_empty=2 ykb_invalid=3 ykb_filtered=4 ykb_cancel_stage=0/0/1" in strong
     assert b"root_err=0 ram_err=0 isc_err=7" in strong
     assert b" data_pages=42 data_reason=3 data_short=1" in strong
@@ -163,6 +180,7 @@ extern "C" unsigned test_yoga_bootstrap_count() { return calls; }
         assert b"gpu_us=30709/20999/1 fb_us=58434/1 fb_clk=0/0 fb_gap=1/1/0/0 fb_pulse=1/1" in early
         # This 34 ms white flash is outside the sustained 150..850 ms window.
         assert b" fb_wash=3/1/1/1/0 " in early
+        assert b" fb_keys=0/0/0/0/0/0/0/0/3/1 " in early  # no live owner
         assert b" gpu_wake=1/2/1/1 " in early and b" ykb_hold=" not in early
     data = bytearray(log.read_bytes())
     seq, panic, text = read_log(data)

@@ -5,6 +5,22 @@
 
 namespace yoga {
 
+// Attribute a rise at the instant the shadow is sampled. Disagreement
+// between the service and transport must not count as a key-free control.
+struct WashInput {
+    enum { BeforeFirst, Released, Down, Held, Unknown, Count };
+    static unsigned classify(uint64_t owner, uint64_t before, uint64_t hold, uint64_t after) {
+        if ((owner & 65535u) != 32 || before != after || after == UINT64_MAX ||
+            hold == UINT64_MAX) return Unknown;
+        const uint32_t down = uint32_t(after), up = uint32_t(after >> 32);
+        const unsigned keys = hold & 65535u, ageMs = (hold >> 16) & 65535u;
+        if (down < up || down - up != keys || keys > 14) return Unknown;
+        if (!keys) return ageMs ? Unknown : (down ? Released : BeforeFirst);
+        // Continuous nonempty state can span multiple keys. No usage is collected.
+        return ageMs >= 1000u ? Held : Down;
+    }
+};
+
 // Independent monotonic counters, not an atomic transaction or panel FPS.
 // First is xhci_now_us() at copy completion; ticks count raw 19.2 MHz cycles.
 struct DisplaySample {
@@ -20,6 +36,7 @@ struct DisplaySample {
     unsigned fenceMax, fenceLong, submitLong, clockFlags, clockHz;
     unsigned intervals[4], brightRises, shortPulses;
     unsigned washSamples, washTop, washBody, washBoth, washReturns;
+    uint64_t washInput[WashInput::Count]; // low samples, high joint rises
     unsigned wakes[4]; // registered, armed, completion work-loop kicks, timer fallbacks
 };
 

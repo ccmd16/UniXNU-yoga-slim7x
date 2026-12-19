@@ -58,6 +58,8 @@ enum yoga_snap_result yoga_snap_keyboard_idle_state(const struct yoga_snap_lease
     if(bus.tx_fifo_words<2) return YOGA_SNAP_UNREADY;
     guard.key_query=(struct scoped_geni_key_query){d->command_register,d->data_register,id,0};
     failure=geni_i2c_write(&bus,guard.address,request,7,1);
+    if(guard.deferred_query && !guard.commands && !guard.attempted_write)
+        return SCOPED_GENI_QUERY_DEFERRED;
     if(guard.denied) return YOGA_SNAP_REFUSED_IO;
     if(failure!=GENI_I2C_OK || guard.commands!=1 || guard.key_query.phase!=4)
         return YOGA_SNAP_FAILED_TRANSFER;
