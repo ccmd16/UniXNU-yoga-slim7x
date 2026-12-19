@@ -35,15 +35,15 @@ env:
   # One fast-forward from the pinned prior driver revision. Stop after
   # the fileset and NativeMetal links. No Data, account, ESP or kernel upload.
   YOGA_NATIVE_LINK_ONLY: ${{ github.ref == 'refs/heads/codex/yoga-83ed-gpio67-mdss' }}
-  YOGA_KEYBOARD_SOURCE_AUDIT: ${{ (github.event_name == 'workflow_dispatch' && inputs.keyboard_source_audit) || (github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == 'd095a02e7f1ee73b279bda03bc4eeea0cebb0ccd' && !github.event.deleted) || (github.event_name == 'push' && !github.event.deleted && !github.event.forced && ((github.ref == 'refs/heads/codex/yoga-83ed-input-lifecycle' && github.event.created && github.event.before == '0000000000000000000000000000000000000000') || (github.ref == 'refs/heads/codex/yoga-83ed-gpio67-mdss' && !github.event.created && github.event.before == '575316d7fcd9a7626761dfa943e5f9cc907f3edb'))) }}
-  YOGA_KEYBOARD_OWNED_LINK: ${{ github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == 'd095a02e7f1ee73b279bda03bc4eeea0cebb0ccd' && !github.event.deleted || (github.event_name == 'push' && !github.event.deleted && !github.event.forced && ((github.ref == 'refs/heads/codex/yoga-83ed-input-lifecycle' && github.event.created && github.event.before == '0000000000000000000000000000000000000000') || (github.ref == 'refs/heads/codex/yoga-83ed-gpio67-mdss' && !github.event.created && github.event.before == '575316d7fcd9a7626761dfa943e5f9cc907f3edb'))) }}
+  YOGA_KEYBOARD_SOURCE_AUDIT: ${{ (github.event_name == 'workflow_dispatch' && inputs.keyboard_source_audit) || (github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == 'd095a02e7f1ee73b279bda03bc4eeea0cebb0ccd' && !github.event.deleted) || (github.event_name == 'push' && !github.event.deleted && !github.event.forced && ((github.ref == 'refs/heads/codex/yoga-83ed-input-lifecycle' && !github.event.created && github.event.before == '2438f435fc2202c5f31c13b6185d2482ade2ee9d') || (github.ref == 'refs/heads/codex/yoga-83ed-gpio67-mdss' && !github.event.created && github.event.before == '575316d7fcd9a7626761dfa943e5f9cc907f3edb'))) }}
+  YOGA_KEYBOARD_OWNED_LINK: ${{ github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == 'd095a02e7f1ee73b279bda03bc4eeea0cebb0ccd' && !github.event.deleted || (github.event_name == 'push' && !github.event.deleted && !github.event.forced && ((github.ref == 'refs/heads/codex/yoga-83ed-input-lifecycle' && !github.event.created && github.event.before == '2438f435fc2202c5f31c13b6185d2482ade2ee9d') || (github.ref == 'refs/heads/codex/yoga-83ed-gpio67-mdss' && !github.event.created && github.event.before == '575316d7fcd9a7626761dfa943e5f9cc907f3edb'))) }}
   HOMEBREW_NO_AUTO_UPDATE: 1
   HOMEBREW_NO_INSTALL_CLEANUP: 1
   HOMEBREW_NO_ENV_HINTS: 1
 
 jobs:
   build-stage1-esp:
-    if: ${{ github.ref != 'refs/heads/lab/yoga-shared-legacy-pointer' && (inputs.pointer_audit == '' || inputs.pointer_audit == 'off') && (github.event_name != 'push' || github.ref != 'refs/heads/lab/yoga-native-keyboard-source' || (github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == 'd095a02e7f1ee73b279bda03bc4eeea0cebb0ccd' && !github.event.deleted)) && ((github.ref != 'refs/heads/codex/yoga-83ed-input-lifecycle' && github.ref != 'refs/heads/codex/yoga-83ed-gpio67-mdss') || (github.event_name == 'push' && !github.event.deleted && !github.event.forced && ((github.ref == 'refs/heads/codex/yoga-83ed-input-lifecycle' && github.event.created && github.event.before == '0000000000000000000000000000000000000000') || (github.ref == 'refs/heads/codex/yoga-83ed-gpio67-mdss' && !github.event.created && github.event.before == '575316d7fcd9a7626761dfa943e5f9cc907f3edb')))) }}
+    if: ${{ github.ref != 'refs/heads/lab/yoga-shared-legacy-pointer' && (inputs.pointer_audit == '' || inputs.pointer_audit == 'off') && (github.event_name != 'push' || github.ref != 'refs/heads/lab/yoga-native-keyboard-source' || (github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == 'd095a02e7f1ee73b279bda03bc4eeea0cebb0ccd' && !github.event.deleted)) && ((github.ref != 'refs/heads/codex/yoga-83ed-input-lifecycle' && github.ref != 'refs/heads/codex/yoga-83ed-gpio67-mdss') || (github.event_name == 'push' && !github.event.deleted && !github.event.forced && ((github.ref == 'refs/heads/codex/yoga-83ed-input-lifecycle' && !github.event.created && github.event.before == '2438f435fc2202c5f31c13b6185d2482ade2ee9d') || (github.ref == 'refs/heads/codex/yoga-83ed-gpio67-mdss' && !github.event.created && github.event.before == '575316d7fcd9a7626761dfa943e5f9cc907f3edb')))) }}
     runs-on: macos-26
     timeout-minutes: 240
     steps:
@@ -58,6 +58,21 @@ jobs:
         with:
           path: UniXNU-yoga-slim7x
           persist-credentials: false
+          fetch-depth: 2
+
+      - name: Require the reviewed 132 source for the paired RAM test release
+        if: github.ref == 'refs/heads/codex/yoga-83ed-input-lifecycle'
+        working-directory: UniXNU-yoga-slim7x
+        run: |
+          set -euo pipefail
+          test "$YOGA_KEYBOARD_SOURCE_AUDIT" = true
+          test "$YOGA_KEYBOARD_OWNED_LINK" = true
+          test "$YOGA_NATIVE_LINK_ONLY" = false
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = "773bd66b626632e83eb1d48fd86cd4922f349682"
+          git diff --exit-code --no-ext-diff HEAD^ HEAD -- . \
+            ':(exclude).github/workflows/stage1-kernel.yml' \
+            ':(exclude)tests/yoga-stock-pointer-workflow.py' ':(exclude)porting.toml'
 
       - name: Check out ccmd16/UniXNU
         uses: actions/checkout@v4
@@ -329,6 +344,15 @@ jobs:
           ./unixnu build prelink
           python3 ../UniXNU-yoga-slim7x/tools/check-yoga-root-alignment.py "$fileset"
           python3 "$tool" verify --owned --audit "$audit" --fixture "$fixture" --fileset "$fileset"
+          if [[ "$GITHUB_REF" == refs/heads/codex/yoga-83ed-input-lifecycle ]]; then
+            python3 - "$audit/link-report.json" "$board/tests/yoga-native-link.py" <<'PY'
+          import json, runpy, sys
+          contract = runpy.run_path(sys.argv[2])
+          with open(sys.argv[1]) as f:
+              contract["check_contract"](json.load(f), contract["CONTRACT"])
+          print("Verified #132 Paired input, GPIO67, MDSS and all three GPU producer entries")
+          PY
+          fi
 
       - name: Retain keyboard compile receipt and sanitized diagnostics
         if: ${{ always() && env.YOGA_NATIVE_LINK_ONLY != 'true' && env.YOGA_KEYBOARD_SOURCE_AUDIT == 'true' }}

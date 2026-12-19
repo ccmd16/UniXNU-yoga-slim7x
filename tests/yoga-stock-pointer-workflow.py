@@ -10,6 +10,8 @@ from runpy import run_path
 FLOW = (Path(__file__).resolve().parents[1] / ".github/workflows/stage1-kernel.yml").read_text()
 POINTER = "refs/heads/lab/yoga-shared-legacy-pointer"
 NATIVE = "refs/heads/codex/yoga-83ed-gpio67-mdss"
+RELEASE = "refs/heads/codex/yoga-83ed-input-lifecycle"
+RELEASE_BASE = "2438f435fc2202c5f31c13b6185d2482ade2ee9d"
 NATIVE_BASE = run_path(str(Path(__file__).resolve().parents[1] / "tools/prepare-usb-root-ci.py"))["NATIVE_LINK_BASE"]
 BASE = "9da5cfcaedfc886fd39e04721829919ad803f701"
 STOCK, LINK, ESP = "pointer-stock", "pointer-link-contract", "build-stage1-esp"
@@ -48,9 +50,9 @@ audit, owned, driver = (parse_guard(key, variable=True) for key in (
     "YOGA_KEYBOARD_SOURCE_AUDIT", "YOGA_KEYBOARD_OWNED_LINK", "YOGA_NATIVE_LINK_ONLY"))
 count = 0
 for ref, event, before, created, deleted, forced, mode, keyboard, profile, eligible in product(
-        (POINTER, NATIVE, "refs/heads/main", "refs/heads/lab/unrelated"),
+        (POINTER, NATIVE, RELEASE, "refs/heads/main", "refs/heads/lab/unrelated"),
         ("push", "workflow_dispatch", "pull_request"),
-        (NATIVE_BASE, BASE, "7444b6dc53c23932370f5369631f7144fd2ae24e", "0"*40, "f"*40), (False, True), (False, True), (False, True),
+        (NATIVE_BASE, RELEASE_BASE, BASE, "7444b6dc53c23932370f5369631f7144fd2ae24e", "0"*40, "f"*40), (False, True), (False, True), (False, True),
         ("", "off", "stock-only", "link-contract"), (False, True), ("default", "input-display-2424"),
         ("true", "false")):
     env = {"github.ref": ref, "github.event_name": event, "github.event.before": before,
@@ -64,6 +66,12 @@ for ref, event, before, created, deleted, forced, mode, keyboard, profile, eligi
     if ref == POINTER:
         assert not guards[ESP](env), env
     assert driver(env) == (ref == NATIVE), env
+    if ref == RELEASE:
+        pinned = event == "push" and before == RELEASE_BASE and not (created or deleted or forced)
+        assert guards[ESP](env) == (pinned and mode in {"", "off"}), env
+        assert owned(env) == pinned, env
+        assert audit(env) == (pinned or event == "workflow_dispatch" and keyboard), env
+        assert not driver(env), env
     if ref == NATIVE:
         pinned = event == "push" and before == NATIVE_BASE and not (created or deleted or forced)
         assert guards[ESP](env) == (pinned and mode in {"", "off"}), env

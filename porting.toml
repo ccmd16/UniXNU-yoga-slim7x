@@ -15,6 +15,7 @@ inputs = ["Lenovo Yoga Slim 7x (Qualcomm Snapdragon X Elite X1E-78-100, 12x Oryo
 configuration = ["Format 2 board.toml targets macos-27.3-26C5035r with yoga_slim7x_macos_defconfig and the verified source storage runtime."]
 procedure = ["Validate configuration with ./unixnu defconfig yoga_slim7x_macos_defconfig -D ../UniXNU-yoga-slim7x and porting-record.py check."]
 findings = [
+  "The paired release reuses the exact driver, profile, tree, firmware and boot configuration from #132. The independent driver-only branch remains link-only.",
   "The paired display and GPIO profile still passes the actual FDT-to-ADT conversion with its maximum argument suffix. The scoped link check now requires three additional strong GPU entries.",
   "The independent driver-link profile binds board-specific PDC and display resources from the converted ADT. Unknown profiles and missing link receipts are rejected.",
   "Keep the existing board profile unchanged. Missing interrupt or display grants select the polling and GOP paths. See docs/yoga-native-drivers.md.",
@@ -201,6 +202,7 @@ inputs = ["UEFI GOP framebuffer for 14.5-inch 2944x1840 OLED eDP panel."]
 configuration = ["Stage 1 uses macos-verbose-text-console (vc-text=1) on DarwinBoot GOP PE_state.video; GopFramebuffer is enabled for the IOBSD transition."]
 procedure = ["Confirm vc-text=1 kernel console renders on panel during Stage 1 boot."]
 findings = [
+  "The release checks the MDSS slot reservation and late display entry in the same linked kernel used for the ESP.",
   "The two VIGs retain the last confirmed buffer until a valid replacement is latched. The original buffer receives a verified copy before GOP restoration. Paired BGRA and scalar XR10 fallback stage a complete frame and reject changed requests. Power cycling during initial calibration now restarts it.",
   "Hamoa acquires a live VIG0/VIG1 pair and three private DMA slots. Commit requires matching scanout state and guarded plane and flush writes. Retirement waits for measured progress. Shutdown restores firmware addresses before releasing visible storage.",
   "A live Hamoa grant can drive DP3 INTF5 and two VIGs using three private BGRA buffers. Wait for frame advance, cleared flush bits and both addresses before releasing a swap. Keep the firmware scanout for verified restoration.",
@@ -306,6 +308,7 @@ inputs = ["Yoga right-side USB 1 SS2, the 26C5035r IPSW System and cryptex volum
 configuration = ["Use the right xHCI controller with 512-byte logical USB sectors, the verified System and cryptex windows, and a packed APFS Data seed held in RAM."]
 procedure = ["Build and verify the root windows, confirm the physical external USB sector ranges, and publish the System and Data devices from the native USB transport."]
 findings = [
+  "Keep external root and RAM Data policy unchanged. Seal the same disposable account image for the pinned local recipient.",
   "The frame copies introduced by the driver review are short-lived kernel-memory buffers. They require no Data backing, external root changes, storage driver changes or additional boot arguments. The scoped workflow exits before media preparation.",
   "The driver-only CI path stops before any RAM Data, account, EFI or media preparation. The existing external-root configuration remains the control.",
   "New board code under package consumes the existing aggregate log writer. The firmware boot media, RAM Data, USB controller and recovery policies are unchanged.",
@@ -430,6 +433,7 @@ inputs = ["Qualcomm Adreno X1-85 (chip_id 0x43050c01, A7xx architecture)."]
 configuration = ["Target UniXNU/Adreno740 + UniXNU/AdrenoMetal (ADRENO_7XX_GEN2 lineage) with live EL1 X1E GMU/SMMU/GX bring-up."]
 procedure = ["Keep X1-85 GPUCC/SMMU-CB1/GMU/HFI/OOB GX live from EL1, hand off to Adreno740 SMMU CB0 + NativeAdrenoRing + NativeAdrenoSubmit + native_adreno_publish + AGXAccelerator (IOAccelerator), and pair with macOS 27.3 AdrenoMetal/Turnip bundle."]
 findings = [
+  "Recheck all three GPU producer entries against the #132 contract in the packaging run.",
   "A 256 by 800 late-writer replay let half a frame through a sampled check. Frame capture now verifies the submitted surface generation, or a stable global prefix, before publication. An active paired GPU gates a first BGRA frame as well as XR10.",
   "The native link profile builds the arm64e GPU plug-in with production dependencies and validates the link map separately from the display owner.",
   "Pinned Adreno740 reports single-ring hardware 1/1 and global software 0/0 after a completed job. Read the issued sequence from the ring. Gate paired XR10 reads on both retirement prefixes with stable recovery and fault epochs. Keep b3a8 offsets when deriving missing pitches.",
@@ -575,6 +579,7 @@ inputs = ["Built-in I2C-HID keyboard and precision touchpad on Yoga Slim 7x."]
 configuration = ["Staged for Stage 4 after Stage 2 userland bring-up."]
 procedure = ["Port I2C-HID keyboard and touchpad driver to UniXNU."]
 findings = [
+  "Require #132 paired owner and GPIO67 imports again in the actual RAM package job.",
   "The low-level interrupt worker separates bounded drain retries from independent empty wakes. It keeps processing touch reports during a masked low level, rechecks a high line and retries a quiet parent after cooldown. A vanished pulse can schedule a second verified physical release query.",
   "GPIO67 runs from the dedicated PDC parent. GIC delivery masks the source and wakes the paired work loop. The worker drains and rearms with a line recheck. Revocation blocks further reads.",
   "Use one gated QUP0 owner for GPIO67 and polling. An opened live GPIO endpoint may supply a level IOInterruptEventSource. After a real release, prepare subsequent reads for 32 ms and recheck attention before launch.",
@@ -756,6 +761,7 @@ inputs = ["GOP vc-text=1 framebuffer console and USB CDC serial logging."]
 configuration = ["Add vc-text=1 when on-screen kernel text and serial mirroring are needed."]
 procedure = ["Capture early DarwinBoot and XNU console output on screen and serial."]
 findings = [
+  "Retain per-job compile and link evidence. Test the paired RAM release condition in the event matrix.",
   "The heartbeat separates tracked and global producer captures, rejected changes and unavailable reads. Confirmed native frames report preparation and observed latch costs separately from GOP copies.",
   "The offline summary separates GPIO delivery, MDSS readiness, confirmed flips and old counters. Ambiguous or incomplete log records are not evidence of a native flip.",
   "Expose ykb_irq, fb_flip and gpu_sw counters without key codes, pixel dumps or per-process payloads. Record hardware completion separately from imported memory acquisition and panel latching.",
@@ -876,6 +882,7 @@ inputs = ["UniXNU Format 2 packaging and macos-26 GitHub Actions CI."]
 configuration = ["stage1-kernel.yml validates the porting record, signs and validates the pinned IPSW windows, prelinks the native EL1 4 KiB kernel, and packages it with the EFI loaders, verified policy bundle and Data seed."]
 procedure = ["Run stage1-kernel.yml and porting-record.yml on every push to main."]
 findings = [
+  "The existing paired RAM release branch accepts a single non-forced fast-forward from #130. Its sole parent must be #132. Compare all build sources and the full linked driver contract before using the existing recipient-sealed ESP path.",
   "Stage1 #131 at 575316d7 linked the kernel and plug-in with matching JSON receipts and 13 strong entries. The next link-only CI run must be a non-forced fast-forward from that exact revision and prove the three producer imports independently.",
   "The scoped stage1-kernel branch runs compilation and link checks with JSON receipts only. It does not create an installation or boot artifact.",
   "Materialize the Adreno producer in build output with exact source hashes. The paired display requires the retirement symbol. Include the b3a8 geometry header in display provenance and copy it to the plugin source.",
@@ -963,8 +970,8 @@ findings = [
   "tools/capture-yoga-cdc.ps1 writes a separate raw CDC capture and listener log on the x86 host; it identifies the USB device using the UniXNU CDC serial string.",
 ]
 completion = ["CI produces verified DTB, DarwinBoot.efi, and macOS 27.3 kernelcache."]
-limits = ["Only a matching pair of receipts from the new commit can qualify its links. Hardware and packaging remain out of scope."]
-next_action = ["Verify the workflow result, both link receipts, input hashes and component ownership before considering a separate boot candidate."]
+limits = ["#132 is link evidence only. The paired RAM test needs its own verified sealed archive and on-device checks."]
+next_action = ["Verify the fresh archive against the same-run manifest, input and display receipts, menu length, external root extents and previous bootable entry."]
 evidence = [
   { kind = "host", revision = "033b7fd3fab89e7116d4ef629be6064f9277f10f", command = "python3 -B tests/yoga-native-link.py --self-test && python3 -B tests/yoga-stock-pointer-workflow.py", reference = "docs/yoga-native-drivers.md", result = "Passed 24 negative receipt checks and 15360 event/input combinations. No full link claimed by these checks. Hardware: NOT RUN." },
   { kind = "host", revision = "f24b113f3e6bdfd87ff60e2d530968accb739552", command = "python3 -B tests/yoga-driver-review.py ../../UniXNU \"$S\" \"$U\" \"$G\" \"$n\" --arm-vm-init \"$D/mdss-reservation/xnu/osfmk/arm64/arm_vm_init.c\" --owned-armcpu \"$D/gpio-gic/yoga-qup0-irq-lease.cpp\" --layout-git git.exe --kits \"$m/gpu-review-kits\"", reference = "docs/yoga-native-drivers.md", result = "Passed profile gates, native link receipt rejection cases and workflow selection tests. Hardware: NOT RUN." },
