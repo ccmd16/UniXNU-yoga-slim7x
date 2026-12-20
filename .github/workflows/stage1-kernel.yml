@@ -462,7 +462,8 @@ jobs:
             --gpu-addon "$RUNNER_TEMP/yoga-gpuaddon.bin" \
             --out-trust "$RUNNER_TEMP/yoga-owner.trustcache"
 
-      - name: Seal and verify the USB root ESP archive
+      - name: Package and verify the USB root ESP archive
+        id: pack_esp
         if: ${{ env.YOGA_NATIVE_LINK_ONLY != 'true' && (env.YOGA_KEYBOARD_SOURCE_AUDIT != 'true' || env.YOGA_KEYBOARD_OWNED_LINK == 'true') }}
         env:
           YOGA_BOOT_PROFILE: ${{ (env.YOGA_KEYBOARD_OWNED_LINK == 'true' && 'native-keyboard-ram') || inputs.boot_profile || (github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-internal-input-2424' && 'input-display-2424') || 'default' }}
@@ -505,27 +506,14 @@ jobs:
           mkdir -p stage1-out/logs
           find UniXNU/out -path '*/logs/*.log' -exec cp {} stage1-out/logs/ \; || true
 
-      - name: Seal temporary account image for its local recipient
-        if: github.ref == 'refs/heads/feat/yoga83ed-tlmm-dpu-smmu' && env.YOGA_NATIVE_LINK_ONLY != 'true'
-        env:
-          YOGA_RECIPIENT: ${{ vars.YOGA_EPHEMERAL_E94F5B93704E }}
-        run: |
-          if [[ -z "$YOGA_RECIPIENT" ]]; then
-            echo '::warning::No ESP recipient configured. Keeping the paired image on the ephemeral runner only.'
-            exit 0
-          fi
-          set -euo pipefail
-          python3 -m venv "$RUNNER_TEMP/seal-env"
-          py="$RUNNER_TEMP/seal-env/bin/python3"
-          "$py" -m pip install --only-binary=:all: 'cryptography==46.0.5'
-          "$py" UniXNU-yoga-slim7x/tools/yoga-test-esp.py stage1-out/yoga-slim7x-usb-root-esp.zip
-
+      # Public test build. The paired RAM user is generated anew for this run.
+      # Publish only the ZIP checked by pack-stage1-esp.py.
       - name: Upload the USB root ESP
-        if: ${{ env.YOGA_NATIVE_LINK_ONLY != 'true' && (github.ref != 'refs/heads/feat/yoga83ed-tlmm-dpu-smmu' || vars.YOGA_EPHEMERAL_E94F5B93704E != '') && (env.YOGA_KEYBOARD_SOURCE_AUDIT != 'true' || env.YOGA_KEYBOARD_OWNED_LINK == 'true') }}
+        if: steps.pack_esp.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: yoga-slim7x-usb-root-esp
-          path: ${{ github.ref == 'refs/heads/feat/yoga83ed-tlmm-dpu-smmu' && 'stage1-out/yoga-slim7x-usb-root-esp.sealed' || 'stage1-out/yoga-slim7x-usb-root-esp.zip' }}
+          path: stage1-out/yoga-slim7x-usb-root-esp.zip
           if-no-files-found: error
           compression-level: 0
           retention-days: 7

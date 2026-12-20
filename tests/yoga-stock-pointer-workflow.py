@@ -17,6 +17,21 @@ assert "github.event.before" not in FLOW and "git show -s --format=%P" not in FL
 STOCK, LINK, ESP = "pointer-stock", "pointer-link-contract", "build-stage1-esp"
 
 
+# The upload must depend on the actual packer, including its link-only
+# and source-audit exclusions. Never publish the entire staging directory.
+steps = FLOW.split("  build-stage1-esp:", 1)[1].split("  pointer-stock:", 1)[0].split("      - name: ")[1:]
+pack, = (s for s in steps if "id: pack_esp" in s)
+upload, = (s for s in steps if "          name: yoga-slim7x-usb-root-esp\n" in s)
+assert steps.index(pack) < steps.index(upload)
+assert "tools/pack-stage1-esp.py" in pack and "--output-dir stage1-out" in pack
+assert "env.YOGA_NATIVE_LINK_ONLY != 'true'" in pack and "env.YOGA_KEYBOARD_OWNED_LINK == 'true'" in pack
+assert "if: steps.pack_esp.outcome == 'success'" in upload
+assert "uses: actions/upload-artifact@v4" in upload and "if-no-files-found: error" in upload
+assert re.findall(r"^          path: (.*)$", upload, re.M) == ["stage1-out/yoga-slim7x-usb-root-esp.zip"]
+assert not any(key in FLOW for key in ("YOGA_RECIPIENT", "YOGA_EPHEMERAL_", "yoga-test-esp.py", ".sealed"))
+print("PASS: publish only the verified public ESP ZIP after successful packaging")
+
+
 def parse_guard(job, *, variable=False):
     if variable:
         matches = re.findall(r"^  " + re.escape(job) + r": \$\{\{ (.+) \}\}$", FLOW, re.M)

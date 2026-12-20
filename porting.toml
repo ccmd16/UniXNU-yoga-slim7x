@@ -15,6 +15,7 @@ inputs = ["Lenovo Yoga Slim 7x (Qualcomm Snapdragon X Elite X1E-78-100, 12x Oryo
 configuration = ["Format 2 board.toml targets macos-27.3-26C5035r with yoga_slim7x_macos_defconfig and the verified source storage runtime."]
 procedure = ["Validate configuration with ./unixnu defconfig yoga_slim7x_macos_defconfig -D ../UniXNU-yoga-slim7x and porting-record.py check."]
 findings = [
+  "Stage1 publishes the verified USB root ESP ZIP for new public test builds. This distribution change keeps the 60 Hz boot profile, kernel integrity checks, Data policy and live CDC options unchanged.",
   "Release #133 reused the driver sources reviewed for #132. Subsequent driver-only builds keep the same 26C5035r system and board configuration and validate the updated rendering and input contracts independently.",
   "The paired display and GPIO profile still passes the actual FDT-to-ADT conversion with its maximum argument suffix. The scoped link check now requires three additional strong GPU entries.",
   "The paired ADT uses keyboard domain v3 (GPIO67, level low, SPI 208), the unchanged GIC ranges tuple and a separate MDSS CB4 write window. Reject duplicate grants and conflicting interrupt owners.",
@@ -23,7 +24,7 @@ findings = [
   "The optional front-camera user-space adapter converts shutter-approved RAW10 frames using the pinned sqlsec b7eb8dd7 ISP. Host coverage uses synthetic frames. The sensor model, camera power resources, stream and CMIO provider are unverified.",
   "The paired RAM lab now requests an 8 GiB 4 KiB bootstrap window with the real firmware ranges. CI checks the selected tree and generated bootstrap table size. The data overlay budget is independent of physical memory.",
   "Use the #126 1000-byte paired desktop configuration on an independent interaction branch. The active paths are the shared physical QUP0 owner and XR10 firmware raster. No additional device ranges, power changes or boot arguments.",
-  "Use a fresh XR colour KEXT trial branch for the corrected event interface audit. Preserve the same source and recipient pins.",
+  "The historical XR colour KEXT trial used a dedicated branch and pinned source and recipient.",
   "Isolate the XR colour and keyboard LED test on a dedicated push branch with its own public receiver pin.",
   "Use a creation push to codex/yoga-83ed-desktop-io for the paired desktop trial. Preserve the exact XNU and IOKit prelink checks.",
   "Restrict the new paired profile to a creation push on codex/yoga-83ed-input-v2. Keep UniXNU 6f346bb4 and macOS 26C5035r with the original kernel and media arguments.",
@@ -323,7 +324,7 @@ findings = [
   "The external log checkpoint now includes full TLMM counts and CB4 maps, latches, restores, FSR, reason and 64-bit FAR. The existing snapshot sequence, CRC, recovery and panic handling stay in place.",
   "Separate live CDC replies from persisted log bytes. Defer streaming through an in-progress append and keep the existing snapshot layout and CRC. No root image, extent or Data policy changes.",
   "The post-133 shared USB sources change in-memory counters only. Retain the log extent, header, CRC, rollback, RAM Data and external root.",
-  "Keep external root and RAM Data policy unchanged. Seal the same disposable account image for the pinned local recipient.",
+  "The public paired test ZIP includes a fresh RAM Data seed with a disposable local administrator and automatic login. Treat every copy of one build as sharing that test login. Never supply a personal account.",
   "The frame copies introduced by the driver review are short-lived kernel-memory buffers. They require no Data backing, external root changes, storage driver changes or additional boot arguments. The scoped workflow exits before media preparation.",
   "The driver-only CI path stops before any RAM Data, account, EFI or media preparation. The existing external-root configuration remains the control.",
   "New board code under package consumes the existing aggregate log writer. The firmware boot media, RAM Data, USB controller and recovery policies are unchanged.",
@@ -601,6 +602,7 @@ inputs = ["Built-in I2C-HID keyboard and precision touchpad on Yoga Slim 7x."]
 configuration = ["GPIO67 via TLMM SPI 208 and one QUP0 owner shared with GPIO3 touchpad service."]
 procedure = ["Port I2C-HID keyboard and touchpad driver to UniXNU."]
 findings = [
+  "The workflow regression checks that link-only and source-only keyboard audits cannot publish a boot package. Paired builds still require the same keyboard owner and producer receipts.",
   "On #135 the keyboard delivered 28 frames overall and no IRQ reports across eight wakes before fallback. The TLMM path records per-pin IRQs, spurious summaries and the exit reason alongside rearm and drain counts.",
   "The low-level interrupt worker separates bounded drain retries from independent empty wakes. It keeps processing touch reports during a masked low level, rechecks a high line and retries a quiet parent after cooldown. A vanished pulse can schedule a second verified physical release query.",
   "The owner saves GPIO67 INTR_CFG including an inherited enable bit, masks and acknowledges the child, then enables level-low delivery to the QUP workloop. Restore the original word after detaching the parent callback.",
@@ -911,20 +913,14 @@ inputs = ["UniXNU Format 2 packaging and macos-26 GitHub Actions CI."]
 configuration = ["stage1-kernel.yml validates the porting record, signs and validates the pinned IPSW windows, prelinks the native EL1 4 KiB kernel, and packages it with the EFI loaders, verified policy bundle and Data seed."]
 procedure = ["Run stage1-kernel.yml and porting-record.yml on every push to main."]
 findings = [
-  "#134 and #135 share a package tree. Keep live CDC opt-in on a verified paired RAM profile and require strong console, DWC3, status and keyboard arm entries in the paired link. No new native kernel build, release or deployment yet.",
-  "Stage1 pushes and manual builds on feat/yoga83ed-tlmm-dpu-smmu select the paired RAM profile. The optional manual link-only job stops before Data and ESP creation. Upload a paired image only after sealing it for the configured recipient.",
+  "#134 and #135 share a package tree. Keep live CDC opt-in on a verified paired RAM profile and require strong console, DWC3, status and keyboard arm entries in the paired link. The paired kernel first built with these entries in #136.",
+  "Stage1 #136 built and verified the paired RAM profile but uploaded no ESP because the recipient was absent. New public test runs publish only the verified yoga-slim7x-usb-root-esp.zip after packaging succeeds. Link-only jobs stop before Data and ESP creation. Hardware: NOT RUN.",
   "Materialize the Adreno producer in build output with exact source hashes. The paired display requires the retirement symbol. Include the b3a8 geometry header in display provenance and copy it to the plugin source.",
   "Pin the render producer, materialize the board display changes in isolation and retain the existing profile gates. Reusing a payload directory before menu switch remains an interruption risk.",
-  "Use a fresh public recipient and dedicated creation-only input-lifecycle test branch under the same paired profile. Keep the verified high-memory boot arguments and #124 recovery entry.",
-  "Use the dedicated latency-display test branch and its per-build public recipient. The new loader is needed for high placement. Preserve the earlier fallback entry and previous loader for recovery.",
-  "Keep the single branch creation gate and the existing sealed paired RAM profile for contact-sync. Use a fresh recipient and verify the linked driver and aggregate reporters before any hardware test.",
-  "Bind a new recipient to the isolated interaction build using the existing official Stage 1 workflow. Require the phase-compatible fixed scroll target and physical contact callback in addition to the full keyboard, pointer and IOSurface audits. Preserve #124 as the physical fallback.",
-  "Require 57 direct event code targets and the authenticated parent and child setter addresses at slot 285. The official test account remains sealed to this trial receiver. No package was published by build 125.",
+  "Earlier RAM trials used per-build recipients for contact-sync, interaction and XR colour. Keep the historical helper for archived test images. The loader for high placement and the #123 and #124 recovery entries remain separate.",
+  "Require 57 direct event code targets and the authenticated parent and child setter addresses at slot 285. No package was published by build 125.",
   "Replay of the pinned historical object checks the former hook shape independently. Production packaging still requires slot 285 of the paired publisher and the verified base fallback.",
-  "Seal a fresh official RAM test account for the XR trial and require the new paired link receipt. Keep build 124 available separately for rollback.",
-  "Use temporary official RAM test user and a fresh per-trial recipient. Preserve #123 as a separate external fallback. Hardware validation of this revision pending.",
-  "Use only the pinned UniXNU Data builder for a disposable desktop test. Read back login metadata before packaging. Keep the test archive encrypted for its local recipient and bound to the source commit.",
-  "The independent paired test profile uses a random RAM-only login supplied on stdin. Seal its entire ESP archive to a one-time recipient before upload. Never upload unsealed test Data. The local USB image logs in automatically; keep it private. No deployment or hardware claim from CI.",
+  "Use the pinned UniXNU Data builder. Verify the login metadata of the disposable test user, the phase-compatible fixed scroll target and the physical contact callback before packaging.",
   "Require all six original IOSurface targets at final paired link in addition to IOHIDDevice and IOHIDEventService dispatch proofs. Hardware: NOT RUN.",
   "Stage1 #118 failed before input/display testing at Root storage start. The photographed memcpy+0x3c in yogaUsbRead4k used gScratch at residue 12 mod 16, shifted four bytes after the ISC counter. Align the three static block buffers explicitly and check gScratch again after prelink. No change to media geometry.",
   "Retain the first-push paired workflow restrictions for the Yoga release and GPU synchronization trial.",
