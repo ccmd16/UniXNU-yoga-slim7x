@@ -11,7 +11,7 @@ FLOW = (Path(__file__).resolve().parents[1] / ".github/workflows/stage1-kernel.y
 POINTER = "refs/heads/lab/yoga-shared-legacy-pointer"
 NATIVE = "refs/heads/codex/yoga-83ed-gpio67-mdss"
 RELEASE = "refs/heads/codex/yoga-83ed-input-lifecycle"
-RELEASE_BASE = "2438f435fc2202c5f31c13b6185d2482ade2ee9d"
+RELEASE_BASE = "cfa4afed9584eba47ae20ebfd7583297cc91acc1"
 NATIVE_BASE = run_path(str(Path(__file__).resolve().parents[1] / "tools/prepare-usb-root-ci.py"))["NATIVE_LINK_BASE"]
 BASE = "9da5cfcaedfc886fd39e04721829919ad803f701"
 STOCK, LINK, ESP = "pointer-stock", "pointer-link-contract", "build-stage1-esp"
@@ -53,7 +53,7 @@ for ref, event, before, created, deleted, forced, mode, keyboard, profile, eligi
         (POINTER, NATIVE, RELEASE, "refs/heads/main", "refs/heads/lab/unrelated"),
         ("push", "workflow_dispatch", "pull_request"),
         (NATIVE_BASE, RELEASE_BASE, BASE, "7444b6dc53c23932370f5369631f7144fd2ae24e",
-         "575316d7fcd9a7626761dfa943e5f9cc907f3edb", "cfa4afed9584eba47ae20ebfd7583297cc91acc1",
+         "575316d7fcd9a7626761dfa943e5f9cc907f3edb", "2438f435fc2202c5f31c13b6185d2482ade2ee9d",
          "0"*40, "f"*40), (False, True), (False, True), (False, True),
         ("", "off", "stock-only", "link-contract"), (False, True), ("default", "input-display-2424"),
         ("true", "false")):

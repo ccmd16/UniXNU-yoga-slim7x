@@ -35,15 +35,15 @@ env:
   # One fast-forward from the pinned prior driver revision. Stop after
   # the fileset and NativeMetal links. No Data, account, ESP or kernel upload.
   YOGA_NATIVE_LINK_ONLY: ${{ github.ref == 'refs/heads/codex/yoga-83ed-gpio67-mdss' }}
-  YOGA_KEYBOARD_SOURCE_AUDIT: ${{ (github.event_name == 'workflow_dispatch' && inputs.keyboard_source_audit) || (github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == 'd095a02e7f1ee73b279bda03bc4eeea0cebb0ccd' && !github.event.deleted) || (github.event_name == 'push' && !github.event.deleted && !github.event.forced && ((github.ref == 'refs/heads/codex/yoga-83ed-input-lifecycle' && !github.event.created && github.event.before == '2438f435fc2202c5f31c13b6185d2482ade2ee9d') || (github.ref == 'refs/heads/codex/yoga-83ed-gpio67-mdss' && !github.event.created && github.event.before == '773bd66b626632e83eb1d48fd86cd4922f349682'))) }}
-  YOGA_KEYBOARD_OWNED_LINK: ${{ github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == 'd095a02e7f1ee73b279bda03bc4eeea0cebb0ccd' && !github.event.deleted || (github.event_name == 'push' && !github.event.deleted && !github.event.forced && ((github.ref == 'refs/heads/codex/yoga-83ed-input-lifecycle' && !github.event.created && github.event.before == '2438f435fc2202c5f31c13b6185d2482ade2ee9d') || (github.ref == 'refs/heads/codex/yoga-83ed-gpio67-mdss' && !github.event.created && github.event.before == '773bd66b626632e83eb1d48fd86cd4922f349682'))) }}
+  YOGA_KEYBOARD_SOURCE_AUDIT: ${{ (github.event_name == 'workflow_dispatch' && inputs.keyboard_source_audit) || (github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == 'd095a02e7f1ee73b279bda03bc4eeea0cebb0ccd' && !github.event.deleted) || (github.event_name == 'push' && !github.event.deleted && !github.event.forced && ((github.ref == 'refs/heads/codex/yoga-83ed-input-lifecycle' && !github.event.created && github.event.before == 'cfa4afed9584eba47ae20ebfd7583297cc91acc1') || (github.ref == 'refs/heads/codex/yoga-83ed-gpio67-mdss' && !github.event.created && github.event.before == '773bd66b626632e83eb1d48fd86cd4922f349682'))) }}
+  YOGA_KEYBOARD_OWNED_LINK: ${{ github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == 'd095a02e7f1ee73b279bda03bc4eeea0cebb0ccd' && !github.event.deleted || (github.event_name == 'push' && !github.event.deleted && !github.event.forced && ((github.ref == 'refs/heads/codex/yoga-83ed-input-lifecycle' && !github.event.created && github.event.before == 'cfa4afed9584eba47ae20ebfd7583297cc91acc1') || (github.ref == 'refs/heads/codex/yoga-83ed-gpio67-mdss' && !github.event.created && github.event.before == '773bd66b626632e83eb1d48fd86cd4922f349682'))) }}
   HOMEBREW_NO_AUTO_UPDATE: 1
   HOMEBREW_NO_INSTALL_CLEANUP: 1
   HOMEBREW_NO_ENV_HINTS: 1
 
 jobs:
   build-stage1-esp:
-    if: ${{ github.ref != 'refs/heads/lab/yoga-shared-legacy-pointer' && (inputs.pointer_audit == '' || inputs.pointer_audit == 'off') && (github.event_name != 'push' || github.ref != 'refs/heads/lab/yoga-native-keyboard-source' || (github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == 'd095a02e7f1ee73b279bda03bc4eeea0cebb0ccd' && !github.event.deleted)) && ((github.ref != 'refs/heads/codex/yoga-83ed-input-lifecycle' && github.ref != 'refs/heads/codex/yoga-83ed-gpio67-mdss') || (github.event_name == 'push' && !github.event.deleted && !github.event.forced && ((github.ref == 'refs/heads/codex/yoga-83ed-input-lifecycle' && !github.event.created && github.event.before == '2438f435fc2202c5f31c13b6185d2482ade2ee9d') || (github.ref == 'refs/heads/codex/yoga-83ed-gpio67-mdss' && !github.event.created && github.event.before == '773bd66b626632e83eb1d48fd86cd4922f349682')))) }}
+    if: ${{ github.ref != 'refs/heads/lab/yoga-shared-legacy-pointer' && (inputs.pointer_audit == '' || inputs.pointer_audit == 'off') && (github.event_name != 'push' || github.ref != 'refs/heads/lab/yoga-native-keyboard-source' || (github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == 'd095a02e7f1ee73b279bda03bc4eeea0cebb0ccd' && !github.event.deleted)) && ((github.ref != 'refs/heads/codex/yoga-83ed-input-lifecycle' && github.ref != 'refs/heads/codex/yoga-83ed-gpio67-mdss') || (github.event_name == 'push' && !github.event.deleted && !github.event.forced && ((github.ref == 'refs/heads/codex/yoga-83ed-input-lifecycle' && !github.event.created && github.event.before == 'cfa4afed9584eba47ae20ebfd7583297cc91acc1') || (github.ref == 'refs/heads/codex/yoga-83ed-gpio67-mdss' && !github.event.created && github.event.before == '773bd66b626632e83eb1d48fd86cd4922f349682')))) }}
     runs-on: macos-26
     timeout-minutes: 240
     steps:
@@ -60,7 +60,7 @@ jobs:
           persist-credentials: false
           fetch-depth: 2
 
-      - name: Require the reviewed 132 source for the paired RAM test release
+      - name: Require the reviewed 134 source for the paired RAM test release
         if: github.ref == 'refs/heads/codex/yoga-83ed-input-lifecycle'
         working-directory: UniXNU-yoga-slim7x
         run: |
@@ -69,7 +69,7 @@ jobs:
           test "$YOGA_KEYBOARD_OWNED_LINK" = true
           test "$YOGA_NATIVE_LINK_ONLY" = false
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git show -s --format=%P HEAD)" = "773bd66b626632e83eb1d48fd86cd4922f349682"
+          test "$(git show -s --format=%P HEAD)" = "fb59c141638fa2ea105d2e144ca6422a8eaa3d1c"
           git diff --exit-code --no-ext-diff HEAD^ HEAD -- . \
             ':(exclude).github/workflows/stage1-kernel.yml' \
             ':(exclude)tests/yoga-stock-pointer-workflow.py' ':(exclude)porting.toml'
@@ -350,7 +350,7 @@ jobs:
           contract = runpy.run_path(sys.argv[2])
           with open(sys.argv[1]) as f:
               contract["check_contract"](json.load(f), contract["CONTRACT"])
-          print("Verified #132 Paired input, GPIO67, MDSS and all three GPU producer entries")
+          print("Verified #134 Paired input, GPIO67, MDSS and all three GPU producer entries")
           PY
           fi
 
