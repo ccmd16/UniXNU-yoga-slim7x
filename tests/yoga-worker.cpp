@@ -160,6 +160,7 @@ void IOSleep(unsigned ms) {
         return;
     }
     assert(ms == 2000 && !busy);
+    mockNowUs += ms * 1000u; // Let the reader pair distinct writer heartbeats.
     if (ticks == 90) {
         // Simulate a sampler stuck inside the first slow CPU0 print.
         yogaSampleProgress(46, 11);

@@ -10,7 +10,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 OLD = '2cd25309c342db1f2a09d04e9981b02d95b94bd35d9e691ab89c1fef12bbb56a'
-NEW = '5400b5198e4fd72d6b3b0e9cf87a008b151176b80480308cadeb7585c10dea0e'
+NEW = '529d01ff755ed197a4fa71548dc412f1dca962ac7aa6022ba4ff73018f9cfb7b'
 
 
 def replay(source, dest):

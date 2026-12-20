@@ -37,8 +37,9 @@ board provider keeps that path and prevents all display MMIO.
   underrun bit 22. Parent MDSS SPI 83 (INTID 115), MDSS child indices and
   individual DPU status bits represent different resources. None is claimed.
 * [Same-model sqlsec source](https://github.com/sqlsec/Snapdragon-Hackintosh/blob/b7eb8dd7dd46efda09a0c7af4ad4fec116ba17b6/tools/stage1-kc/native-display/X1EGopDisplay.cpp#L7524)
-  scans timing engines and can turn counters on. Here the port permits
-  only INTF5 reads and the production sampler refuses disabled counters.
+  scans timing engines and can turn counters on. The Yoga owner checks
+  the live INTF5 engine and writes 3 to FRAME_LINE_COUNT_EN if either
+  counter is disabled. The timing sampler checks readback before use.
 
 ## Three separate views
 
@@ -66,18 +67,40 @@ through read-only mappings before each operation. `BootTiming` and
 The kernel issues no new PHY, RPMh, MMCX or interconnect votes. The assumption
 that the firmware keeps these resources stable still needs physical testing.
 
-`BootTiming` has read-only MDP access. An asynchronous 1020 ms observation
+The eDP profile records Vsync status for diagnostics. Running DP3 link,
+interface and pixel clocks may rely on shared votes. Once INTF5 counters
+are enabled, `BootTiming` samples through a read-only MDP mapping. An asynchronous 1020 ms observation
 requires advancing frame counters at the rate indicated by both timing
 engines. A frozen counter prevents the driver from even opening the DMA
 domain. A valid clock sample permits examination of the existing dual VIG
-configuration. A dedicated openable IOMapper must belong to that provider.
+configuration.
+
+### Paired CB4 profile
+
+The `mdss-smmu-cb4` property supplies a writable window for CB4 only.
+[YogaDpuSmmu](../package/yoga-dpu/YogaDpuSmmu.h) checks the live stage-1
+routing for SID 0x1c00 and for 0x1c02 when present. It saves the context,
+keeps the boot raster identity mapped and starts four 32 MiB import slots
+at 0x10000000. Only 60 Hz timing qualifies. Each new slot updates up to
+eleven leaf pages for the 2944 × 1840 plane, with L2 and TLB synchronization.
+An active hit rechecks format, producer and scanout state.
+
+[YogaVigScanout](../package/yoga-dpu/YogaVigScanout.h) snapshots both VIGs
+and PCC banks. The workloop timer checks frame progress, CTL flush and the
+two addresses before retirement. An uncertain fetch keeps the memory wired.
+Use `fb_cb4` to count hardware latches, as described in the
+[log guide](yoga-native-drivers.md).
+
+### Earlier private-buffer profile
+
+A dedicated openable IOMapper must belong to that provider.
 On a board with no mapper property, [YogaHamoaDma](../package/yoga-dpu/YogaHamoaDma.h)
 can instead check the existing firmware identity context through its three
 fixed read-only windows. Translated or ambiguous contexts stay on GOP.
 The MMU-500 check accepts matching SIDs 0x1c00 and 0x1c02 in a stage-1
 context with translation disabled, both routed through CB4. A different
 context bank, a translation-enabled stream, ambiguous matches and an S2CR
-bypass are all distinct refusals. The driver does not write the SMMU.
+bypass are all distinct refusals. This older profile relies on the inherited translation state.
 
 The extended VM aperture can already be occupied by the high memory bank.
 In that case [the early XNU reservation](../patches/xnu/yoga-8g-bootstrap.patch)
@@ -91,7 +114,7 @@ remain outside the general VM allocator and are never donated on teardown.
 kernel-owned descriptors, verifies every 4 KiB translation and cleans completed
 CPU conversions before submission. Only `BootPresent` can write the VIG
 addresses and CTL flush in this profile. XR10 still incurs a CPU conversion
-to BGRA. No refresh-rate switch or direct IOSurface DMA is implemented.
+to BGRA. Only the paired CB4 path imports IOSurfaces directly.
 
 Sleep uses a deferred acknowledgement. Power-off and restart use a bounded
 wait outside the display workloop because [the halt notifications](https://github.com/apple-oss-distributions/xnu/blob/ac9718fb1af618d5ce8678d0dc6e8a58f252216f/iokit/Kernel/IOPMrootDomain.cpp#L6111-L6129)

@@ -33,6 +33,18 @@ with tempfile.TemporaryDirectory() as temp:
     (work / "display-sample.cpp").write_text("""
 #include "../yoga-dpu/YogaDp3Monitor.h"
 #include "../yoga-display/YogaScanoutChannel.h"
+namespace yoga::dpu::hamoa {
+static struct {
+    void sample(yoga::DisplaySample &s) const {
+        s.cbMaps=7;
+        s.cbFlips=80000;
+        s.cbRestores=2;
+        s.cbFsr=0x80000002u;
+        s.cbReason=22;
+        s.cbFar=0x100002000ull;
+    }
+} bootPanel;
+}
 namespace display_test {
 static unsigned yoga_scanout_generation() { return 2; }
 unsigned validated, retired, rejected, faults, vsyncs, missed;
@@ -99,7 +111,8 @@ extern "C" uint64_t yoga_key_edges() {
     return ((getenv("YOGA_TEST_UP") ? 3ull : 2ull) << 32) | 3;
 }
 extern "C" uint32_t yoga_isc_errors() { return 7; }
-extern "C" uint64_t yoga_key_irq_snapshot() {return 0x30005000a0001ull;}
+extern "C" uint64_t yoga_key_irq_snapshot() {return 0x10002ffff0004ull;}
+extern "C" uint64_t yoga_key_tlmm_snapshot() {return (72000ull<<32)|69000ull;}
 extern "C" uint64_t yoga_key_poll_snapshot() {return 0x4000300020001ull;}
 extern "C" uint64_t yoga_key_hold_snapshot() {
     if (getenv("YOGA_TEST_BEFORE") || getenv("YOGA_TEST_UP")) return 0;
@@ -109,8 +122,8 @@ extern "C" uint64_t yoga_key_hold_snapshot() {
 }
 extern "C" uint64_t yoga_key_sync_snapshot() {return 6ull|(3ull<<16)|(1ull<<32)|(1ull<<48);}
 extern "C" uint64_t yoga_key_attention_snapshot() {return (19ull<<48)|(1ull<<32);}
-extern "C" uint64_t yoga_key_recheck_snapshot() {return (88ull<<56)|(11ull<<48)|(3ull<<32)|(5ull<<16)|16;}
-extern "C" uint64_t yoga_key_arm_snapshot() {return (2ull<<48)|(5ull<<32)|(8ull<<16)|(10ull<<8)|15;}
+extern "C" uint64_t yoga_key_recheck_snapshot() {return (4ull<<48)|(3ull<<32)|72000;}
+extern "C" uint64_t yoga_key_arm_snapshot() {return (2ull<<48)|(5ull<<32)|(8ull<<16)|1;}
 extern "C" uint64_t yoga_data_health() { return (1ull << 32) | (3u<<24) | 42; }
 extern "C" uint64_t yoga_data_shape() {
     return getenv("YOGA_TEST_RETIRED") ? (1432100ull<<42) | (291123ull<<21) | 123456 :
@@ -125,7 +138,7 @@ extern "C" unsigned test_yoga_bootstrap_count() { return calls; }
     lines = subprocess.check_output([str(with_keyboard), "--budget"], timeout=15,
                                     env={**os.environ, "YOGA_TEST_RETIRED": "1"})
     wide, overflow, recovered = [line for line in lines.splitlines() if line]
-    assert len(wide) > 2046 and b"ykb_irq=1/10/5/3" in wide and b"ykb_up=2 " in wide
+    assert len(wide) > 2046 and b"ykb_irq=4/65535/2/1" in wide and b"ykb_up=2 " in wide
     assert wide.endswith(b" usb_ss1_ped=16") and recovered.endswith(b" usb_ss1_ped=16")
     assert overflow.endswith(b" tick=61 record_omitted=1") and b"report=" not in overflow
     summarize = runpy.run_path(str(root / "tools/yoga-native-io-summary.py"))["summarize"]
@@ -165,13 +178,21 @@ extern "C" unsigned test_yoga_bootstrap_count() { return calls; }
     assert b" fb_native=0/0/0/0/0/0 " in strong
     assert b" gpu_sw=9/4/1 " in strong
     assert b" gpu_guard=14/7/6/3/1 " in strong
-    assert b" ykb_irq=1/10/5/3 " in strong
+    assert b" ykb_irq=4/65535/2/1 " in strong
+    assert b" fb_cb4=7/80000/2/2147483650/22/4294975488 " in strong
     assert b" fb_dp3=0/0/0/0/0 " in strong
     assert b" fb_mdss=17/14/8/0 " in strong
     assert f" fb_gate={0x0c082053} xr10_retry=2/4/1 ".encode() in strong
     assert b" gpu_move=1/2/3 " in strong
-    assert b" ykb_recheck=16/5/3/11/88 " in strong
-    assert b" ykb_arm=15/10/8/5/2 " in strong
+    assert b" ykb_tlmm=69000/72000/3/4 " in strong
+    assert b" ykb_arm=1/0/8/5/2 " in strong
+    parsed = summarize(strong)
+    assert parsed["display"]["cb4"]["cbFar"] == 0x100002000
+    assert parsed["display"]["cb4"]["reason_name"] == "Fault"
+    assert parsed["keyboard"]["tlmm"]["irqs"] == 69000
+    assert parsed["keyboard"]["tlmm"]["exit_name"] == "Storm"
+    assert parsed["keyboard"]["arm"]["storm"] and not parsed["keyboard"]["arm"]["fault"]
+    assert parsed["keyboard"]["led"]["deferred"] == 4
     assert b"root_err=0 ram_err=0 isc_err=7" in strong
     assert b" data_pages=42 data_reason=3 data_short=1" in strong
     assert b" data_shape=9/7/45 " in strong
@@ -209,6 +230,7 @@ extern "C" unsigned test_yoga_bootstrap_count() { return calls; }
         _, _, text = read_log(log.read_bytes())
         early = next(row for row in text.splitlines() if b"Yoga writer: tick=5 " in row)
         assert b" ykb_state=" not in text and b" ykb_frames=" not in text
+        assert b" ykb_tlmm=" not in text
         assert b" data_shape=" not in text
         assert b"ykb_obs=" not in text and b"ytp_obs=" not in text
         assert (expected in early) if expected else (b" hid=" not in text)

@@ -88,6 +88,13 @@ bool unbindPanel(uint64_t epoch) {return session.disconnect(epoch);}
 } // namespace yoga::scanout
 
 namespace yoga::dpu::hamoa {
+bool cb4Active() {return bootPanel.nativeCB();}
+bool cb4Pending() {return bootPanel.pendingCB();}
+bool cb4Firmware() {return bootPanel.firmwareCB();}
+Direct cb4Present(IOMemoryDescriptor *memory,OSObject *surface,uint64_t skip,bool wide,
+                  void *ctx,bool (*current)(void *)) {
+    return bootPanel.presentCB(memory,surface,skip,wide,ctx,current);
+}
 bool modeHeld() {return bootPanel.active() || bootPanel.parked();}
 void relinquishMode(IOService *owner) {bootPanel.stop(owner);}
 void logicalPower(IOService *owner,IOMemoryMap *view,bool on) {bootPanel.logicalPower(owner,view,on);}
@@ -409,6 +416,7 @@ void yoga_display_sample(yoga::DisplaySample *out)
     for(unsigned i=0;i<3;++i) out->retry[i]=sample(fenceStats[11+i]);
     for(unsigned i=0;i<3;++i) out->movement[i]=sample(fenceStats[14+i]);
     out->mdssGate=mdssGate();
+    yoga::dpu::hamoa::bootPanel.sample(*out);
     out->planeBad=sample(planeBad);
     out->gopWcRequested=sample(gopWcRequested);
     out->largeCopies=__atomic_load_n(&largeCopies,__ATOMIC_ACQUIRE);

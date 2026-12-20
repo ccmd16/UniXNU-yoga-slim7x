@@ -29,6 +29,10 @@ static uint64_t gYogaKeyAttention;
 static uint64_t gYogaKeySync;
 static uint64_t keyHold;
 static uint64_t keyIrq;
+static uint64_t keyTlmm;
+extern "C" uint64_t yoga_key_tlmm_snapshot() {
+    return __atomic_load_n(&keyTlmm,__ATOMIC_ACQUIRE);
+}
 static uint64_t keyRecheck;
 static uint64_t keyArm;
 extern "C" uint64_t yoga_key_arm_snapshot() {
@@ -112,11 +116,8 @@ class YogaQup0KeyboardOwner final : public IOService {
     uint64_t nextOffer=0, releasedAt=0;
     IONotifier *shutdownNotice=nullptr;
     void recordIrq() {
-        // Counts only. A successful late CMD0 does not imply a valid
-        // HID report. Preserve the initial exit cause across close().
-        const uint64_t aggregate=uint64_t(device.resampled)|(uint64_t(device.reacquired)<<16)|
-            (uint64_t(irq.relatches)<<32)|(uint64_t(irq.exitReason)<<48)|(uint64_t(device.maxCheckUs)<<56);
-        __atomic_store_n(&keyRecheck,aggregate,__ATOMIC_RELEASE);
+        __atomic_store_n(&keyTlmm,irq.tlmmSnapshot(),__ATOMIC_RELEASE);
+        __atomic_store_n(&keyRecheck,irq.recheckSnapshot(),__ATOMIC_RELEASE);
         __atomic_store_n(&keyArm,irq.armSnapshot(),__ATOMIC_RELEASE);
         __atomic_store_n(&keyIrq,irq.snapshot(),__ATOMIC_RELEASE);
     }
@@ -215,8 +216,8 @@ class YogaQup0KeyboardOwner final : public IOService {
         service(self,nullptr);
     }
     static void interrupted(OSObject *self,IOInterruptEventSource *sender,int) {
-        // ArmCpu or XNU masks the level source before this gated action. One
-        // bounded drain is sufficient even when event counts coalesce.
+        // Only the GPIO67 child is masked before this gated action. Drain
+        // a bounded burst and continue promptly while the line stays low.
         if(sender) service(self,sender);
     }
     static void service(OSObject *self,IOInterruptEventSource *sender) {
@@ -360,7 +361,7 @@ class YogaQup0KeyboardOwner final : public IOService {
                                           priorWithdrawn!=k.withdrawn || sender);
         }
         if(owner->stopping) return;
-        const auto scheduled=irq.fastDrain() ? owner->timer->setTimeoutUS(500) :
+        const auto scheduled=irq.fastDrain() ? owner->timer->setTimeoutUS(100) :
                                             owner->timer->setTimeoutMS(delay);
         if(scheduled!=kIOReturnSuccess) {
             owner->stopInterrupts();

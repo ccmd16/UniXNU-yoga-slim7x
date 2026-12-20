@@ -89,7 +89,7 @@ def main():
         request = (gop / "NativeLegacyRequest.h").read_bytes().replace(b"\r\n", b"\n")
         if hashlib.sha256(request).hexdigest() != "81e89e1f40f2f1d0919567f53bc0564c650488843082693d00b9ea256cafae21":
             raise ValueError("review changed GopFramebuffer CPU writer")
-        for name in ("yoga-mdss-dma", "yoga-xr10-dense-latency", "yoga-xr10-transfer", "yoga-flush-pool",
+        for name in ("yoga-dpu-smmu", "yoga-vig-scanout", "yoga-mdss-dma", "yoga-xr10-dense-latency", "yoga-xr10-transfer", "yoga-flush-pool",
                      "yoga-bgra-transfer",
                      "yoga-colour-plane", "yoga-scanout"):
             build = ["clang++", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",

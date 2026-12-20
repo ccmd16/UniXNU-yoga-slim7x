@@ -22,7 +22,7 @@ BASE_TRUST_SHA256 = '002db2e6ee9000c891bad43247bfa9c55ad6d3b2ee62e6c0b9e1965e789
 # Pinned standalone UniXNU/NativeMetal (zero metal2vulkan, zero Vulkan/Turnip runtime, zero libLLVM).
 NATIVEMETAL_PIN = {
     'repository': 'https://github.com/UniXNU/NativeMetal.git',
-    'commit': 'cb6ca421255af4d34d3e05e18195835dc6f2e3f8',
+    'commit': '24d15979cf470f90b312c2c5db42f41a80638e0b',
 }
 # Includes the A740 overlap flush, descriptor restore after an IB split, and
 # matching CPU/PM4 UBWC 4.0 metadata initialization for eight-byte formats.
@@ -99,13 +99,13 @@ def replace_once(path: Path, old: str, new: str) -> None:
 
 
 def patch_yoga_presentation(objc: Path) -> None:
-    """Keep the Yoga GOP path independent of other boards' CA and DPU timing."""
+    """Keep the Yoga linear DPU/GOP path independent of mobile CA and UBWC tags."""
     # No CAWindowServerDisplay method replacements. With both hook flags false,
     # upstream commit waits for scheduling of direct external IOSurface writes.
     replace_once(objc, '__attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void) {',
                  '[[maybe_unused]] static void nm_v2_init_ca_pacing_from_bootargs(void) {')
-    # Yoga scanout is a checked linear copy to GOP. Never negotiate mobile DPU
-    # companion surfaces on a device without a native DPU controller.
+    # Yoga VIG and GOP both require linear storage. Never negotiate the mobile
+    # board's companion UBWC surfaces.
     start = 'static inline int nm_v2_dpu_ubwc_scanout_mode(void) {'
     text = objc.read_text()
     if text.count(start) != 1:
@@ -113,7 +113,7 @@ def patch_yoga_presentation(objc: Path) -> None:
     begin = text.index(start)
     end = text.index('\n}', begin) + 2
     replace_once(objc, text[begin:end], start + '''
-    return 0; // Yoga GOP
+    return 0; // Yoga GOP and linear VIG scanout
 }
 
 static inline bool yoga_has_mobile_dpu_layout(IOSurfaceRef surface) {
@@ -132,6 +132,101 @@ static inline bool yoga_has_mobile_dpu_layout(IOSurfaceRef surface) {
         replace_once(objc, anchor, anchor + '\n    if (yoga_has_mobile_dpu_layout(iosurface)) return nil;')
     replace_once(objc, '        if (geomUbwcScanoutEligible &&\n',
                  '        if (geomUbwcScanoutEligible && nm_v2_dpu_ubwc_scanout_mode() != 0 &&\n')
+
+
+def patch_yoga_handoff(objc: Path) -> None:
+    """Order direct producers before WindowServer/CA can hand off the surface."""
+    # Adjacent callback logic adapted from sqlsec/Snapdragon-Hackintosh
+    # f22a67cb653c86ba1e45dcdea689a32fc0e01817, prepare-frontend.py (MIT).
+    # Copyright (c) 2026 sqlsec and the Snapdragon Hackintosh contributors.
+    # Full notice in package/yoga-metal/LICENSE.sqlsec.
+    header = Path(__file__).resolve().parents[1] / 'package/yoga-metal/YogaMetalOrder.h'
+    shutil.copyfile(header, objc.with_name(header.name))
+    anchor = '#include "NativeMetalXR10.h"'
+    replace_once(objc, anchor, anchor + '\n#include "YogaMetalOrder.h"')
+    anchor = '    uint64_t _issuedSubmitSeq;'
+    replace_once(objc, anchor, '    yoga::metal::AdjacentWriter _yogaWriter;\n' + anchor)
+    anchor = '    BOOL _hasShadowAtCommit;'
+    replace_once(objc, anchor, '    BOOL _yogaDirectAtCommit;\n' + anchor)
+    anchor = '            cb->_hasShadowAtCommit = hasShadow;'
+    replace_once(objc, anchor, anchor + '''
+            cb->_yogaDirectAtCommit = cb->_hasExternalIosurfaceWrite &&
+                yoga::metal::writesSurface(cb->_curBatchDirectAccesses);''')
+
+    # In 24d15979 the worker can submit several CBs together. Ignore these
+    # groups and use the captured tail before its accesses are released.
+    anchor = '''    BOOL needSchedDrainer = NO;
+    NMV2_LOCK(self) {
+        _resolvedCallbackQueue = cbQ;'''
+    replace_once(objc, anchor, '    uint64_t yogaCallbackFence = 0;\n' + anchor + '''
+        if (_queue) {
+            const bool eligible = cbQ && cbQ == _queue->_callbackQueue &&
+                !_queue->_rtCallbackExecutor && !coalescedFollowers.count &&
+                !hasAnyPresent && !hasExistingError && !_error &&
+                commitRc == NM_V2_OK && st && st->_dev && !tailReservationsHeld &&
+                !tailExplicitShadowSyncs.count && !segs.count && !_hasEventWaits &&
+                !_pendingEventSignals.count && !waits.count;
+            const bool empty = !_hasGpuCommands && tailDirectAccesses.empty() &&
+                !tailDeferredUboCopies.count && !_diagDrawCount && !_diagDispatchCount;
+            yogaCallbackFence = _queue->_yogaWriter.advance(_submitSeq, submittedFence,
+                eligible, _yogaDirectAtCommit, _scheduledHandlers.count != 0, empty);
+        }''')
+    anchor = '''        [self _markSubmitDoneWithQueue:cbQ];
+        [self _runScheduledDrainerOnQueue:cbQ];'''
+    replace_once(objc, anchor, anchor.replace('DrainerOnQueue:cbQ]', 'DrainerOnQueue:cbQ afterFence:yogaCallbackFence]'))
+    anchor = '''    if (launchDrainer) {
+        [self _runScheduledDrainerOnQueue:cbQ];'''
+    replace_once(objc, anchor, anchor.replace('DrainerOnQueue:cbQ]', 'DrainerOnQueue:cbQ afterFence:0]'))
+    replace_once(objc, '''- (void)_runScheduledDrainerOnQueue:(dispatch_queue_t)cbQ {
+    void (^runBlock)(void) = ^{''', '''- (void)_runScheduledDrainerOnQueue:(dispatch_queue_t)cbQ afterFence:(uint64_t)producer {
+    void (^runBlock)(void) = ^{
+        // Only the built-in asynchronous FIFO callback queue can wait here.
+        // A failed fence never advances GPU retirement or suppresses a handler.
+        if (producer) {
+            NMV2DeviceState *state = self->_deviceState ?: nm_v2_state(self->_device);
+            const int32_t rc = state && state->_dev
+                ? nm_v2_wait_fence(state->_dev, producer, nm_v2_fence_wait_timeout_ns())
+                : NM_V2_ERR_BACKEND;
+            if (rc != NM_V2_OK)
+                nm_v2_oslog_err("yoga_callback_fence f=%llu rc=%d", (unsigned long long)producer, (int)rc);
+        }''')
+    anchor = '''                         _scheduledHandlers.count == 0 &&
+                         _pendingEventSignals.count == 0 &&'''
+    replace_once(objc, anchor, '''                         _scheduledHandlers.count == 0 &&
+                         !_schedDispatchInFlight && !_schedDrainerActive &&
+                         _pendingEventSignals.count == 0 &&''')
+
+    # Plain commits already call waitUntilScheduled. For direct destinations
+    # with shadow work/deferred UBOs wait only for the submission milestone.
+    # No wait on a missing enqueue predecessor, handler, GPU or event.
+    anchor = '''            [self waitUntilScheduled];
+        }
+        nm_v2_cpuprof_on_commit();'''
+    replace_once(objc, anchor, '''            [self waitUntilScheduled];
+        } else if (isWs && hasExtIosWrite && _hasShadowAtCommit &&
+                   yoga::metal::needsSubmitWait(isWs, wsAsyncOk, _yogaDirectAtCommit,
+                       _hasShadowAtCommit, hasPresentAtCommit, _waitFlagAtCommit,
+                       _hasTailSignalsAtCommit, _hasSegmentsAtCommit, pthread_main_np() != 0,
+                       tNMV2ActiveSubmitQueue || tNMV2ActiveCallbackQueue || [_queue _isOnSubmitQueue]) &&
+                   !_submitDoneAtomic.load(std::memory_order_acquire)) {
+            [_queue->_queueCond lock];
+            const bool issued = _submitSeq != 0;
+            [_queue->_queueCond unlock];
+            if (issued) {
+                NSDate *until = [NSDate dateWithTimeIntervalSinceNow:0.050];
+                [_waitCond lock];
+                while (!_submitDone) {
+                    _waitCondWaiters += 1u;
+                    BOOL woke = [_waitCond waitUntilDate:until];
+                    _waitCondWaiters -= 1u;
+                    if (!woke) break;
+                }
+                const bool timedOut = !_submitDone;
+                [_waitCond unlock];
+                if (timedOut) nm_v2_oslog_err("yoga_surface_submit_timeout");
+            }
+        }
+        nm_v2_cpuprof_on_commit();''')
 
 
 def patch_yoga_planes(objc: Path) -> None:
@@ -271,6 +366,7 @@ def patch_nativemetal_for_x185(nm: Path) -> None:
         print(f'Patched {em_count} A740_GEN2 chip_id checks in emitter.cpp', flush=True)
     patch_yoga_presentation(nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm')
     patch_yoga_planes(nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm')
+    patch_yoga_handoff(nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm')
     # Keep extended XR disabled: our BGR10A2 compatibility target is UNORM.
     # Select the A8 view only on the second plane of a verified b3a8 surface.
     replace_once(
@@ -403,7 +499,7 @@ def main():
         parser.error("link-only does not write addon or trust outputs")
     if not args.link_only and (not args.gpu_addon or not args.out_trust):
         parser.error("both addon and output trust paths are required")
-    if os.environ.get("GITHUB_REF") == "refs/heads/codex/yoga-83ed-gpio67-mdss" and not args.link_only:
+    if os.environ.get("YOGA_NATIVE_LINK_ONLY") == "true" and not args.link_only:
         parser.error("the GPIO67/MDSS build is link-only")
 
     tree = args.tree.resolve()

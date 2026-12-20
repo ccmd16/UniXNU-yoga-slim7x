@@ -41,6 +41,8 @@ struct DisplaySample {
     uint32_t dp3[5]; // status, frames, milliHz, samples, gaps
     unsigned retirement[3]; // unknown, hardware ahead, epoch mismatch
     unsigned capture[5]; // exact/global attempts, changed prefix or writer, unavailable, other retry
+    unsigned cbMaps, cbFlips, cbRestores, cbFsr, cbReason;
+    uint64_t cbFar;
     unsigned mdssGate, retry[3]; // retained baseline, retained damage, leading stripe mismatch
     unsigned movement[3]; // writer, global alias epoch, unidentified prefix
     unsigned wakes[4]; // registered, armed, completion work-loop kicks, timer fallbacks

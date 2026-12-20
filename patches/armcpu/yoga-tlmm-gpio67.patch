@@ -4,7 +4,7 @@
  static constexpr uint32_t kYogaKbdSpi = 405;
 -
 +
-+// RWP is shared across all SPIs. A just-masked PDC interrupt may
++// RWP is shared across all SPIs. A concurrent GICD update may
 +// temporarily set it while its workloop revalidates the separate QUP.
 +static bool yogaKeyboardRwp()
 +{
@@ -30,21 +30,21 @@
    if (!lock) return;
    IOLockLock(lock);
 -  const bool clean=gYogaKbdMaskedOwner==owner && yogaKbdGicReadOnly(true);
-+  const bool clean=gYogaKbdMaskedOwner==owner && !YogaKbdPdcGic::line.client && yogaKbdGicReadOnly(true);
++  const bool clean=gYogaKbdMaskedOwner==owner && !YogaTlmmGic::line.client && yogaKbdGicReadOnly(true);
    // Keep the OS ownership slot reserved on a dirty release. There is no
    // interrupt write, ISR, reconfiguration, sharing, retry or reset here.
 @@ -1422,5 +1433,5 @@
    const unsigned interrupts = ((read32 (gDist, 4) & 31) + 1) * 32;
    if (intid < 32 || intid >= 1020 || intid >= interrupts) { return kIOReturnBadArgument; }
 -  if (intid==kYogaKbdSpi && gYogaKbdMaskedOwner) { return kIOReturnExclusiveAccess; }
-+  if ((intid==kYogaKbdSpi && gYogaKbdMaskedOwner) || YogaKbdPdcGic::reserved(intid)) { return kIOReturnExclusiveAccess; }
++  if ((intid==kYogaKbdSpi && gYogaKbdMaskedOwner) || YogaTlmmGic::reserved(intid)) { return kIOReturnExclusiveAccess; }
    const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
    for (uint32_t slot = 0; slot < used; slot++) {
 @@ -1469,5 +1480,5 @@
    IOLockLock (lock);
    const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
 -  if (intid==kYogaKbdSpi && gYogaKbdMaskedOwner) { IOLockUnlock(lock); return kIOReturnExclusiveAccess; }
-+  if ((intid==kYogaKbdSpi && gYogaKbdMaskedOwner) || YogaKbdPdcGic::reserved(intid)) { IOLockUnlock(lock); return kIOReturnExclusiveAccess; }
++  if ((intid==kYogaKbdSpi && gYogaKbdMaskedOwner) || YogaTlmmGic::reserved(intid)) { IOLockUnlock(lock); return kIOReturnExclusiveAccess; }
    bool found = false; IOReturn result = kIOReturnSuccess;
    for (uint32_t slot = 0; slot < used; ++slot) {
 @@ -1492,4 +1503,7 @@
@@ -52,6 +52,6 @@
    if (!__atomic_load_n (&gSpiRoutes[intid], __ATOMIC_ACQUIRE)) { return kIOReturnNotFound; }
 +  // A published private slot is never recycled. Read it only after the
 +  // route acquire so generic mask calls cannot race installation.
-+  if (intid==YogaKbdPdcGic::parent && YogaKbdPdcGic::line.slotMask) return kIOReturnExclusiveAccess;
++  if (YogaTlmmGic::reserved(intid)) return kIOReturnExclusiveAccess;
    write32 (gDist, (masked ? 0x180U : 0x100U) + (intid / 32) * 4, 1U << (intid % 32));
    __asm__ volatile ("dsb sy" ::: "memory");

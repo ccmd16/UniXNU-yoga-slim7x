@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT
 // 83ED boot mode only. No switch to a new mode, gate vote, ICC request,
-// SMMU configuration, register probing outside the board description or
+// stream reassignment, register probing outside the board description or
 // secret physical-to-IOVA fallback. Acquired on the display workloop.
 #pragma once
 #include "YogaMdssBuffers.h"
-#include "YogaHamoaDma.h"
+#include "YogaDpuSmmu.h"
+#include "YogaVigScanout.h"
 #ifndef YOGA_DPU_BUFFER_FIXTURE
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IODeviceTreeSupport.h>
@@ -97,7 +98,8 @@ struct BootMode {
         Dp3Link, Dp3Intf, Dp3Pixel0, GdscAfter
     };
     enum class Reason : uint8_t { Ready, Power, Read, DomainOff, NotEnabled, Halted };
-    enum : uint32_t { Hwcg=1u<<18, FsmOn=1u<<19 };
+    enum : uint32_t { Hwcg=1u<<18, FsmOn=1u<<19, VsyncOff=1u<<28,
+                      VsyncRead=1u<<29, Dp3Shared=1u<<30, CounterEnabled=1u<<31 };
     struct Clocks {
         Gate gate=Gate::Ready;
         Reason why=Reason::Ready;
@@ -113,7 +115,7 @@ struct BootMode {
     static Clocks running(IOMemoryMap *disp,IOMemoryMap *gcc) {
         constexpr struct {Gate gate; uint16_t off;} checks[]={
             {Gate::GdscBefore,0x1000}, {Gate::GccHfAxi,0x0c}, {Gate::Ahb,0xa8},
-            {Gate::Mdp,0x0c}, {Gate::MdpLut,0x18}, {Gate::Vsync,0x24},
+            {Gate::Mdp,0x0c},
             {Gate::Dp3Link,0x98}, {Gate::Dp3Intf,0x9c}, {Gate::Dp3Pixel0,0x94},
             {Gate::GdscAfter,0x1000}
         };
@@ -128,7 +130,14 @@ struct BootMode {
                 if(!high) return {c.gate,Reason::DomainOff,detail};
                 continue;
             }
-            if(!(state&1u)) return {c.gate,Reason::NotEnabled,detail};
+            // DPTX3 LINK, LINK_INTF and PIXEL0 are branch2 clocks. Accept
+            // inherited running hardware without requiring a local vote.
+            // A halted branch still blocks access to the DP3 registers.
+            if(!(state&1u)) {
+                if(c.gate!=Gate::Dp3Link && c.gate!=Gate::Dp3Intf && c.gate!=Gate::Dp3Pixel0)
+                    return {c.gate,Reason::NotEnabled,detail};
+                flags|=Dp3Shared;
+            }
             const bool hwcg=axi && (state&2u);
             if(hwcg) flags|=Hwcg;
             if(!high) continue;
@@ -149,6 +158,46 @@ class HamoaPanel final {
     IOMemoryMap *mdp{}, *ahb{}, *link{}, *disp{}, *gcc{}, *firmware{};
     IOMapper *mapper{};
     DmaWindow window{};
+    DpuSmmu smmu{};
+    VigScanout vig{};
+    OSObject *scanSurface{}, *candidate{};
+    using Result=VigScanout::Result;
+    bool direct{},adopting{},checking{},returning{};
+    uint32_t checkFrame{};
+    uint32_t installed{},flips{},restores{},fault{},cause{};
+    uint64_t badAddress{};
+    void recordCB() {
+        if(smmu.reason()) __atomic_store_n(&cause,smmu.reason(),__ATOMIC_RELEASE);
+        if(smmu.fsr()) {
+            __atomic_store_n(&badAddress,smmu.far(),__ATOMIC_RELEASE);
+            __atomic_store_n(&fault,smmu.fsr(),__ATOMIC_RELEASE);
+        }
+    }
+    Result returnGop() {
+        if(!vig.valid) return Result::Visible;
+        if(!clocked() || !validGop(console,firmware)) return Result::Fault;
+        const bool moved=vig.dirty || vig.front!=vig.boot;
+        const auto result=vig.restore(*this);
+        returning=result==Result::Pending;
+        if(result!=Result::Visible) return result;
+        if(moved) __atomic_add_fetch(&restores,1u,__ATOMIC_RELAXED);
+        smmu.discard();
+        if(scanSurface) {scanSurface->release();scanSurface=nullptr;}
+        if(candidate) {candidate->release();candidate=nullptr;}
+        return Result::Visible;
+    }
+    Result dropCB() {
+        direct=adopting=checking=false;
+        recordCB();
+        const auto result=returnGop();
+        if(result==Result::Fault && !clockDenied) vigFault();
+        if(result!=Result::Visible) return result;
+        const bool closed=smmu.close();
+        recordCB(); // include faults first observed while restoring the bank
+        if(!closed) return Result::Fault;
+        vig={};
+        return Result::Visible;
+    }
     DisplayBuffers buffers{};
     Binding grant{};
     Beam baseline{};
@@ -169,7 +218,7 @@ class HamoaPanel final {
            || r==Resource::Quarantined) history=(unsigned(r)<<8)|(window.reason()<<16)|(buffers.reason()<<24);
         __atomic_store_n(&published,history|unsigned(r),__ATOMIC_RELEASE);
         IOLog("Yoga MDSS: stage=%u epoch=%llu native=%u dma=%u\n",
-              unsigned(r),(unsigned long long)grant.epoch,unsigned(dma && connected),window.reason());
+              unsigned(r),(unsigned long long)grant.epoch,unsigned(direct || (dma && connected)),smmu.held()?smmu.reason():window.reason());
     }
     bool stopping() const { return __atomic_load_n(&closing,__ATOMIC_ACQUIRE)!=0; }
     bool revoked() const {
@@ -355,6 +404,27 @@ class HamoaPanel final {
         backing.end=end;
         return Resource::Native;
     }
+    Status ensureCounters() {
+        // The timing provider probes during bindPanel(), before the first
+        // explicit sampleTiming(). Enable only the running INTF5 engine.
+        constexpr uint32_t enable=0x390a8;
+        uint32_t value=0;
+        if(!rd(enable,value)) return Status::ReadFailed;
+        if((value&3u)==3u) return Status::Ready;
+        if(!rd(0x39000,value)) return Status::ReadFailed;
+        if(!(value&1u)) return Status::Fingerprint;
+        clearMap(mdp);
+        mdp=BootMode::map(BootMode::blocks,true);
+        if(!mdp || stopping() || revoked() || !clocked() || !firmwareCurrent(console) ||
+           !wr(enable,3)) return Status::ReadFailed;
+        barrier();
+        if(!rd(enable,value)) return Status::ReadFailed;
+        if((value&3u)!=3u) return Status::CountersOff;
+        __atomic_fetch_or(&gateReport,BootMode::CounterEnabled,__ATOMIC_RELEASE);
+        clearMap(mdp);
+        mdp=BootMode::map(BootMode::blocks);
+        return mdp?Status::Ready:Status::ReadFailed;
+    }
     void setup() {
         if(revoked() || !powered() || !BootMode::board(nub) || !BootMode::sleepDisabled() ||
            !firmwareCurrent(console)) {
@@ -384,10 +454,19 @@ class HamoaPanel final {
             }
             refuse(Resource::ClockOff);return;
         }
+        // eDP video timing comes from DP3. Observe VSYNC once per
+        // acquisition, without making an optional clock a hard gate.
+        uint32_t vsync=0,observation=0;
+        if(!BootMode::word(disp,0x24,vsync)) observation=BootMode::VsyncRead;
+        else if(!(vsync&1u) || ((vsync>>31) && ((vsync>>28)&7u)!=2u)) observation=BootMode::VsyncOff;
+        __atomic_fetch_or(&gateReport,observation,__ATOMIC_RELEASE);
+        IOLog("Yoga MDSS: vsync_clk=%x observations=%x\n",vsync,clocks.flags|observation);
         mdp=BootMode::map(BootMode::blocks);
         ahb=BootMode::map(BootMode::blocks+2);
         link=BootMode::map(BootMode::blocks+4);
         if(!mdp || !ahb || !link || serial>UINT64_MAX-3) {refuse(Resource::WrongDisplay);return;}
+        const auto counters=ensureCounters();
+        if(counters!=Status::Ready) {timingIssue(counters);refuse(Resource::NoCounter);return;}
         grant={console,++serial,BootTiming,522540000,{},{}};
         if(!bind(false)) {refuse(Resource::NoCounter);return;}
         // Measure actual activity independently from the software heartbeat.
@@ -397,6 +476,35 @@ class HamoaPanel final {
             start=dp3::sampleTiming(grant.epoch,baseline);
         if(start!=Status::Ready) {timingIssue(start);refuse(Resource::NoCounter);return;}
         if(timer->setTimeoutMS(1020)!=kIOReturnSuccess) refuse(Resource::NoTimer);
+    }
+    void startCB() {
+        if(!clocked() || !validGop(console,firmware)) {refuse(Resource::WrongDisplay);return;}
+        if(adopting) {
+            const auto result=vig.adopt(*this,console);
+            if(result==Result::Pending && ++attempt<=64 && timer->setTimeoutMS(1)==kIOReturnSuccess) return;
+            if(result!=Result::Ready) {vigFault();refuse(Resource::NotBootPlanes);return;}
+            adopting=false;
+            if(!smmu.open(nub,display,console) || !smmu.poll() || revoked()) {
+                refuse(Resource::NoDomain);return;
+            }
+            if(!rd(VigScanout::frame,checkFrame)) {
+                timingIssue(Status::ReadFailed);refuse(Resource::NoCounter);return;
+            }
+            checking=true;
+            if(timer->setTimeoutMS(52)!=kIOReturnSuccess) refuse(Resource::NoTimer);
+            return;
+        }
+        // Observe the first three scans of the identity mapping without
+        // blocking the workloop. Do not expose a new IOVA until verified.
+        uint32_t frame=0;
+        if(!smmu.poll()) {refuse(Resource::NoDomain);return;}
+        if(!rd(VigScanout::frame,frame)) {timingIssue(Status::ReadFailed);refuse(Resource::NoCounter);return;}
+        if(frame-checkFrame<3) {timingIssue(Status::RateMismatch);refuse(Resource::NoCounter);return;}
+        if(timer->setTimeoutMS(16)!=kIOReturnSuccess) {refuse(Resource::NoTimer);return;}
+        attempt=0;
+        checking=false;
+        direct=true;
+        report(Resource::Native);
     }
     void calibrate() {
         Beam last{};
@@ -415,6 +523,18 @@ class HamoaPanel final {
         if(!scanout::unbindPanel(grant.epoch)) {refuse(Resource::NoCounter);return;}
         connected=false;
         grant.epoch=++serial;
+        if(nub->getProperty("mdss-smmu-cb4")) {
+            if(last.hz!=60 || nub->getProperty("iommu-parent") || !clocked() ||
+               !firmwareCurrent(console) || !validGop(console,firmware)) {
+                refuse(Resource::WrongDisplay);return;
+            }
+            clearMap(mdp);
+            mdp=BootMode::map(BootMode::blocks,true);
+            if(!mdp) {refuse(Resource::NotBootPlanes);return;}
+            adopting=true;
+            startCB();
+            return;
+        }
         const auto route=allocate();
         if(route==Resource::ClockOff || route==Resource::WrongDisplay) {refuse(route);return;}
         if(route==Resource::Native) {
@@ -496,7 +616,14 @@ class HamoaPanel final {
             return;
         }
         connected=false;
-        if(!releaseDma()) {
+        const auto cb=(adopting || checking || vig.valid || smmu.held())?dropCB():Result::Visible;
+        if(cb==Result::Pending && timer && timer->setTimeoutMS(1)==kIOReturnSuccess) {
+            report(Resource::Draining);
+            return;
+        }
+        if(cb!=Result::Visible || !releaseDma()) {
+            // No descriptor, surface, PTE or map can be retired on an unknown latch.
+            if(timer) timer->cancelTimeout();
             failed=true;report(Resource::Quarantined);
             __atomic_store_n(&drained,1u,__ATOMIC_RELEASE);
             acknowledge();return;
@@ -543,10 +670,43 @@ class HamoaPanel final {
         report(Resource::Released);
     }
     static void tick(OSObject *,IOTimerEventSource *);
+    void acceptSurface() {
+        smmu.latched();
+        if(scanSurface) scanSurface->release();
+        scanSurface=candidate;
+        candidate=nullptr;
+    }
+    void vigFault() {
+        if(!smmu.reason()) __atomic_store_n(&cause,0x100u,__ATOMIC_RELEASE);
+    }
+    Result progressCB() {
+        // poll() below checks the CB for an in-flight native flip. Other
+        // paths still require a healthy domain before a new observation.
+        if((returning || !vig.pending.mask) && !smmu.poll()) return Result::Fault;
+        if(!returning && !vig.pending.mask) {
+            if(!vig.waits) return Result::Ready;
+            const auto result=vig.idle(*this);
+            if(result==Result::Fault) vigFault();
+            return result;
+        }
+        const bool restoring=returning;
+        const auto result=restoring?returnGop():vig.poll(*this);
+        if(result==Result::Visible && !restoring) {
+            acceptSurface();
+            __atomic_add_fetch(&flips,1u,__ATOMIC_RELEASE);
+        } else if(result==Result::Fault) vigFault();
+        return result;
+    }
     void run() {
         if(!active() || __atomic_load_n(&halted,__ATOMIC_ACQUIRE)) return;
         if(stopping()) {drain();return;}
         if(revoked()) {stop();return;}
+        if(adopting || checking) {startCB();return;}
+        if(direct) {
+            if(!clocked() || progressCB()==Result::Fault) refuse(Resource::NoDomain);
+            else if(timer->setTimeoutMS(16)!=kIOReturnSuccess) refuse(Resource::NoTimer);
+            return;
+        }
         if(connected) {if(baseline.generation) calibrate();return;}
         if(!powered() && ++attempt<40 && timer->setTimeoutMS(10)==kIOReturnSuccess) return;
         attempt=0;
@@ -632,6 +792,99 @@ class HamoaPanel final {
         claim();
     }
 public:
+    template<class Sample> void sample(Sample &s) const {
+        s.cbFlips=__atomic_load_n(&flips,__ATOMIC_ACQUIRE);
+        s.cbMaps=__atomic_load_n(&installed,__ATOMIC_RELAXED);
+        s.cbRestores=__atomic_load_n(&restores,__ATOMIC_RELAXED);
+        s.cbFsr=__atomic_load_n(&fault,__ATOMIC_ACQUIRE);
+        s.cbFar=__atomic_load_n(&badAddress,__ATOMIC_ACQUIRE);
+        s.cbReason=__atomic_load_n(&cause,__ATOMIC_ACQUIRE);
+    }
+    bool rd(uint32_t off,uint32_t &v) const {
+        // The frame counter, unlike a gate, has a valid all-ones value.
+        if(off==VigScanout::frame && owns() && mdp && mdp->getLength()>=off+4u)
+            return BootMode::read(reinterpret_cast<const volatile uint32_t *>(mdp->getVirtualAddress()+off),v);
+        return owns() && BootMode::word(mdp,off,v);
+    }
+    bool wr(uint32_t off,uint32_t v) const {
+        if(!owns() || !mdp || (mdp->getMapOptions()&kIOMapReadOnly) ||
+           (off&3u) || uint64_t(off)+4>mdp->getLength()) return false;
+        uint64_t esr=0;
+        return yoga_safe_mmio_wr32(reinterpret_cast<volatile uint32_t *>(mdp->getVirtualAddress()+off),v,&esr) && !esr;
+    }
+    static void barrier() {
+#if defined(__aarch64__)
+        __asm__ volatile("dsb sy" ::: "memory");
+#else
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+    }
+    static uint64_t us() {
+        uint64_t ns=0;
+        absolutetime_to_nanoseconds(mach_absolute_time(),&ns);
+        return ns/1000;
+    }
+    bool healthy() {return !revoked() && smmu.poll();}
+    bool nativeCB() const {return direct && loop && loop->inGate() && !stopping() && !revoked();}
+    bool pendingCB() {
+        if(!nativeCB()) return stopping() && smmu.held() && !revoked();
+        if(clocked()) {
+            const auto result=progressCB();
+            if(result!=Result::Fault) return result==Result::Pending;
+        }
+        refuse(Resource::NoDomain);
+        return smmu.held() && !revoked();
+    }
+    bool firmwareCB() {
+        if(!direct) return !smmu.held() || (checking && !stopping() && !revoked());
+        if(!nativeCB()) return false;
+        if(clocked() && smmu.poll()) {
+            const auto result=returnGop();
+            if(result==Result::Visible) return true;
+            if(result==Result::Pending) return false;
+            vigFault();
+        }
+        refuse(Resource::NoDomain);
+        return !smmu.held();
+    }
+    Direct presentCB(IOMemoryDescriptor *mem,OSObject *surface,uint64_t skip,bool wide,
+                     void *ctx,bool (*current)(void *)) {
+        if(!nativeCB() || !surface || !current) return Direct::Blocked;
+        uint32_t addr=0;
+        const auto progress=clocked() && firmwareCurrent(console)?progressCB():Result::Fault;
+        if(progress==Result::Pending) return Direct::Pending;
+        const auto previous=smmu.maps();
+        const bool staged=progress!=Result::Fault && smmu.stage(mem,skip,kBytes,addr);
+        if(smmu.maps()!=previous) __atomic_add_fetch(&installed,1u,__ATOMIC_RELAXED);
+        if(staged) {
+            candidate=surface;
+            candidate->retain();
+            const auto result=vig.present(*this,addr,wide,[&] {
+                return nativeCB() && current(ctx);
+            });
+            if(result==Result::Pending && vig.pending.mask) return Direct::Pending;
+            if(result==Result::Retry || result==Result::Pending) {
+                // No register stores. Retry a transient pre-existing CTL
+                // flush without retiring the active slot or switching to GOP.
+                smmu.discard();
+                candidate->release();candidate=nullptr;
+                return result==Result::Retry?Direct::Retry:Direct::Pending;
+            }
+            if(result==Result::Visible) {
+                // Already scanning this slot and format. Keep a reference
+                // to the supplied surface, but count no extra hardware flip.
+                acceptSurface();
+                return Direct::Visible;
+            }
+            vigFault();
+        } else if(progress!=Result::Fault && smmu.ready()) {
+            // An unsupported plane needs a confirmed firmware latch first.
+            if(firmwareCB()) return Direct::Gop;
+            return returning?Direct::Pending:Direct::Blocked;
+        }
+        refuse(Resource::NoDomain);
+        return !smmu.held()?Direct::Gop:revoked()?Direct::Blocked:Direct::Pending;
+    }
     uint32_t status() const {return __atomic_load_n(&published,__ATOMIC_ACQUIRE);}
     uint32_t clockStatus() const {return __atomic_load_n(&gateReport,__ATOMIC_ACQUIRE);}
     bool active() const { return __atomic_load_n(&live,__ATOMIC_ACQUIRE)!=0; }

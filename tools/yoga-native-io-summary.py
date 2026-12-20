@@ -3,7 +3,8 @@
 """Summarize Yoga writer counters from read-yoga-boot-log.py stdout or a local snapshot.
 
 All totals come from the last complete heartbeat. Only the last adjacent interval
-can show *new* activity. No HID payload, free text, addresses or pixels are emitted.
+can show *new* activity. The CB4 fault register contains a device IOVA.
+No HID payload, free text, CPU pointers or pixels are emitted.
 """
 import argparse
 import json
@@ -24,6 +25,8 @@ MDSS = ("None Unpublished Ambiguous WrongBoard OpenBusy MissingPolicy NoRoot NoT
         "NoBuffers NotBootPlanes Timing Native Draining Quarantined Released").split()
 DMA = ("None Owner Properties Console Descriptor Geometry Routes Context NotIdentity Fault "
        "Changed Access TooMany Extended WrongBank Bypass").split()
+CB4 = DMA + ("Table BadOas Access Readback TlbTimeout StreamChanged Fault Retire "
+             "BadOwner BadContext").split()
 BUFFER = "Good NoReservation BadRanges BadDescriptor BadMapping BadPage Cache StaleDomain".split()
 GATE = ("Ready Power GdscBefore GccHfAxi Ahb Mdp MdpLut Vsync Dp3Link Dp3Intf "
         "Dp3Pixel0 GdscAfter").split()
@@ -42,8 +45,10 @@ SIZES = {
     "ykb_down": (32,), "ykb_up": (32,), "ykb_irq": (16,)*4, "ykb_hold": (16,)*4,
     "ykb_recheck": (16, 16, 16, 8, 8), "ykb_cancel_stage": (16,)*3, "ykb_tail": (16,),
     "ykb_arm": (8, 8, 16, 16, 16),
+    "ykb_tlmm": (32, 32, 16, 16), "ykb_led": (16,)*4,
     "ykb_sync": (16,)*4, "ypoll_us": (24, 24, 16), "ytp_evt": (8, 8, 16, 16, 16),
     "fb_mdss": (8,)*4, "fb_flip": (32,)*5, "fb_dp3": (32,)*5,
+    "fb_cb4": (32, 32, 32, 32, 32, 64),
     "fb_gate": (32,), "fb_clk": (32, 32), "xr10_retry": (32,)*3,
     "gpu_move": (32,)*3,
     "fb_native": (64,)*6, "gpu_guard": (32,)*5,
@@ -99,7 +104,7 @@ def latest(payload):
             if record:
                 stage, epoch, native, dma = map(int, record.groups())
                 if max(stage, dma) <= 255 and epoch < 1 << 64:
-                    early = dict(stage=label(MDSS, stage), native=bool(native), dma=label(DMA, dma))
+                    early = dict(stage=label(MDSS, stage), native=bool(native), dma=label(CB4, dma))
         if b"Yoga writer:" not in body:
             continue
         # The old 2048-byte line reserves both a leading and trailing LF.
@@ -136,6 +141,7 @@ def named(value, names):
 def keyboard(row):
     state = row.get("ykb_state")
     irq = row.get("ykb_irq")
+    tlmm = row.get("ykb_tlmm")
     phase = {32: "started", 33: "retired"}.get(state)
     if state is not None and state & 0xff00 == 0x100:
         phase = "start_failed"
@@ -144,11 +150,23 @@ def keyboard(row):
                   irq=named(irq, "state wakes reports fallbacks"),
                   poll=named(row.get("ypoll_us"), "max_gap_us max_work_us gaps_over_16ms"),
                   sync=named(row.get("ykb_sync"), "queries held invalid released"))
-    if "ykb_arm" in row:
+    if "ykb_led" in row:
+        result["led"] = named(row["ykb_led"], "sent rejected faults deferred")
+    if tlmm:
+        line = named(tlmm, "irqs spurious consecutive_misses exit_reason")
+        line["exit_name"] = label(IRQ, line["exit_reason"]) if line["exit_reason"] else None
+        result["tlmm"] = line
+        if "ykb_arm" in row:
+            # On TLMM the low word is a fault mask. Only legacy PDC
+            # snapshots encode a stage and a cause in those two bytes.
+            flags, high, attempts, ok, drain = row["ykb_arm"]
+            result["arm"] = dict(storm=bool(flags & 1), fault=bool(flags & 2),
+                                 flags=flags | high << 8, attempts=attempts, ok=ok, drain=drain)
+    elif "ykb_arm" in row:
         arm = named(row["ykb_arm"], "stage cause attempts ok drain")
         arm.update(stage_name=label(ARM_STAGE, arm["stage"]), cause_name=label(ARM_CAUSE, arm["cause"]))
         result["arm"] = arm
-    if "ykb_recheck" in row:
+    if "ykb_recheck" in row and not tlmm:
         check = named(row["ykb_recheck"], "attempts commands relatched exit_reason max_gap_us")
         code = check["exit_reason"]
         check["exit_name"] = label(IRQ, code) if code else None
@@ -160,6 +178,13 @@ def keyboard(row):
             if (mode == 1 and not fallbacks and (wakes or not reports) and
                     reports <= row.get("ykb_frames", 0)):
                 path = ("irq_reports" if reports else "irq_wakes_only" if wakes else "armed_only")
+                if tlmm:
+                    # Independently published counters can straddle an IRQ.
+                    arm = result.get("arm", {})
+                    if min(65535, tlmm[0]) != wakes or tlmm[3] or arm.get("flags"):
+                        path = None
+                    elif not wakes and not arm.get("ok"):
+                        path = "awaiting_arm"
             elif mode in (0, 15) and not any(irq[1:]):
                 path = "no_irq_observed"
             elif mode in (17, 18):
@@ -192,15 +217,18 @@ def native_cost(values, confirmed):
     return result
 
 
-def clock_gate(word):
-    # Reservation is checked separately from the live clock claim. Never
-    # treat unset fields or a reserved bit in a future layout as success.
-    if word >> 28:
+def clock_gate(word, cb4=False):
+    # Only the new writer defines the high nibble. Keep the original
+    # interpretation of earlier logs and reject impossible gate IDs.
+    if (word >> 28 and not cb4) or (word & 15) >= len(GATE) or ((word >> 4) & 15) >= len(REASON):
         return None
     first = (word >> 20) & 31
     result = dict(reserved_slots=bool(word & (1 << 25)) if word & (1 << 26) else None,
                   first_dp3_issue=label(DP3, first-1) if first else None)
     if word & (1 << 27):
+        if cb4:
+            result.update(vsync_off_seen=bool(word & (1 << 28)), vsync_read_failed=bool(word & (1 << 29)),
+                          dp3_shared_seen=bool(word & (1 << 30)), intf5_enabled_by_driver=bool(word & (1 << 31)))
         result.update(gate=label(GATE, word & 15), reason=label(REASON, (word >> 4) & 15),
                       retries=(word >> 8) & 15, high_nibble=(word >> 12) & 15,
                       enable_bits=(word >> 16) & 3, hwcg_seen=bool(word & (1 << 18)),
@@ -218,7 +246,18 @@ def display(row):
                   dp3=named(dp, "status frames milli_hz samples gaps"),
                   flips=named(flip, "installed queued confirmed gop_restored refused"))
     if "fb_gate" in row:
-        result["clock_gate"] = clock_gate(row["fb_gate"])
+        result["clock_gate"] = clock_gate(row["fb_gate"], "fb_cb4" in row)
+    if "fb_cb4" in row:
+        cb = named(row["fb_cb4"], "cbMaps cbFlips cbRestores cbFsr cbReason cbFar")
+        reason = cb["cbReason"]
+        cb["reason_name"] = "Vig" if reason == 0x100 else label(CB4, reason)
+        # Totals survive a restore. Only an adjacent interval establishes
+        # that another direct latch occurred without a recorded GOP copy.
+        cb["status"] = ("fault" if cb["cbFsr"] else "error" if reason else
+                        "restore_observed" if cb["cbRestores"] else
+                        "zero_copy_observed" if cb["cbMaps"] and cb["cbFlips"] else
+                        "mapped_only" if cb["cbMaps"] else "no_latch" if not cb["cbFlips"] else None)
+        result["cb4"] = cb
     if "fb_clk" in row:
         result["timer"] = named(row["fb_clk"], "configured_hz flags")
     if "xr10_retry" in row:
@@ -245,8 +284,8 @@ def interval(a, b):
     # Never subtract states, last values, DP3's resettable observation span,
     # or records across display generations. No interpolation across holes.
     window = dict(start_us=a["us"], end_us=b["us"])
-    for key in ("ykb_frames", "ykb_down", "ykb_up", "yinput_ticks", "ytp_frames", "ykb_irq",
-                "fb_flip", "gpu_wait", "gpu_ready", "gpu_na", "gpu_guard", "xr10_copies", "xr10_changed",
+    for key in ("ykb_frames", "ykb_down", "ykb_up", "yinput_ticks", "ytp_frames", "ykb_irq", "ykb_tlmm",
+                "fb_flip", "fb_cb4", "gpu_wait", "gpu_ready", "gpu_na", "gpu_guard", "xr10_copies", "xr10_changed",
                 "gpu_move", "xr10_retry", "ykb_cancel_stage"):
         if key not in a or key not in b:
             continue
@@ -254,6 +293,9 @@ def interval(a, b):
             continue
         if key == "ykb_irq":
             delta = [y-x for x, y in zip(a[key][1:], b[key][1:])]
+        elif key in ("fb_cb4", "ykb_tlmm"):
+            count = 3 if key == "fb_cb4" else 2
+            delta = [y-x for x, y in zip(a[key][:count], b[key][:count])]
         elif key in ("fb_flip", "gpu_guard", "gpu_move", "xr10_retry", "ykb_cancel_stage"):
             delta = [y-x for x, y in zip(a[key], b[key])]
         else:
@@ -263,6 +305,8 @@ def interval(a, b):
         window[key] = delta if len(delta) > 1 else delta[0]
     if "ykb_irq" in window:
         window["ykb_irq"] = named(window["ykb_irq"], "wakes reports fallbacks")
+    if "ykb_tlmm" in window:
+        window["ykb_tlmm"] = named(window["ykb_tlmm"], "irqs spurious")
     if "gpu_guard" in window:
         window["gpu_guard"] = named(window["gpu_guard"], "tracked global changed unavailable other")
     if "fb_flip" in window:
@@ -284,6 +328,18 @@ def interval(a, b):
                 window["activity"] = "mixed" if (copies or restored) else "flip_confirmed"
             else:
                 window["activity"] = "gop_restored" if restored else "gop_xr10_copy"
+    if "fb_cb4" in window:
+        direct = named(window["fb_cb4"], "cbMaps cbFlips cbRestores")
+        window["fb_cb4"] = direct
+        if direct["cbFlips"]:
+            if not b["fb_cb4"][0]:
+                return None
+            if direct["cbRestores"] or window.get("xr10_copies") or "activity" in window:
+                window["activity"] = "mixed"
+            elif window.get("xr10_copies") == 0 and not any(b["fb_cb4"][3:5]):
+                window["activity"] = "cb4_zero_copy"
+        elif direct["cbRestores"]:
+            window["activity"] = "gop_restored"
     if "xr10_changed" in window:
         if "xr10_copies" not in window:
             del window["xr10_changed"]
@@ -311,7 +367,7 @@ def summarize(payload):
                 mdss_log=early, keyboard=keyboard(row), display=display(row),
                 counters=counts, interval=delta,
                 note="Null is unknown. Balanced totals do not prove all releases reached userspace. "
-                     "DP3 measures timing, flips count latches, XR10 counts GOP copies. "
+                     "DP3 measures timing, CB4 counts direct latches, XR10 counts GOP copies. "
                      "Fence counters do not establish Metal acceleration or application FPS.")
 
 

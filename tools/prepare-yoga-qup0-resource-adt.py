@@ -28,17 +28,15 @@ ENDIAN32 = b"\x02\0\0\0"
 ORIGINAL_SOC_MAP = (0, 0x17000000, 0x1000000)
 LAYOUT_CONTRACT = BOARD["RESOURCE_VERSION"]
 
-# Linux hamoa.dtsi, pinctrl-x1e80100.c, qcom-pdc.c and the Yoga 83ED DTS.
-# (version, child, level low, TLMM summary SPI, PDC hwirq, PDC parent SPI).
-# Never conflate the PDC parent, the TLMM summary and the QUP controller.
-KEYBOARD_DOMAIN = (2, BOARD["KBD_GPIO"], 8, 208, 88, 563)
-PDC_AP = (0x0b220000, 0x2000)
+# One TLMM aggregator fans out registered children. No per-device GIC routing.
+KEYBOARD_DOMAIN = (3, BOARD["KBD_GPIO"], 8, 208)
+
 MDSS_NAME = b"yoga-mdss\0"
 MDSS_COMPAT = b"lenovo,yoga-slim7x-mdss\0"
 MDSS_VIEWS = ((0x0ae01000, 0x8f000), (0x0aea0000, 0x200), (0x0aea0400, 0xc00))
 CLOCK_RO = ((0x0af08000, 0x2000), (0x00127000, 0x1000))
 # Read only GR0, GR1 and the firmware display context. The bank is accepted
-# only after the live stream selectors match. No SMMU writes or page walks.
+# only after the live stream selectors match. Only CB4 has a separate write grant.
 SMMU_RO = ((0x15000000, 0x1000), (0x15001000, 0x1000), (0x15084000, 0x1000))
 MDSS_TOPOLOGY = (1, 3, 5, 0, 1)
 MDSS_STREAM = (0x1c00, 2)
@@ -50,6 +48,7 @@ def display_properties():
     return [
         ("name", MDSS_NAME), ("compatible", MDSS_COMPAT), ("device_type", b"yoga-mdss\0"),
         ("yoga-mdss-mmio", pairs(MDSS_VIEWS)), ("mdss-clock-ro", pairs(CLOCK_RO)),
+        ("mdss-smmu-cb4", pairs(SMMU_RO[2:])),
         ("mdss-smmu-ro", pairs(SMMU_RO)), ("mdss-stream", pack("<2I", *MDSS_STREAM)),
         ("dpu-topology", pack("<5I", *MDSS_TOPOLOGY)),
     ]
@@ -152,14 +151,15 @@ def plan(data, *, relative_pointer=False, mdss=False, native_irq=False):
     handle = gic.props["AAPL,phandle"].data
     need(len(handle)==4 and unpack_from("<I",handle)[0] != 0
          and gic.props["#interrupt-cells"].data == pack("<I",3), "GIC interrupt provider mismatch")
-    reserved_spis = (SPI, KEYBOARD_DOMAIN[5]) if native_irq else (SPI,)
+    reserved_spis = (SPI, KEYBOARD_DOMAIN[3]) if native_irq else (SPI,)
     for existing_nub in entries(root):
         p=existing_nub.props
-        need("yoga-keyboard-pdc-owner" not in p and "yoga-keyboard-irq-domain" not in p,
-             "duplicate PDC owner or keyboard interrupt domain")
+        need(not {"yoga-keyboard-pdc-owner", "yoga-keyboard-pdc-ap", "yoga-keyboard-pdc-ro",
+                  "yoga-keyboard-irq-domain"}.intersection(p),
+             "legacy grant or duplicate keyboard interrupt domain")
         if "compatible" in p:
             need(not set(p["compatible"].data.split(b"\0")).intersection(
-                {b"qcom,pdc", b"qcom,x1e80100-pdc", b"qcom,x1e80100-tlmm"}),
+                {b"qcom,x1e80100-tlmm"}),
                 "AP interrupt controller already has a platform owner")
         # Reuse of the SPI by any declared platform client is a hard conflict.
         if "interrupts" in p and ("interrupt-parent" not in p or p["interrupt-parent"].data == handle):
@@ -177,13 +177,13 @@ def plan(data, *, relative_pointer=False, mdss=False, native_irq=False):
     need(len(raw_gic)==32, "unexpected ArmCpu GIC register shape")
     for address,length in (unpack_from("<QQ",raw_gic,0),unpack_from("<QQ",raw_gic,16)):
         resolve(existing,address,length)
-    apertures = (GENI, ATTN_GPIO67) + ((PDC_AP,) if native_irq else ()) + ((ATTN_GPIO3,) if relative_pointer else ())
+    apertures = (GENI, ATTN_GPIO67) + ((ATTN_GPIO3,) if relative_pointer else ())
     if mdss:
         apertures += MDSS_VIEWS + CLOCK_RO + SMMU_RO
     # A second board-private mapping must not alias these resources.
     for n in arm.children:
         for key in ("yoga-kbd-mmio", "yoga-keyboard-pdc-ap", "yoga-keyboard-pdc-ro", "yoga-legacy-pointer-gpio-ro",
-                    "yoga-mdss-mmio", "mdss-clock-ro", "mdss-smmu-ro"):
+                    "yoga-mdss-mmio", "mdss-clock-ro", "mdss-smmu-ro", "mdss-smmu-cb4"):
             if key not in n.props:
                 continue
             raw = n.props[key].data
@@ -209,9 +209,7 @@ def plan(data, *, relative_pointer=False, mdss=False, native_irq=False):
     ]
     if native_irq:
         properties.extend((
-            ("yoga-keyboard-irq-domain", pack("<6I", *KEYBOARD_DOMAIN)),
-            ("yoga-keyboard-pdc-ap", pack("<2Q", *PDC_AP)),
-            ("yoga-keyboard-pdc-owner", pack("<3I",88,2,24)),
+            ("yoga-keyboard-irq-domain", pack("<4I", *KEYBOARD_DOMAIN)),
         ))
     if relative_pointer:
         # Append only private metadata to the SAME owner: Linux Yoga I2C0,

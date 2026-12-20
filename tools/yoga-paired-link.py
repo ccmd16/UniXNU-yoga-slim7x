@@ -178,7 +178,7 @@ def verify(data, record, audit, plan):
     irq={"_armcpu_yoga_gpio67_"+op for op in ("claim","owned","rearm","quiesce","release")}
     need(report.get("gpio67_imports")==sorted(irq) and irq<=set(report["owner_imports"]),
          "missing GPIO67 owner imports")
-    owner={"_yoga_qup0_bootstrap","_yoga_kbd_snapshot","_yoga_key_irq_snapshot",
+    owner={"_yoga_qup0_bootstrap","_yoga_kbd_snapshot","_yoga_key_irq_snapshot", "_yoga_key_tlmm_snapshot",
            "_yoga_key_recheck_snapshot","_yoga_key_arm_snapshot"}
     need(report.get("gpio67_owner_entries")==sorted(owner), "missing strong compiled keyboard owner")
     owner_sha=report["owned_provider_compile"]["objects"]["YogaQup0KeyboardOwner.o"]

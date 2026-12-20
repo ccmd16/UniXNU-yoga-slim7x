@@ -55,6 +55,17 @@ static void testLeds(IOService &owner,yoga_input_session &s) {
     assert(yoga_take_pending_leds(d,&bits) && bits==1);
     assert(kbd->setElementValue(8,1,0)==kIOReturnSuccess);
     assert(yoga_take_pending_leds(d,&bits) && bits==0);
+    s.route.keys={};
+    s.online=true;
+    s.route.keys.keys[0]=0x39;
+    model.capsFeedback=true;
+    assert(yoga_event_keyboard_deliver(d,&s) && model.n==1);
+    assert(yoga_take_pending_leds(d,&bits) && bits==2);
+    s.route.keys.keys[0]=0;
+    assert(yoga_event_keyboard_deliver(d,&s) && model.n==2);
+    assert(!yoga_take_pending_leds(d,&bits)); // key-up alone is not LED-off
+    model.n=0;
+    model.capsFeedback=false;
     std::thread producers[5];
     for(unsigned i=0;i<5;++i) producers[i]=std::thread([kbd,i] {
         for(unsigned n=0;n<512;++n) assert(kbd->setElementValue(8,i+1,n&1)==kIOReturnSuccess);
@@ -222,7 +233,7 @@ int main()
     assert(model.n==8 && model.events[6].x==0xe0 && !model.events[6].y &&
            model.events[7].x==5 && !model.events[7].y && !model.attach);
     testLeds(owner,s);
-    std::puts("PASS QTEC LED start, usage validation, coalescing, concurrent producers and stop");
+    std::puts("PASS QTEC Caps Lock reentrant LED feedback, usage validation, coalescing, concurrent producers and stop");
     std::puts("PASS physical keyboard transitions, role separation and stop");
     std::puts("PASS single base registration (immediate, pending, suppressed), lease loss during start, move/click, scroll-only, rejected frames, release before stop (host model)");
 }

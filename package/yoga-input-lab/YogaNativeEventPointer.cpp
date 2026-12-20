@@ -78,6 +78,8 @@ class YogaNativeEventPointer final : public IOHIDEventService {
     // five requested values and the pending bit in one per-service word.
     // The physical transport is owned and drained by QUP's work loop.
     enum : uint32_t { LedBits=0x1f, LedPending=0x20, LedOpen=0x40 };
+    static_assert(__atomic_always_lock_free(sizeof(uint32_t),nullptr),
+                  "HID LED updates must never wait for the QUP gate");
     uint32_t ledMailbox=0;
 
     static bool contains(const uint8_t *a,unsigned end,uint8_t key) {
@@ -265,6 +267,9 @@ OSDefineMetaClassAndStructors(YogaNativeEventPointer,IOHIDEventService)
 
 IOReturn YogaNativeEventPointer::setElementValue(UInt32 page,UInt32 usage,UInt32 value) {
     if(page!=8) return IOHIDEventService::setElementValue(page,usage,value);
+    // Caps Lock feedback may run with HID locks held, including during
+    // dispatchKeyboardEvent on the QUP loop. Never enter that gate, wait
+    // for the pump or touch the bus here. Closing clears LedOpen atomically.
     if(keyboard) noteKeyboardCaps(8);
     if(!keyboard || vendor!=0x048d || product!=0x8987) return kIOReturnUnsupported;
     if(usage<1 || usage>5 || value>1) return kIOReturnBadArgument;

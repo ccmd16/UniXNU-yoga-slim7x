@@ -133,6 +133,46 @@ assert summary(a + beat(61, "gpu_ready=4"))["keyboard"]["irq"] is None
 for x, y in ((55, 60), (60, 61), (111, 112), (112, 116)):
     assert summary(beat(x, "ykb_frames=2") + beat(y, "ykb_frames=7"))["interval"]["ykb_frames"] == 5
 
+# The new layout uses the same ykb_arm bytes and fb_gate high bits as the
+# legacy writer. Only the full TLMM/CB4 groups select the new meanings.
+def direct(tick, cb, line, irq, arm="0/0/7/7/0", copies=5, gen=2):
+    return beat(tick, f"fb_gen={gen} fb_mdss=18/0/0/0 fb_cb4={cb} fb_gate={0xf8000000} "
+                f"xr10_copies={copies} ykb_tlmm={line} ykb_arm={arm} " + kbd(irq))
+
+
+mapped = direct(60, "2/0/0/0/0/0", "65535/4/1/0", "1/65535/2/0")
+latched = direct(61, "2/64/0/0/0/0", "65537/7/0/0", "1/65535/4/0")
+assert summary(mapped)["display"]["cb4"]["status"] == "mapped_only"
+new = summary(mapped + latched)
+assert new["display"]["cb4"]["status"] == "zero_copy_observed"
+assert new["interval"]["activity"] == "cb4_zero_copy"
+assert new["interval"]["fb_cb4"] == dict(cbMaps=0, cbFlips=64, cbRestores=0)
+assert new["interval"]["ykb_tlmm"] == dict(irqs=2, spurious=3)
+assert new["keyboard"]["tlmm"]["consecutive_misses"] == 0
+assert new["keyboard"]["irq"]["path"] == "irq_reports"
+assert all(new["display"]["clock_gate"][x] for x in
+           ("vsync_off_seen", "vsync_read_failed", "dp3_shared_seen", "intf5_enabled_by_driver"))
+for copies, restores in ((6, 0), (5, 1)):
+    mixed = direct(61, f"3/7/{restores}/0/0/0", "65537/4/0/0", "1/65535/3/0", copies=copies)
+    assert summary(mapped + mixed)["interval"]["activity"] == "mixed"
+assert summary(mapped + latched.replace(b"fb_gen=2", b"fb_gen=3"))["interval"].get("fb_cb4") is None
+assert summary(mapped + latched.replace(b"65537/", b"65534/"))["interval"] is None
+assert summary(mapped + latched.replace(b"2/64/", b"1/64/"))["interval"] is None
+assert summary(latched.replace(b"65537/", b"1/"))["keyboard"]["irq"]["path"] is None
+assert summary(beat(5, kbd("1/0/0/0") + " ykb_tlmm=0/0/0/0"))["keyboard"]["irq"]["path"] == "awaiting_arm"
+bad = direct(61, "2/0/1/2147483650/22/18446744073709551615", "65537/400/0/4", "4/65535/2/1", "3/0/8/7/2")
+err = summary(mapped + bad)
+assert err["display"]["cb4"] == dict(cbMaps=2, cbFlips=0, cbRestores=1, cbFsr=0x80000002,
+                                      cbReason=22, cbFar=2**64-1, reason_name="Fault", status="fault")
+assert err["interval"]["activity"] == "gop_restored"
+assert err["keyboard"]["irq"]["path"] == "poll_fallback"
+assert err["keyboard"]["tlmm"]["exit_name"] == "Storm"
+assert err["keyboard"]["arm"] == dict(storm=True, fault=True, flags=3, attempts=8, ok=7, drain=2)
+assert summary(beat(5, "fb_cb4=0/0/0/0/256/0"))["display"]["cb4"]["reason_name"] == "Vig"
+for invalid in ("fb_cb4=0/0/0/0/0/18446744073709551616", "fb_cb4=0/0/0/0/0",
+                "ykb_tlmm=4294967296/0/0/0", "ykb_tlmm=0/0/0/0 ykb_tlmm=0/0/0/0"):
+    assert summary(mapped + beat(61, invalid))["tick"] is None
+
 # Exercise both CLI inputs and the reader's real CRC and prior-slot selection.
 def run(*opts, stdin=b""):
     return json.loads(subprocess.check_output([sys.executable, "-B", str(cli), *opts], input=stdin))
@@ -159,4 +199,4 @@ with TemporaryDirectory() as tmp:
     assert run("--snapshot", source)["snapshot"] == 17
     source.write_bytes(decoded)
     assert run("--decoded", source) == run(stdin=decoded)
-print("PASS native IO evidence, edge balance, IRQ fallback, timing/flip/GOP, resets, redaction and CRC")
+print("PASS native IO evidence, edge balance, TLMM IRQ, CB4/VIG, timing/flip/GOP, resets, redaction and CRC")

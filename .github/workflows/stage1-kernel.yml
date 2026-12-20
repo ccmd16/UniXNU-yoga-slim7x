@@ -2,9 +2,14 @@ name: Yoga Slim 7x (macOS 27.3 USB root ESP)
 
 on:
   push:
-    branches: [codex/yoga-83ed-gpio67-mdss, codex/yoga-83ed-input-lifecycle, main, codex/yoga-xr10-resume, codex/yoga-input-next, lab/yoga-internal-input-2424, lab/yoga-native-keyboard-source, lab/yoga-shared-legacy-pointer]
+    branches: [feat/yoga83ed-tlmm-dpu-smmu, main, codex/yoga-xr10-resume, codex/yoga-input-next, lab/yoga-internal-input-2424, lab/yoga-native-keyboard-source, lab/yoga-shared-legacy-pointer]
   workflow_dispatch:
     inputs:
+      native_link_only:
+        description: Verify the paired Yoga drivers without packaging the ESP
+        required: false
+        type: boolean
+        default: false
       boot_profile:
         description: Verified default or opt-in 2424 input/display experiment
         required: true
@@ -32,18 +37,17 @@ permissions:
   contents: read
 
 env:
-  # One fast-forward from the pinned prior driver revision. Stop after
-  # the fileset and NativeMetal links. No Data, account, ESP or kernel upload.
-  YOGA_NATIVE_LINK_ONLY: ${{ github.ref == 'refs/heads/codex/yoga-83ed-gpio67-mdss' }}
-  YOGA_KEYBOARD_SOURCE_AUDIT: ${{ (github.event_name == 'workflow_dispatch' && inputs.keyboard_source_audit) || (github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == 'd095a02e7f1ee73b279bda03bc4eeea0cebb0ccd' && !github.event.deleted) || (github.event_name == 'push' && !github.event.deleted && !github.event.forced && ((github.ref == 'refs/heads/codex/yoga-83ed-input-lifecycle' && !github.event.created && github.event.before == '2438f435fc2202c5f31c13b6185d2482ade2ee9d') || (github.ref == 'refs/heads/codex/yoga-83ed-gpio67-mdss' && !github.event.created && github.event.before == '773bd66b626632e83eb1d48fd86cd4922f349682'))) }}
-  YOGA_KEYBOARD_OWNED_LINK: ${{ github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == 'd095a02e7f1ee73b279bda03bc4eeea0cebb0ccd' && !github.event.deleted || (github.event_name == 'push' && !github.event.deleted && !github.event.forced && ((github.ref == 'refs/heads/codex/yoga-83ed-input-lifecycle' && !github.event.created && github.event.before == '2438f435fc2202c5f31c13b6185d2482ade2ee9d') || (github.ref == 'refs/heads/codex/yoga-83ed-gpio67-mdss' && !github.event.created && github.event.before == '773bd66b626632e83eb1d48fd86cd4922f349682'))) }}
+  # Both pushes and manual runs of the Yoga branch use the same paired drivers.
+  YOGA_NATIVE_LINK_ONLY: ${{ github.ref == 'refs/heads/feat/yoga83ed-tlmm-dpu-smmu' && github.event_name == 'workflow_dispatch' && inputs.native_link_only }}
+  YOGA_KEYBOARD_SOURCE_AUDIT: ${{ github.ref == 'refs/heads/feat/yoga83ed-tlmm-dpu-smmu' || (github.event_name == 'workflow_dispatch' && inputs.keyboard_source_audit) || (github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source') }}
+  YOGA_KEYBOARD_OWNED_LINK: ${{ github.ref == 'refs/heads/feat/yoga83ed-tlmm-dpu-smmu' || (github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source') }}
   HOMEBREW_NO_AUTO_UPDATE: 1
   HOMEBREW_NO_INSTALL_CLEANUP: 1
   HOMEBREW_NO_ENV_HINTS: 1
 
 jobs:
   build-stage1-esp:
-    if: ${{ github.ref != 'refs/heads/lab/yoga-shared-legacy-pointer' && (inputs.pointer_audit == '' || inputs.pointer_audit == 'off') && (github.event_name != 'push' || github.ref != 'refs/heads/lab/yoga-native-keyboard-source' || (github.event_name == 'push' && github.ref == 'refs/heads/lab/yoga-native-keyboard-source' && github.event.before == 'd095a02e7f1ee73b279bda03bc4eeea0cebb0ccd' && !github.event.deleted)) && ((github.ref != 'refs/heads/codex/yoga-83ed-input-lifecycle' && github.ref != 'refs/heads/codex/yoga-83ed-gpio67-mdss') || (github.event_name == 'push' && !github.event.deleted && !github.event.forced && ((github.ref == 'refs/heads/codex/yoga-83ed-input-lifecycle' && !github.event.created && github.event.before == '2438f435fc2202c5f31c13b6185d2482ade2ee9d') || (github.ref == 'refs/heads/codex/yoga-83ed-gpio67-mdss' && !github.event.created && github.event.before == '773bd66b626632e83eb1d48fd86cd4922f349682')))) }}
+    if: ${{ github.ref != 'refs/heads/lab/yoga-shared-legacy-pointer' && (inputs.pointer_audit == '' || inputs.pointer_audit == 'off') && ((github.event_name == 'push' && !github.event.deleted && !github.event.forced) || (github.event_name == 'workflow_dispatch' && (!inputs.native_link_only || github.ref == 'refs/heads/feat/yoga83ed-tlmm-dpu-smmu'))) }}
     runs-on: macos-26
     timeout-minutes: 240
     steps:
@@ -58,21 +62,7 @@ jobs:
         with:
           path: UniXNU-yoga-slim7x
           persist-credentials: false
-          fetch-depth: 2
-
-      - name: Require the reviewed 132 source for the paired RAM test release
-        if: github.ref == 'refs/heads/codex/yoga-83ed-input-lifecycle'
-        working-directory: UniXNU-yoga-slim7x
-        run: |
-          set -euo pipefail
-          test "$YOGA_KEYBOARD_SOURCE_AUDIT" = true
-          test "$YOGA_KEYBOARD_OWNED_LINK" = true
-          test "$YOGA_NATIVE_LINK_ONLY" = false
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git show -s --format=%P HEAD)" = "773bd66b626632e83eb1d48fd86cd4922f349682"
-          git diff --exit-code --no-ext-diff HEAD^ HEAD -- . \
-            ':(exclude).github/workflows/stage1-kernel.yml' \
-            ':(exclude)tests/yoga-stock-pointer-workflow.py' ':(exclude)porting.toml'
+          fetch-depth: 1
 
       - name: Check out ccmd16/UniXNU
         uses: actions/checkout@v4
@@ -144,6 +134,11 @@ jobs:
           python3 tests/yoga-qup0-adt.py
           python3 tests/yoga-native-adt.py ../UniXNU
           python3 tests/yoga-native-link.py --self-test
+          python3 tests/yoga-stock-pointer-workflow.py
+          for suite in yoga-dpu-smmu yoga-vig-scanout; do
+            clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Ipackage/yoga-dpu "tests/$suite.cpp" -o "$RUNNER_TEMP/$suite"
+            "$RUNNER_TEMP/$suite"
+          done
           clang++ -std=c++17 -O2 -Wall -Wextra -Werror tests/yoga-mdss-dma.cpp -o "$RUNNER_TEMP/check-boot-dma"
           "$RUNNER_TEMP/check-boot-dma"
           clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Ipackage/yoga-input-lab \
@@ -275,11 +270,11 @@ jobs:
             --unixnu-root UniXNU --tree "$UNIXNU_OUT_DIR/tree" \
             --donor yoga-keyboard-donor --out "$RUNNER_TEMP/yoga-keyboard-source-audit" --registrar-source-audit \
             --hid-slot-fixture "$GITHUB_WORKSPACE/display-reference/scripts/hid-device-26C5035r.json"
-          if [[ "$YOGA_KEYBOARD_OWNED_LINK" == true && "$GITHUB_REF" != "refs/heads/codex/yoga-83ed-input-lifecycle" && "$GITHUB_REF" != "refs/heads/codex/yoga-83ed-gpio67-mdss" ]]; then set -- "$@" --owned-provider; fi
+          if [[ "$YOGA_KEYBOARD_OWNED_LINK" == true && "$GITHUB_REF" == "refs/heads/lab/yoga-native-keyboard-source" ]]; then set -- "$@" --owned-provider; fi
           "$@"
 
       - name: Compile shared owner and both publishers against the same XNU objects
-        if: (github.ref == 'refs/heads/codex/yoga-83ed-input-lifecycle' || github.ref == 'refs/heads/codex/yoga-83ed-gpio67-mdss')
+        if: github.ref == 'refs/heads/feat/yoga83ed-tlmm-dpu-smmu'
         run: |
           set -euo pipefail
           python3 UniXNU-yoga-slim7x/tools/build-yoga-hid-profile-object.py \
@@ -329,28 +324,28 @@ jobs:
           cmp "$shadow/ArmCpu.cpp" "$arm/ArmCpu.cpp"
           board="$GITHUB_WORKSPACE/UniXNU-yoga-slim7x"
           python3 "$board/tests/yoga-tlmm-pinned.py" "$shadow/ArmCpu.cpp"
-          report_sha domain-header "$board/package/yoga-input-lab/YogaArmCpuDomain.h" 942fc808d8d3aa7ad2b4aa27d8795cd1ceedb0ce3e9d13e157e55d370e1b1dcb
+          report_sha domain-header "$board/package/yoga-input-lab/YogaArmCpuDomain.h" b6b071cd2daa3e067ca4517dee73b4bffaa8f3644437b018b0b13a234ef8ca2f
           git -C "$shadow" apply --no-index --check "$patchdir/yoga-tlmm-gpio67.patch"
           git -C "$shadow" apply --no-index "$patchdir/yoga-tlmm-gpio67.patch"
-          report_sha gpio67-replay "$shadow/ArmCpu.cpp" 5400b5198e4fd72d6b3b0e9cf87a008b151176b80480308cadeb7585c10dea0e
+          report_sha gpio67-replay "$shadow/ArmCpu.cpp" 529d01ff755ed197a4fa71548dc412f1dca962ac7aa6022ba4ff73018f9cfb7b
           git -C "$arm" apply --check "$patchdir/yoga-tlmm-gpio67.patch"
           git -C "$arm" apply "$patchdir/yoga-tlmm-gpio67.patch"
           test ! -e "$arm/YogaArmCpuDomain.h"
           cp "$board/package/yoga-input-lab/YogaArmCpuDomain.h" "$arm/"
-          report_sha gpio67-header "$arm/YogaArmCpuDomain.h" 942fc808d8d3aa7ad2b4aa27d8795cd1ceedb0ce3e9d13e157e55d370e1b1dcb
-          report_sha gpio67-checkout "$arm/ArmCpu.cpp" 5400b5198e4fd72d6b3b0e9cf87a008b151176b80480308cadeb7585c10dea0e
+          report_sha gpio67-header "$arm/YogaArmCpuDomain.h" b6b071cd2daa3e067ca4517dee73b4bffaa8f3644437b018b0b13a234ef8ca2f
+          report_sha gpio67-checkout "$arm/ArmCpu.cpp" 529d01ff755ed197a4fa71548dc412f1dca962ac7aa6022ba4ff73018f9cfb7b
           cmp "$shadow/ArmCpu.cpp" "$arm/ArmCpu.cpp"
           YOGA_OWNED_QUP0_BUILD=1 YOGA_INERT_KEYBOARD_AUDIT="$audit" ./unixnu build kernel --skip-prelink
           ./unixnu build prelink
           python3 ../UniXNU-yoga-slim7x/tools/check-yoga-root-alignment.py "$fileset"
           python3 "$tool" verify --owned --audit "$audit" --fixture "$fixture" --fileset "$fileset"
-          if [[ "$GITHUB_REF" == refs/heads/codex/yoga-83ed-input-lifecycle ]]; then
+          if [[ "$GITHUB_REF" == refs/heads/feat/yoga83ed-tlmm-dpu-smmu ]]; then
             python3 - "$audit/link-report.json" "$board/tests/yoga-native-link.py" <<'PY'
           import json, runpy, sys
           contract = runpy.run_path(sys.argv[2])
           with open(sys.argv[1]) as f:
               contract["check_contract"](json.load(f), contract["CONTRACT"])
-          print("Verified #132 Paired input, GPIO67, MDSS and all three GPU producer entries")
+          print("Verified paired input, GPIO67, MDSS and all three GPU producer entries")
           PY
           fi
 
@@ -511,10 +506,14 @@ jobs:
           find UniXNU/out -path '*/logs/*.log' -exec cp {} stage1-out/logs/ \; || true
 
       - name: Seal temporary account image for its local recipient
-        if: github.ref == 'refs/heads/codex/yoga-83ed-input-lifecycle'
+        if: github.ref == 'refs/heads/feat/yoga83ed-tlmm-dpu-smmu' && env.YOGA_NATIVE_LINK_ONLY != 'true'
         env:
           YOGA_RECIPIENT: ${{ vars.YOGA_EPHEMERAL_E94F5B93704E }}
         run: |
+          if [[ -z "$YOGA_RECIPIENT" ]]; then
+            echo '::warning::No ESP recipient configured. Keeping the paired image on the ephemeral runner only.'
+            exit 0
+          fi
           set -euo pipefail
           python3 -m venv "$RUNNER_TEMP/seal-env"
           py="$RUNNER_TEMP/seal-env/bin/python3"
@@ -522,11 +521,11 @@ jobs:
           "$py" UniXNU-yoga-slim7x/tools/yoga-test-esp.py stage1-out/yoga-slim7x-usb-root-esp.zip
 
       - name: Upload the USB root ESP
-        if: ${{ env.YOGA_NATIVE_LINK_ONLY != 'true' && (env.YOGA_KEYBOARD_SOURCE_AUDIT != 'true' || env.YOGA_KEYBOARD_OWNED_LINK == 'true') }}
+        if: ${{ env.YOGA_NATIVE_LINK_ONLY != 'true' && (github.ref != 'refs/heads/feat/yoga83ed-tlmm-dpu-smmu' || vars.YOGA_EPHEMERAL_E94F5B93704E != '') && (env.YOGA_KEYBOARD_SOURCE_AUDIT != 'true' || env.YOGA_KEYBOARD_OWNED_LINK == 'true') }}
         uses: actions/upload-artifact@v4
         with:
           name: yoga-slim7x-usb-root-esp
-          path: ${{ github.ref == 'refs/heads/codex/yoga-83ed-input-lifecycle' && 'stage1-out/yoga-slim7x-usb-root-esp.sealed' || 'stage1-out/yoga-slim7x-usb-root-esp.zip' }}
+          path: ${{ github.ref == 'refs/heads/feat/yoga83ed-tlmm-dpu-smmu' && 'stage1-out/yoga-slim7x-usb-root-esp.sealed' || 'stage1-out/yoga-slim7x-usb-root-esp.zip' }}
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
@@ -550,11 +549,10 @@ jobs:
           retention-days: 7
 
 
-  # Rearm only the first ordinary fast-forward from the exact failed #106
-  # preflight revision. Creation, deletion, force pushes and later updates cannot
-  # auto-run this lane. ESP is always excluded; link-contract is manual only.
+  # Keep the pointer audit separate from the paired ESP and require a
+  # manual selection for its link contract.
   pointer-stock:
-    if: ${{ github.ref == 'refs/heads/lab/yoga-shared-legacy-pointer' && ((github.event_name == 'push' && !github.event.created && !github.event.deleted && !github.event.forced && github.event.before == '9da5cfcaedfc886fd39e04721829919ad803f701') || (github.event_name == 'workflow_dispatch' && (inputs.pointer_audit == 'stock-only' || inputs.pointer_audit == 'link-contract') && !inputs.keyboard_source_audit && inputs.boot_profile == 'default')) }}
+    if: ${{ github.ref == 'refs/heads/lab/yoga-shared-legacy-pointer' && ((github.event_name == 'push' && !github.event.deleted && !github.event.forced) || (github.event_name == 'workflow_dispatch' && (inputs.pointer_audit == 'stock-only' || inputs.pointer_audit == 'link-contract') && !inputs.keyboard_source_audit && inputs.boot_profile == 'default')) }}
     name: Read stock legacy-pointer selectors
     runs-on: macos-26
     timeout-minutes: 75

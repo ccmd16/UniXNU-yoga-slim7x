@@ -54,15 +54,15 @@ def main():
     if (bus.props["ranges"].data != original.props["ranges"].data or
             len(bus.props["ranges"].data) != 24 or
             any(key in props for props in (keyboard, display) for key in ("reg", "ranges")) or
-            struct.unpack("<6I", keyboard["yoga-keyboard-irq-domain"].data) != (2, 67, 8, 208, 88, 563) or
-            struct.unpack("<2Q", keyboard["yoga-keyboard-pdc-ap"].data) != (0xb220000, 0x2000) or
-            struct.unpack("<3I", keyboard["yoga-keyboard-pdc-owner"].data) != (88, 2, 24) or
+            struct.unpack("<4I", keyboard["yoga-keyboard-irq-domain"].data) != (3, 67, 8, 208) or
+            any("pdc" in k for k in keyboard) or
             struct.unpack("<3I", keyboard["yoga-legacy-pointer-hid"].data) != (0x2c, 0x20, 3) or
             struct.unpack("<5I", display["dpu-topology"].data) != (1, 3, 5, 0, 1) or
             display["compatible"].data != b"lenovo,yoga-slim7x-mdss\0" or
             struct.unpack("<6Q", display["yoga-mdss-mmio"].data) != (
                 0xae01000, 0x8f000, 0xaea0000, 0x200, 0xaea0400, 0xc00) or
             struct.unpack("<4Q", display["mdss-clock-ro"].data) != (0xaf08000, 0x2000, 0x127000, 0x1000) or
+            struct.unpack("<2Q", display["mdss-smmu-cb4"].data) != (0x15084000, 4096) or
             struct.unpack("<2I", display["mdss-stream"].data) != (0x1c00, 2)):
         raise SystemExit("generated board overlay does not match Yoga 83ED")
     base = tools["compose_kernel_args"](board["payload"], True, tools["KEYBOARD_LAB_PROFILE"])

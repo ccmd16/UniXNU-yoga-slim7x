@@ -4,6 +4,7 @@
 #define YOGA_SCANOUT_TEST 1
 #define YOGA_DPU_BUFFER_FIXTURE 1
 #define YOGA_DMA_WINDOW_FIXTURE 1
+#define YOGA_CB4_TEST 1
 #include "yoga-dpu-hamoa.cpp"
 #include <new>
 #include "../yoga-display/YogaPanelSession.h"
@@ -17,7 +18,7 @@ using vm_size_t=uintptr_t;
 using IOPMDriverAssertionID=uint64_t;
 constexpr unsigned kIOMapAnywhere=2,kIOMapReadOnly=flags.readOnly,kIOMapCacheMask=flags.cacheMask,
     kIOMapInhibitCache=flags.inhibitCache,kIOMemoryMapperNone=flags.mapperNone,kIODirectionOut=4,
-    kIODMAMapReadAccess=1,kIOMemoryIncoherentIOStore=2,
+    kIODMAMapReadAccess=1,kIOMemoryIncoherentIOStore=2,kIODirectionInOut=6,
     kIOPMDriverAssertionPreventSystemIdleSleepBit=2,kIOPMDriverAssertionLevelOn=255,
     kIOMessageSystemWillSleep=1,kIOMessageSystemWillPowerOff=2,kIOMessageSystemWillRestart=3,
     kIOMessageSystemPagingOff=4,gIODTPlane=0,kIOReturnSuccess=0,PAGE_SIZE=4096;
@@ -152,9 +153,32 @@ unsigned ioReads,mmuReads;
 const volatile uint32_t *readFault;
 unsigned denyNth, faultReads, faultAt;
 unsigned crossedFrame,crossedAgain,frameReads,gdscDrop,gdscReads;
+constexpr unsigned counter=(kDpuIntf5Off+0xa8)/4;
+bool rejectCounter,cbGranted;
+unsigned enables,commits,leafCleans;
+alignas(4096) static uint64_t tableMemory[82*512];
+static bool yoga_cb4_test_clean(const void *p,unsigned n) {
+    assert(uintptr_t(p)>=uintptr_t(tableMemory) &&
+           uintptr_t(p)+n<=uintptr_t(tableMemory)+66*4096);
+    if(n!=66*4096) {assert(n<=65536);++leafCleans;}
+    return true;
+}
 extern "C" bool yoga_safe_mmio_wr32(volatile uint32_t *p,uint32_t value,uint64_t *esr) {
     assert(board.isOpen(&fb) && powerRoot.level && priority.fn);
-    assert(p==rig.mdp+first || p==rig.mdp+second || (p==rig.mdp+flush && value==3));
+    if(p==rig.mdp+counter) {
+        assert(value==3 && (*p&3)!=3);
+        ++enables;
+        if(!rejectCounter) *p=value;
+        return true;
+    }
+    if(cbGranted && uintptr_t(p)>=uintptr_t(smmu[2]) && uintptr_t(p)<uintptr_t(smmu[2])+4096) {
+        if(p==smmu[2]+0x58/4) *p&=~value;
+        else *p=value;
+        return true;
+    }
+    assert(p==rig.mdp+first || p==rig.mdp+second || (p==rig.mdp+flush && value==3) ||
+           (cbGranted && (p==rig.mdp+0x4030/4 || p==rig.mdp+0x6030/4)));
+    if(p==rig.mdp+flush) ++commits;
     // The old GOP must already show the latched frame before the FIRST
     // address store, even when a stop races with the next swap.
     if(mustPublish && p==rig.mdp+first && value==boot)
@@ -229,7 +253,7 @@ struct IODeviceMemory:OSObject {
         ++maps;
         auto *m=new IOMemoryMap;
         m->pa=pa;m->len=len;m->opts=opts;
-        if(pa!=0xae01000) assert(opts&kIOMapReadOnly);
+        if(pa!=0xae01000 && !(cbGranted && pa==0x15084000)) assert(opts&kIOMapReadOnly);
         switch(pa) {
         case 0xae01000:m->va=uintptr_t(rig.mdp);break;
         case 0xaea0000:m->va=uintptr_t(rig.edp);break;
@@ -249,13 +273,19 @@ unsigned allocated,wired;
 bool badPage,aliasPage;
 struct IOBufferMemoryDescriptor:OSObject {
     unsigned index;
-    bool prepared=false;
+    bool prepared=false,table=false,producer=false;
     static IOBufferMemoryDescriptor *allocate() {
         assert(allocated<3);
         auto *p=new IOBufferMemoryDescriptor;p->index=allocated++;
         return p;
     }
     static IOBufferMemoryDescriptor *inTaskWithOptions(void *t,unsigned,uint64_t n,uint64_t align) {
+        if(cbGranted) {
+            assert(t==kernel_task && n==sizeof(tableMemory) && align==4096);
+            auto *p=new IOBufferMemoryDescriptor;
+            p->table=true;
+            return p;
+        }
         assert(t==kernel_task && n==kBytes && align==4096);return allocate();
     }
     static IOBufferMemoryDescriptor *withAddressRange(uint64_t p,uint64_t n,unsigned o,void *t) {
@@ -279,8 +309,13 @@ struct IOBufferMemoryDescriptor:OSObject {
         }
         return v;
     }
-    unsigned getLength() {return kBytes;}
+    unsigned getLength() {return table?sizeof(tableMemory):kBytes;}
     uint64_t getPhysicalSegment(uint64_t off,uint64_t *span,unsigned mask) {
+        if(table || producer) {
+            assert(mask==kIOMemoryMapperNone && off<getLength() && prepared);
+            *span=getLength()-off;
+            return (table?0x8a0000000ull:0x920000000ull+index*dmaStride)+off;
+        }
         assert(mask==kIOMemoryMapperNone && off<kBytes && prepared);
         *span=kBytes-off;
         if(index==1 && badPage && off==4096) return uint64_t(1)<<33;
@@ -289,12 +324,19 @@ struct IOBufferMemoryDescriptor:OSObject {
     }
     int prepare(unsigned) {assert(!prepared);prepared=true;++wired;return 0;}
     int complete(unsigned) {assert(prepared);prepared=false;--wired;return 0;}
-    void *getBytesNoCopy() {assert(prepared);return output[index];}
+    void *getBytesNoCopy() {assert(prepared);if(table) return tableMemory;return output[index];}
     int performOperation(unsigned op,unsigned off,unsigned len) {
         assert(op==kIOMemoryIncoherentIOStore && !off && len==kBytes && prepared);
         ++cacheStores;return badSync?-1:0;
     }
-    void release() override {assert(!prepared && index+1==allocated);--allocated;delete this;}
+    void release() override {
+        if(table || producer) {
+            OSObject::release();
+            if(!refs) {assert(table && !prepared);delete this;}
+            return;
+        }
+        assert(!prepared && index+1==allocated);--allocated;delete this;
+    }
 };
 using IOMemoryDescriptor=IOBufferMemoryDescriptor;
 bool mapperAttached,unmapFailed;
@@ -337,6 +379,8 @@ OSObject *IORegistryEntry::getProperty(const char *key) {
         PROPERTY("yoga-mdss-mmio",BootMode::blocks)
         PROPERTY("mdss-clock-ro",BootMode::clocks)
         PROPERTY("mdss-smmu-ro",geometry)
+        static constexpr uint64_t writable[]={0x15084000,4096};
+        if(cbGranted) {PROPERTY("mdss-smmu-cb4",writable)}
     }
 #undef PROPERTY
     return nullptr;
@@ -505,8 +549,9 @@ void clockChecks() {
     // The order is the hardware read whitelist. In particular a failed
     // MMIO access must never be mistaken for an idle, retryable branch.
     struct Probe {uint32_t *word; Gate gate;};
+    disp[6]=0; // The firmware does not use the MDP LUT branch.
     const Probe branches[]={{gcc+3,Gate::GccHfAxi}, {disp+0xa8/4,Gate::Ahb},
-        {disp+3,Gate::Mdp}, {disp+6,Gate::MdpLut}, {disp+9,Gate::Vsync},
+        {disp+3,Gate::Mdp},
         {disp+0x98/4,Gate::Dp3Link}, {disp+0x9c/4,Gate::Dp3Intf}, {disp+0x94/4,Gate::Dp3Pixel0}};
     unsigned n=1;
     for(const auto &b:branches) {
@@ -523,9 +568,15 @@ void clockChecks() {
         };
         readFault=b.word;single(Why::Read);readFault=nullptr;
         *b.word=UINT32_MAX;single(Why::Read);
-        // An ON FSM or HWCG flag is insufficient without the enable.
-        *b.word=0xa0000002;single(Why::NotEnabled);
-        assert(((bootPanel.clockStatus()>>12)&63)==0x2a);
+        if(b.gate<Gate::Dp3Link) {
+            *b.word=0xa0000002;single(Why::NotEnabled);
+            assert(((bootPanel.clockStatus()>>12)&63)==0x2a);
+        } else for(unsigned state:{0u,0xa0000000u}) {
+            *b.word=state;
+            adopt();wakeTimer.fire();
+            assert(wakeTimer.armed==1020 && (bootPanel.clockStatus()&BootMode::Dp3Shared));
+            bootPanel.stop();clean();
+        }
         // HWCG applies only to GCC. A different FSM must not pass.
         *b.word=b.gate==Gate::GccHfAxi?0x90000001:0x90000003;
         const auto mappings=IODeviceMemory::maps;
@@ -557,14 +608,30 @@ void clockChecks() {
     adopt();wakeTimer.fire();
     assert((bootPanel.clockStatus()&slots)==(1u<<26));
     dmaFault=None;readFault=nullptr;clean();
-    // A disabled timing counter is never enabled by this driver. Preserve
-    // the failed registration reason even after its monitor is detached.
-    const auto count=(kDpuIntf5Off+0xa8u)/4;
-    rig.mdp[count]=0;adopt();wakeTimer.fire();clean();
-    assert(rig.mdp[count]==0 && mmuReads==before && cause()==Resource::NoCounter);
+    for(auto state:{0u,0x80000001u,UINT32_MAX}) {
+        disp[9]=state;
+        adopt();wakeTimer.fire();
+        const auto bit=state==UINT32_MAX?BootMode::VsyncRead:BootMode::VsyncOff;
+        assert(wakeTimer.armed==1020 && (bootPanel.clockStatus()&bit) && !enables);
+        bootPanel.stop();clean();
+    }
+    disp[9]=1;
+    readFault=disp+9;faultReads=0;
+    adopt();wakeTimer.fire();
+    assert(wakeTimer.armed==1020 && (bootPanel.clockStatus()&BootMode::VsyncRead) && faultReads==1);
+    bootPanel.stop();clean();readFault=nullptr;
+    rig.mdp[counter]=0;rejectCounter=true;adopt();wakeTimer.fire();clean();
+    assert(!rig.mdp[counter] && enables==1 && mmuReads==before && cause()==Resource::NoCounter);
     assert(((bootPanel.clockStatus()>>20)&31u)==1+unsigned(Status::CountersOff));
-    rig.mdp[count]=3;
-    puts("PASS MDSS: GDSC bracket, 8 gated branches, no-vote/fault refusals, deferred probe, DP3 cause");
+    rejectCounter=false;
+    for(auto start:{0u,1u,2u}) {
+        rig.mdp[counter]=start;
+        adopt();wakeTimer.fire();
+        assert(rig.mdp[counter]==3 && wakeTimer.armed==1020 && (bootPanel.clockStatus()&BootMode::CounterEnabled));
+        bootPanel.stop();clean();
+    }
+    assert(enables==4);
+    puts("PASS MDSS: advisory VSYNC, live DP3, GDSC, guarded INTF5 enable and readback");
 }
 void settledBoot() {
     const auto before=mmuReads;
@@ -676,7 +743,7 @@ void lostGate() {
     constexpr unsigned count=(kDpuIntf5Off+0xa8u)/4;
     for(const auto index:{count,first,second,flush}) {
         readFault=rig.mdp+index;
-        denyNth=index==count?4:(index==flush?1:2);
+        denyNth=index==count?5:(index==flush?1:2);
         faultAt=faultReads=0;
         activate();
         assert(faultAt==ioReads && faultReads==denyNth && cause()==Resource::WrongDisplay);
@@ -686,6 +753,82 @@ void lostGate() {
     denyNth=0;
     readFault=nullptr;
     printf("PASS MDSS: all %u acquisition gate failures, DP3, CTL and both VIG read faults stop I/O\n",checks);
+}
+void directScanout() {
+    cbGranted=true;
+    smmu[0][10]=0x5522;
+    disp[9]=0x80000000;
+    rig.mdp[counter]=0;
+    rig.mdp[flush]=1;
+    adopt();warm();
+    assert(phase()==Resource::WaitingPower && wakeTimer.armed==1 && !wired);
+    rig.edge();
+    wakeTimer.fire();
+    assert(wired==1 && smmu[2][0]==0x61 && !bootPanel.nativeCB() && wakeTimer.armed==52);
+    for(unsigned i=0;i<3;++i) rig.edge();
+    wakeTimer.fire();
+    assert(bootPanel.nativeCB() && phase()==Resource::Native && !Queue::attached());
+    assert((bootPanel.clockStatus()&BootMode::CounterEnabled) && (bootPanel.clockStatus()&BootMode::VsyncOff));
+    struct Sample {uint32_t cbMaps,cbFlips,cbRestores,cbFsr,cbReason;uint64_t cbFar;} s{};
+    OSObject surfaces[2];
+    IOMemoryDescriptor frames[2];
+    for(unsigned i=0;i<2;++i) {frames[i].producer=true;frames[i].index=i;}
+    auto submit=[&](unsigned i,bool valid=true){
+        return bootPanel.presentCB(&frames[i],&surfaces[i],0,true,&valid,
+                                    [](void *p) {return *static_cast<bool *>(p);});
+    };
+    auto before=commits;
+    assert(submit(0,false)==Direct::Retry && commits==before && surfaces[0].refs==1);
+    assert(submit(0)==Direct::Pending && commits==before+1 && surfaces[0].refs==2);
+    assert(wired==2 && leafCleans==1 && rig.mdp[first]==0x10000000 && rig.mdp[first]==rig.mdp[second]);
+    assert(submit(0)==Direct::Pending && bootPanel.pendingCB());
+    rig.mdp[flush]=2;
+    assert(bootPanel.pendingCB());
+    rig.edge();
+    assert(!bootPanel.pendingCB() && submit(0)==Direct::Visible && surfaces[0].refs==2);
+    for(unsigned i=0;i<8;++i) assert(submit(0)==Direct::Visible);
+    bootPanel.sample(s);
+    assert(s.cbMaps==1 && s.cbFlips==1 && !s.cbRestores && !s.cbReason && !s.cbFsr);
+    assert(commits==before+1 && leafCleans==1 && surfaces[0].refs==2);
+    rig.mdp[flush]=1;
+    assert(submit(1)==Direct::Pending && bootPanel.pendingCB() && commits==before+1);
+    rig.edge();
+    assert(!bootPanel.pendingCB() && submit(1)==Direct::Pending && commits==before+2);
+    assert(surfaces[0].refs==2 && surfaces[1].refs==2 && wired==3);
+    rig.edge();wakeTimer.fire(); // owner timer completes without a new client call
+    assert(surfaces[0].refs==1 && surfaces[1].refs==2 && submit(1)==Direct::Visible);
+    assert(!bootPanel.firmwareCB() && bootPanel.pendingCB() && surfaces[1].refs==2);
+    rig.edge();
+    assert(!bootPanel.pendingCB() && bootPanel.firmwareCB() && surfaces[1].refs==1);
+    assert(submit(1)==Direct::Pending); // same slot, but GOP was restored
+    bootPanel.stop();
+    assert(phase()==Resource::Draining && wired==3 && surfaces[1].refs==2);
+    rig.edge();wakeTimer.fire();
+    assert(phase()==Resource::Draining && rig.mdp[first]==boot && wired==3);
+    rig.edge();wakeTimer.fire();clean();
+    bootPanel.sample(s);
+    assert(s.cbMaps==2 && s.cbFlips==2 && s.cbRestores==2 && !s.cbReason && !s.cbFsr);
+    assert(!smmu[2][0] && surfaces[1].refs==1 && frames[0].refs==1 && frames[1].refs==1);
+    freshBoot();
+    // A fault during the asynchronous identity test must restore CB4
+    // and publish FSR/FAR before any surface can be imported.
+    activate();
+    assert(!bootPanel.nativeCB() && wakeTimer.armed==52 && wired==1);
+    smmu[2][0x58/4]=4;
+    smmu[2][0x60/4]=0x12345000;
+    smmu[2][0x64/4]=1;
+    wakeTimer.fire();
+    clean();bootPanel.sample(s);
+    assert(cause()==Resource::NoDomain && !s.cbMaps && !s.cbFlips &&
+           s.cbFsr==4 && s.cbFar==0x112345000ull && s.cbReason==22 && !smmu[2][0]);
+    freshBoot();
+    activate();
+    wakeTimer.fire(); // time alone cannot validate three scan periods
+    assert(cause()==Resource::NoCounter && !smmu[2][0]);
+    freshBoot();
+    cbGranted=false;
+    disp[9]=1;
+    puts("PASS MDSS: real CB4 and dual VIG integration, pending/active, producer, timer and PM rollback");
 }
 int main() {
     consoleMapping.pa=boot;consoleMapping.len=kBytes;consoleMapping.va=uintptr_t(framebuffer);
@@ -717,6 +860,7 @@ int main() {
     fallback(Resource::NoDomain);
     assert((bootPanel.status()>>16)==DmaWindow::NotIdentity);
     smmu[2][0]=0;
+    directScanout();
     settledBoot();
     nativeAdmissionEdge();
     lostGate();
@@ -807,10 +951,10 @@ int main() {
     assert(cause()==Resource::NoCounter && !bootPanel.parked());
     clean();
     activate();
-    disp[0x94/4]=0;
+    disp[0x94/4]=0x80000000;
     dp3::observe(generation);
     assert(phase()==Resource::Quarantined && cause()==Resource::ClockOff && !rig.mdp[flush]);
-    assert((bootPanel.clockStatus()&0xfff)==0x4a && !wakeTimer.armed);
+    assert((bootPanel.clockStatus()&0xfff)==0x5a && !wakeTimer.armed);
     bootPanel.stop();clean();
     // A synchronous halt on the display gate cannot wait for itself.
     // Neither delayed wake nor a stale timer may re-read the controller.

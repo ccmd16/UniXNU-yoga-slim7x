@@ -133,10 +133,41 @@ with tempfile.TemporaryDirectory() as temp:
         if composition.count(old) != 1:
             raise SystemExit(f'Unexpected NativeMetal composition fixture near {old}')
         composition = composition.replace(old, new)
+    # Reuse the upstream PM4 decoder and pass builder. Inspect actual packets
+    # after a layered pass, a full single-layer begin, then a fast-chain begin.
+    at = src.index('        auto find_reg_in_slice = ')
+    clip_fixture = src[at:src.index('        const uint32_t gras_sc_reg = ', at)]
     check = root/'check.cpp'
     check.write_text('#define main upstream_main\n#include "pm4_a740_test.cpp"\n'
                      + '#undef main\n' + case + '\n' + linear
-                     + '\nvoid check_composition() {\n' + composition + '\n}\n' + r'''
+                     + '\nvoid check_composition() {\n' + composition + '\n}\n'
+                     + 'static void check_clip(uint32_t chip) {\n' + clip_fixture + r'''
+    nm::pm4::IbLimits lim{};
+    lim.emit_ib1_preamble=false;
+    lim.chip_id=chip;
+    nm::pm4::IbWriter w(lim);
+    assert(w.ensure_budget(8192u,0u,0u,NM_IB_SEG_CONTAINS_RENDER_PASS)==NM_EMIT_OK);
+    const unsigned layers[]={2,1,1,0};
+    unsigned begin[4],end[4];
+    for (unsigned i=0;i<4;++i) {
+        auto rp=make_1mrt_rp(0x1B0000000ULL,false,NM_LOAD_ACTION_LOAD,layers[i]);
+        rp.colors[0].size_bytes*=i==0?2:1;
+        begin[i]=w.word_count();
+        assert(nm::pm4::emit_sysmem_render_pass_begin_mrt(w,rp,nullptr,0u,false)==NM_EMIT_OK);
+        end[i]=w.word_count();
+        assert(nm::pm4::emit_sysmem_render_pass_end(w)==NM_EMIT_OK);
+    }
+    assert(end[2]-begin[2]<end[1]-begin[1]); // fast-chain exercised
+    nm::pm4::SegmentedBatch sb{};
+    assert(w.finish(sb)==NM_EMIT_OK);
+    for (unsigned i=0;i<4;++i) {
+        const auto clip=GRAS_CL_ARRAY_SIZE(A7XX,.gras_cl_array_size=(i==0?1u:0u));
+        uint32_t seen=~0u;
+        assert(find_reg_in_slice(sb.words,begin[i],end[i],clip.reg,&seen)==1);
+        assert(seen==clip.value);
+    }
+}
+
 // Upstream test_mesa_tu6_emit_flushes_barrier_and_gmem_epilogue_order
 // selects expectations by DISABLE_FAST_SYNC only. Independently decode
 // the producer's forced-split mode, including the X1-85, without editing
@@ -184,6 +215,7 @@ static void check_epilogue(uint32_t chip) {
 int main(int argc, char **argv) {
     check_composition();
     for (auto chip : {NM_ADRENO_X185_CHIP_ID, NM_ADRENO740_CHIP_ID, NM_ADRENO750_CHIP_ID}) {
+        check_clip(chip);
         check_epilogue(chip);
         for (bool fetch : {false, true}) {
             check_barrier(chip, fetch);
@@ -213,4 +245,5 @@ int main(int argc, char **argv) {
     subprocess.run([*run,'--yoga-only'], cwd=root,
                    env={**env, 'NATIVE_METAL_SPLIT_ALL_BARRIERS':'1'}, check=True)
     print('PASS: 54 Yoga SYSMEM and 9 GMEM cases on X1-85/A740/A750 across default, legacy and split')
+    print('PASS: SYSMEM GRAS_CL_ARRAY_SIZE layered, single, fast-chain and implicit single')
     print('PASS: upstream PM4 default and legacy. Forced split is Yoga-only (upstream single-WFI check).')

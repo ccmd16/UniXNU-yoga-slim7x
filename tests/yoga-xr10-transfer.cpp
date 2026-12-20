@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Execute the same transfer body as NativeLegacyDisplay::kickOnce. The fence
-// and mapping have already succeeded when the upstream caller gets here.
+// has completed. The CB4 entry runs before any CPU mapping.
 #include "../yoga-display/YogaXr10Frame.h"
 #if !defined(YOGA_TEST_UNPAIRED)
 #define YOGA_IOSURFACE_PROVIDER 1
@@ -17,7 +17,8 @@
 static unsigned queries,changeAt,unknownAt,resetAt;
 static void (*afterCapture)();
 extern "C" bool yoga_adreno_capture(const uint64_t *key,uint32_t *s,uint64_t *gen) {
-    assert(key && key[0]==0x300000 && key[1]==0x302000 && key[2]==0x303000 && key[3]==16384);
+    assert(key && key[0]==0x300000 && (key[3]==16384 || key[3]==yoga::xr10::planeBytes));
+    assert(key[1]==key[0]+((key[3]/2)&~4095ull) && key[2]==key[0]+key[3]-4096);
     ++queries;
     if(queries==2 && afterCapture) afterCapture();
     if(queries==unknownAt) return false;
@@ -25,6 +26,22 @@ extern "C" bool yoga_adreno_capture(const uint64_t *key,uint32_t *s,uint64_t *ge
     *gen=(queries==changeAt)?0x100000003ull:0x100000002ull;
     return true;
 }
+
+#if defined(YOGA_IOSURFACE_PROVIDER)
+#include "../yoga-dpu/YogaHamoaMdss.h"
+namespace yoga::dpu::hamoa {
+static Direct outcome;
+static unsigned submissions=0,restores=0;
+static bool cb4Active() {return true;}
+static bool cb4Firmware() {++restores;return true;}
+static Direct cb4Present(void *mem,void *surface,uint64_t skip,bool wide,
+                         void *ctx,bool (*current)(void *)) {
+    assert(mem && surface && !skip && wide);
+    ++submissions;
+    return current(ctx)?outcome:Direct::Retry;
+}
+}
+#endif
 
 namespace {
 using namespace yoga::xr10;
@@ -225,9 +242,70 @@ struct Display {
         assert(written==expectedBytes && shadowValid);
     }
 };
+
+#if defined(YOGA_IOSURFACE_PROVIDER)
+// Compile the paired display entry itself. The mock supplies the CTL
+// result only. The platform suite drives both VIGs against simulated MMIO.
+struct DirectDisplay:Display {
+    unsigned waits=0,taken=0,gop=0;
+    bool yogaCbRecheck=false;
+    bool yogaReserveDrain() {return true;}
+    void yogaWaitCB(const int *r,bool keep) {assert(r==request && keep);++waits;}
+    void noteScanTaken(const int *r,Backing *mem) {assert(r==request && mem==&backing);++taken;}
+    void OSSafeReleaseNULL(uint32_t *&p) {assert(!p);}
+    void submit() {
+        queries=0;
+        result=noReport;
+        uint32_t *source=nullptr;
+        constexpr bool xr10=true,slotBgra=false;
+        constexpr unsigned frameTicket=0,fenceTarget=42;
+        constexpr uint64_t allocation=planeBytes,skip=0;
+        const unsigned generation=epoch;
+        auto *memory=&backing;
+        auto *surface=&first;
+        yoga::ColourPlane colour{0,0,pitch,width,height,4};
+        yoga::producer::Snapshot yogaCaptured{42,42,4,2,0x100000002ull};
+        yoga::producer::Surface yogaSurfaceKey{{0x300000,0x300000+((planeBytes/2)&~4095ull),
+                                                0x300000+planeBytes-4096,planeBytes}};
+#define YOGA_DISPLAY_LINK 1
+#include "../yoga-display/YogaCapture.inc"
+#undef YOGA_DISPLAY_LINK
+        ++gop;
+    }
+};
+#endif
 }
 
 int main() {
+#if defined(YOGA_IOSURFACE_PROVIDER)
+    {
+        using namespace yoga::dpu::hamoa;
+        DirectDisplay d;
+        d.backing.size=planeBytes;
+        d.fenceSince=0;
+        outcome=Direct::Pending;
+        d.submit();
+        assert(d.waits==1 && !d.retired && !d.gop && !restores && !d.unstable);
+        outcome=Direct::Visible;
+        d.yogaCbRecheck=true;
+        d.submit();
+        d.submit();
+        assert(submissions==3 && d.retired==2 && d.taken==2 && !d.gop && !restores);
+        outcome=Direct::Blocked;
+        d.submit();
+        assert(d.result==kIOReturnNotReady && !d.gop && !restores && d.retired==2);
+        outcome=Direct::Gop;
+        d.submit();
+        assert(d.gop==1 && restores==1 && d.retired==2);
+        // A recycled allocation during a latch wait must recapture the writer.
+        d.backing.base+=4096;
+        d.yogaCbRecheck=true;
+        d.submit();
+        assert(d.unstable==1 && !d.yogaCbRecheck && !d.fenceCaptured && d.timer.calls==1);
+        assert(d.gop==1 && restores==1 && d.retired==2);
+        std::puts("PASS paired capture: pending and repeated visible heads never trigger GOP or early retirement");
+    }
+#endif
     {
         using namespace yoga::producer;
         auto loses=[](uint64_t start,uint64_t finish,Movement cause) {

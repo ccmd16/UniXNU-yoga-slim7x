@@ -203,9 +203,9 @@ def main():
     p.add_argument("--owned", action="store_true", help="require actual native provider and IRQ symbols")
     a = p.parse_args()
     REQUIRE(os.environ.get("GITHUB_ACTIONS") == "true" and
-            os.environ.get("GITHUB_REF") in ("refs/heads/lab/yoga-native-keyboard-source", "refs/heads/codex/yoga-83ed-input-lifecycle", "refs/heads/codex/yoga-83ed-gpio67-mdss"),
+            os.environ.get("GITHUB_REF") in ("refs/heads/lab/yoga-native-keyboard-source", "refs/heads/feat/yoga83ed-tlmm-dpu-smmu"),
             "inert prelink allowed only in isolated CI")
-    paired = os.environ.get("GITHUB_REF") in ("refs/heads/codex/yoga-83ed-input-lifecycle", "refs/heads/codex/yoga-83ed-gpio67-mdss")
+    paired = os.environ.get("GITHUB_REF") == "refs/heads/feat/yoga83ed-tlmm-dpu-smmu"
     if paired:
         pair = run_path(str(TERM / "yoga-paired-link.py"))
     audit = a.audit.resolve()

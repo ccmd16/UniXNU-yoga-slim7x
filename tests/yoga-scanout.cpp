@@ -10,6 +10,10 @@ class IOService {};
 class IOMemoryMap {};
 namespace yoga::dpu::hamoa {
 unsigned shutdowns=0,suspends=0,wakes=0;
+bool cbReady=true,cbWaiting=false;
+bool cb4Firmware(){return cbReady;}
+bool cb4Pending(){return cbWaiting;}
+bool cb4Active(){return true;}
 bool modeHeld(){return true;}
 void relinquishMode(IOService *d){assert(d);++shutdowns;}
 void logicalPower(IOService *d,IOMemoryMap *map,bool on) {
@@ -35,7 +39,7 @@ struct Display:IOService {
     using OSObject=Display;
     using NativeLegacyDisplay=Display;
     struct OriginalLegacySwapRequest {} a,b;
-    const OriginalLegacySwapRequest *head=&a;
+    const OriginalLegacySwapRequest *head=&a,*fenceFor=nullptr;
     bool primary=true, logicalPM=true, transferred=false, shadowValid=true;
     IOMemoryMap map;
     IOMemoryMap *bootMapping=&map;
@@ -486,6 +490,35 @@ void invalid(unsigned which) {
 }
 }
 int main() {
+    {
+        Display d;
+        cbWaiting=true;
+        d.yogaWaitCB(d.head,true);
+        d.tick();
+        assert(d.fenceFor==d.head && d.transferred && !d.retry && !d.done);
+        cbWaiting=false;
+        d.tick();
+        assert(d.fenceFor==d.head && !d.transferred && d.retry==1 && !d.done);
+        d.fenceFor=nullptr;
+        cbReady=false;
+        assert(d.yogaNeedFirmware(d.head) && d.transferred && !d.fenceFor);
+        cbReady=true;
+        d.tick();
+        assert(d.retry==2 && !d.errors && !d.transferred);
+        d.yogaWaitCB(d.head,true);
+        ++d.id;
+        d.tick();
+        assert(!d.fenceFor && !d.transferred && d.retry==2);
+        d.yogaWaitCB(d.head,true);
+        d.yogaCancelFlip();
+        assert(!d.fenceFor && !d.transferred && !d.drain.armed);
+        d.yogaWaitCB(d.head,true);
+        cbWaiting=true;
+        for(unsigned i=0;i<200;++i) d.tick();
+        cbWaiting=false;
+        assert(!d.fenceFor && !d.transferred && d.errors==1 && d.retry==2 && !d.done);
+        std::puts("PASS CB4 asynchronous latch, restore, stale head, cancellation and timeout");
+    }
     rotate();
     assert(yoga::scanout::read(Queued)==6 && yoga::scanout::read(Confirmed)==6);
     for(unsigned i=0;i<5;++i) {cancel(i); invalid(i);}

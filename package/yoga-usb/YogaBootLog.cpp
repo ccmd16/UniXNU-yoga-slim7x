@@ -27,6 +27,7 @@ extern "C" __attribute__((weak,noinline)) uint64_t yoga_poll_timing() { return 0
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_key_poll_snapshot() { return 0; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_key_sync_snapshot() { return 0; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_key_irq_snapshot() { return 0; }
+extern "C" __attribute__((weak,noinline)) uint64_t yoga_key_tlmm_snapshot() { return 0; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_key_hold_snapshot() { return UINT64_MAX; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_key_attention_snapshot() { return 0; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_key_recheck_snapshot() { return 0; }
@@ -276,6 +277,10 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
         literal("/"); decimal(display.washReturns);
         literal(" fb_flip="); decimal(display.flips[0]);
         for(unsigned i=1;i<5;++i) {literal("/"); decimal(display.flips[i]);}
+        // A staged mapping or a legacy backing flip is not a CB4 latch.
+        literal(" fb_cb4="); decimal(display.cbMaps); literal("/"); decimal(display.cbFlips);
+        literal("/"); decimal(display.cbRestores); literal("/"); decimal(display.cbFsr);
+        literal("/"); decimal(display.cbReason); literal("/"); decimal(display.cbFar);
         if(display.nativeCostValid) {
             literal(" fb_native="); decimal(display.nativeCost[0]);
             for(unsigned i=1;i<6;++i) {literal("/"); decimal(display.nativeCost[i]);}
@@ -383,14 +388,12 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
             literal(" ykb_tail="); decimal(at>>48);
         }
         const auto irq=yoga_key_irq_snapshot();
+        const auto tlmm=yoga_key_tlmm_snapshot();
         const auto recheck=yoga_key_recheck_snapshot();
-        if(recheck) {
-            literal(" ykb_recheck="); decimal(recheck&65535);
-            literal("/"); decimal((recheck>>16)&65535);
-            literal("/"); decimal((recheck>>32)&65535);
-            literal("/"); decimal((recheck>>48)&255);
-            literal("/"); decimal(recheck>>56);
-        }
+        // The child count in ykb_irq saturates at 65535. Keep both full
+        // 32-bit counters and identify the TLMM layout even before the first IRQ.
+        literal(" ykb_tlmm="); decimal(uint32_t(tlmm)); literal("/"); decimal(tlmm>>32);
+        literal("/"); decimal((recheck>>32)&65535); literal("/"); decimal(recheck>>48);
         const auto arm=yoga_key_arm_snapshot();
         if (arm) {
             literal(" ykb_arm="); decimal(arm&255); literal("/"); decimal((arm>>8)&255);

@@ -5,11 +5,22 @@
 #pragma once
 #include "YogaDp3Monitor.h"
 
+#if defined(YOGA_DISPLAY_LINK)
+class IOMemoryDescriptor;
+class OSObject;
+#endif
 class IOService;
 class IOMemoryMap;
 namespace yoga::dpu::hamoa {
 // Lifecycle entry points in YogaDisplay.cpp, called on the display gate.
 bool modeHeld();
+enum class Direct : uint8_t { Gop, Visible, Retry, Blocked, Pending };
+#if defined(YOGA_DISPLAY_LINK)
+bool cb4Active();
+bool cb4Pending();
+bool cb4Firmware();
+Direct cb4Present(IOMemoryDescriptor *,OSObject *,uint64_t,bool,void *,bool (*)(void *));
+#endif
 void relinquishMode(IOService *);
 void logicalPower(IOService *,IOMemoryMap *,bool);
 enum class Flip : uint8_t { Refused, Pending, Latched, Lost };

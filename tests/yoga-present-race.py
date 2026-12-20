@@ -19,8 +19,8 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 OBJC = "objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm"
-METAL = "cb6ca421255af4d34d3e05e18195835dc6f2e3f8"
-OBJC_SHA256 = "985a3e829781ba347e0be4c1564a3ae3966bf8a1ef852b966a1986689537a68d"
+METAL = "24d15979cf470f90b312c2c5db42f41a80638e0b"
+OBJC_SHA256 = "a2543fc695ee4620f5d3f0b3d8cdb3328cb82e6876c5898c38869e73b060e6d4"
 
 
 def one(text, expr):
@@ -46,6 +46,20 @@ def predicates(metal, gop, tmp):
         (tmp / rel).write_bytes(source)
     build["patch_nativemetal_for_x185"](tmp)
     m = (tmp / OBJC).read_text(encoding="utf-8")
+    build["patch_nativemetal_for_x185"](tmp)
+    assert (tmp / OBJC).read_text(encoding="utf-8") == m
+    # The SPI may wait for submission but must not depend on a handler
+    # which is itself waiting on a GPU fence or another callback.
+    spi = m[m.index("- (BOOL)commitAndWaitUntilSubmitted {"):]
+    spi = spi[:spi.index("\n}")]
+    assert "while (!_submitDone)" in spi and "waitUntilScheduled" not in spi
+    one(m, r"\[self _markSubmitDoneWithQueue:cbQ\];\s*"
+           r"\[self _runScheduledDrainerOnQueue:cbQ afterFence:yogaCallbackFence\];")
+    one(m, r"void \(\^runBlock\)\(void\) = \^\{\s*// Only the built-in[^{}]+"
+           r"if \(producer\) \{[^{}]+nm_v2_wait_fence\(")
+    one(m, r"_scheduledHandlers.count == 0 &&\s*!_schedDispatchInFlight && !_schedDrainerActive")
+    one(m, r"_waitCondWaiters \+= 1u;\s*BOOL woke = \[_waitCond waitUntilDate:until\];\s*"
+           r"_waitCondWaiters -= 1u;")
     display = runpy.run_path(str(ROOT / "scripts/yoga_display_source.py"))
     g = display["materialize"]((gop / "NativeLegacyDisplay.cpp").read_text(encoding="utf-8"),
                                retire=True, provider=True)
@@ -69,6 +83,12 @@ def predicates(metal, gop, tmp):
         one(m, r"const BOOL wsAsyncOk = isWs[^;]+;\s+const BOOL shouldOffloadAsync =[^;]+;"
                r"\s+const BOOL preferInline =[^;]+;"),
         one(m, r"if \(__builtin_expect\(\(hasCapWrite && !hasPresentAtCommit[^{]+") + " { waits = true; }",
+        "const BOOL _yogaDirectAtCommit = yoga::metal::writesSurface(directAccesses);",
+        "const BOOL _waitFlagAtCommit = false, _hasTailSignalsAtCommit = false, _hasSegmentsAtCommit = false;",
+        "if (" + one(m, r"yoga::metal::needsSubmitWait\(isWs,[^;]+?isOnSubmitQueue\]\)")
+        .replace("pthread_main_np() != 0", "true")
+        .replace("tNMV2ActiveSubmitQueue || tNMV2ActiveCallbackQueue || [_queue _isOnSubmitQueue]", "false")
+        + ") waits = true;",
         "return {hasExtIosWrite, preferInline && !blockedByWork, waits};",
     ]
     (tmp / "commit.inc").write_text("\n".join(route) + "\n", encoding="utf-8")

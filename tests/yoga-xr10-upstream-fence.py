@@ -32,7 +32,11 @@ for bad, enabled in ((actual+"// unknown revision", False), (actual, True)):
     raise AssertionError("accepted wrong source or profile")
 actual = materialize(actual, retire=True, provider=True)
 assert actual.startswith("#define YOGA_IOSURFACE_PROVIDER 1")
-assert "slotBgra=yoga::producer::trackBgra(fenceFor==request,frameTicket)" in actual
+assert "slotBgra=yoga::producer::trackBgra(fenceFor==request,frameTicket || yoga::dpu::hamoa::cb4Active())" in actual
+capture = actual.index('#include "../yoga-display/YogaCapture.inc"')
+assert actual.index("IOMemoryMap *source=nullptr;", actual.index("const auto frameTicket=")) < capture
+assert capture < actual.index("source=memory->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache);", capture)
+assert capture < actual.index("const uint64_t flushStart=", capture)
 gate = actual[actual.index("        const bool xr10=nativeXr10(format,planes);"):]
 gate = gate[:gate.index("        if(!xr10 && !slotBgra && yogaNeedFirmware(request))")]
 harness, = (ast.literal_eval(node.value) for node in script.body

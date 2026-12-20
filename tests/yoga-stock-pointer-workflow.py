@@ -9,11 +9,11 @@ from runpy import run_path
 
 FLOW = (Path(__file__).resolve().parents[1] / ".github/workflows/stage1-kernel.yml").read_text()
 POINTER = "refs/heads/lab/yoga-shared-legacy-pointer"
-NATIVE = "refs/heads/codex/yoga-83ed-gpio67-mdss"
-RELEASE = "refs/heads/codex/yoga-83ed-input-lifecycle"
-RELEASE_BASE = "2438f435fc2202c5f31c13b6185d2482ade2ee9d"
-NATIVE_BASE = run_path(str(Path(__file__).resolve().parents[1] / "tools/prepare-usb-root-ci.py"))["NATIVE_LINK_BASE"]
-BASE = "9da5cfcaedfc886fd39e04721829919ad803f701"
+NATIVE = "refs/heads/feat/yoga83ed-tlmm-dpu-smmu"
+KEYBOARD = "refs/heads/lab/yoga-native-keyboard-source"
+assert NATIVE == run_path(str(Path(__file__).resolve().parents[1] / "tools/prepare-usb-root-ci.py"))["NATIVE_LINK_REF"]
+assert NATIVE.removeprefix("refs/heads/") in re.search(r"^    branches: (.+)$", FLOW, re.M)[1]
+assert "github.event.before" not in FLOW and "git show -s --format=%P" not in FLOW
 STOCK, LINK, ESP = "pointer-stock", "pointer-link-contract", "build-stage1-esp"
 
 
@@ -49,35 +49,24 @@ guards = {job: parse_guard(job) for job in (STOCK, LINK, ESP)}
 audit, owned, driver = (parse_guard(key, variable=True) for key in (
     "YOGA_KEYBOARD_SOURCE_AUDIT", "YOGA_KEYBOARD_OWNED_LINK", "YOGA_NATIVE_LINK_ONLY"))
 count = 0
-for ref, event, before, created, deleted, forced, mode, keyboard, profile, eligible in product(
-        (POINTER, NATIVE, RELEASE, "refs/heads/main", "refs/heads/lab/unrelated"),
-        ("push", "workflow_dispatch", "pull_request"),
-        (NATIVE_BASE, RELEASE_BASE, BASE, "7444b6dc53c23932370f5369631f7144fd2ae24e",
-         "575316d7fcd9a7626761dfa943e5f9cc907f3edb", "cfa4afed9584eba47ae20ebfd7583297cc91acc1",
-         "0"*40, "f"*40), (False, True), (False, True), (False, True),
+for ref, event, created, deleted, forced, mode, keyboard, profile, eligible, link_only in product(
+        (POINTER, NATIVE, KEYBOARD, "refs/heads/main", "refs/heads/lab/unrelated"),
+        ("push", "workflow_dispatch", "pull_request"), (False, True), (False, True), (False, True),
         ("", "off", "stock-only", "link-contract"), (False, True), ("default", "input-display-2424"),
-        ("true", "false")):
-    env = {"github.ref": ref, "github.event_name": event, "github.event.before": before,
+        ("true", "false"), (False, True)):
+    env = {"github.ref": ref, "github.event_name": event, "inputs.native_link_only": link_only,
            "github.event.created": created, "github.event.deleted": deleted, "github.event.forced": forced,
            "inputs.pointer_audit": mode, "inputs.keyboard_source_audit": keyboard, "inputs.boot_profile": profile,
            "needs.pointer_stock.outputs.eligible": eligible}
-    manual = ref == POINTER and event == "workflow_dispatch" and not keyboard and profile == "default"
-    once = ref == POINTER and event == "push" and before == BASE and not (created or deleted or forced)
-    assert guards[STOCK](env) == (once or manual and mode in {"stock-only", "link-contract"}), env
-    assert guards[LINK](env) == (manual and mode == "link-contract" and eligible == "true"), env
-    if ref == POINTER:
-        assert not guards[ESP](env), env
-    assert driver(env) == (ref == NATIVE), env
-    if ref == RELEASE:
-        pinned = event == "push" and before == RELEASE_BASE and not (created or deleted or forced)
-        assert guards[ESP](env) == (pinned and mode in {"", "off"}), env
-        assert owned(env) == pinned, env
-        assert audit(env) == (pinned or event == "workflow_dispatch" and keyboard), env
-        assert not driver(env), env
-    if ref == NATIVE:
-        pinned = event == "push" and before == NATIVE_BASE and not (created or deleted or forced)
-        assert guards[ESP](env) == (pinned and mode in {"", "off"}), env
-        assert owned(env) == pinned, env
-        assert audit(env) == (pinned or event == "workflow_dispatch" and keyboard), env
+    push = event == "push" and not (deleted or forced)
+    manual = event == "workflow_dispatch"
+    pointer_dispatch = ref == POINTER and manual and not keyboard and profile == "default"
+    assert guards[STOCK](env) == (ref == POINTER and push or pointer_dispatch and mode in {"stock-only", "link-contract"}), env
+    assert guards[LINK](env) == (pointer_dispatch and mode == "link-contract" and eligible == "true"), env
+    assert guards[ESP](env) == (ref != POINTER and mode in {"", "off"} and
+                                (push or manual and (not link_only or ref == NATIVE))), env
+    assert driver(env) == (ref == NATIVE and manual and link_only), env
+    assert owned(env) == (ref == NATIVE or ref == KEYBOARD and event == "push"), env
+    assert audit(env) == (owned(env) or manual and keyboard), env
     count += 1
 print(f"PASS: {count} event/input combinations for actual stock, inert link and ESP job guards")

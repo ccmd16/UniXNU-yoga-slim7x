@@ -181,23 +181,18 @@ def yoga_watchdog_policy(volume, verify):
     return str(target)
 
 
-NATIVE_LINK_REF = "refs/heads/codex/yoga-83ed-gpio67-mdss"
-NATIVE_LINK_BASE = "773bd66b626632e83eb1d48fd86cd4922f349682"
+NATIVE_LINK_REF = "refs/heads/feat/yoga83ed-tlmm-dpu-smmu"
 
 
 def driver_link_scope(env):
-    if env.get("GITHUB_REF") != NATIVE_LINK_REF:
+    if env.get("YOGA_NATIVE_LINK_ONLY") != "true":
         return False
-    if (env.get("GITHUB_ACTIONS") != "true" or env.get("GITHUB_EVENT_NAME") != "push" or
-            env.get("YOGA_NATIVE_LINK_ONLY") != "true" or env.get("YOGA_KEYBOARD_OWNED_LINK") != "true" or
-            env.get("YOGA_KEYBOARD_SOURCE_AUDIT") != "true" or env.get("YOGA_VERIFY_STOCK_HID") != "1"):
-        raise ValueError("Driver-only build requires an isolated, paired CI push")
-    event = json.loads(Path(env["GITHUB_EVENT_PATH"]).read_text())
-    if (event.get("created") is not False or event.get("deleted") is not False or
-            event.get("forced") is not False or event.get("before") != NATIVE_LINK_BASE or
-            event.get("ref") != NATIVE_LINK_REF or not re.fullmatch(r"[0-9a-f]{40}", env.get("GITHUB_SHA", "")) or
-            event.get("after") in ("0"*40, NATIVE_LINK_BASE) or event.get("after") != env["GITHUB_SHA"]):
-        raise ValueError("Expected a driver-only fast-forward from the reviewed revision")
+    if (env.get("GITHUB_REF") != NATIVE_LINK_REF or env.get("GITHUB_ACTIONS") != "true" or
+            env.get("GITHUB_EVENT_NAME") != "workflow_dispatch" or
+            env.get("YOGA_KEYBOARD_OWNED_LINK") != "true" or env.get("YOGA_KEYBOARD_SOURCE_AUDIT") != "true" or
+            env.get("YOGA_VERIFY_STOCK_HID") != "1" or not re.fullmatch(r"[0-9a-f]{40}", env.get("GITHUB_SHA", "")) or
+            env["GITHUB_SHA"] == "0"*40):
+        raise ValueError("Expected a paired manual driver-only build")
     return True
 
 
@@ -208,7 +203,7 @@ def stock_hid_scan_scope(env):
     pointer_lane = ref == "refs/heads/lab/yoga-shared-legacy-pointer"
     if inspect_pointer and not pointer_lane:
         raise ValueError("stock pointer evidence is only generated in the isolated pointer CI branch")
-    if inspect_hid and ref not in ("refs/heads/lab/yoga-native-keyboard-source", "refs/heads/codex/yoga-83ed-input-lifecycle") and not (pointer_lane and inspect_pointer) and not driver_link_scope(env):
+    if inspect_hid and ref not in ("refs/heads/lab/yoga-native-keyboard-source", NATIVE_LINK_REF) and not (pointer_lane and inspect_pointer):
         raise ValueError("stock HID evidence is only generated in an isolated HID CI branch")
     return inspect_hid, inspect_pointer
 
@@ -280,7 +275,7 @@ def main(tree, work, *, policies_only=False):
                str(work / 'yoga-data.dbr'), '--gib', '64',
                '--volume-uuid', 'D6B9737F-DDF2-4D54-B58C-0C465914AA11']
         account = None
-        if os.environ.get('GITHUB_REF') == 'refs/heads/codex/yoga-83ed-input-lifecycle':
+        if os.environ.get('GITHUB_REF') == NATIVE_LINK_REF:
             if os.environ.get('GITHUB_ACTIONS') != 'true' or not inspect_hid:
                 raise SystemExit('Test login requires paired Actions build')
             # Disposable RAM Data only. Use the pinned upstream account API.

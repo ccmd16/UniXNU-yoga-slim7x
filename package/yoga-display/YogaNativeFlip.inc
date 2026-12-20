@@ -11,11 +11,12 @@ IOTimerEventSource *yogaDrainTimer=nullptr;
 uint64_t yogaStarted=0, yogaTicket=0, yogaRequestId=0, yogaGopRetry=0;
 uint64_t yogaPrepareUs=0, yogaSubmittedUs=0, yogaMeasuredId=0;
 unsigned yogaEpoch=0, yogaPolls=0;
+bool yogaCbRecheck=false;
 bool yogaRestoring=false, yogaAbandoned=false, yogaPaused=false, yogaStopping=false;
 
 static void yogaDrainFired(OSObject *owner,IOTimerEventSource *) {
     auto *d=static_cast<NativeLegacyDisplay *>(owner);
-    if(d->yogaRequest && d->yogaRestoring) d->yogaPanelTick();
+    if(d->yogaRequest && (d->yogaRestoring || !d->yogaTicket)) d->yogaPanelTick();
 }
 
 bool yogaReserveDrain() {
@@ -58,6 +59,9 @@ void yogaForget() {
 // must verify the firmware latch before using GOP. At PM/stop the board owner
 // drains via unbindPanel; a suspended callback must never touch the controller.
 void yogaCancelFlip() {
+    yogaCbRecheck=false;
+    if(primary && !yoga::dpu::hamoa::cb4Firmware()) yogaAbandoned=true;
+    if(yogaRequest && !yogaTicket && fenceFor==yogaRequest) fenceFor=nullptr;
     const uint64_t ticket=yogaRequest?yogaTicket:PanelQueue::ticket();
     const bool valid=!yogaRequest || yogaEpoch==yoga_scanout_generation();
     yogaForget();
@@ -175,7 +179,35 @@ void yogaAwait(const OriginalLegacySwapRequest *r,unsigned generation,PanelStep 
     yogaDrain();
 }
 
+// A CB4 flip has no copy-channel ticket. Keep the queue head and the
+// original GPU target until both VIGs latch. The board owns the DMA pins.
+void yogaWaitCB(const OriginalLegacySwapRequest *request,bool keepFence) {
+    shadowValid=false;
+    const auto id=traceId(request);
+    if(!yogaRequest && !yogaPaused && !yogaStopping && primary && logicalPM && bootMapping &&
+       request==pendingSwapRequest() && isValidated(request) && id && yogaReserveDrain() &&
+       yogaDrainTimer->setTimeoutUS(500)==kIOReturnSuccess) {
+        yogaTicket=0;
+        yogaRequest=request;
+        yogaRequestId=id;
+        yogaEpoch=yoga_scanout_generation();
+        yogaStarted=nowUs();
+        yogaPolls=0;
+        yogaRestoring=false;
+        transferred=true;
+        if(keepFence) fenceFor=request;
+        return;
+    }
+    native_legacy_transfer_observed(kIOReturnNotReady,request,0);
+}
+
 bool yogaNeedFirmware(const OriginalLegacySwapRequest *request) {
+    if(primary && !yoga::dpu::hamoa::cb4Firmware()) {
+        if(yoga::dpu::hamoa::cb4Active()) yogaWaitCB(request,false);
+        else native_legacy_transfer_observed(kIOReturnNotReady,request,0);
+        return true;
+    }
+    yogaAbandoned=false;
     const uint64_t ticket=PanelQueue::ticket();
     if(!ticket) return false;
     if(yogaPaused || yogaStopping) return true;
@@ -188,6 +220,26 @@ bool yogaNeedFirmware(const OriginalLegacySwapRequest *request) {
 void yogaPanelTick() {
     if(!yogaRequest) return;
     const uint64_t now=nowUs();
+    if(!yogaTicket) {
+        const bool valid=!yogaPaused && !yogaStopping && primary && logicalPM && bootMapping &&
+            yogaEpoch==yoga_scanout_generation() && yogaRequest==pendingSwapRequest() &&
+            isValidated(yogaRequest) && yogaRequestId==traceId(yogaRequest);
+        if(valid && now>=yogaStarted && now-yogaStarted<100000 && ++yogaPolls<200) {
+            if(!yoga::dpu::hamoa::cb4Pending()) {
+                // Recheck the descriptor even if the GPU was ready immediately.
+                yogaCbRecheck=fenceFor==yogaRequest;
+                yogaForget();
+                kickSwapQueue();
+                return;
+            }
+            if(yogaDrainTimer->setTimeoutUS(500)==kIOReturnSuccess) return;
+        }
+        if(fenceFor==yogaRequest) fenceFor=nullptr;
+        if(valid) native_legacy_transfer_observed(kIOReturnNotReady,yogaRequest,0);
+        yogaAbandoned=true;
+        yogaForget();
+        return;
+    }
     if(!yogaCurrent() || now<yogaStarted) { yogaPanelFault(); return; }
     // Start draining before Provider's 100 ms per-flip deadline. A clock
     // jump past it cannot release buffers without a confirmed fetch stop.

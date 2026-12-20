@@ -3,6 +3,7 @@
 // unchanged. Only the interleaving, kernel accounting and controller are fixtures.
 #include "../package/yoga-display/YogaProducerEpoch.h"
 #include "../package/yoga-display/YogaScanoutRing.h"
+#include "../package/yoga-metal/YogaMetalOrder.h"
 #include <algorithm>
 #include <cassert>
 #include <cstdio>
@@ -22,13 +23,13 @@ Route ordinaryCommit(bool readShadow, bool writeShadow, bool deferred) {
     // segment or earlier enqueued command. The external target is direct.
     using BOOL = bool;
     constexpr bool YES = true;
-    struct Access { bool isWrite; struct { unsigned iosurfaceId, fallbackSurfPtr; } range; };
+    struct Access { bool isWrite; struct { unsigned iosurfaceId, fallbackSurfPtr, byteExtent; } range; };
     struct CB {
         struct List { unsigned count; } _curBatchShadowSyncs, _committedShadowWriteRoots,
                                       _curBatchDeferredUboCopies;
         bool _hasShadowAtCommit{}, _waitFlagAtCommit{}, _hasSegmentsAtCommit{}, _inlineSafeWaitsAtCommit{};
     };
-    const Access a{true,{7,0}};
+    const Access a{true,{7,0,4096}}, directAccesses[]{a};
     CB state{{readShadow},{writeShadow},{deferred}};
     CB *const cb=&state, *const item=cb;
     struct Queue { void *_rtSubmitExecutor; } queue{cb};
@@ -39,6 +40,39 @@ Route ordinaryCommit(bool readShadow, bool writeShadow, bool deferred) {
     constexpr unsigned _diagDispatchCount=0, _diagDrawCount=16, inlineLimit=0;
     bool anyExtIosWrite=false, waits=false;
 #include "commit.inc"
+}
+
+void checkHandoff() {
+    using namespace yoga::metal;
+    AdjacentWriter producer{}, other{};
+    auto write = [&producer](uint64_t seq, uint64_t fence) {
+        assert(!producer.advance(seq,fence,true,true,false,false));
+    };
+    auto notify = [](AdjacentWriter &q, uint64_t seq) {
+        return q.advance(seq,104,true,false,true,true);
+    };
+    write(1,99);
+    assert(!notify(other,2));
+    assert(notify(producer,2)==99 && !notify(producer,3));
+    write(4,101);
+    assert(!notify(producer,6)); // gap
+    write(7,102);
+    assert(!producer.advance(8,103,false,false,true,true)); // error or custom queue
+    assert(!notify(producer,9));
+    write(10,0);
+    assert(!notify(producer,11)); // no actual GPU fence
+    write(12,111);
+    assert(!producer.advance(13,112,true,false,true,false)); // not empty
+    assert(!producer.advance(14,113,true,true,true,false)); // writer has own handler
+    assert(!notify(producer,15));
+    write(UINT64_MAX,114);
+    assert(!notify(producer,0));
+    for (unsigned i=0; i<1024; ++i) {
+        // Only a main-thread WS direct+shadow handoff without a dependency
+        // on the calling thread participates.
+        assert(needsSubmitWait(i&1,i&2,i&4,i&8,i&16,i&32,i&64,i&128,i&256,i&512)
+            == (i==(1|4|8|256)));
+    }
 }
 
 bool originalPrefix(uint32_t fenceTarget,uint32_t retired,uint32_t hwRetired) {
@@ -258,7 +292,8 @@ int main() {
     assert(plain.external && plain.runInline && plain.waits);
     for(auto mixed:{ordinaryCommit(false,false,true),ordinaryCommit(true,false,false),
                     ordinaryCommit(false,true,false)})
-        assert(mixed.external && !mixed.runInline && !mixed.waits);
+        assert(mixed.external && !mixed.runInline && mixed.waits);
+    checkHandoff();
     checkEpochs();
     for(auto path:{Path::Gop,Path::DpuXr,Path::DpuBgra}) {
         for(unsigned x:{0u,256u}) {

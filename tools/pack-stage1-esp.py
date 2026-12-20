@@ -251,7 +251,7 @@ def native_driver_receipt(linked):
     irq = {"_armcpu_yoga_gpio67_" + op for op in ("claim", "owned", "rearm", "quiesce", "release")}
     drivers = irq | {"_yoga_safe_mmio_rd32", "_yoga_safe_mmio_wr32", "_yoga_kbd_snapshot",
                      "_yoga_cdc_start", "_yoga_live_status", "_qdwc3_poll", "_qdwc3_write",
-                     "_yoga_key_irq_snapshot", "_yoga_key_recheck_snapshot", "_yoga_key_arm_snapshot",
+                     "_yoga_key_irq_snapshot", "_yoga_key_tlmm_snapshot", "_yoga_key_recheck_snapshot", "_yoga_key_arm_snapshot",
                      "_yoga_qup0_bootstrap", "_yoga_mdss_status",
                      "_yoga_mdss_reserved_slots", "_native_legacy_display_late_probe"}
     if (linked.get("paired_dispatch_verified") is not True or

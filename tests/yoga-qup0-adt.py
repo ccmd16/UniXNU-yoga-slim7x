@@ -87,11 +87,10 @@ pointer_only_suffix=ptr_owner.props["yoga-legacy-pointer-hid"].start
 # Remove exactly those two appended private fields; output reverts byte for
 # byte to the original keyboard-generated overlay for unmodified profiles.
 assert ptr_adt[:ptr_owner.start]+pack("<I",before)+ptr_adt[ptr_owner.start+4:pointer_only_suffix]+ptr_adt[ptr_owner.end:]==isolated
-assert private.props["yoga-keyboard-irq-domain"].data == pack("<6I",2,67,8,208,88,563)
-assert private.props["yoga-keyboard-pdc-ap"].data == pack("<2Q",0x0b220000,0x2000)
-assert private.props["yoga-keyboard-pdc-owner"].data == pack("<3I",88,2,24)
-m.plan(fixture(spi=208),native_irq=True) # Never reserve the shared TLMM summary for this device.
-for spi in (373,563):
+assert private.props["yoga-keyboard-irq-domain"].data == pack("<4I",3,67,8,208)
+assert not any("pdc" in k for k in private.props)
+m.plan(fixture(spi=563),native_irq=True) # unrelated to the TLMM aggregator
+for spi in (373,208):
     rejected(fixture(spi=spi))
 for pointer in (False,True):
     joined = m.plan(original,native_irq=True, relative_pointer=pointer,mdss=True)
@@ -103,6 +102,7 @@ for pointer in (False,True):
     assert display.props["mdss-stream"].data==pack("<2I",0x1c00,2)
     assert display.props["dpu-topology"].data==pack("<5I",1,3,5,0,1)
     assert display.props["mdss-clock-ro"].data==pack("<4Q",0xaf08000,0x2000,0x127000,0x1000)
+    assert display.props["mdss-smmu-cb4"].data==pack("<2Q",0x15084000,4096)
     assert display.props["mdss-smmu-ro"].data==pack("<6Q",0x15000000,4096,0x15001000,4096,0x15084000,4096)
     assert joined[:rows.start+4]+pack("<I",len(rows.children)-1)+joined[rows.start+8:display.start]+joined[display.end:]==(ptr_adt if pointer else isolated)
     rejected(joined)
@@ -116,12 +116,15 @@ def occupied(extra):
     raise AssertionError("accepted conflicting device")
 occupied(node([("name", b"yoga-mdss\0")]))
 occupied(node([("name", b"other\0"),("compatible",b"qcom,x1e80100-mdss\0")]))
-occupied(node([("name", b"other\0"),("interrupts",pack("<3I",0,563,4))]))
+occupied(node([("name", b"other\0"),("interrupts",pack("<3I",0,208,4))]))
 occupied(node([("name", b"other\0"),("mdss-clock-ro",pack("<2Q",0xaf09000,0x100))]))
 occupied(node([("name", b"other\0"),("yoga-keyboard-pdc-owner",pack("<3I",88,2,24))]))
-occupied(node([("name", b"other\0"),("yoga-keyboard-pdc-ro",pack("<2Q",0xb220000,4096))]))
-occupied(node([("name", b"other\0"),("compatible",b"qcom,x1e80100-pdc\0")]))
-print("PASS GPIO67/TLMM/PDC+DP3: exact windows, paired/unpaired, shadow/alias/duplicate provider refusal")
+occupied(node([("name", b"other\0"),("yoga-keyboard-pdc-ro",pack("<2Q",0xf143000,4096))]))
+occupied(node([("name", b"other\0"),("yoga-keyboard-pdc-ap",pack("<2Q",0xb220000,8192))]))
+occupied(node([("name", b"other\0"),("yoga-keyboard-irq-domain",pack("<4I",3,67,8,208))]))
+occupied(node([("name", b"other\0"),("mdss-smmu-cb4",pack("<2Q",0x15084000,4096))]))
+occupied(node([("name", b"other\0"),("compatible",b"qcom,x1e80100-tlmm\0")]))
+print("PASS GPIO67/TLMM+DP3: exact windows, paired/unpaired, shadow/alias/duplicate provider refusal")
 rejected(fixture(gic_reg=pack("<4Q",0,0x10000,0x1000000,0x300000)))
 rejected(isolated)
 rejected(original[:-1])

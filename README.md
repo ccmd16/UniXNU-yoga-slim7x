@@ -16,11 +16,12 @@ Native **macOS 27.3 (`26C5035r`, arm64e, EL1 4 KiB XNU)** bring-up repository fo
 ## Current evidence
 
 [Native input, Hamoa display and Adreno retirement](docs/yoga-native-drivers.md)
-tracks the changes after #130 and the hardware checks still outstanding.
-The paired profile routes GPIO67 via PDC88 and uses a scoped
-[DP3 boot-mode provider](docs/yoga-dpu-dp3.md) for dual-pipe flips.
-Polling and firmware presentation remain available if the required grants
-are missing. Only the driver links are built on the review branch.
+tracks the hardware control from #135 and the current offline checks.
+The paired profile routes GPIO67 through the TLMM summary (INTID 240).
+Its [DP3 owner](docs/yoga-dpu-dp3.md) keeps the 60 Hz firmware mode and
+scans IOSurface planes through SMMU CB4 and both VIGs. The paired workflow
+builds the RAM profile by default and can run link checks separately.
+Hardware: NOT RUN.
 
 [Yoga #130 review, upstream choices and offline reproduction](docs/yoga-130-review.md)
 covers the external-root desktop, lost keyboard releases, XR10 corruption and the remaining MDSS handoff.

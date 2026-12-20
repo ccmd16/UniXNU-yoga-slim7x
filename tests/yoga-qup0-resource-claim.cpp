@@ -62,33 +62,22 @@ static uint32_t pointerCfg=0,pointerInput=1;
 #if defined(YOGA_NATIVE_TRANSPORT_TEST) && defined(YOGA_RELATIVE_EVENT_TRIAL)
 struct Gpio67Registers {
     bool board=false, busy=false, revoked=false, masked=true, armFailure=false;
-    bool quiet=false, quietFailure=false, releaseFailure=false, clean=false;
-    uint32_t revision=0x30000, count=47u|(115u<<8), pdcBank=0x80000103, pdcConfig=8;
-    uint32_t cfg=0x60, status=0;
+    bool quiet=false, releaseFailure=false, clean=false;
+    uint32_t cfg=0x160, status=0;
     unsigned claims=0, releases=0, rearms=0, changes=0, acks=0, failWrite=0;
-    unsigned bankReads=0, alterBankAt=0;
-    // Count checks up to (and including) the first real launch of one
-    // make/break. The host does not model the time of GIC transactions.
     unsigned jointChecks=0, denyJointAt=0;
-    unsigned jointAtCmd=0, maskedAtCmd=0, readsAtCmd=0;
-    bool stickyStatus=false, dropBank=false, raceAck=false, wrongMap=false, failRead=false;
-    enum TypeTest { Normal, KeyOnChange, Phantom, IgnoreType, BadTypeReadback, BadRestore,
-                    PendingOnRestore, PendingBeforeType, KeyBeforeType, KeyBeforeRestore,
-                    WriteFailed, ArmFailed } typeTest=Normal;
-    unsigned typeWrites=0, configReads=0, relatchAfterAck=0;
-    bool noMorePdc=false, heldLow=false;
-    bool separate() const {return (revision>>8)!=0x302;}
-    uint32_t pending() const {return separate()?16:32;}
-    bool enabled() const {return separate() ? bool(pdcBank&(1u<<24)) : bool(pdcConfig&8u);}
+    bool wrongMap=false, failRead=false, failStatus=false;
+    bool heldLow=false, ignoreEnable=false, irqOnEnable=false;
     IOService *client=nullptr;
     void *context=nullptr;
-    void (*notify)(void*)=nullptr;
+    bool (*notify)(void*)=nullptr;
     void signal(bool own=true) {
         assert(client && notify && context && !masked && !revoked);
-        if(cfg&16u) status=1;
-        if(own) pdcConfig|=pending();
-        masked=true;
-        notify(context);
+        if(own) {
+            assert((cfg&0xff)==0x71);
+            status=1;
+        }
+        if(notify(context)) masked=true;
     }
 };
 static Gpio67Registers tlmm;
@@ -108,7 +97,7 @@ struct IOMemoryMap {
   uint64_t getPhysicalSegment(unsigned offset,IOByteCount *span,unsigned mapper)const {
       assert(!offset && mapper==kIOMemoryMapperNone);
       *span=length;
-      return (tlmm.wrongMap && address==0xb220000 && !(flags&kIOMapReadOnly))?address+4096:address;
+      return (tlmm.wrongMap && address==0xf143000 && !(flags&kIOMapReadOnly))?address+4096:address;
   }
 #endif
   void release(){--liveMaps;delete this;}
@@ -118,15 +107,14 @@ struct IODeviceMemory {
   uint64_t a,s;
   IOMemoryMap *map(IOOptionBits f){
     assert(currentlyOwned);
-    bool pdcWrite=false, pdcView=false;
+    bool gpioWrite=false;
 #if defined(YOGA_NATIVE_TRANSPORT_TEST) && defined(YOGA_RELATIVE_EVENT_TRIAL)
-    pdcWrite=tlmm.board && tlmm.client && a==0xb220000 && s==4096 && !(f&kIOMapReadOnly);
-    pdcView=tlmm.board && (a==0xb220000 || a==0xb221000) && s==4096 && (f&kIOMapReadOnly);
+    gpioWrite=tlmm.board && tlmm.client && a==0xf143000 && s==4096 && !(f&kIOMapReadOnly);
 #endif
-    assert(a==0xb80000 || a==0xf143000 || a==0x142000 || a==0xf103000 || pdcView || pdcWrite);
+    assert(a==0xb80000 || a==0xf143000 || a==0x142000 || a==0xf103000);
     ++maps;
     if(f&kIOMapReadOnly) ++mapsRO;
-    else {assert(a==0xb80000 || pdcWrite);++mapsRW;}
+    else {assert(a==0xb80000 || gpioWrite);++mapsRW;}
     return a==failMap?nullptr:new IOMemoryMap(a,s,f);
   }
   void release(){delete this;}
@@ -162,12 +150,7 @@ static bool withdrawAfterSend=false;
 // Limit the GPIO assertion to a number of modeled MMIO reads following
 // the first level sample. This bounds work, not time on real hardware.
 static unsigned pulseLimit=0,pulseStart=0,pulseToCommand=0,queueAtSample=0;
-static unsigned nextPulseAt=0,nextPulseDelay=0;
-static unsigned pulsePeriod=0;
-static unsigned pulseAge() {
-  const auto age=mmioReads-pulseStart;
-  return pulsePeriod?age%pulsePeriod:age;
-}
+static unsigned pulseAge() {return mmioReads-pulseStart;}
 static bool sim=false,refusedProbe=false,hideAck=false;
 static unsigned waitedUs=0;
 static unsigned failCommand=0,probeCommands=0;
@@ -206,32 +189,10 @@ extern "C" bool yoga_safe_mmio_rd32(const volatile uint32_t *v,uint32_t *out,uin
     const auto addr=reinterpret_cast<uint64_t>(v);
 #if defined(YOGA_RELATIVE_EVENT_TRIAL)
     if(tlmm.board) {
-        if((addr>=0xb220000 && addr<0xb222000) || addr==0xf143008 || addr==0xf14300c)
-            assert(!tlmm.noMorePdc);
-        switch(addr) {
-        case 0xb221000:*out=tlmm.revision;return true;
-        case 0xb22100c:*out=tlmm.count;return true;
-        case 0xb220270:
-            if(tlmm.acks && tlmm.relatchAfterAck && !--tlmm.relatchAfterAck) {
-                assert(tlmm.masked && !(tlmm.pdcConfig&tlmm.pending()) && fixture_line(0));
-                tlmm.pdcConfig|=tlmm.pending();
-            }
-            if(++tlmm.configReads==3) {
-                if(tlmm.typeTest==Gpio67Registers::PendingBeforeType)
-                    tlmm.pdcConfig|=tlmm.pending();
-                if(tlmm.typeTest==Gpio67Registers::KeyBeforeType) fixture_queue(1,0);
-            }
-            *out=tlmm.pdcConfig;
-            if(tlmm.typeWrites && tlmm.typeTest==Gpio67Registers::BadTypeReadback) {
-                tlmm.noMorePdc=true;return false;
-            }
-            return !tlmm.failRead;
-        case 0xb220018:
-            assert(tlmm.separate());
-            if(++tlmm.bankReads==tlmm.alterBankAt) tlmm.pdcBank^=1u<<10;
-            *out=tlmm.pdcBank;return true;
-        case 0xf143008:*out=tlmm.cfg;return true;
-        case 0xf14300c:*out=tlmm.status;return true;
+        if(addr==0xf143008 || addr==0xf14300c) {
+            assert(tlmm.client);
+            if(addr==0xf143008) {*out=tlmm.cfg;return !tlmm.failRead;}
+            *out=tlmm.status;return !tlmm.failStatus;
         }
         if(addr==0xf143004 && tlmm.heldLow) {*out=0;return true;}
     }
@@ -243,10 +204,6 @@ extern "C" bool yoga_safe_mmio_rd32(const volatile uint32_t *v,uint32_t *out,uin
       if(addr==0xf143004 && queueAtSample && !--queueAtSample) fixture_queue(0,0);
       if(addr==0xf143004 && pulseLimit && !fixture_line(0)) {
         if(!pulseStart) pulseStart=mmioReads;
-        if(mmioReads-pulseStart>=pulseLimit && nextPulseAt && !--nextPulseAt) {
-          if(nextPulseDelay) fixture_delay(nextPulseDelay);
-          pulseStart=mmioReads;
-        }
         *out=pulseAge()>=pulseLimit;
         return true;
       }
@@ -294,40 +251,21 @@ static void release(void*,IOService*c,uint32_t n) {
 extern "C" bool yoga_safe_mmio_wr32(volatile uint32_t *p,uint32_t v,uint64_t*) {
   const auto addr=reinterpret_cast<uint64_t>(p);
 #if defined(YOGA_RELATIVE_EVENT_TRIAL)
-  if(tlmm.board && (addr==0xb220010 || addr==0xb220270)) {
-    assert(currentlyOwned && tlmm.client && !tlmm.revoked && !tlmm.busy && tlmm.masked &&
-           !tlmm.noMorePdc);
-    if(++tlmm.changes==tlmm.failWrite) {tlmm.noMorePdc=true;return false;}
-    if(addr==0xb220010) {
-       assert(tlmm.separate() && (v^tlmm.pdcBank)==(1u<<24) && !(tlmm.pdcConfig&7));
-       if(!tlmm.dropBank) tlmm.pdcBank=v;
+  if(tlmm.board && (addr==0xf143008 || addr==0xf14300c)) {
+    assert(currentlyOwned && tlmm.client && !tlmm.busy);
+    if(++tlmm.changes==tlmm.failWrite) return false;
+    if(addr==0xf143008) {
+        assert(tlmm.quiet || (v&~1u)==((tlmm.cfg&~0xffu)|0x70));
+        if(!tlmm.quiet && (v&1u) && tlmm.ignoreEnable) return true;
+        tlmm.cfg=v;
+        if(!tlmm.quiet && (v&1u) && tlmm.irqOnEnable) {
+            tlmm.irqOnEnable=false;
+            tlmm.signal();
+        }
     } else {
-       const auto sts=tlmm.pending();
-       if((tlmm.pdcConfig^v)&7) {
-           assert(!tlmm.enabled() && !(tlmm.pdcConfig&sts) && fixture_line(0));
-           assert(!((tlmm.pdcConfig^v)&~7u)); // Type only, child and parent disabled.
-           ++tlmm.typeWrites;
-           if(tlmm.quiet) {
-               assert(tlmm.typeWrites==2 && (v&7));
-               if(tlmm.typeTest==Gpio67Registers::BadRestore) {
-                   tlmm.noMorePdc=true;return false;
-               }
-               if(tlmm.typeTest==Gpio67Registers::PendingOnRestore) v|=sts;
-           } else {
-               assert(tlmm.typeWrites==1 && !(v&7));
-               if(tlmm.typeTest==Gpio67Registers::IgnoreType) return true;
-               if(tlmm.typeTest==Gpio67Registers::KeyOnChange) fixture_queue(1,0);
-               if(tlmm.typeTest==Gpio67Registers::KeyOnChange ||
-                  tlmm.typeTest==Gpio67Registers::Phantom) v|=sts;
-           }
-       } else assert(!(v&~(tlmm.separate()?0x18u:0x38u)));
-       if((tlmm.pdcConfig&sts) && !(v&sts)) {
-           assert(fixture_line(0));
-           if(tlmm.stickyStatus) v|=sts;
-           if(tlmm.raceAck) {tlmm.raceAck=false;fixture_queue(0,0);v|=sts;}
-           ++tlmm.acks;
-       }
-       tlmm.pdcConfig=v;
+        assert(!v && !(tlmm.cfg&1u));
+        ++tlmm.acks;
+        tlmm.status=0;
     }
     return true;
   }
@@ -337,15 +275,9 @@ extern "C" bool yoga_safe_mmio_wr32(volatile uint32_t *p,uint32_t v,uint64_t*) {
   sweep.beforeAccess();
   ++writes;
   const auto off=addr-0xb80000;
-#if defined(YOGA_RELATIVE_EVENT_TRIAL)
-  if(tlmm.board && off==GENI_M_CMD0 && !tlmm.readsAtCmd) {
-    tlmm.jointAtCmd=tlmm.jointChecks;
-    tlmm.maskedAtCmd=maskedChecks;
-    tlmm.readsAtCmd=mmioReads;
-  }
-#endif
   if(off==GENI_M_CMD0 && pulseLimit) {
-    assert(pulseStart && pulseAge()<pulseLimit);
+    // A valid falling edge may deassert after staging RX but before CMD0.
+    assert(pulseStart);
     pulseToCommand=pulseAge();
     pulseLimit=0;
   }
@@ -355,7 +287,7 @@ extern "C" bool yoga_safe_mmio_wr32(volatile uint32_t *p,uint32_t v,uint64_t*) {
   }
   if(off==GENI_M_CMD0 && armed) {
     if(fault==Fault::Command) return false;
-    assert(fault==Fault::WaitLease || fault==Fault::WaitOverrun);
+    assert(fault==Fault::WaitLease || fault==Fault::WaitOverrun || fault==Fault::Drop);
   }
   fixture_write(off,v);
   if(off==GENI_I2C_RX_TRANS_LEN && fault!=Fault::None) {
@@ -455,7 +387,7 @@ static void sweepRelease(const IOPlatformDevice &board) {
     IOService client;client.parent=&nub;
     currentlyOwned=false;
     sweep={};
-    pulseStart=pulseLimit=nextPulseAt=0;
+    pulseStart=pulseLimit=pulseToCommand=0;
     keys=pointers=stops=mmioReads=0;
     fixture_reset();
     yoga::keylease::NativeKeyboardTransport live;
@@ -469,7 +401,7 @@ static void sweepRelease(const IOPlatformDevice &board) {
     fixture_queue(0,0);
     fixture_delay(1000);
     maskedChecks=mmioReads=0;
-    if(shortPulse) {pulseLimit=8;nextPulseAt=4;}
+    if(shortPulse) pulseLimit=8;
     sweep.active=true;
     sweep.failCheck=failCheck;
     sweep.failRead=failRead;
@@ -478,7 +410,7 @@ static void sweepRelease(const IOPlatformDevice &board) {
     assert(!live.queries && !pointers);
     if(!failCheck && !failRead) {
       assert(result==YOGA_INPUT_FRAME && keys==2 && !sweep.blocked);
-      assert(live.resampled==shortPulse && live.reacquired==shortPulse && !nextPulseAt);
+      if(shortPulse) assert(pulseToCommand>=8 && !pulseLimit);
       assert(!yoga_key_held(&live.worker.input.route.keys) && checks && reads);
       sweep.active=false;
       live.stopSerialized();
@@ -500,7 +432,7 @@ static void sweepRelease(const IOPlatformDevice &board) {
     for(unsigned i=1;i<=checks;++i) run(i,0,shortPulse);
     for(unsigned i=1;i<=reads;++i) run(0,i,shortPulse);
     printf("PASS %srelease sweep: %u owner checks + %u MMIO reads = %u refusals, no subsequent access\n",
-           shortPulse?"reasserted ":"physical ",checks,reads,checks+reads);
+           shortPulse?"short pulse ":"physical ",checks,reads,checks+reads);
   }
 }
 #else
@@ -585,7 +517,6 @@ int main() {
  pointerOpt=paired;
 #ifdef YOGA_RELATIVE_EVENT_TRIAL
  if(argc==2 && !strcmp(argv[1],"sweep-release")) {
-    exerciseKeyboardIrq(nub);
     exerciseGpio67(nub);
     sweepRelease(nub);
     return 0;
@@ -628,6 +559,12 @@ int main() {
     assert(live.initializeKeys(startupWait,true)==YOGA_SNAP_OK && !startupWait);
     auto cycle=[&](unsigned us) {fixture_delay(us);return live.pollSerialized();};
     auto &k=live.worker.input;
+    // Exercise withdrawal-based GET confirmation on the common two-sample
+    // admission path. While a key is held, native admission takes a single
+    // GPIO sample and uses a real TLMM wake for a vanished pulse instead
+    // (covered by exerciseGpio67). Both use the same owner and GET logic.
+    if(strcmp(test,"burst") && strcmp(test,"continuous") && strcmp(test,"budget"))
+        live.lease.launch_keyboard_read=nullptr;
     if(!strcmp(test,"tail") || !strcmp(test,"tail-fault")) {
         // An earlier low disappeared. The next real input arrives during
         // pointer dispatch. The stale low must not become GET_REPORT credit.
@@ -761,26 +698,14 @@ int main() {
         const unsigned quietReads=(mmioReads-armedReads)/16;
         assert(quietReads && quietReads<96 && writes==armedWrites && waitedUs==armedWaits);
         assert(k.withdrawn==lost+1 && k.route.keys.keys[0] && !k.first_denial && !live.retired);
-        // A different edge disappears while the board is verifying the
-        // live GCC state. The final sample must stop the read, restoring
-        // the RX length. Never turn this deassertion into a release.
+        // A falling edge admitted before RX staging can deassert while
+        // GCC is checked. Complete that one command and consume its FIFO
+        // report without waiting for another GPIO assertion.
         const auto restored=k.withdrawn_restored_length;
         pulseStart=pulseToCommand=0; pulseLimit=8;
         fixture_queue(0,0);
-        assert(cycle(1000)==YOGA_INPUT_IDLE && keys==13 && !pulseToCommand && !fixture_line(0));
-        assert(k.withdrawn_restored_length==restored+1 && waitedUs==armedWaits);
-        assert(fixture_read(GENI_I2C_RX_TRANS_LEN)==live.origRx && !k.first_denial);
-        const auto withdrawn=live.resampled;
-        assert(withdrawn && !live.reacquired);
-        // A genuine second edge after the transfer budget is stale. It
-        // must not trigger a command, fake an up or prevent rollback.
-        pulseStart=0; nextPulseAt=2; nextPulseDelay=420;
-        assert(cycle(1000)==YOGA_INPUT_IDLE && !nextPulseAt && !pulseToCommand && keys==13);
-        assert(!live.reacquired && live.resampled==withdrawn+1 && waitedUs==armedWaits);
-        assert(fixture_read(GENI_I2C_RX_TRANS_LEN)==live.origRx && !k.first_denial);
-        nextPulseDelay=0;
-        pulseStart=0; pulseLimit=16;
-        assert(cycle(1000)==YOGA_INPUT_FRAME && keys==14 && pulseToCommand && !pulseLimit);
+        assert(cycle(1000)==YOGA_INPUT_FRAME && keys==14 && pulseToCommand>=8 && !pulseLimit);
+        assert(k.withdrawn_restored_length==restored && !k.first_denial && fixture_line(0));
         assert(!k.route.keys.keys[0] && !live.queryReleased && !live.pair.ready_polls);
         printf("PASS bounded GPIO pulse cold gap %u, make/break to CMD0 %u/%u, warm quiet %u reads no waits or writes\n",
                coldGap,makeGap,pulseToCommand,quietReads);
@@ -1239,6 +1164,24 @@ int main() {
     assert(!pointerFault || (paired && !strcmp(argv[2],"pointer")));
     fixture_queue(1,pointerFault?2:(fault==Fault::Drop?0:paired));
     const auto priorWrites=writes;
+    if(fault==Fault::PostArm && !pointerFault) {
+        // The common transport still performs an independent post-arm
+        // GPIO check when both native launch callbacks are absent.
+        live.lease.launch_keyboard_read=nullptr;
+        live.lease.commit_keyboard_read=nullptr;
+    }
+    if(fault==Fault::Drop && !pointerFault) {
+        assert(live.pollSerialized()==YOGA_INPUT_FRAME && armed && !stops);
+        assert(keys==ticks+1 && fixture_line(0) && !live.worker.input.first_denial);
+        armed=false;
+        fault=Fault::None;
+        const auto complete=writes;
+        assert(live.pollSerialized()==YOGA_INPUT_IDLE && writes==complete);
+        live.stopSerialized();
+        assert(!liveMaps && !currentlyOwned);
+        puts("PASS GPIO67 deassertion after RX staging: single command, FIFO frame delivered");
+        return 0;
+    }
     if(fault==Fault::Drop) {
         assert(live.pollSerialized()==YOGA_INPUT_IDLE && armed && !stops);
         assert(writes>=priorWrites+1 && writes<=priorWrites+2 && currentlyOwned);

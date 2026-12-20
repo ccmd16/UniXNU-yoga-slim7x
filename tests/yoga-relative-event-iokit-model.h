@@ -15,7 +15,7 @@ struct Model {
     unsigned attach=0, starts=0, stops=0, reg=0, n=0;
     uint64_t clock=0;
     bool allowStart=true, delayed=true, suppress=false;
-    bool initialLED=false;
+    bool initialLED=false, capsFeedback=false, inHidCallback=false;
     unsigned modifiers=0;
     unsigned scrollResolution=0;
     bool denyModifiers=false;
@@ -44,7 +44,7 @@ class IOService {
 public:
     IOWorkLoop *loop=nullptr;
     virtual ~IOService()=default;
-    virtual IOWorkLoop *getWorkLoop() const {return loop;}
+    virtual IOWorkLoop *getWorkLoop() const {assert(!model.inHidCallback);return loop;}
     virtual bool start(IOService *) {return true;}
     virtual void stop(IOService *) {}
     bool attach(IOService *p) {assert(p && !provider);provider=p;++model.attach;return true;}
@@ -95,6 +95,13 @@ protected:
     void dispatchKeyboardEvent(uint64_t t,unsigned page,int key,bool down) {
         assert(page==7 && getPrimaryUsage()==6 && model.n<16);
         model.events[model.n++]={2,t,key,down,0};
+        if(model.capsFeedback && key==0x39 && down) {
+            // HID can call back while the physical owner's gate is held.
+            // Even requesting that gate here would invert the lock order.
+            model.inHidCallback=true;
+            assert(setElementValue(8,2,1)==kIOReturnSuccess);
+            model.inHidCallback=false;
+        }
     }
     void dispatchRelativePointerEvent(uint64_t t,SInt32 x,SInt32 y,UInt32 b,IOOptionBits opts) {
         assert(!opts && model.n<16);model.events[model.n++]={0,t,x,y,b};

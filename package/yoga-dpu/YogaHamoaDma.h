@@ -2,9 +2,9 @@
 // Boot display DMA contract for the 83ED, X1E80100, APPS MMU-500.
 // References: linux/drivers/iommu/arm/arm-smmu/{arm-smmu.h,arm-smmu-qcom.c},
 // hamoa.dtsi and sqlsec/Snapdragon-Hackintosh b7eb8dd7 X1EGopDisplay.cpp.
-// The firmware owns the context. This driver never writes any SMMU register,
-// walks a firmware page table, remaps a stream, or adopts another client's
-// DMA buffer. A translated domain needs its own, independent IOMapper.
+// Identity clients retain the original read-only view. The exclusive
+// DpuSmmu owner uses the same selector checks with an explicit CB4 grant.
+// No global or stream-selector page is ever mapped writable.
 #pragma once
 #ifndef YOGA_DMA_WINDOW_FIXTURE
 #include <IOKit/IODeviceMemory.h>
@@ -24,8 +24,8 @@ public:
         TooMany=12, Extended=13, WrongBank=14, Bypass=15
     };
 private:
-    // One read-only page each for the stream selectors, context attributes
-    // and the display context. Never map a range computed from an SMR.
+    friend class DpuSmmu;
+    // Never derive a register range from an SMR.
     static constexpr uint64_t ranges[]={0x15000000,4096,0x15001000,4096,0x15084000,4096};
     static constexpr uint32_t streams[]={0x1c00,2};
     static constexpr unsigned bank=4;
@@ -53,17 +53,20 @@ private:
     }
     static bool property(IOService *nub,const char *name,const void *wanted,unsigned length) {
         const auto *value=OSDynamicCast(OSData,nub->getProperty(name));
-        return value && value->getLength()==length && !memcmp(value->getBytesNoCopy(),wanted,length);
+        return value && value->getLength()==length && value->getBytesNoCopy() &&
+               !memcmp(value->getBytesNoCopy(),wanted,length);
     }
-    bool map(unsigned n) {
+    bool map(unsigned n,bool writable=false) {
+        if(n>=3 || (writable && n!=2)) return fail(Access);
         const auto pa=ranges[2*n];
         auto *memory=IODeviceMemory::withRange(pa,4096);
         if (!memory) return fail(Descriptor);
-        auto *v=memory->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapInhibitCache);
+        const unsigned mode=unsigned(kIOMapInhibitCache)|(writable?0u:unsigned(kIOMapReadOnly));
+        auto *v=memory->map(unsigned(kIOMapAnywhere)|mode);
         memory->release();
         view[n]=v;
         if (!v || v->getAddressTask()!=kernel_task || v->getLength()!=4096 ||
-            (v->getMapOptions()&(kIOMapCacheMask|kIOMapReadOnly))!=(kIOMapInhibitCache|kIOMapReadOnly))
+            (v->getMapOptions()&(kIOMapCacheMask|kIOMapReadOnly))!=mode)
             return fail(Descriptor);
         const auto va=v->getVirtualAddress();
         IOByteCount span=0;
@@ -80,7 +83,7 @@ private:
         uint64_t esr=0;
         return (yoga_safe_mmio_rd32(word,&out,&esr) && !esr) || fail(Access);
     }
-    bool stream(Snapshot &s) {
+    bool stream(Snapshot &s,bool native=false) {
         if (!reg(0,0,s.cr0) || !reg(0,0x20,s.id0) || !reg(0,0x24,s.id1)) return false;
         const unsigned count=s.id0&255u, sidBits=(s.id0>>9)&15u;
         // 4K stride, CB offset 0x80000, Group 0 classic SMR format,
@@ -97,6 +100,15 @@ private:
             if (!reg(0,0x800+4*i,smr)) return false;
             if (!(smr>>31)) continue;
             const uint32_t mask=(smr>>16)&0x7fffu;
+            if(native) {
+                // CB4 must not route a non-MDSS stream. Extra display
+                // streams may exist within the firmware's 0x1cXX group.
+                uint32_t route=0;
+                if(!reg(0,0xc00+4*i,route)) return false;
+                if(!(route&0x30000u) && (route&255u)==bank &&
+                   ((mask&0x7f00u) || (smr&0x7f00u)!=0x1c00u))
+                    return fail(Routes);
+            }
             for (unsigned j=0;j<2;++j) {
                 const auto sid=streams[0]|(j?streams[1]:0u);
                 if ((smr^sid)&(0x7fffu&~mask)) continue;
@@ -111,7 +123,9 @@ private:
                 seen|=1u<<j;
             }
         }
-        return seen==3u || fail(Routes);
+        // Native VIG0/1 require SID 1c00. If the firmware also routes
+        // 1c02, the loop above has required the very same CB4.
+        return seen==3u || (native && seen==1u) || fail(Routes);
     }
     bool attributes(Snapshot &s) {
         if (!reg(1,4*bank,s.cbar) || !reg(1,0x800+4*bank,s.cba2r)) return false;

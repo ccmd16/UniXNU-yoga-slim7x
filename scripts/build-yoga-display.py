@@ -49,7 +49,7 @@ def once(source, old, new):
 import runpy
 display_scripts = device / "scripts"
 materialize = runpy.run_path(str(display_scripts / "yoga_display_source.py"))["materialize"]
-paired = os.environ.get("GITHUB_REF") in ("refs/heads/codex/yoga-83ed-input-lifecycle", "refs/heads/codex/yoga-83ed-gpio67-mdss")
+paired = os.environ.get("GITHUB_REF") == "refs/heads/feat/yoga83ed-tlmm-dpu-smmu"
 staged.write_text(materialize(gop.read_text(), retire=paired,
                               provider=paired and os.environ.get("YOGA_OWNED_QUP0_BUILD") == "1"))
 script = once(driver.read_text(), 'from kernel_target import',
@@ -254,7 +254,7 @@ print(f'Yoga Ethernet: {len(eth_used)} original bindings, {eth_vt} matches {len(
 keyboard_audit = os.environ.get('YOGA_INERT_KEYBOARD_AUDIT')
 if keyboard_audit:
     require(os.environ.get('GITHUB_ACTIONS') == 'true' and
-            os.environ.get('GITHUB_REF') in ('refs/heads/lab/yoga-native-keyboard-source', 'refs/heads/codex/yoga-83ed-input-lifecycle', 'refs/heads/codex/yoga-83ed-gpio67-mdss'),
+            os.environ.get('GITHUB_REF') in ('refs/heads/lab/yoga-native-keyboard-source', 'refs/heads/feat/yoga83ed-tlmm-dpu-smmu'),
             'keyboard prelink witness only in isolated CI')
     from runpy import run_path
     auditor = device / 'tools/qualify-yoga-hid-inert-link.py'
@@ -270,7 +270,6 @@ if keyboard_audit:
             'inert keyboard plan provenance and original kernelcache')
     hid_plan['check_no_mod_init'](obj.read_bytes(), True)
     late = folder / 'YogaNativeKeyboard.late.o'
-    paired = os.environ.get('GITHUB_REF') in ('refs/heads/codex/yoga-83ed-input-lifecycle', 'refs/heads/codex/yoga-83ed-gpio67-mdss')
     if paired:
         pair_tool = device / 'tools/yoga-paired-link.py'
         late, pointer, owned_dir, native = run_path(str(pair_tool))['objects'](

@@ -4,19 +4,22 @@ from pathlib import Path
 import os
 import re
 import runpy
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
 
 builder = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'tools/build-yoga-gpu-addon-ci.py'))
-if len(sys.argv) != 2:
-    raise SystemExit(f"usage: {sys.argv[0]} <NativeMetal {builder['NATIVEMETAL_PIN']['commit']}>")
+frontend_only = sys.argv[2:] == ['--frontend-only']
+if len(sys.argv) != 2 and not frontend_only:
+    raise SystemExit(f"usage: {sys.argv[0]} <NativeMetal {builder['NATIVEMETAL_PIN']['commit']}> [--frontend-only]")
 source = Path(sys.argv[1]).resolve()
 objc = Path('objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm')
 ffi = Path('rust/native-metal-v2-ffi/src/lib.rs')
 transport = Path('rust/backend-xnu-adreno/src/transport.rs')
 runner = [os.environ['YOGA_QEMU']] if os.environ.get('YOGA_QEMU') else []
+cxx = shlex.split(os.environ.get('CXX', 'clang++'))
 
 
 def exercise_planes(root, patched, upstream):
@@ -53,7 +56,7 @@ extern "C" const char *getprogname();
 #endif
 ''')
     (root/'TargetConditionals.h').write_text('#define TARGET_OS_OSX 1\n')
-    flags = [os.environ.get('CXX', 'clang++'), '-std=c++20', '-Wall', '-Wextra', '-Werror',
+    flags = [*cxx, '-std=c++20', '-Wall', '-Wextra', '-Werror',
              '-I', str(root), '-I', str(header), str(Path(__file__).with_name('yoga-metal-b3a8.cpp').resolve())]
     if os.environ.get('SANITIZE'):
         flags += ['-fsanitize=address,undefined', '-fno-sanitize-recover=all']
@@ -99,7 +102,7 @@ int main() {
     }
 }
 ''')
-    subprocess.run([os.environ.get('CXX', 'clang++'), '-std=c++20', '-Wall', '-Wextra', '-Werror',
+    subprocess.run([*cxx, '-std=c++20', '-Wall', '-Wextra', '-Werror',
                     'tags.cpp', '-o', 'tags'], cwd=root, check=True)
     subprocess.run([*runner, root/'tags'], check=True)
     assert 'NMV2DeviceState *commitSt = cb->_deviceState ?: nm_v2_state(_device);' in patched
@@ -131,7 +134,7 @@ def draw_bundle_abi(root):
     cpp = ['#include "NativeMetalV2FFI.h"', '#include <cstdio>', 'int main() {']
     cpp.extend(f'std::printf("%zu\\n", {c});' for c, _ in pairs)
     (root/'draw.cpp').write_text('\n'.join(cpp + ['}']))
-    subprocess.run([os.environ.get('CXX', 'clang++'), '-std=c++20', '-I', str(header.parent),
+    subprocess.run([*cxx, '-std=c++20', '-I', str(header.parent),
                     'draw.cpp', '-o', 'draw'], cwd=root, check=True)
     values = subprocess.check_output([*runner, root/'draw'], text=True).splitlines()
     assert len(values) == len(pairs)
@@ -267,4 +270,7 @@ with tempfile.TemporaryDirectory() as temp:
         (root/rel).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source/rel, root/rel)
     check_patches(root)
-    exercise_x185(root)
+    if frontend_only:
+        print('PASS NativeMetal frontend patches and b3a8 views (Rust suite not run)')
+    else:
+        exercise_x185(root)

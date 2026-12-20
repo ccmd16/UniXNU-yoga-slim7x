@@ -94,8 +94,6 @@ struct NativeKeyboardTransport {
 #endif
     struct yoga_snap_lease lease{};
     bool everWrote=false, retired=false;
-    uint16_t resampled=0,reacquired=0;
-    uint8_t maxCheckUs=0;
     uint32_t controlWord=0, initStep=0, resetAck=0;
     uint16_t ledRegister=0, ledTail=0;
     unsigned ledPhase=0;
@@ -171,7 +169,7 @@ struct NativeKeyboardTransport {
         return withdrawn ? 0 : -1;
     }
     // As in SnapI2CHID step_running, require fresh attention to admit
-    // each read. Keep our additional independent pre-CMD0 check.
+    // each read once, before staging RX. Do not cancel a staged command.
     // Neither a previous tick nor a pulse which already ended can launch.
     static scoped_geni_key_launch launchKeyboardRead(const yoga_snap_lease *l,
             uint32_t cmd,uint32_t mask,uint32_t length) {
@@ -201,7 +199,6 @@ struct NativeKeyboardTransport {
             return fail(SCOPED_GENI_DENY_CLOCK_SOURCE);
         uint32_t irq=0;
         if(!read(x,GENI_M_IRQ_EN,&irq) || irq!=mask) return fail(SCOPED_GENI_DENY_IRQ_CHANGED);
-        const auto firstLow=micros(x);
         const int ready=attention(x,YOGA_SNAP_KEYBOARD);
         if(!ready) return exclusive(x) ? SCOPED_KEY_QUIET : fail(SCOPED_GENI_DENY_LEASE);
         if(ready!=1) return fail(SCOPED_GENI_DENY_INITIAL_GPIO);
@@ -212,11 +209,11 @@ struct NativeKeyboardTransport {
         if(status!=1) return fail(status<0 ? SCOPED_GENI_DENY_LEASE : SCOPED_GENI_DENY_READ_CALLBACK);
         if(irq!=mask) return fail(SCOPED_GENI_DENY_IRQ_CHANGED);
         bool withdrawn=false;
-        if(writeChecked(x,GENI_M_CMD0,cmd,&withdrawn,mask,&before,firstLow)) return SCOPED_KEY_LAUNCHED;
+        if(writeChecked(x,GENI_M_CMD0,cmd,&withdrawn,mask,&before)) return SCOPED_KEY_LAUNCHED;
         return withdrawn ? SCOPED_KEY_WITHDRAWN : SCOPED_KEY_LAUNCH_FAULT;
     }
     static bool writeChecked(void *p,uint32_t off,uint32_t value,bool *withdrawn,uint32_t mask,
-                             const ClockSnapshot *before=nullptr,uint64_t firstLow=0) {
+                             const ClockSnapshot *before=nullptr) {
         auto *x=self(p);
         if(before) {
             // Only launchKeyboardRead supplies the bracket. In this path
@@ -331,73 +328,25 @@ struct NativeKeyboardTransport {
             break;
         default:return false;
         }
-        // Resolve the already-owned map before the final GPIO sample.
-        // No virtual calls into the map after a fresh low. The workloop
-        // gate pins this mapping; the live owner check still gates CMD0.
+        // The workloop pins the mapping until the synchronous commit.
         if(off>0xffc || (off&3u)) return false;
         const auto address=x->writeView->getVirtualAddress();
         if(!address) return false;
         auto *r=reinterpret_cast<volatile uint32_t *>(address+off);
-        bool reacquire=false;
+        // GPIO67 can rise while the controller stages RX. Rechecking it
+        // here discarded queued make/break reports. Keep the clock,
+        // length, lease and GENI IRQ checks, never a second pin veto.
         if(withdrawn) {
-            // RX length is staged, but there has been no bus command. A
-            // QTEC pulse can end during the second clock sample. Look for
-            // a new low only inside this same gated operation. Revalidate
-            // the staged, idle engine and clocks every time. A high line
-            // alone can only lead to rollback. Never reissue a transfer.
-            auto &input=x->worker.input;
-            const auto fail=[&input](uint32_t denial) {
-                if(!input.first_denial) input.first_denial=denial;
+            uint32_t irq=0;
+            if(!read(p,GENI_M_IRQ_EN,&irq) || irq!=mask) {
+                if(!x->worker.input.first_denial) x->worker.input.first_denial=SCOPED_GENI_DENY_IRQ_CHANGED;
                 return false;
-            };
-            // At most three read-only passes, no waits. Allow at most
-            // the wire time of 16 bytes at 400 kHz for a fresh low.
-            constexpr uint64_t budgetUs=16u*9u*1000000u/YOGA_BOARD_BUS_HZ;
-            uint64_t start=0;
-            for(unsigned pass=0;;++pass) {
-                if(pass) {
-                    const auto now=micros(p);
-                    if(now<start) return fail(SCOPED_GENI_DENY_TIMEOUT_GUARD);
-                    if(now-start>=budgetUs) {*withdrawn=true;return false;}
-                    if(!x->idleWithRx(input.report.descriptor.max_input))
-                        return fail(SCOPED_GENI_DENY_REVALIDATION);
-                    ClockSnapshot current{};
-                    if(!x->resource.sampleKeyboardClock(current,false) || !same(*before,current))
-                        return fail(SCOPED_GENI_DENY_CLOCK_SOURCE);
-                }
-                uint32_t irq=0;
-                if(!read(p,GENI_M_IRQ_EN,&irq) || irq!=mask)
-                    return fail(SCOPED_GENI_DENY_IRQ_CHANGED);
-                if(before && !pass) {
-                    const auto elapsed=micros(p)-firstLow;
-                    if(elapsed>x->maxCheckUs) x->maxCheckUs=uint8_t(elapsed>255 ? 255:elapsed);
-                }
-                const int ready=attention(p,YOGA_SNAP_KEYBOARD);
-                const auto sampled=pass ? micros(p) : 0;
-                if(!exclusive(p)) return fail(SCOPED_GENI_DENY_LEASE);
-                if(ready==1) {
-                    if(pass) {
-                        if(sampled<start) return fail(SCOPED_GENI_DENY_TIMEOUT_GUARD);
-                        if(sampled-start>=budgetUs) {*withdrawn=true;return false;}
-                        reacquire=true;
-                    }
-                    break;
-                }
-                if(ready!=0) return fail(SCOPED_GENI_DENY_POST_ARM_GPIO);
-                // The separate, legacy commit callback has no paired
-                // clock snapshot. Preserve immediate rollback there.
-                if(!before || pass==3) {*withdrawn=true;return false;}
-                if(!pass) {
-                    if(x->resampled!=UINT16_MAX) ++x->resampled;
-                    start=micros(p);
-                }
             }
         }
-        if(!withdrawn && off==GENI_M_CMD0 && !exclusive(p)) return false;
+        if(off==GENI_M_CMD0 && !exclusive(p)) return false;
         uint64_t esr=0;
         x->everWrote=true; // failed stores are also treated as unverified
         const bool ok=yoga_safe_mmio_wr32(r,value,&esr);
-        if(ok && reacquire && x->reacquired!=UINT16_MAX) ++x->reacquired;
         return ok;
     }
 
@@ -513,7 +462,7 @@ struct NativeKeyboardTransport {
         return worker.input;
     }
 #if defined(YOGA_RELATIVE_EVENT_TRIAL)
-    // PDC may have retained a short low before the first live sample.
+    // TLMM may have retained a short low before the first live sample.
     // Never convert that latch into a bus read of the input register,
     // a withdrawal count or a key report. It can qualify one idle GET
     // and, only for an all-up reply, the existing confirmation GET.
@@ -772,7 +721,7 @@ struct NativeKeyboardTransport {
             modeAttention=false;
             // Wake is a scheduling hint, never an authorization to issue a
             // read. Prepare before sampling the short pulse and still check
-            // the real GPIO before RX length and again before CMD0.
+            // the real GPIO once before RX length.
             if(prepareKeyboard && !pair.ready_polls) pair.ready_polls=1;
             result=yoga_poll_pair(&pair,&worker,&pointer,wire,sizeof(wire));
             if(result!=YOGA_INPUT_RETIRED && initStep>=4 && (!pumpMode() || !checkHeld(pulseLive))) {

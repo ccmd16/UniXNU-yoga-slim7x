@@ -8,19 +8,18 @@ import os
 from pathlib import Path
 import re
 from runpy import run_path
-from tempfile import TemporaryDirectory
 
-REF = "refs/heads/codex/yoga-83ed-gpio67-mdss"
+REF = "refs/heads/feat/yoga83ed-tlmm-dpu-smmu"
 PROFILE = "macos-27.3-26C5035r"
 ORIGINAL = "d1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9"
-METAL_PIN = "cb6ca421255af4d34d3e05e18195835dc6f2e3f8"
+METAL_PIN = "24d15979cf470f90b312c2c5db42f41a80638e0b"
 IRQ = {"_armcpu_yoga_gpio67_" + name for name in ("claim", "owned", "rearm", "quiesce", "release")}
 PRODUCERS = {"_yoga_adreno_capture", "_yoga_adreno_retirement", "_yoga_gpu_live_is_active"}
 ENTRIES = IRQ | {
     "_yoga_cdc_start", "_yoga_live_status", "_qdwc3_poll", "_qdwc3_write",
     "_yoga_mdss_reserved_slots", "_yoga_mdss_status", "_native_legacy_display_late_probe",
     "_yoga_safe_mmio_rd32", "_yoga_safe_mmio_wr32", "_yoga_qup0_bootstrap",
-    "_yoga_key_irq_snapshot", "_yoga_kbd_snapshot", "_yoga_key_recheck_snapshot", "_yoga_key_arm_snapshot",
+    "_yoga_key_irq_snapshot", "_yoga_key_tlmm_snapshot", "_yoga_kbd_snapshot", "_yoga_key_recheck_snapshot", "_yoga_key_arm_snapshot",
 }
 REQUIRED = {"com.apple.filesystems.apfs", "com.apple.iokit.IOStorageFamily", "com.apple.iokit.IOSurface",
             "com.apple.iokit.IOMobileGraphicsFamily", "com.apple.iokit.IOHIDFamily"}
@@ -80,38 +79,26 @@ def check_scope():
     gates = run_path(str(Path(__file__).resolve().parents[1] / "tools/prepare-usb-root-ci.py"))
     scope = gates["driver_link_scope"]
     scan = gates["stock_hid_scan_scope"]
-    with TemporaryDirectory() as work:
-        path = Path(work) / "push.json"
-        env = dict(GITHUB_ACTIONS="true", GITHUB_EVENT_NAME="push", GITHUB_REF=REF,
-                   GITHUB_SHA="4"*40, GITHUB_EVENT_PATH=str(path), YOGA_NATIVE_LINK_ONLY="true",
-                   YOGA_KEYBOARD_OWNED_LINK="true", YOGA_KEYBOARD_SOURCE_AUDIT="true", YOGA_VERIFY_STOCK_HID="1")
-        event = dict(created=False, forced=False, deleted=False, before=gates["NATIVE_LINK_BASE"],
-                     after=env["GITHUB_SHA"], ref=REF)
-        path.write_text(json.dumps(event))
-        require(scope(env) and scan(env) == (True, False), "isolated branch refused")
-        require(not scope(dict(env, GITHUB_REF="refs/heads/main")), "main confused with driver branch")
-        for key in env.keys() - {"GITHUB_EVENT_PATH", "GITHUB_REF"}:
-            try:
-                scope(dict(env, **{key: ""}))
-            except ValueError:
-                continue
-            raise AssertionError(key)
-        for change in ({"created": True}, {"forced": True}, {"deleted": True},
-                       {"before": "0"*40}, {"before": "f"*40}, {"ref": "refs/heads/main"},
-                       {"after": "0"*40}, {"after": gates["NATIVE_LINK_BASE"]}, {"after": "g"*40}):
-            path.write_text(json.dumps(event | change))
-            try:
-                scope(dict(env, GITHUB_SHA=change.get("after", env["GITHUB_SHA"])))
-            except ValueError:
-                continue
-            raise AssertionError(change)
-        for key in event:
-            path.write_text(json.dumps({k:v for k,v in event.items() if k != key}))
-            try:
-                scope(env)
-            except ValueError:
-                continue
-            raise AssertionError(key)
+    env = dict(GITHUB_ACTIONS="true", GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_REF=REF,
+               GITHUB_SHA="4"*40, YOGA_NATIVE_LINK_ONLY="true", YOGA_KEYBOARD_OWNED_LINK="true",
+               YOGA_KEYBOARD_SOURCE_AUDIT="true", YOGA_VERIFY_STOCK_HID="1")
+    require(scope(env) and scan(env) == (True, False), "paired link refused")
+    for event in ("push","workflow_dispatch"):
+        full = dict(env, GITHUB_EVENT_NAME=event, YOGA_NATIVE_LINK_ONLY="false")
+        require(not scope(full) and scan(full) == (True, False), "paired ESP refused")
+    for key in env.keys() - {"YOGA_NATIVE_LINK_ONLY"}:
+        try:
+            scope(dict(env, **{key: ""}))
+        except ValueError:
+            continue
+        raise AssertionError(key)
+    for change in ({"GITHUB_EVENT_NAME":"push"}, {"GITHUB_REF":"refs/heads/main"},
+                   {"GITHUB_SHA":"0"*40}, {"GITHUB_SHA":"g"*40}):
+        try:
+            scope(env | change)
+        except ValueError:
+            continue
+        raise AssertionError(change)
 
 
 def self_test():
@@ -139,6 +126,7 @@ def self_test():
              (0,"mapping_complete",1), (0,"candidate_sha256","5"*64), (0,"runtime_qualified",True),
              (1,"gpio67_imports",sorted(IRQ)[:-1]), (1,"native_driver_entries",sorted(ENTRIES)[:-1]),
              (1,"native_driver_entries",sorted(ENTRIES-{"_yoga_key_recheck_snapshot"})),
+             (1,"native_driver_entries",sorted(ENTRIES-{"_yoga_key_tlmm_snapshot"})),
              (1,"native_driver_entries",sorted(ENTRIES-{"_yoga_key_arm_snapshot"})),
              (1,"native_driver_entries",sorted(ENTRIES-{"_yoga_live_status"})),
              (1,"native_driver_entries",sorted(ENTRIES-{"_qdwc3_poll"})),

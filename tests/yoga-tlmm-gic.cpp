@@ -28,16 +28,13 @@ struct IOService {
     void release(){assert(refs);--refs;}
     OSData *getProperty(const char *name) {
         static constexpr char compat[]="lenovo,yoga-slim7x-qup0-se0";
-        static constexpr uint32_t spec[]={0,373,4}, topology[]={2,67,8,208,88,563}, version=2;
-        static constexpr uint32_t irqOwner[]={88,2,24};
-        static constexpr uint64_t windows[]={0xb80000,0x4000,0xf143000,4096}, pdc[]={0xb220000,8192};
+        static constexpr uint32_t spec[]={0,373,4}, topology[]={3,67,8,208}, version=2;
+        static constexpr uint64_t windows[]={0xb80000,0x4000,0xf143000,4096};
         if(missing && !strcmp(name,missing)) return nullptr;
 #define PROP(key,field) if(!strcmp(name,key)) {static OSData value{field,sizeof(field)};return &value;}
         PROP("compatible",compat)
         PROP("interrupts",spec)
         PROP("yoga-kbd-mmio",windows)
-        PROP("yoga-keyboard-pdc-ap",pdc)
-        PROP("yoga-keyboard-pdc-owner",irqOwner)
         PROP("yoga-keyboard-irq-domain",topology)
 #undef PROP
         if(!strcmp(name,"ownership-policy-version")) {
@@ -70,55 +67,95 @@ static uint64_t read64(uintptr_t b,unsigned o) {return read32(b,o)|(uint64_t(rea
 static uint8_t read8(uintptr_t b,unsigned o) {return read32(b,o&~3u)>>(8*(o&3));}
 static bool waitClear(uintptr_t b,unsigned o,uint32_t mask){return !(read32(b,o)&mask);}
 static void write32(uintptr_t b,unsigned o,uint32_t v) {
-    assert(b==1 && (o==0x148||o==0x1c8) && v==(1u<<19));
+    assert(b==1 && (o==0x11c||o==0x19c) && v==(1u<<16));
     ++writes;
     if(o==discard) return;
-    auto &e=words[0x148/4];
-    if(o==0x1c8) e&=~v;
+    auto &e=words[0x11c/4];
+    if(o==0x19c) e&=~v;
     else {
         e|=v;
-        if(fireWhileEnabling) assert(spiDispatch(595));
+        if(fireWhileEnabling) assert(spiDispatch(240));
     }
 }
 static void write8(uintptr_t b,unsigned o,uint8_t v) {
-    assert(b==1 && o==0x653);
+    assert(b==1 && o==0x4f0);
     ++writes;
-    if(o!=discard) words[o/4]=(words[o/4]&~0xff000000u)|(uint32_t(v)<<24);
+    if(o!=discard) words[o/4]=(words[o/4]&~0xffu)|v;
 }
 static void write64(uintptr_t b,unsigned o,uint64_t v) {
-    assert(b==1 && o==0x7298);
+    assert(b==1 && o==0x6780);
     ++writes;
     if(o!=discard) {words[o/4]=uint32_t(v);words[o/4+1]=uint32_t(v>>32);}
 }
 
 #include "routes.inc"
+#include "X1ETlmmIrqCore.h"
+
+// The board binds only GPIO67. Model a second client here to verify that
+// the shared ISR never clears or disables an unrelated low-level source.
+struct PinPages {
+    static inline uint32_t config[2]={0xa481,0x260},status[2]={1,0};
+    static uint32_t &reg(uintptr_t addr) {
+        assert(addr==0x1008 || addr==0x100c || addr==0x2008 || addr==0x200c);
+        return (addr&4 ? status : config)[(addr>>12)-1];
+    }
+    static bool read(uintptr_t addr,uint32_t &v) {v=reg(addr);return true;}
+    static bool write(uintptr_t addr,uint32_t v) {reg(addr)=v;return true;}
+};
+static void checkPins() {
+    x1e::TlmmIrqCore<PinPages> core;
+    unsigned wakes[2]={};
+    auto wake=[](void *p){++*static_cast<unsigned *>(p);};
+    auto &cfg=PinPages::config;
+    auto &pending=PinPages::status;
+    assert(core.registerSlot(67,0x1000,wake,&wakes[0])==0);
+    assert(cfg[0]==0xa470 && !pending[0]);
+    assert(core.registerSlot(67,0x2000,wake,wakes)<0);
+    assert(core.registerSlot(3,0x1000,wake,wakes)<0);
+    assert(core.registerSlot(3,0x2000,wake,&wakes[1])==1);
+    assert(core.armSlot(0) && core.armSlot(1));
+    pending[0]=1;
+    assert(!core.dispatch(10) && wakes[0]==1 && !wakes[1]);
+    assert(cfg[0]==0xa470 && cfg[1]==0x271 && !pending[0]);
+    pending[1]=1;
+    assert(!core.dispatch(20) && wakes[0]==1 && wakes[1]==1);
+    assert(core.armSlot(0) && core.armSlot(1));
+    pending[0]=pending[1]=1;
+    assert(!core.dispatch(30) && wakes[0]==2 && wakes[1]==2);
+    assert(core.countIrq(0)==2 && core.countIrq(1)==2 && !core.countSpurious());
+    assert(core.restore() && cfg[0]==0xa481 && cfg[1]==0x260);
+    puts("PASS TLMM per-pin mask/ack, duplicate rejection, simultaneous delivery and enabled firmware restore");
+}
 
 static IOPlatformDevice nub;
 static IOService owner,other;
 static unsigned delivered;
 static std::atomic<bool> entered{},proceed{},done{};
-static void notify(void *ctx) {
-    assert(ctx==&owner && !(read32(1,YogaKbdPdcGic::enable)&YogaKbdPdcGic::bit));
+static bool notify(void *ctx) {
+    assert(ctx==&owner && (read32(1,YogaTlmmGic::enable)&YogaTlmmGic::bit));
     ++delivered;
+    return false;
 }
-static void lostMask(void *ctx) {
-    assert(ctx==&owner);
-    ++delivered;
+static void otherSpi(void *) {assert(false);}
+static bool trip(void *ctx) {
+    notify(ctx);
+    return true;
 }
-static void hold(void *ctx) {
+static bool hold(void *ctx) {
     notify(ctx);
     entered=true;
     while(!proceed) std::this_thread::yield();
+    return false;
 }
 static void init() {
-    using namespace YogaKbdPdcGic;
+    using namespace YogaTlmmGic;
     memset(words,0,sizeof(words));
     memset(gSpiRoutes,0,sizeof(gSpiRoutes));
     gSpiUsed=0;
     line={};
     words[0]=0x12;words[1]=31;
     for(auto id:{240u,405u,595u}) words[0x80/4+id/32]|=1u<<(id%32);
-    words[priority/4]=0x80000000;
+    words[priority/4]=0x80;
     words[router/4]=0x203;
     gBootAffinity=0x100000034ull;
     nub.client=&owner;owner.provider=&nub;
@@ -132,11 +169,12 @@ static void finish() {
 }
 static bool claim(){return armcpu_yoga_gpio67_claim(&owner,notify,&owner);}
 int main(){
-    using namespace YogaKbdPdcGic;
+    using namespace YogaTlmmGic;
+    checkPins();
     init();
-    static_assert(parent==595);     // PDC88, never SPI208 or QUP405.
+    static_assert(parent==240 && priority==0x4f0 && router==0x6780);
     for(auto id:{parent}) {
-        for(unsigned offset:{0x80u,0x100u,0x200u,0x300u,0xd00u,0xc00u}) {
+        for(unsigned offset:{0x80u,0x300u,0xd00u,0xc00u}) {
             auto &v=words[offset/4+(offset==0xc00?id/16:id/32)];
             const unsigned delta=offset==0xc00 ? 2u<<((id%16)*2) : 1u<<(id%32);
             v^=delta;
@@ -147,21 +185,23 @@ int main(){
         assert(!claim() && !writes);
         gSpiRoutes[id]=0;
     }
-    for (auto key:{"yoga-keyboard-pdc-ap","yoga-keyboard-pdc-owner","yoga-keyboard-irq-domain","interrupts"}) {
+    for (auto key:{"yoga-kbd-mmio","yoga-keyboard-irq-domain","interrupts"}) {
         nub.missing=key;
         assert(!claim() && !writes);
     }
     nub.missing=nullptr;
-    words[1]=15;
+    words[1]=6;
     assert(!claim() && !writes);
     words[1]=31;
-    // Another client on the TLMM summary cannot receive or block a PDC key.
-    words[0x11c/4]=1u<<16;
-    gSpiRoutes[240]=1u<<6;
+    // A pending summary must survive retargeting. PDC595 is unrelated.
+    words[0x200/4+parent/32]|=bit;
+    gSpiRoutes[595]=1u<<6;
     gSpiUsed=ARMCPU_SPI_SLOTS;
     assert(!claim() && !writes);
     gSpiUsed=0;
     assert(claim() && !claim() && armcpu_yoga_gpio67_owned(&owner));
+    assert(read64(1,router)==gBootAffinity && read8(1,priority)==0xa0 && !(words[enable/4]&bit));
+    assert(words[0x200/4+parent/32]&bit);
     rwp=16;
     assert(armcpu_yoga_kbd_irq_owned(armcpu_yoga_kbd_irq_domain(),&owner,405));
     assert(!rwp);
@@ -172,81 +212,68 @@ int main(){
     rwp=0;
     assert(!armcpu_yoga_gpio67_rearm(&other));
     for(auto id:{parent,405u}) {
-        assert(armcpu_spi_attach(id,false,notify,&owner,nullptr,nullptr)==kIOReturnExclusiveAccess);
-        assert(armcpu_spi_share(id,notify,&owner)==kIOReturnExclusiveAccess);
+        assert(armcpu_spi_attach(id,false,otherSpi,&owner,nullptr,nullptr)==kIOReturnExclusiveAccess);
+        assert(armcpu_spi_share(id,otherSpi,&owner)==kIOReturnExclusiveAccess);
     }
     assert(armcpu_spi_mask(parent,false)==kIOReturnExclusiveAccess);
     assert(spiDispatch(parent) && !delivered);
     armcpu_yoga_kbd_irq_release(armcpu_yoga_kbd_irq_domain(),&owner,405);
     assert(owner.refs==1);
-    for(unsigned n=0;n<8192;++n){
-        assert(armcpu_yoga_gpio67_rearm(&owner));
-        assert(!armcpu_yoga_gpio67_rearm(&owner));
-        assert(spiDispatch(parent) && spiDispatch(parent) && delivered==n+1);
-    }
-    assert(armcpu_spi_count(parent)==16385);
     fireWhileEnabling=true;
-    assert(armcpu_yoga_gpio67_rearm(&owner) && delivered==8193);
+    assert(armcpu_yoga_gpio67_rearm(&owner) && delivered==1);
     fireWhileEnabling=false;
-    armcpu_yoga_gpio67_release(&other,true);
-    assert(armcpu_yoga_gpio67_owned(&owner));
-    armcpu_yoga_gpio67_release(&owner,true);
-    assert(!armcpu_yoga_gpio67_owned(&owner) && read64(1,router)==0x203 && read8(1,priority)==0x80);
+    assert(!armcpu_yoga_gpio67_rearm(&owner));
+    const auto initial=writes;
+    for(unsigned n=0;n<8192;++n) assert(spiDispatch(parent) && delivered==n+2);
+    assert(writes==initial && armcpu_spi_count(parent)==8194);
+    assert(!armcpu_yoga_gpio67_release(&other,true) && armcpu_yoga_gpio67_owned(&owner));
+    assert(armcpu_yoga_gpio67_release(&owner,true));
+    assert(!armcpu_yoga_gpio67_owned(&owner) && !(words[enable/4]&bit));
     assert(spiDispatch(parent) && delivered==8193);
     for(unsigned n=0;n<96;++n){
-        assert(claim() && gSpiUsed==1 && armcpu_yoga_gpio67_rearm(&owner));
+        // Simulate resume resetting the boot affinity and priority.
+        words[router/4]=0x203;
+        words[priority/4]=0x80;
+        if(n&1u) words[enable/4]|=bit;
+        assert(claim() && gSpiUsed==1 && !(words[enable/4]&bit));
+        assert(armcpu_yoga_gpio67_rearm(&owner) && armcpu_yoga_gpio67_owned(&owner));
         assert(!armcpu_yoga_gpio67_quiesce(&other));
         assert(armcpu_yoga_gpio67_quiesce(&owner) && armcpu_yoga_gpio67_owned(&owner));
-        assert(!armcpu_yoga_gpio67_rearm(&owner) && armcpu_yoga_gpio67_quiesce(&owner));
-        assert(!armcpu_yoga_gpio67_release(&other,true));
+        assert(!(words[enable/4]&bit) && spiDispatch(parent) && delivered==8193);
         assert(armcpu_yoga_gpio67_release(&owner,true));
-        assert(!(words[enable/4]&bit));
     }
     discard=enable;
     assert(claim() && !armcpu_yoga_gpio67_rearm(&owner));
-    armcpu_yoga_gpio67_release(&owner,true);
+    assert(armcpu_yoga_gpio67_release(&owner,true));
     finish();
-    init();
-    assert(armcpu_yoga_gpio67_claim(&owner,lostMask,&owner) && armcpu_yoga_gpio67_rearm(&owner));
-    discard=disable;
-    assert(spiDispatch(parent) && delivered==1 && !armcpu_yoga_gpio67_owned(&owner));
-    assert(line.maskFault && spiDispatch(parent) && delivered==1);
-    discard=0;
-    assert(!armcpu_yoga_gpio67_rearm(&owner));
-    assert(!armcpu_yoga_gpio67_quiesce(&owner));
-    armcpu_yoga_gpio67_release(&owner,false);
-    finish();
-    for(bool maskFails:{true,false}) {
+    for(bool enabled:{true,false}) for(unsigned off:{router,priority,disable}) {
         init();
-        assert(claim() && armcpu_yoga_gpio67_rearm(&owner));
-        if(maskFails) discard=disable;
-        assert(armcpu_yoga_gpio67_quiesce(&owner)==!maskFails);
-        armcpu_yoga_gpio67_release(&owner,false);
-        assert(!line.client && line.unusable && !claim() && spiDispatch(parent) && !delivered);
-        assert(armcpu_spi_attach(parent,false,notify,&owner,nullptr,nullptr)==kIOReturnExclusiveAccess);
-        finish();
-    }
-    for(unsigned off:{router,priority}) {
-        init();
+        if(enabled) words[enable/4]|=bit;
         discard=off;
-        assert(!claim() && !delivered && !claim() && !(words[enable/4]&bit));
+        if(!enabled && off==disable) {
+            assert(claim() && armcpu_yoga_gpio67_rearm(&owner));
+            assert(!armcpu_yoga_gpio67_release(&owner,true) && !claim());
+            assert(!line.argument && spiDispatch(parent) && !delivered);
+        } else {
+            assert(!claim() && !delivered && !gSpiUsed && bool(words[enable/4]&bit)==enabled);
+            assert(read64(1,router)==0x203 && read8(1,priority)==0x80);
+        }
         finish();
     }
     init();
-    assert(claim());
+    words[enable/4]|=bit;
+    assert(armcpu_yoga_gpio67_claim(&owner,trip,&owner) && armcpu_yoga_gpio67_rearm(&owner));
+    assert(spiDispatch(parent) && delivered==1 && !(words[enable/4]&bit));
+    assert(line.storm && !armcpu_yoga_gpio67_owned(&owner));
+    assert(armcpu_yoga_gpio67_release(&owner,true) && !claim());
+    finish();
+    init();
+    assert(claim() && armcpu_yoga_gpio67_rearm(&owner));
     words[router/4]=0x68;
     const unsigned beforeLoss=writes;
     assert(!armcpu_yoga_gpio67_owned(&owner) && !armcpu_yoga_gpio67_rearm(&owner));
-    armcpu_yoga_gpio67_release(&owner,true);
+    assert(!armcpu_yoga_gpio67_release(&owner,true));
     assert(line.unusable && !claim() && words[router/4]==0x68 && beforeLoss==writes);
-    finish();
-    init();
-    assert(armcpu_yoga_gpio67_claim(&owner,lostMask,&owner) && armcpu_yoga_gpio67_rearm(&owner));
-    words[0x80/4+parent/32]&=~bit;
-    const auto beforeGroupLoss=writes;
-    assert(spiDispatch(parent) && delivered==1 && line.maskFault);
-    assert(!armcpu_yoga_gpio67_quiesce(&owner));
-    assert(!armcpu_yoga_gpio67_release(&owner,false) && writes==beforeGroupLoss);
     finish();
 
     init();
@@ -261,5 +288,5 @@ int main(){
     assert(done && delivered==1 && spiDispatch(parent) && delivered==1 && !line.argument);
     finish();
     IOLockFree(gSpiRegistrationLock);
-    puts("PASS pinned ArmCpu GPIO67: topology, conflicts, 8192 edges, early IRQ, 96 reopens, write loss, concurrent detach");
+    puts("PASS pinned ArmCpu GPIO67: topology, conflicts, 8192 summary IRQs, early IRQ, 96 disabled/enabled firmware reopens, write loss, concurrent detach");
 }
