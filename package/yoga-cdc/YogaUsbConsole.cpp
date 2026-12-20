@@ -2,10 +2,12 @@
 #include <IOKit/IOLib.h>
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
+#include "YogaCdcQuery.h"
 
 extern "C" {
 #include "qcom-dwc3.h"
 size_t yoga_bootlog_read(uint64_t *cursor, uint8_t *out, size_t capacity);
+bool yoga_bootlog_caught_up(uint64_t cursor);
 uintptr_t yoga_cdc_map_mmio(uintptr_t base, size_t size);
 uint64_t yoga_cdc_dma_address(const void *address);
 }
@@ -26,8 +28,10 @@ qdwc3 gadget;
 qdwc3_saved saved;
 uintptr_t core, scratch, gcc;
 uint32_t hs, ss;
-uint64_t cursor, resets, disconnects;
-bool active, polling;
+uint64_t cursor;
+unsigned reported;
+bool active, polling, queriesEnabled, online;
+yoga::CdcQuery query;
 
 uint32_t readCore(uintptr_t offset) { return qdwc3_rd(core + offset); }
 void writeCore(uintptr_t offset, uint32_t value) { qdwc3_wr(core + offset, value); }
@@ -48,37 +52,81 @@ uint64_t ticks()
     return value;
 }
 
-void poll()
+void stopPolling(bool workerContext, const char *reason)
 {
-    if (!clocksOn() || (readCore(kGlobalControl) & kRoleMask) != kPeripheral) {
-        __atomic_store_n(&active, false, __ATOMIC_RELEASE);
-        return;
-    }
+    __atomic_store_n(&active, false, __ATOMIC_RELEASE);
+    if (!workerContext) return; // Never call printf from the panic drain.
+    const auto &s = gadget.stats;
+    printf("Yoga CDC: stopped reason=%s cmd=%#x dma=%u overflow=%u transfer=%u\n",
+           reason, s.last_command_status, unsigned(s.dma_mismatch), unsigned(s.overflow),
+           unsigned(s.transfer_errors));
+}
+
+// Emit only the first observation of each milestone. In particular, a CDC
+// status message must not trigger an unbounded stream of TX notifications.
+void reportProgress()
+{
+    const auto &s = gadget.stats;
+    const unsigned seen = (s.resets ? 1u : 0u) | (s.connects ? 2u : 0u) |
+        (s.setups ? 4u : 0u) | (s.address ? 8u : 0u) | (s.configured ? 16u : 0u) |
+        (gadget.pipe[0].ready ? 32u : 0u) | (online ? 64u : 0u) | (s.tx_complete ? 128u : 0u) |
+        (s.disconnects ? 256u : 0u) | (s.dropped_rx ? 512u : 0u);
+    if (!(seen & ~reported)) return;
+    reported |= seen;
+    printf("Yoga CDC: reset=%u connect=%u setup=%u addr=%u cfg=%u dtr=%u online=%u in_done=%u disconnect=%u drop=%u\n",
+           unsigned(s.resets), unsigned(s.connects), unsigned(s.setups), s.address, s.configured,
+           unsigned(gadget.pipe[0].ready), unsigned(online), unsigned(s.tx_complete),
+           unsigned(s.disconnects), unsigned(s.dropped_rx));
+}
+
+void poll(bool allowQuery)
+{
+    if (!clocksOn()) return stopPolling(allowQuery, "clocks");
+    if ((readCore(kGlobalControl) & kRoleMask) != kPeripheral)
+        return stopPolling(allowQuery, "role");
+    const auto &s = gadget.stats;
+    const uint64_t resets = s.resets, disconnects = s.disconnects;
+    const uint64_t lines = s.line_changes, drops = s.dropped_rx;
     qdwc3_poll(&gadget);
-    if (gadget.stats.command_failures || gadget.stats.dma_mismatch || gadget.stats.overflow) {
-        __atomic_store_n(&active, false, __ATOMIC_RELEASE);
-        return;
-    }
-    if (resets != gadget.stats.resets || disconnects != gadget.stats.disconnects) {
-        cursor = 0;
-        resets = gadget.stats.resets;
-        disconnects = gadget.stats.disconnects;
-    }
-    // This diagnostics path is output-only. Discard received CDC payloads.
+    if (qdwc3_failed(&gadget)) return stopPolling(allowQuery, "engine");
+    const bool newReader = resets != s.resets || disconnects != s.disconnects ||
+                           lines != s.line_changes;
+    if (newReader) cursor = 0;
+    const bool ready = qdwc3_ready(&gadget, 0) && !qdwc3_link_down(&gadget);
+    const bool boundary = newReader || drops != s.dropped_rx || online != ready;
+    online = ready;
+    if (allowQuery) reportProgress();
     auto &rx = gadget.pipe[0].host2device;
+    if (boundary || !online || !allowQuery || !queriesEnabled) {
+        query.reset();
+    } else {
+        auto &tx = gadget.pipe[0].device2host;
+        uint32_t id=0;
+        if (query.consume(rx.data, rx.size-1, rx.tail, rx.head, ticks(), id) &&
+            tx.size >= yoga::CdcQuery::MaxReply &&
+            tx.head-tx.tail <= tx.size-yoga::CdcQuery::MaxReply) {
+            yoga::LiveStatus sample{};
+            yoga::yoga_live_status(&sample);
+            uint8_t frame[yoga::CdcQuery::MaxReply];
+            const unsigned length=yoga::CdcQuery::format(frame,id,sample);
+            if (qdwc3_write(&gadget,0,frame,length)!=length || qdwc3_failed(&gadget))
+                return stopPolling(allowQuery,"query");
+        }
+    }
     rx.tail = rx.head;
-    if (!qdwc3_ready(&gadget, 0) || qdwc3_link_down(&gadget)) return;
+    if (!online) return;
     uint8_t chunk[2048];
     uint64_t next = cursor;
     const size_t count = yoga_bootlog_read(&next, chunk, sizeof(chunk));
     if (count) cursor = next - count + qdwc3_write(&gadget, 0, chunk, count);
+    if (qdwc3_failed(&gadget)) stopPolling(allowQuery, "write");
 }
 
 void worker(void *, wait_result_t)
 {
     while (__atomic_load_n(&active, __ATOMIC_ACQUIRE)) {
         if (!__atomic_exchange_n(&polling, true, __ATOMIC_ACQUIRE)) {
-            poll();
+            poll(true);
             __atomic_store_n(&polling, false, __ATOMIC_RELEASE);
         }
         IOSleep(5);
@@ -120,6 +168,8 @@ extern "C" void yoga_cdc_start(void)
 {
     unsigned enabled = 0;
     if (!PE_parse_boot_argn("yoga-usb-cdc", &enabled, sizeof(enabled)) || enabled != 1) return;
+    unsigned mode = 0;
+    queriesEnabled = PE_parse_boot_argn("ycq", &mode, sizeof(mode)) && mode == 1;
 
     gcc = yoga_cdc_map_mmio(kGcc, kPageBytes);
     if (!gcc || !clocksOn()) {
@@ -144,7 +194,10 @@ extern "C" void yoga_cdc_start(void)
     // The SS1 controller is DMA-coherent. Verify this kernel's static arena
     // occupies a single physical range before providing any address to it.
     const uint64_t bus = yoga_cdc_dma_address(dma);
-    if (!bus) return;
+    if (!bus) {
+        printf("Yoga CDC: DMA arena address unavailable\n");
+        return;
+    }
     for (size_t off = kPageBytes; off < sizeof(dma); off += kPageBytes) {
         if (yoga_cdc_dma_address(dma + off) != bus + off) {
             printf("Yoga CDC: DMA arena is not physically contiguous\n");
@@ -180,7 +233,8 @@ extern "C" void yoga_cdc_start(void)
     const int status = qdwc3_takeover(&gadget, core, scratch, &saved, dma, bus, sizeof(dma));
     if (status) {
         restoreController();
-        printf("Yoga CDC: device start failed at step %u (%d)\n", gadget.stats.init_step, status);
+        printf("Yoga CDC: device start failed at step %u (%d) cmd=%#x\n",
+               gadget.stats.init_step, status, gadget.stats.last_command_status);
         return;
     }
     __atomic_store_n(&active, true, __ATOMIC_RELEASE);
@@ -192,7 +246,7 @@ extern "C" void yoga_cdc_start(void)
         return;
     }
     thread_deallocate(thread);
-    printf("Yoga CDC: left-front debug port started\n");
+    printf("Yoga CDC: left-front debug port started queries=%u\n", unsigned(queriesEnabled));
 }
 
 extern "C" bool yoga_cdc_active(void)
@@ -208,13 +262,12 @@ extern "C" bool yoga_cdc_panic(void)
     bool drained = false;
     // Allow the x86 reader to open the device if this panic follows enumeration.
     while (__atomic_load_n(&active, __ATOMIC_RELAXED) && ticks() - start < 57600000) {
-        poll();
-        uint8_t next;
-        uint64_t probe = cursor;
+        poll(false);
+        if (!yoga_cdc_active()) break;
         const auto &pipe = gadget.pipe[0];
-        if (qdwc3_ready(&gadget, 0) && !qdwc3_link_down(&gadget) &&
-            !yoga_bootlog_read(&probe, &next, 1) &&
-            pipe.device2host.head == pipe.device2host.tail && !gadget.ep[pipe.ep_in].in_progress) {
+        if (online && yoga_bootlog_caught_up(cursor) &&
+            pipe.device2host.head == pipe.device2host.tail &&
+            !gadget.ep[pipe.ep_in].in_progress && !gadget.ep[pipe.ep_in].zlp_pending) {
             drained = true;
             break;
         }

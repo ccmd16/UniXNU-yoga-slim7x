@@ -55,7 +55,7 @@
 #define DWC3_DEPCMDPAR0(n) (0xc808 + (n) * 16)
 #define DWC3_DEPCMD(n) (0xc80c + (n) * 16)
 #define DWC3_DEPCMD_PARAM(x) ((uint32_t)(x) << 16)
-#define DWC3_DEPCMD_STATUS(v) (((v) >> 15) & 1)
+#define DWC3_DEPCMD_STATUS(v) (((v) >> 12) & 0xf)
 #define DWC3_DEPCMD_HIPRI_FORCERM (1u << 11)
 #define DWC3_DEPCMD_CMDACT (1u << 10)
 #define DWC3_DEPCMD_SETEPCONFIG 0x01
@@ -86,6 +86,7 @@
 #define DWC3_TRBCTL_CONTROL_STATUS3 DWC3_TRBCTL(4)
 #define DWC3_TRBCTL_CONTROL_DATA DWC3_TRBCTL(5)
 #define DWC3_DEPEVT_XFERCOMPLETE 1
+#define DWC3_DEPEVT_BUSERR (1u << 12)
 #define DWC3_DEPEVT_XFERNOTREADY 3
 #define DWC3_DEVT_DISCONN 0
 #define DWC3_DEVT_USBRST 1
@@ -184,13 +185,19 @@ static int ep_command(struct qdwc3 *d, uint8_t ep, uint32_t cmd, uint32_t p0, ui
     const uint32_t timeout_ms = 5;
     int status = poll_bits(d, DWC3_DEPCMD(ep), DWC3_DEPCMD_CMDACT, 0, timeout_ms) ? -1 :
                  (int)DWC3_DEPCMD_STATUS(rd(d, DWC3_DEPCMD(ep)));
-    if (status) { d->stats.command_failures++; d->stats.last_command_status = (uint32_t)status | ep << 8 | cmd << 16; }
+    if (status) {
+        if (!d->stats.command_failures)
+            d->stats.last_command_status = ((uint32_t)status & 0xff) | ep << 8 | (cmd & 0xf) << 16;
+        d->stats.command_failures++;
+    }
     return status;
 }
 static int ep_configure(struct qdwc3 *d, uint8_t ep, uint8_t type, uint32_t packet)
 {
     uint32_t p0 = DWC3_DEPCFG_EP_TYPE(type) | DWC3_DEPCFG_MAX_PACKET_SIZE(packet);
-    if (type != DWC3_DEPCMD_TYPE_CONTROL) p0 |= DWC3_DEPCFG_FIFO_NUMBER(ep);
+    /* DWC3 physical EP numbers include direction. Only an IN endpoint
+     * selects a TxFIFO; as in Linux dwc3/gadget.c, 0x82 uses FIFO 2. */
+    if (ep & 1u) p0 |= DWC3_DEPCFG_FIFO_NUMBER(ep >> 1);
     uint32_t p1 = DWC3_DEPCFG_XFER_COMPLETE_EN | DWC3_DEPCFG_XFER_NOT_READY_EN | DWC3_DEPCFG_EP_NUMBER(ep);
     if (ep_command(d, ep, DWC3_DEPCMD_SETEPCONFIG, p0, p1, 0)) return -1;
     return ep_command(d, ep, DWC3_DEPCMD_SETTRANSFRESOURCE, 1, 0, 0) ? -1 : 0;
@@ -206,7 +213,7 @@ static void stall_ep0(struct qdwc3 *d)
 {
     set_stall(d, EP0_OUT, 1);
     d->ep0_state = EP0_IDLE;
-    if (!d->ep[EP0_OUT].in_progress) start_setup(d);
+    if (!qdwc3_failed(d) && !d->ep[EP0_OUT].in_progress) start_setup(d);
 }
 
 static uint64_t bus_address(const struct qdwc3 *d, const uint8_t *pointer)
@@ -261,6 +268,18 @@ static int get_descriptor(struct qdwc3 *d, uint16_t value, uint16_t length)
     return 0;
 }
 
+static void set_dtr(struct qdwc3 *d, unsigned i, uint8_t asserted)
+{
+    if (d->pipe[i].ready == asserted) return;
+    d->stats.line_changes++;
+    d->pipe[i].ready = asserted;
+    /* No queued payload or pending ZLP belongs to the new reader. The
+     * controller still owns any active TRB until completion or bus reset. */
+    d->pipe[i].host2device.tail = d->pipe[i].host2device.head;
+    d->pipe[i].device2host.tail = d->pipe[i].device2host.head;
+    d->ep[pipe_in[i]].zlp_pending = 0;
+}
+
 static void set_configuration(struct qdwc3 *d, uint16_t value)
 {
     uint32_t bits = 0;
@@ -268,7 +287,7 @@ static void set_configuration(struct qdwc3 *d, uint16_t value)
         bits |= DWC3_DALEPENA_EP(pipe_int[i]) | DWC3_DALEPENA_EP(pipe_in[i]) | DWC3_DALEPENA_EP(pipe_out[i]);
     if (value == 0) {
         mask(d, DWC3_DALEPENA, bits, 0);
-        for (unsigned i = 0; i < QDWC3_PIPES; i++) d->pipe[i].ready = 0;
+        for (unsigned i = 0; i < QDWC3_PIPES; i++) set_dtr(d, i, 0);
         d->stats.configured = 0;
     } else {
         mask(d, DWC3_DALEPENA, 0, bits);
@@ -302,7 +321,11 @@ static void handle_setup(struct qdwc3 *d)
             d->ep0_state = EP0_DATA_SEND;
         } else if (recipient == 2 && request == 1 && value == 0) { /* CLEAR_FEATURE(HALT) */
             uint8_t ep = (uint8_t)(((index & 0x7f) << 1) | (index >> 7 & 1));
-            if (ep < 10) set_stall(d, ep, 0);
+            if (index != 0x81 && index != 0x02 && index != 0x82) {
+                stall_ep0(d);
+                return;
+            }
+            set_stall(d, ep, 0);
             d->ep0_state = EP0_SEND_STATUS;
         } else if (recipient == 1 && request == 11) {    /* SET_INTERFACE alt 0 */
             if (value) stall_ep0(d); else d->ep0_state = EP0_SEND_STATUS;
@@ -318,8 +341,9 @@ static void handle_setup(struct qdwc3 *d)
             d->ep0_buffer = d->pipe[pipe].line_coding;
             d->ep0_length = length < 7 ? length : 7;
             d->ep0_state = EP0_DATA_SEND;
-        } else if (request == 0x22) {                   /* SET_CONTROL_LINE_STATE */
-            d->pipe[pipe].ready = value & 1;
+        } else if (type == 0x21 && request == 0x22 && index == 0 && !length && !(value & ~3u) &&
+                   d->stats.configured && d->stats.address) { /* SET_CONTROL_LINE_STATE */
+            set_dtr(d, pipe, value & 1);
             d->ep0_state = EP0_SEND_STATUS;
         } else if (request == 0x20) {                   /* SET_LINE_CODING */
             d->ep0_read_buffer = d->pipe[pipe].line_coding;
@@ -376,13 +400,14 @@ static void start_bulk_out(struct qdwc3 *d, unsigned pipe)
 {
     uint8_t ep = pipe_out[pipe];
     struct qdwc3_ring *r = &d->pipe[pipe].host2device;
-    if (!d->stats.configured || d->ep[ep].in_progress || r->size - ring_used(r) < HS_PACKET) return;
+    if (!qdwc3_ready(d, pipe) || d->ep[ep].in_progress || r->size - ring_used(r) < HS_PACKET) return;
+    d->ep[ep].line_generation = d->stats.line_changes;
     start_trb(d, ep, DWC3_TRBCTL_NORMAL, HS_PACKET);
 }
 static void start_bulk_in(struct qdwc3 *d, unsigned pipe)
 {
     uint8_t ep = pipe_in[pipe];
-    if (!d->stats.configured || d->ep[ep].in_progress) return;
+    if (!qdwc3_ready(d, pipe) || d->ep[ep].in_progress) return;
     struct qdwc3_ring *r = &d->pipe[pipe].device2host;
     size_t n = ring_peek(r, d->ep[ep].buffer, XFER_BYTES);
     if (!n && !d->ep[ep].zlp_pending) return;
@@ -396,7 +421,12 @@ static void bulk_out_done(struct qdwc3 *d, uint8_t ep)
     int pipe = pipe_for_ep(ep, 0);
     if (pipe < 0) return;
     uint32_t remaining = get32le(d->ep[ep].trb + 8) & DWC3_TRB_SIZE_MASK;
-    uint32_t received = remaining <= HS_PACKET ? HS_PACKET - remaining : 0;
+    if (remaining > HS_PACKET) { d->stats.transfer_errors++; return; }
+    uint32_t received = HS_PACKET - remaining;
+    if (!qdwc3_ready(d, pipe) || d->ep[ep].line_generation != d->stats.line_changes) {
+        d->stats.dropped_rx += received;
+        return;
+    }
     size_t kept = ring_write(&d->pipe[pipe].host2device, d->ep[ep].buffer, received);
     d->stats.rx_bytes += kept;
     d->stats.dropped_rx += received - kept;
@@ -404,14 +434,17 @@ static void bulk_out_done(struct qdwc3 *d, uint8_t ep)
 static void handle_usb_reset(struct qdwc3 *d)
 {
     d->stats.resets++;
-    for (unsigned ep = 0; ep < 10; ep++) {
-        if (ep > 1 && d->ep[ep].in_progress)
+    /* Only EP0 can stall in this implementation. Do not issue CLEARSTALL
+     * to idle/unconfigured endpoints on each bus reset. */
+    for (unsigned ep = 2; ep < 10; ep++) {
+        if (d->ep[ep].in_progress)
             ep_command(d, ep, DWC3_DEPCMD_ENDTRANSFER | DWC3_DEPCMD_HIPRI_FORCERM |
                        DWC3_DEPCMD_PARAM((rd(d, DWC3_DEPCMD(ep)) >> 16) & 0x7f), 0, 0, 0);
-        if (ep > 1) { d->ep[ep].in_progress = 0; d->ep[ep].zlp_pending = 0; set_stall(d, ep, 0); }
+        if (qdwc3_failed(d)) return;
+        d->ep[ep].in_progress = d->ep[ep].zlp_pending = 0;
     }
     d->ep[EP0_OUT].in_progress = d->ep[EP0_IN].in_progress = 0;
-    for (unsigned i = 0; i < QDWC3_PIPES; i++) d->pipe[i].ready = 0;
+    for (unsigned i = 0; i < QDWC3_PIPES; i++) set_dtr(d, i, 0);
     d->stats.configured = 0;
     d->stats.address = 0;
     mask(d, DWC3_DCFG, DWC3_DCFG_DEVADDR_MASK, 0);
@@ -434,7 +467,7 @@ static void handle_event(struct qdwc3 *d, uint32_t e)
             start_setup(d);
         } else if (type == DWC3_DEVT_DISCONN) {
             d->stats.disconnects++;
-            for (unsigned i = 0; i < QDWC3_PIPES; i++) d->pipe[i].ready = 0;
+            for (unsigned i = 0; i < QDWC3_PIPES; i++) set_dtr(d, i, 0);
             d->stats.configured = 0;
         }
         return;
@@ -443,9 +476,15 @@ static void handle_event(struct qdwc3 *d, uint32_t e)
     d->stats.ep_events++;
     if (ep >= 10) return;
     if (kind == DWC3_DEPEVT_XFERCOMPLETE) {
+        if (e & DWC3_DEPEVT_BUSERR) { d->stats.transfer_errors++; return; }
+        if (!d->ep[ep].in_progress) return;
         d->ep[ep].in_progress = 0;
         if (ep <= EP0_IN) ep0_xfer_done(d, ep);
         else if (pipe_for_ep(ep, 0) >= 0) bulk_out_done(d, ep);
+        else if (pipe_for_ep(ep, 1) >= 0) {
+            if (get32le(d->ep[ep].trb + 8) & DWC3_TRB_SIZE_MASK) d->stats.transfer_errors++;
+            else d->stats.tx_complete++;
+        }
     } else if (kind == DWC3_DEPEVT_XFERNOTREADY) {
         if (d->ep[ep].in_progress) return; /* m1n1: spurious while active; ignore. */
         if (ep <= EP0_IN) ep0_not_ready(d);
@@ -456,8 +495,9 @@ static void handle_event(struct qdwc3 *d, uint32_t e)
 
 void qdwc3_poll(struct qdwc3 *d)
 {
+    if (qdwc3_failed(d)) return;
     uint32_t count = rd(d, DWC3_GEVNTCOUNT(0)) & DWC3_GEVNTCOUNT_MASK;
-    if (count > EVENT_BYTES) { d->stats.overflow++; count = EVENT_BYTES; }
+    if (count > EVENT_BYTES) { d->stats.overflow++; return; }
     /* Limit work per polling pass. */
     if (count > 128) count = 128;
     __asm__ volatile("dmb oshld" ::: "memory");
@@ -467,7 +507,7 @@ void qdwc3_poll(struct qdwc3 *d)
         if (e == 0xaaaaaaaa) d->stats.dma_mismatch++;
         else handle_event(d, e);
         d->event_offset = (d->event_offset + 4) % EVENT_BYTES;
-        if (d->stats.command_failures || d->stats.dma_mismatch) {
+        if (qdwc3_failed(d)) {
             wr(d, DWC3_GEVNTCOUNT(0), n + 4);
             return;
         }
@@ -475,6 +515,7 @@ void qdwc3_poll(struct qdwc3 *d)
     if (count) wr(d, DWC3_GEVNTCOUNT(0), count);
     for (unsigned i = 0; i < QDWC3_PIPES; i++) {
         start_bulk_out(d, i);
+        if (qdwc3_failed(d)) return;
         start_bulk_in(d, i);
     }
 }
@@ -487,7 +528,7 @@ size_t qdwc3_write(struct qdwc3 *d, unsigned pipe, const uint8_t *buffer, size_t
 }
 int qdwc3_ready(const struct qdwc3 *d, unsigned pipe)
 {
-    return pipe < QDWC3_PIPES && d->stats.configured && d->stats.address && d->pipe[pipe].ready;
+    return pipe < QDWC3_PIPES && !qdwc3_failed(d) && d->stats.configured && d->stats.address && d->pipe[pipe].ready;
 }
 
 /* Has the cable physically gone away?
@@ -537,6 +578,8 @@ int qdwc3_takeover(struct qdwc3 *d, uintptr_t regs, uintptr_t qscratch,
         cursor += (ep <= EP0_IN || pipe_for_ep(ep, 0) >= 0 || pipe_for_ep(ep, 1) >= 0) ? XFER_BYTES : 0;
     }
     for (unsigned i = 0; i < QDWC3_PIPES; i++) {
+        d->pipe[i].ep_in = pipe_in[i];
+        d->pipe[i].ep_out = pipe_out[i];
         d->pipe[i].host2device = (struct qdwc3_ring){cursor, RING_BYTES, 0, 0}; cursor += RING_BYTES;
         d->pipe[i].device2host = (struct qdwc3_ring){cursor, RING_BYTES, 0, 0}; cursor += RING_BYTES;
         static const uint8_t line[7] = {0x00, 0xc2, 0x01, 0, 0, 0, 8};

@@ -41,4 +41,23 @@ for extra in ("-yoga-hid-lab-prereqs=0","fb-xr10-raw-shadow=1","yoga-usb-ss1-pro
 rejects(original+["yoga-hid-lab-prereqs=1"],profile="default")
 rejects(original,usb=False)
 rejects(original,profile="anything-else")
+native=arg(defaults,True,"native-keyboard-ram")
+paired=pack["paired_args"]
+normal=paired(native,native=True)
+live=paired(native,native=True,live_cdc=True)
+assert set(normal.split()) - set(live.split()) == {"yoga-cx-probe","yoga-gpu-bringup"}
+assert set(live.split()) - set(normal.split()) == {"yoga-early-usb-debug=1","ycq=1"}
+assert len(checked(live,pack["MAX_USB_RAM_SUFFIX"]))<=1023
+assert "yoga-usb-cdc=1" in live.split()
+for flags,receipt in [(native,False),(native.replace("yoga-gpu-live=1","yoga-gpu-live=0"),True),
+                      (native.replace("yoga-usb-cdc=1",""),True)]+[
+                          (native+" "+flag,True) for flag in
+                          ("yoga-usb-ss1-probe=1","ycq=0","-ycq","yoga-early-usb-debug=1",
+                           "yoga-usb-cdc=0","yoga-usb-root=0","yoga-data-id=x")]:
+    try:
+        paired(flags,native=receipt,live_cdc=True)
+    except ValueError:
+        continue
+    raise AssertionError("ambiguous live CDC profile accepted")
+print("PASS: optional live CDC, maximum suffix budget",len(live+pack["MAX_USB_RAM_SUFFIX"]))
 print("PASS: unchanged default and exact #2424 lab profile flags; rejects duplicates and conflicts")

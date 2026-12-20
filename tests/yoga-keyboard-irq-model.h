@@ -253,6 +253,13 @@ static void exerciseKeyboardIrq(const IOPlatformDevice &board) {
 static void exerciseGpio67(const IOPlatformDevice &board) {
     using Irq=yoga::keylease::KeyboardIrq;
     using Domain=yoga::keylease::Gpio67Domain;
+    using Stage=Domain::Stage;
+    using Cause=Domain::Cause;
+    const auto checkArm=[](Stage stage,Cause cause,unsigned attempts=0,
+                           unsigned ok=0,unsigned drain=0) {
+        assert(yoga_key_arm_snapshot()==(uint64_t(stage)|(uint64_t(cause)<<8)|
+               (uint64_t(attempts)<<16)|(uint64_t(ok)<<32)|(uint64_t(drain)<<48)));
+    };
     {
         // An arbitrary predicate cannot stand in for ArmCpu's joint lease.
         fixture_reset();
@@ -283,12 +290,15 @@ static void exerciseGpio67(const IOPlatformDevice &board) {
         StormRevoke, StormStop, PendingStop, TimerStop, Restart, Halt, Backlog, Mixed,
         TimerFirst, QuietFail, ReleaseFail, IdleRemux, IdlePdc, SiblingChanged, AckRace,
         NewPulse, NewPulseV32, PulseTrain, PulsePoll, Count };
-    // Additional one-shot refusals at each live GPIO/PDC read on entry.
+    // One-shot refusals at each joint ownership check from IRQ entry to
+    // parent rearm. v3.2 has one fewer bank read in each full sample.
     // A second check would succeed, so the driver must latch the first denial.
     unsigned rearmProof=0;
-    for(unsigned scenario=0;scenario<Count+13;++scenario) {
-        const unsigned failAt=scenario<Count ? 0 : scenario-Count+1;
-        const unsigned what=failAt ? unsigned(failAt<=7 ? Ordinary:V32) : scenario;
+    constexpr unsigned v30Checks=33, v32Checks=28;
+    for(unsigned scenario=0;scenario<Count+v30Checks+v32Checks;++scenario) {
+        const bool v32=scenario>=Count+v30Checks;
+        const unsigned failAt=scenario<Count ? 0 : scenario-Count+1-(v32?v30Checks:0);
+        const unsigned what=failAt ? unsigned(v32?V32:Ordinary) : scenario;
         fixture_reset();
         keys=stops=pointers=mmioReads=0;
         tlmm=Gpio67Registers{};
@@ -380,6 +390,11 @@ static void exerciseGpio67(const IOPlatformDevice &board) {
             if(what==BankReadback) assert(tlmm.changes==1 && tlmm.pdcBank==(bank^(1u<<10)^(1u<<24)));
             if(what==ConfigFail) assert(tlmm.changes==2);
             if(what==Ignored) assert(tlmm.changes==1 && tlmm.pdcBank==bank);
+            if(what==InitialFail) checkArm(Stage::OpenBank,Cause::Write);
+            if(what==ConfigFail) checkArm(Stage::OpenConfig,Cause::Write);
+            if(what==Ignored || what==SiblingRace || what==BankReadback)
+                checkArm(Stage::OpenBank,Cause::Bank);
+            if(what==ArmFail) checkArm(Stage::OpenParent,Cause::Parent);
             fixture_queue(1,0);wl->timer->tick();
             fixture_queue(0,0);wl->timer->tick();
             assert(keys==2);
@@ -397,13 +412,24 @@ static void exerciseGpio67(const IOPlatformDevice &board) {
             };
             if(failAt) {
                 fixture_queue(1,0);signal();
-                const unsigned next=failAt<=7 ? failAt:failAt-7;
+                const unsigned sample=v32?6u:7u;
                 const unsigned previous=mmioReads,stores=writes;
-                tlmm.denyJointAt=tlmm.jointChecks+next;
+                tlmm.denyJointAt=tlmm.jointChecks+failAt;
                 wl->irq->deliver();
+                // begin: sample. finish: lease. arm: sample, ack sample,
+                // write, readback, resample and final parent lease.
+                const unsigned writeAt=3*sample+2, readback=v32?1u:2u;
+                const Stage expected=failAt<=sample ? Stage::BeginCheck :
+                    failAt==sample+1 ? Stage::FinishCheck :
+                    failAt<=2*sample+1 ? Stage::ArmSample :
+                    failAt<writeAt ? Stage::AckCheck : failAt==writeAt ? Stage::AckWrite :
+                    failAt<=writeAt+readback ? Stage::AckReadback :
+                    failAt<=writeAt+readback+sample ? Stage::AckResample : Stage::ArmParent;
+                checkArm(expected,Cause::Lease,failAt>sample+1);
                 assert(tlmm.noMorePdc && tlmm.jointChecks==tlmm.denyJointAt &&
-                       mmioReads==previous+next-1 && writes==stores && tlmm.changes==initial &&
-                       status()==Domain::Unrestored && !keys && !tlmm.client && tlmm.masked);
+                       tlmm.changes==initial+(failAt>writeAt) && status()==Domain::Unrestored &&
+                       keys==unsigned(failAt>sample) && !tlmm.client && tlmm.masked);
+                if(failAt<=sample) assert(mmioReads==previous+failAt-1 && writes==stores);
             } else if(what<=LatePM) {
                 for(unsigned i=0;i<2;++i) {
                     fixture_queue(1-i,0);
@@ -430,6 +456,7 @@ static void exerciseGpio67(const IOPlatformDevice &board) {
                            tlmm.cfg==original && keys==i+1);
                 }
                 assert(yoga_key_irq_snapshot()==(1ull|(2ull<<16)|(2ull<<32)));
+                checkArm(Stage::None,Cause::None,2,2);
             } else if(what==Backlog || what==Mixed) {
                 for(unsigned i=0;i<4;++i) fixture_queue(!(i&1),what==Mixed && i<2);
                 signal();wl->irq->deliver();
@@ -449,6 +476,7 @@ static void exerciseGpio67(const IOPlatformDevice &board) {
                 }
                 assert(status()==Domain::Unrestored && !keys && !tlmm.client && tlmm.masked);
                 assert((yoga_key_irq_snapshot()>>16)==(11ull|(1ull<<32)));
+                checkArm(Stage::AckLevel,Cause::Sticky,11,10);
                 // Warm the regular timer path with a cancelled cold
                 // admission. Then replay periodic levels as a function
                 // of elapsed MMIO work, independent of GPIO read count.
@@ -493,7 +521,9 @@ static void exerciseGpio67(const IOPlatformDevice &board) {
                 assert(tlmm.masked && !keys && tlmm.acks==1 && wl->timer->delay==500 &&
                        tlmm.client && !tlmm.relatchAfterAck && writes==idle);
                 assert(yoga_key_recheck_snapshot()==(1ull<<32));
+                checkArm(Stage::None,Cause::None,1,0,1);
                 wl->timer->tick();
+                checkArm(Stage::None,Cause::None,2,1,1);
                 assert(!keys && !tlmm.masked && tlmm.acks==2 &&
                        status()==Irq::Active && writes==idle);
                 for(unsigned i=0;i<2;++i) {
@@ -631,11 +661,18 @@ static void exerciseGpio67(const IOPlatformDevice &board) {
                 if(what>=Revoke && what<=ReadFail)
                     assert(status()==Domain::Unrestored && tlmm.changes==initial && !tlmm.acks);
                 if(what==FailAck) assert(status()==Domain::Unrestored && !tlmm.acks);
+                if(what==FailAck) checkArm(Stage::AckWrite,Cause::Write,1);
+                if(what==Remux || what==UnexpectedLatch) checkArm(Stage::BeginCheck,Cause::Pin);
+                if(what==PdcChanged) checkArm(Stage::BeginCheck,Cause::Bank);
+                if(what==ChangedInfo) checkArm(Stage::BeginCheck,Cause::PdcInfo);
+                if(what==ReadFail) checkArm(Stage::BeginCheck,Cause::Read);
                 if(what==AckSticky) {
+                    checkArm(Stage::AckLevel,Cause::Sticky,1);
                     assert(status()==Domain::Unrestored && tlmm.acks==1);
                     assert(uint8_t(yoga_key_recheck_snapshot()>>48)==Domain::CommitFailed);
                 }
                 if(what==Rearm) assert(status()==Domain::ArmFailed && tlmm.acks==1);
+                if(what==Rearm) checkArm(Stage::ArmParent,Cause::Parent,1);
                 if(what==DenyFinish || what==DenyRearm)
                     assert(tlmm.noMorePdc && status()==Domain::Unrestored &&
                            tlmm.jointChecks==tlmm.denyJointAt && tlmm.acks==(what==DenyRearm));
@@ -647,7 +684,9 @@ static void exerciseGpio67(const IOPlatformDevice &board) {
                 }
             }
         }
+        const auto beforeStop=yoga_key_arm_snapshot();
         owner.stop(&nub);owner.free();
+        assert(beforeStop==yoga_key_arm_snapshot());
         assert(!pm.fn && !currentlyOwned && !liveMaps && !tlmm.client && !tlmm.context &&
                tlmm.masked && !nub.forClient && stops==2);
         assert(tlmm.releases==tlmm.claims-(what==ParentBusy?1u:0u));
@@ -660,6 +699,7 @@ static void exerciseGpio67(const IOPlatformDevice &board) {
         }
     }
     puts("PASS GPIO67: refusal at each of 7+6 guarded domain reads, no subsequent MMIO");
+    puts("PASS GPIO67: arm failure stage and cause survive retirement, 33+28 lease guards");
     unsigned triggerCases=0;
     auto trigger=[&](uint32_t rev,unsigned type,bool masked,Gpio67Registers::TypeTest effect) {
         using Model=Gpio67Registers;
@@ -698,6 +738,11 @@ static void exerciseGpio67(const IOPlatformDevice &board) {
             if(invalid) assert(!tlmm.claims && !tlmm.changes && tlmm.pdcConfig==original);
             if(effect==Model::KeyBeforeType) assert(!tlmm.changes && tlmm.pdcConfig==original);
             if(effect==Model::WriteFailed) assert(tlmm.changes==1 && tlmm.pdcConfig==original);
+            if(effect==Model::WriteFailed) checkArm(Stage::OpenType,Cause::Write);
+            if(effect==Model::PendingBeforeType) checkArm(Stage::OpenType,Cause::Pending);
+            if(effect==Model::KeyBeforeType) checkArm(Stage::OpenType,Cause::Attention);
+            if(effect==Model::BadTypeReadback) checkArm(Stage::OpenType,Cause::Read);
+            if(effect==Model::IgnoreType) checkArm(Stage::OpenType,Cause::Config);
             if(effect==Model::PendingBeforeType)
                 assert(!tlmm.changes && tlmm.pdcConfig==(original|tlmm.pending()));
             const auto writesBefore=tlmm.changes;

@@ -69,6 +69,9 @@ def main():
                 [*PY, "tests/yoga-metal-heap.py", metal],
                 [*PY, "tests/yoga-pm4-sysmem.py", metal]],
             "board": [
+                [*PY, "tests/yoga-lab-profile.py"],
+                [*PY, "tests/yoga-cdc-device.py", "--sanitize"],
+                [*PY, "tests/yoga-cdc-device.py", "--qemu"],
                 [*PY, "tests/yoga-native-link.py", "--self-test"],
                 [*PY, "tests/yoga-native-io-summary.py"],
                 [*PY, "tests/yoga-stock-pointer-workflow.py"],

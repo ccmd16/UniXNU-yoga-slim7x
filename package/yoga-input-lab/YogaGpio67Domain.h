@@ -32,6 +32,28 @@ struct Gpio67Domain {
         Ok=0, Denied=7, PdcBusy=8, PinBusy=9, ParentBusy=10,
         CommitFailed=11, OtherLine=12, Unrestored=13, ArmFailed=14, Drain=16
     };
+    // Stable, content-free diagnostics for the first failed arm check. Keep
+    // the Result ABI and the cleanup result separate. Only the work loop
+    // updates these fields; no register may be sampled again to classify it.
+    enum class Stage : uint8_t {
+        None=0, OpenType=1, OpenBank=2, OpenConfig=3, OpenCheck=4, OpenParent=5,
+        BeginCheck=6, WatchCheck=7, FinishCheck=8, ArmSample=9, ArmLevel=10,
+        AckCheck=11, AckWrite=12, AckReadback=13, AckResample=14, AckLevel=15, ArmParent=16
+    };
+    enum class Cause : uint8_t {
+        None=0, InvalidState=1, Lease=2, Read=3, Write=4, Pin=5, PdcInfo=6,
+        Config=7, Bank=8, Attention=9, Sticky=10, Parent=11, Pending=12
+    };
+    Stage stage=Stage::None;
+    Cause cause=Cause::None;
+    bool reject(Cause why) {
+        if(cause==Cause::None) cause=why;
+        return false;
+    }
+    uint16_t armFailure() const {
+        return stage==Stage::None || cause==Cause::None ? 0 :
+               uint16_t(stage)|(uint16_t(cause)<<8);
+    }
     // IRQ_PARAM and VERSION reside in a separate page, always read-only.
     // Only the DRV2 page containing IRQ_CFG[88] and the X1E bank alias can
     // become writable, and only after the unique parent and QUP claims.
@@ -96,12 +118,13 @@ public:
                armcpu_yoga_gpio67_owned(owner);
     }
 private:
-    bool read(IOMemoryMap *m,uint32_t offset,uint32_t &out) const {
-        if(uncertain || !m || (offset&3u) || offset>4092 || !claim ||
-           !(reserved ? authorized() : matches(*claim))) return false;
+    bool read(IOMemoryMap *m,uint32_t offset,uint32_t &out) {
+        if(uncertain || !m || (offset&3u) || offset>4092 || !claim)
+            return reject(Cause::InvalidState);
+        if(!(reserved ? authorized() : matches(*claim))) return reject(Cause::Lease);
         auto *reg=reinterpret_cast<const volatile uint32_t *>(m->getVirtualAddress()+offset);
         uint64_t esr=0;
-        return yoga_safe_mmio_rd32(reg,&out,&esr) && !esr;
+        return (yoga_safe_mmio_rd32(reg,&out,&esr) && !esr) || reject(Cause::Read);
     }
     // Reject prior pending state and any enabled TLMM child. A pre-existing
     // RAW_STATUS_EN can latch new key transitions even with forwarding off
@@ -112,9 +135,9 @@ private:
         if(!read(m,0,ctl) || (ctl&((15u<<2)|(1u<<9))) ||
            ((ctl&(1u<<11)) && !(ctl&(1u<<12))) ||
            !read(m,8,pin) || (pin&1u) || !read(m,12,latched) ||
-           (latched && (initial || !(pin&16u) || latched!=1u))) return false;
+           (latched && (initial || !(pin&16u) || latched!=1u))) return reject(Cause::Pin);
         if(initial) {pinCtl=ctl;pinCfg=pin;}
-        return ctl==pinCtl && pin==pinCfg;
+        return (ctl==pinCtl && pin==pinCfg) || reject(Cause::Pin);
     }
     bool banked() const {return (version>>8)!=0x302;}
     uint32_t mask() const {return banked()?8u:16u;}
@@ -135,17 +158,17 @@ private:
         uint32_t rev=0,param=0;
         if(!read(info,0,rev) ||
            ((rev>>8)!=0x300 && (rev>>8)!=0x301 && (rev>>8)!=0x302) ||
-           !read(info,12,param)) return false;
+           !read(info,12,param)) return reject(Cause::PdcInfo);
         // Only GPIO-class hwirqs may use the masked/latching path.
         const uint32_t first=param&255u,count=(param>>8)&255u;
-        if(!first || first>88 || first+count<=88 || first+count>256) return false;
+        if(!first || first>88 || first+count<=88 || first+count>256) return reject(Cause::PdcInfo);
         if(initial) {version=rev;params=param;}
-        return version==rev && params==param;
+        return (version==rev && params==param) || reject(Cause::PdcInfo);
     }
-    bool state(uint32_t &cfg,uint32_t &bank) const {
-        if(!read(config,cfgOffset,cfg) || (cfg&~status())!=current) return false;
-        if(!banked()) return bool(cfg&8u)==enabled;
-        return read(config,bankRead,bank) && bool(bank&bankBit)==enabled;
+    bool state(uint32_t &cfg,uint32_t &bank) {
+        if(!read(config,cfgOffset,cfg) || (cfg&~status())!=current) return reject(Cause::Config);
+        if(!banked()) return bool(cfg&8u)==enabled || reject(Cause::Config);
+        return (read(config,bankRead,bank) && bool(bank&bankBit)==enabled) || reject(Cause::Bank);
     }
     bool sample(uint32_t &cfg,uint32_t &bank) {
         // pinReady starts with read(), which revalidates the full binding
@@ -153,32 +176,33 @@ private:
         if(!uncertain && reserved && claim && pinReady(false) && identify(false) &&
            state(cfg,bank)) return true;
         uncertain=true;
-        return false;
+        return reject(Cause::InvalidState);
     }
     // The AP PDC has a single writer in this profile. Its IRQ reservation
     // lasts until release; this controller's workloop gate also serializes
     // timer, IRQ, stop and shutdown. The ISR never touches PDC. A second
     // AP writer would require moving this RMW under a common controller.
     bool store(uint32_t offset,uint32_t value) {
-        if(uncertain || !authorized() || (offset!=cfgOffset && offset!=bankWrite))
-            return false;
+        if(uncertain) return reject(Cause::InvalidState);
+        if(!authorized()) return reject(Cause::Lease);
+        if(offset!=cfgOffset && offset!=bankWrite) return reject(Cause::InvalidState);
         uint64_t esr=0;
         auto *reg=reinterpret_cast<volatile uint32_t *>(config->getVirtualAddress()+offset);
         uncertain=true;
-        if(!yoga_safe_mmio_wr32(reg,value,&esr) || esr) return false;
+        if(!yoga_safe_mmio_wr32(reg,value,&esr) || esr) return reject(Cause::Write);
         uncertain=false;
         return true;
     }
     bool setBank(bool on) {
         uint32_t cfg=0,before=0,again=0,after=0;
         if(!banked() || enabled==on || !sample(cfg,before) ||
-           !read(config,bankRead,again) || again!=before) return false;
+           !read(config,bankRead,again) || again!=before) return reject(Cause::Bank);
         // Hamoa RTL erratum: reads use bank 2, writes target the bank 0
         // alias in this SAME AP DRV. Never touch the previous client.
         const uint32_t next=before^bankBit;
         if(!store(bankWrite,next)) return false;
         enabled=on;
-        return state(cfg,after) && after==next;
+        return (state(cfg,after) && after==next) || reject(Cause::Bank);
     }
     // GPIO67 is active low. Change IRQ_CFG[88].TYPE only in the disabled
     // state, with our exclusive parent masked. Preserve the original MASK.
@@ -188,10 +212,11 @@ private:
         uint32_t cfg=0,bank=0;
         const auto from=restore?dormant():baseline;
         const auto to=restore?baseline:dormant();
-        if(enabled || current!=from || !knownDisabled(baseline) || !authorized() ||
-           claim->attentionLevel()!=0 || !sample(cfg,bank) || cfg!=from ||
-           claim->attentionLevel()!=0)
-            return false;
+        if(enabled || current!=from || !knownDisabled(baseline)) return reject(Cause::InvalidState);
+        if(!authorized()) return reject(Cause::Lease);
+        if(claim->attentionLevel()!=0) return reject(Cause::Attention);
+        if(!sample(cfg,bank) || cfg!=from) return reject(Cause::Pending);
+        if(claim->attentionLevel()!=0) return reject(Cause::Attention);
         if(!store(cfgOffset,to)) return false;
         current=to;
         // A fresh status on admission goes to the ordinary work loop.
@@ -203,37 +228,56 @@ private:
         uint32_t cfg=0,bank=0;
         if(cleared) *cleared=false;
         if((current&typeMask) || (next!=online() && next!=dormant()) ||
-           (ack && next!=current) || !sample(cfg,bank)) return false;
+           (ack && next!=current) || !sample(cfg,bank)) return reject(Cause::InvalidState);
         if(ack && !(cfg&status())) {
             if(cleared) *cleared=true;
             return true;
         }
         if(!ack && current==next) return true;
+        if(ack) stage=Stage::AckWrite;
         if(!store(cfgOffset,next|(ack?0u:cfg&status()))) return false;
         current=next;
         if(!banked()) enabled=bool(next&8u);
+        if(ack) stage=Stage::AckReadback;
         if(!state(cfg,bank)) return false;
         if(cleared) *cleared=ack && !(cfg&status());
         return true;
     }
 public:
-    bool checkArmed(bool *latched=nullptr) {
+    bool checkArmed(bool *latched=nullptr,Stage at=Stage::WatchCheck) {
         uint32_t cfg=0,bank=0;
-        if(!enabled || current!=online() || !sample(cfg,bank)) return false;
+        stage=at;
+        if(!enabled || current!=online() || !sample(cfg,bank)) return reject(Cause::InvalidState);
         if(latched) *latched=(cfg&status())!=0;
         return true;
     }
     Result arm(bool &verified,uint16_t *relatches=nullptr) {
         uint32_t cfg=0,bank=0;
         verified=false;
-        if(!enabled || current!=online() || !sample(cfg,bank)) return CommitFailed;
+        stage=Stage::ArmSample;
+        if(!enabled || current!=online() || !sample(cfg,bank)) {
+            reject(Cause::InvalidState);
+            return CommitFailed;
+        }
         if(cfg&status()) {
             // Secondary mode holds a level until cleared. In pass-through
             // mode there is no latch. Never clear a still-asserted source.
+            stage=Stage::ArmLevel;
             const int low=claim->attentionLevel();
             if(low>0) return Drain;
+            if(low<0) {
+                reject(Cause::Attention);
+                uncertain=true;
+                return CommitFailed;
+            }
             bool cleared=false;
-            if(low<0 || !setConfig(current,true,&cleared) || !sample(cfg,bank)) {
+            stage=Stage::AckCheck;
+            if(!setConfig(current,true,&cleared)) {
+                uncertain=true;
+                return CommitFailed;
+            }
+            stage=Stage::AckResample;
+            if(!sample(cfg,bank)) {
                 uncertain=true;
                 return CommitFailed;
             }
@@ -242,6 +286,7 @@ public:
                 // edge, even when the pin already returned high. Keep the
                 // parent masked for one ordinary work-loop drain. A sticky
                 // bit with no witnessed clear still fails closed on high.
+                stage=Stage::AckLevel;
                 const int next=claim->attentionLevel();
                 if(next>0 || (next==0 && cleared)) {
                     if(cleared && relatches && *relatches!=UINT16_MAX) ++*relatches;
@@ -249,14 +294,19 @@ public:
                     consumedLatch=true;
                     return Drain;
                 }
+                // Sticky means no clear was observed. A short second pulse
+                // that preceded the first readback cannot be excluded.
+                reject(next<0 ? Cause::Attention : Cause::Sticky);
                 uncertain=true;
                 return CommitFailed;
             }
             verified=freshLatch;
         }
         freshLatch=consumedLatch=false;
-        if(!authorized()) uncertain=true;
+        stage=Stage::ArmParent;
+        if(!authorized()) {reject(Cause::Lease);uncertain=true;}
         else if(armcpu_yoga_gpio67_rearm(owner)) return Ok;
+        else reject(Cause::Parent);
         verified=false;
         return ArmFailed;
     }
@@ -285,20 +335,25 @@ public:
         if(!view(config,pdcWindow[0],true) || !authorized() || !pinReady(false) ||
            !identify(false) || !state(cfg,bank) || cfg!=baseline || r.attentionLevel()!=0)
             return PdcBusy;
-        if(((baseline&typeMask) && !trigger(false)) ||
-           (banked() && !setBank(true)) || !setConfig(online())) {
-            uncertain=true;
-            return CommitFailed;
-        }
+        stage=Stage::OpenType;
+        if((baseline&typeMask) && !trigger(false)) {uncertain=true;return CommitFailed;}
+        stage=Stage::OpenBank;
+        if(banked() && !setBank(true)) {uncertain=true;return CommitFailed;}
+        stage=Stage::OpenConfig;
+        if(!setConfig(online())) {uncertain=true;return CommitFailed;}
         // A real assertion during admission should be delivered normally:
         // leave any fresh latch alone until the FIFO has been serviced.
-        return checkArmed(&consumedLatch) && armcpu_yoga_gpio67_rearm(owner) ? Ok : ArmFailed;
+        if(!checkArmed(&consumedLatch,Stage::OpenCheck)) return ArmFailed;
+        stage=Stage::OpenParent;
+        if(armcpu_yoga_gpio67_rearm(owner)) return Ok;
+        reject(Cause::Parent);
+        return ArmFailed;
     }
     Result begin() {
         // The dedicated parent has already masked this source. The timer
         // can win a race and drain the report before this action. A high
         // line without a PDC latch is therefore valid in pass-through mode.
-        if(!checkArmed(&freshLatch)) return Denied;
+        if(!checkArmed(&freshLatch,Stage::BeginCheck)) return Denied;
         freshLatch=freshLatch && !consumedLatch;
         return Ok;
     }

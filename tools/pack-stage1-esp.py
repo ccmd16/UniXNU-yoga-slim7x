@@ -176,7 +176,7 @@ def checked_boot_args(args, suffix=""):
                          f"selected arguments plus reserved USB suffix occupy {len(complete)}")
     return complete
 
-def paired_args(args, *, native=False):
+def paired_args(args, *, native=False, live_cdc=False):
     tokens = args.split()
     keys = [t.lstrip("-").split("=", 1)[0] for t in tokens]
     if (tokens.count("fb-xr10-diff=1") != 1 or "fb-xr10-raw-shadow" in keys
@@ -192,6 +192,18 @@ def paired_args(args, *, native=False):
             raise ValueError("outside memory selectors must be supplied by the board profile")
         compact = [v for v in compact if v not in ("yoga-usb-ss0-probe", "yoga-usb-census")]
         compact.extend(("outside-bs=0", "outside-splash-tail=0"))
+    if live_cdc:
+        # YogaPlatform.h returns from yoga_gpu_live_bringup() before the
+        # legacy CX probe. Reclaim only that unreachable pair of switches.
+        # Keep the full USB geometry reserve and every storage/ownership gate.
+        required = ("yoga-gpu-live", "yoga-gpu-bringup", "yoga-cx-probe", "yoga-usb-cdc=1",
+                    "ykb=1", "native-source-storage=1", "yoga-usb-root=1")
+        conflicts = {"yoga-early-usb-debug", "ycq", "yoga-usb-ss1-probe", "yoga-data-lba", "yoga-data-id"}
+        if (not native or conflicts.intersection(keys) or any(
+                compact.count(t) != 1 or keys.count(t.partition("=")[0]) != 1 for t in required)):
+            raise ValueError("live CDC requires a unique paired native RAM profile and dedicated SS1")
+        compact = [v for v in compact if v not in ("yoga-cx-probe", "yoga-gpu-bringup")]
+        compact.extend(("yoga-early-usb-debug=1", "ycq=1"))
     result = " ".join(compact + ["ytp=1", "fb-xr10-raw-shadow=1"])
     checked_boot_args(result, MAX_USB_RAM_SUFFIX)
     return result
@@ -238,13 +250,14 @@ def native_driver_receipt(linked):
         return False
     irq = {"_armcpu_yoga_gpio67_" + op for op in ("claim", "owned", "rearm", "quiesce", "release")}
     drivers = irq | {"_yoga_safe_mmio_rd32", "_yoga_safe_mmio_wr32", "_yoga_kbd_snapshot",
-                     "_yoga_key_irq_snapshot", "_yoga_key_recheck_snapshot",
+                     "_yoga_cdc_start", "_yoga_live_status", "_qdwc3_poll", "_qdwc3_write",
+                     "_yoga_key_irq_snapshot", "_yoga_key_recheck_snapshot", "_yoga_key_arm_snapshot",
                      "_yoga_qup0_bootstrap", "_yoga_mdss_status",
                      "_yoga_mdss_reserved_slots", "_native_legacy_display_late_probe"}
     if (linked.get("paired_dispatch_verified") is not True or
             linked.get("gpio67_imports") != sorted(irq) or
             linked.get("native_driver_entries") != sorted(drivers)):
-        raise ValueError("missing linked GPIO67 domain or native MDSS implementation")
+        raise ValueError("missing linked GPIO67, CDC or native MDSS implementation")
     return True
 
 
@@ -301,6 +314,8 @@ def main():
     parser.add_argument('--boot-profile', choices=('default','input-display-2424',KEYBOARD_LAB_PROFILE), default='default')
     parser.add_argument('--kbd-stock-receipt', type=Path, help='digest-verified stock HID selectors from the exact System mount')
     parser.add_argument('--kbd-link-receipt', type=Path, help='receipt for this exact native keyboard fileset')
+    parser.add_argument('--live-cdc', action='store_true',
+                        help='enable SS1 console and bounded status queries on the verified native RAM profile')
     args = parser.parse_args()
     usb_root = args.root_policies is not None
     if usb_root != (args.data_seed is not None) or usb_root != (args.trust_cache is not None):
@@ -340,8 +355,10 @@ def main():
         kernel_args = compose_kernel_args(payload_cfg, usb_root, args.boot_profile)
         keyboard_lab = keyboard_lab_receipt(args, usb_root)
         if keyboard_lab and keyboard_lab.get("paired"):
-            kernel_args = paired_args(kernel_args,native=keyboard_lab["native"])
+            kernel_args = paired_args(kernel_args,native=keyboard_lab["native"],live_cdc=args.live_cdc)
             checked_boot_args(kernel_args, MAX_USB_RAM_SUFFIX)
+        elif args.live_cdc:
+            raise ValueError("live CDC requires a verified paired link")
     except ValueError as exc:
         parser.error(str(exc))
 

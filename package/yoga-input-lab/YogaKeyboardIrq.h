@@ -41,6 +41,7 @@ struct KeyboardIrq {
     State state=Polling;
     uint16_t wakes=0, reports=0, fallbacks=0;
     uint16_t relatches=0;
+    uint16_t armFailure=0, armAttempts=0, armSuccess=0, armDrain=0;
     uint8_t exitReason=0;
     unsigned empty=0, missed=0, drains=0;
     uint64_t lastSignal=0, lastPinCheck=0;
@@ -50,6 +51,16 @@ struct KeyboardIrq {
     bool direct=false, opened=false, added=false, draining=false, cooling=false;
     Gpio67Domain domain;
 
+    // Capture the first rejection before close() resets the domain. Count
+    // only calls to arm(), excluding admission, cooldown and low-line waits.
+    uint64_t armSnapshot() const {
+        return uint64_t(armFailure)|(uint64_t(armAttempts)<<16)|
+               (uint64_t(armSuccess)<<32)|(uint64_t(armDrain)<<48);
+    }
+    bool closeDomain() {
+        if(!armFailure) armFailure=domain.armFailure();
+        return domain.close();
+    }
     bool fastDrain() const {return draining && !cooling && drains<maxFastDrains;}
     uint64_t snapshot() const {
         // Both temporary modes still own a masked parent and run the
@@ -84,6 +95,8 @@ struct KeyboardIrq {
         if(!domain.reserved) return opened && identity() && line->isOpen(client);
         if(domain.authorized()) return true;
         // Do not let close() retry child MMIO after a transient denial.
+        domain.stage=Gpio67Domain::Stage::FinishCheck;
+        domain.reject(Gpio67Domain::Cause::Lease);
         domain.uncertain=true;
         return false;
     }
@@ -96,7 +109,7 @@ struct KeyboardIrq {
         exitReason=uint8_t(why);
         draining=cooling=false;
         if(why!=Stopped) ++fallbacks;
-        if(!domain.close()) state=State(Gpio67Domain::Unrestored);
+        if(!closeDomain()) state=State(Gpio67Domain::Unrestored);
         source->disable();
     }
     void detach() {
@@ -131,7 +144,7 @@ struct KeyboardIrq {
             const auto result=domain.open(claim,source);
             if(result!=Gpio67Domain::Ok) {
                 exitReason=uint8_t(result);
-                state=State(domain.close()?result:Gpio67Domain::Unrestored);
+                state=State(closeDomain()?result:Gpio67Domain::Unrestored);
                 source->disable();
                 detach();
                 return;
@@ -229,13 +242,25 @@ struct KeyboardIrq {
                 // attention has dropped. Let the shared owner run another
                 // bounded pass instead of immediately taking the same IRQ.
                 const int low=domain.claim->attentionLevel();
-                if(low<0) {domain.uncertain=true;disable(Revoked);return false;}
+                if(low<0) {
+                    domain.stage=Gpio67Domain::Stage::FinishCheck;
+                    domain.reject(Gpio67Domain::Cause::Attention);
+                    domain.uncertain=true;
+                    disable(Revoked);
+                    return false;
+                }
                 draining=low!=0;
                 if(draining) return false;
                 bool verified=false;
                 const auto result=domain.arm(verified,&relatches);
-                if(result==Gpio67Domain::Drain) {draining=true;return false;}
+                if(armAttempts!=UINT16_MAX) ++armAttempts;
+                if(result==Gpio67Domain::Drain) {
+                    if(armDrain!=UINT16_MAX) ++armDrain;
+                    draining=true;
+                    return false;
+                }
                 if(result!=Gpio67Domain::Ok) {disable(State(result));return false;}
+                if(armSuccess!=UINT16_MAX) ++armSuccess;
                 lastPinCheck=now;
                 return signalled && !frames && verified;
             }

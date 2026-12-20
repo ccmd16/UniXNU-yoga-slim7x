@@ -151,7 +151,7 @@ void IOLog(const char *,...) {}
 unsigned ioReads,mmuReads;
 const volatile uint32_t *readFault;
 unsigned denyNth, faultReads, faultAt;
-unsigned crossedFrame,frameReads,gdscDrop,gdscReads;
+unsigned crossedFrame,crossedAgain,frameReads,gdscDrop,gdscReads;
 extern "C" bool yoga_safe_mmio_wr32(volatile uint32_t *p,uint32_t value,uint64_t *esr) {
     assert(board.isOpen(&fb) && powerRoot.level && priority.fn);
     assert(p==rig.mdp+first || p==rig.mdp+second || (p==rig.mdp+flush && value==3));
@@ -171,7 +171,11 @@ extern "C" bool yoga_safe_mmio_rd32(const volatile uint32_t *p,uint32_t *v,uint6
         if(!faultAt) faultAt=ioReads;
         *esr=1;*v=1;return false;
     }
-    if(p==rig.mdp+frame && crossedFrame && ++frameReads==crossedFrame) ++rig.mdp[frame];
+    if(p==rig.mdp+frame && crossedFrame) {
+        ++frameReads;
+        if(frameReads==crossedFrame) ++rig.mdp[frame];
+        if(frameReads==crossedAgain) ++rig.mdp[frame];
+    }
     *v=(p==disp+0x1000/4 && gdscDrop && ++gdscReads==gdscDrop)?0:*p;
     *esr=0;
     return true;
@@ -590,6 +594,51 @@ void settledBoot() {
     gcc[3]=disp[3]=1;
     puts("PASS MDSS: gated AXI, FSM ON, transient halt, frame-edge retry, actual dual-pipe fixture latch");
 }
+void nativeAdmissionEdge() {
+    // Six frame reads through timing-only bind, baseline and calibration.
+    // Native admission brackets timing at 7/8, then rechecks after CTL/VIG
+    // at 9. An edge on that last read must restart the whole observation.
+    for(unsigned value:{0u,UINT32_MAX-61u}) {
+        rig.mdp[frame]=value;
+        crossedFrame=9;frameReads=0;
+        activate();
+        assert(phase()==Resource::Native && Queue::attached() && wired==3);
+        assert(frameReads==12 && rig.mdp[frame]==uint32_t(value+62u));
+        assert(!(bootPanel.clockStatus()&(31u<<20)) && !rig.mdp[flush]);
+        crossedFrame=0;
+        bootPanel.stop();clean();
+    }
+    // At most one retry shared with the timing bracket. The two additional
+    // reads are from the existing timing-only fallback, with DMA released.
+    for(unsigned edge:{8u,9u}) {
+        crossedFrame=edge;crossedAgain=edge+3;frameReads=0;
+        fallback(Resource::NotBootPlanes);
+        assert(frameReads==crossedAgain+2);
+        assert(((bootPanel.clockStatus()>>20)&31u)==1+unsigned(Status::Unstable));
+    }
+    // Two increments on one read simulate a discontinuous counter.
+    crossedFrame=crossedAgain=9;frameReads=0;
+    fallback(Resource::NotBootPlanes);
+    assert(frameReads==11);
+    crossedAgain=0;
+    // Re-read CTL and both planes on retry. A fault anywhere in that
+    // second observation ends all I/O, even on the final frame read.
+    auto deny=[](unsigned index,unsigned denied) {
+        readFault=rig.mdp+index;
+        denyNth=denied;
+        faultReads=faultAt=frameReads=0;
+        activate();
+        assert(faultReads==denied && faultAt==ioReads && cause()==Resource::WrongDisplay);
+        assert(((bootPanel.clockStatus()>>20)&31u)==1+unsigned(Status::ReadFailed));
+        clean();
+    };
+    for(unsigned n:{9u,10u,11u,12u}) deny(frame,n);
+    deny(flush,2);
+    deny(first,3);
+    deny(second,3);
+    readFault=nullptr;denyNth=crossedFrame=0;
+    puts("PASS MDSS: native admission final frame edge, wrap, shared retry limit, jump and read faults");
+}
 void lostGate() {
     // Count gate checks through cold timing, calibration and native bind,
     // then force a guarded-read failure at each one, including the first
@@ -669,6 +718,7 @@ int main() {
     assert((bootPanel.status()>>16)==DmaWindow::NotIdentity);
     smmu[2][0]=0;
     settledBoot();
+    nativeAdmissionEdge();
     lostGate();
     for(auto f:{NoRange,High,Duplicate,InVideo,Hole,MapMissing,MapShort,WrongPa,ReadOnly,Uncached}) {
         reservedMaps=0;

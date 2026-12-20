@@ -29,6 +29,7 @@ struct qdwc3_ring { uint8_t *data; uint32_t size, head, tail; };
 struct qdwc3_stats {
     uint64_t events, device_events, ep_events, setups, stalls, resets, connects, disconnects;
     uint64_t rx_bytes, tx_bytes, dropped_rx, command_failures, dma_mismatch, overflow;
+    uint64_t line_changes, tx_complete, transfer_errors;
     uint32_t speed, address, configured, last_command_status, last_devt;
     uint32_t restored, init_step, last_setup;
 };
@@ -47,6 +48,7 @@ struct qdwc3 {
     uint32_t ep0_read_length;
     struct {
         uint8_t in_progress, zlp_pending;
+        uint64_t line_generation;
         uint8_t *buffer;
         uint8_t *trb;
     } ep[10];
@@ -59,6 +61,12 @@ struct qdwc3 {
     uint8_t string_buffer[64]; /* Each controller may have an EP0 reply pending. */
     struct qdwc3_stats stats;
 };
+
+static inline int qdwc3_failed(const struct qdwc3 *d)
+{
+    return d->stats.command_failures || d->stats.dma_mismatch ||
+           d->stats.overflow || d->stats.transfer_errors;
+}
 
 /* The arena is contiguous coherent DMA memory beginning at bus_base. */
 int qdwc3_takeover(struct qdwc3 *d, uintptr_t regs, uintptr_t qscratch,

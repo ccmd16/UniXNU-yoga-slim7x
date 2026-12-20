@@ -179,16 +179,17 @@ def verify(data, record, audit, plan):
     need(report.get("gpio67_imports")==sorted(irq) and irq<=set(report["owner_imports"]),
          "missing GPIO67 owner imports")
     owner={"_yoga_qup0_bootstrap","_yoga_kbd_snapshot","_yoga_key_irq_snapshot",
-           "_yoga_key_recheck_snapshot"}
+           "_yoga_key_recheck_snapshot","_yoga_key_arm_snapshot"}
     need(report.get("gpio67_owner_entries")==sorted(owner), "missing strong compiled keyboard owner")
     owner_sha=report["owned_provider_compile"]["objects"]["YogaQup0KeyboardOwner.o"]
     need(sha((pa/"owned-input"/"YogaQup0KeyboardOwner.o").read_bytes())==owner_sha, "stale keyboard owner")
-    production=irq|owner|{"_yoga_mdss_status","_yoga_mdss_reserved_slots","_yoga_safe_mmio_rd32",
+    cdc={"_yoga_cdc_start","_yoga_live_status","_qdwc3_poll","_qdwc3_write"}
+    production=irq|owner|cdc|{"_yoga_mdss_status","_yoga_mdss_reserved_slots","_yoga_safe_mmio_rd32",
                           "_yoga_safe_mmio_wr32","_native_legacy_display_late_probe"}
     producers={"_yoga_adreno_capture","_yoga_adreno_retirement","_yoga_gpu_live_is_active"}
     compiled=link["macho_names"](data,mach["select"](data,kernel),production|producers,strong=True)
     need(set(compiled)==(production|producers) and all(v[1]==b"__TEXT_EXEC" for v in compiled.values()),
-         "GPIO67, native display or GPU producer implementation missing in linked kernel")
+         "GPIO67, CDC, native display or GPU producer implementation missing in linked kernel")
     led="_yoga_take_pending_leds"
     method="__ZN22YogaNativeEventPointer15setElementValueEjjj"
     event_code = {n for n in plan["event_bindings"] if link["code_target"](n)}

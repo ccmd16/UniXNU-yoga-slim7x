@@ -53,10 +53,15 @@ assert new["display"]["clock_gate"] == dict(gate="GccHfAxi", reason="Halted", re
 assert new["display"]["timer"]["configured_hz"] == 60 and new["display"]["dp3"]["measured_milli_hz"] is None
 assert new["display"]["retry"]["damage_retained"] == 4
 assert new["keyboard"]["recheck"]["exit_name"] == "CommitFailed"
+assert "arm" not in new["keyboard"]
+assert summary(beat(65, "ykb_arm=15/10/8/5/2"))["keyboard"]["arm"] == dict(
+    stage=15, cause=10, attempts=8, ok=5, drain=2, stage_name="AckLevel", cause_name="Sticky")
 assert new["keyboard"]["recheck"]["commands"] == 5 and new["keyboard"]["frames"] is None
 assert new["counters"]["ykb_cancel_stage"] == (11, 0, 28)
 assert summary(beat(65, "fb_gate=0"))["display"]["clock_gate"] == dict(reserved_slots=None, first_dp3_issue=None)
 assert summary(beat(65, "fb_gate=4294967295"))["display"]["clock_gate"] is None
+lut = summary(beat(65, f"fb_gate={0x0e000046}"))["display"]["clock_gate"]
+assert lut["local_lut_vote"] is False and lut["physical_clock_running"] is None
 cost0 = beat(10, screen("1/2/2/0/0", 7) + " fb_native=1/1/0/3000/11000/0")
 def cost1(values, gen=3):
     return beat(15, screen("1/7/6/0/0", 7, gen) + " fb_native=" + values)

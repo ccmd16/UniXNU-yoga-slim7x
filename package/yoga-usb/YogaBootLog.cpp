@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "YogaUsbTransport.h"
 #include "YogaXr10Scanout.h"
+#include "../yoga-cdc/YogaCdcQuery.h"
 #include "usb_msc.h"
 
 #include <IOKit/IOLib.h>
@@ -29,6 +30,7 @@ extern "C" __attribute__((weak,noinline)) uint64_t yoga_key_irq_snapshot() { ret
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_key_hold_snapshot() { return UINT64_MAX; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_key_attention_snapshot() { return 0; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_key_recheck_snapshot() { return 0; }
+extern "C" __attribute__((weak,noinline)) uint64_t yoga_key_arm_snapshot() { return 0; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_data_health() { return UINT64_MAX; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_data_shape() { return UINT64_MAX; }
 extern "C" __attribute__((weak,noinline)) uint32_t yoga_isc_errors() { return UINT32_MAX; }
@@ -69,6 +71,10 @@ uint8_t earlyCapture[kEarlyBytes];
 uint8_t *captureTail;
 uint8_t *transfer;
 uint64_t total;
+// total is a reservation cursor. Concurrent console producers may still be
+// populating an earlier reservation. A CDC reader must retry, never spin
+// (the producer can be interrupted by the panic drain on this CPU).
+uint32_t pendingWriters;
 uint64_t earlyDropped;
 uint64_t nextSequence = 1;
 bool previousBoot;
@@ -385,6 +391,11 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
             literal("/"); decimal((recheck>>48)&255);
             literal("/"); decimal(recheck>>56);
         }
+        const auto arm=yoga_key_arm_snapshot();
+        if (arm) {
+            literal(" ykb_arm="); decimal(arm&255); literal("/"); decimal((arm>>8)&255);
+            for (unsigned i=1;i<4;++i) {literal("/"); decimal((arm>>(i*16))&65535);}
+        }
         literal(" ykb_irq="); decimal(irq&65535);
         for(unsigned i=1;i<4;++i) {literal("/"); decimal((irq>>(16*i))&65535);}
         const auto sync=yoga_key_sync_snapshot();
@@ -471,8 +482,10 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
         literal(" record_omitted=1");
     }
     line[used++] = '\n';
-    const uint64_t pos = __atomic_fetch_add(&total, used, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&pendingWriters,1u,__ATOMIC_RELAXED);
+    const uint64_t pos = __atomic_fetch_add(&total, used, __ATOMIC_RELEASE);
     for (unsigned i = 0; i < used; ++i) storeByte(pos + i, line[i]);
+    __atomic_fetch_sub(&pendingWriters,1u,__ATOMIC_RELEASE);
     __atomic_store_n(&checkpointBusy, 0u, __ATOMIC_RELEASE);
 }
 
@@ -511,6 +524,33 @@ uint64_t yogaWriterProgress()
     return __atomic_load_n(&writerState, __ATOMIC_ACQUIRE);
 }
 
+// Independent counter reads, not a coherent scanout timestamp. No dependence
+// on disk writer progress or a call to the HID controller from the USB worker.
+extern "C" void yoga_live_status(yoga::LiveStatus *out)
+{
+    const uint64_t now=xhci_now_us(), origin=__atomic_load_n(&firstUs,__ATOMIC_RELAXED);
+    out->us=now>=origin ? now-origin : 0;
+    out->writer=yogaWriterProgress();
+    out->kbd=yoga_kbd_snapshot();
+    out->edges=yoga_key_edges();
+    out->irq=yoga_key_irq_snapshot();
+    out->arm=yoga_key_arm_snapshot();
+    out->hold=yoga_key_hold_snapshot();
+    out->pointer=uint32_t(yoga_input_pair_snapshot());
+    out->mdss=yoga_mdss_status();
+    if (yoga_display_sample) {
+        yoga::DisplaySample display{};
+        yoga_display_sample(&display);
+        out->gate=display.mdssGate;
+        out->copies=display.copies;
+        out->changed=display.changed;
+        out->unstable=display.unstable;
+        out->confirmed=display.flips[2];
+        out->globalAlias=display.movement[1];
+        out->fenceUnavailable=display.unavailable;
+    }
+}
+
 void yogaSampleProgress(uint64_t report, uint8_t phase)
 {
     __atomic_store_n(&progress, (report << 8) | phase, __ATOMIC_RELEASE);
@@ -518,7 +558,9 @@ void yogaSampleProgress(uint64_t report, uint8_t phase)
 
 static void appendByte(char value)
 {
-    storeByte(__atomic_fetch_add(&total, 1, __ATOMIC_RELAXED), value);
+    __atomic_fetch_add(&pendingWriters,1u,__ATOMIC_RELAXED);
+    storeByte(__atomic_fetch_add(&total, 1, __ATOMIC_RELEASE), value);
+    __atomic_fetch_sub(&pendingWriters,1u,__ATOMIC_RELEASE);
 }
 
 static void storeByte(uint64_t index, char value)
@@ -583,9 +625,16 @@ extern "C" void yoga_bootlog_critical(void)
     }
 }
 
+extern "C" bool yoga_bootlog_caught_up(uint64_t cursor)
+{
+    return cursor==__atomic_load_n(&total,__ATOMIC_ACQUIRE) &&
+           !__atomic_load_n(&pendingWriters,__ATOMIC_ACQUIRE);
+}
+
 extern "C" size_t yoga_bootlog_read(uint64_t *cursor, uint8_t *out, size_t capacity)
 {
     const uint64_t end = __atomic_load_n(&total, __ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&pendingWriters,__ATOMIC_ACQUIRE)) return 0;
     const uint8_t *tail = __atomic_load_n(&captureTail, __ATOMIC_ACQUIRE);
     uint64_t position = *cursor;
     uint64_t limit = end;
@@ -602,6 +651,9 @@ extern "C" size_t yoga_bootlog_read(uint64_t *cursor, uint8_t *out, size_t capac
         out[count++] = __atomic_load_n(source, __ATOMIC_RELAXED);
         ++position;
     }
+    // A producer may have wrapped the moving half during this copy.
+    if (count && position-count>=kHalfBytes &&
+        __atomic_load_n(&total,__ATOMIC_ACQUIRE)-(position-count)>kHalfBytes) return 0;
     *cursor = position;
     return count;
 }

@@ -30,6 +30,10 @@ static uint64_t gYogaKeySync;
 static uint64_t keyHold;
 static uint64_t keyIrq;
 static uint64_t keyRecheck;
+static uint64_t keyArm;
+extern "C" uint64_t yoga_key_arm_snapshot() {
+    return __atomic_load_n(&keyArm,__ATOMIC_ACQUIRE);
+}
 extern "C" uint64_t yoga_key_recheck_snapshot() {
     return __atomic_load_n(&keyRecheck,__ATOMIC_ACQUIRE);
 }
@@ -113,6 +117,7 @@ class YogaQup0KeyboardOwner final : public IOService {
         const uint64_t aggregate=uint64_t(device.resampled)|(uint64_t(device.reacquired)<<16)|
             (uint64_t(irq.relatches)<<32)|(uint64_t(irq.exitReason)<<48)|(uint64_t(device.maxCheckUs)<<56);
         __atomic_store_n(&keyRecheck,aggregate,__ATOMIC_RELEASE);
+        __atomic_store_n(&keyArm,irq.armSnapshot(),__ATOMIC_RELEASE);
         __atomic_store_n(&keyIrq,irq.snapshot(),__ATOMIC_RELEASE);
     }
     void stopInterrupts() {

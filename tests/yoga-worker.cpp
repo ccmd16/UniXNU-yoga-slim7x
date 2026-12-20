@@ -279,6 +279,19 @@ static int testLineBudget() {
     checkpointBusy=0;
     checkpoint(60,UINT32_MAX,UINT64_MAX);
     assert(total>2048 && total<4096 && !checkpointBusy);
+    uint64_t cursor=0;
+    uint8_t snapshot[4096];
+    pendingWriters=1;
+    assert(!yoga_bootlog_read(&cursor,snapshot,sizeof(snapshot)) && !cursor);
+    assert(!yoga_bootlog_caught_up(total));
+    pendingWriters=0;
+    assert(yoga_bootlog_read(&cursor,snapshot,sizeof(snapshot))==total);
+    assert(!memcmp(snapshot,earlyCapture,total) && yoga_bootlog_caught_up(cursor));
+    yoga::LiveStatus live{};
+    yoga::yoga_live_status(&live);
+    assert(live.arm==yoga_key_arm_snapshot() && live.copies==UINT64_MAX);
+    assert(live.globalAlias==UINT32_MAX && live.gate==0x0c082053u && live.confirmed==UINT32_MAX);
+    assert(cursor==total); // telemetry never echoes the request into the boot log
     static char overflow[5000];
     memset(overflow,'x',sizeof(overflow)-1);
     hidProbe.readiness.check=overflow;

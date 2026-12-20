@@ -17,9 +17,10 @@ METAL_PIN = "cb6ca421255af4d34d3e05e18195835dc6f2e3f8"
 IRQ = {"_armcpu_yoga_gpio67_" + name for name in ("claim", "owned", "rearm", "quiesce", "release")}
 PRODUCERS = {"_yoga_adreno_capture", "_yoga_adreno_retirement", "_yoga_gpu_live_is_active"}
 ENTRIES = IRQ | {
+    "_yoga_cdc_start", "_yoga_live_status", "_qdwc3_poll", "_qdwc3_write",
     "_yoga_mdss_reserved_slots", "_yoga_mdss_status", "_native_legacy_display_late_probe",
     "_yoga_safe_mmio_rd32", "_yoga_safe_mmio_wr32", "_yoga_qup0_bootstrap",
-    "_yoga_key_irq_snapshot", "_yoga_kbd_snapshot", "_yoga_key_recheck_snapshot",
+    "_yoga_key_irq_snapshot", "_yoga_kbd_snapshot", "_yoga_key_recheck_snapshot", "_yoga_key_arm_snapshot",
 }
 REQUIRED = {"com.apple.filesystems.apfs", "com.apple.iokit.IOStorageFamily", "com.apple.iokit.IOSurface",
             "com.apple.iokit.IOMobileGraphicsFamily", "com.apple.iokit.IOHIDFamily"}
@@ -138,6 +139,9 @@ def self_test():
              (0,"mapping_complete",1), (0,"candidate_sha256","5"*64), (0,"runtime_qualified",True),
              (1,"gpio67_imports",sorted(IRQ)[:-1]), (1,"native_driver_entries",sorted(ENTRIES)[:-1]),
              (1,"native_driver_entries",sorted(ENTRIES-{"_yoga_key_recheck_snapshot"})),
+             (1,"native_driver_entries",sorted(ENTRIES-{"_yoga_key_arm_snapshot"})),
+             (1,"native_driver_entries",sorted(ENTRIES-{"_yoga_live_status"})),
+             (1,"native_driver_entries",sorted(ENTRIES-{"_qdwc3_poll"})),
              (1,"producer_entries",sorted(PRODUCERS)[:-1]), (1,"producer_entries",sorted(PRODUCERS)[1:]),
              (1,"producer_entries",sorted(PRODUCERS - {"_yoga_adreno_retirement"})),
              (1,"producer_entries",["_yoga_adreno_capture"]*len(PRODUCERS)),

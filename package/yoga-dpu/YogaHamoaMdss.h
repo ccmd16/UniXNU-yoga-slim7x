@@ -316,14 +316,22 @@ public:
                 !overlap(view.mdp,kMdpBytes,view.ahb,kAhbBytes) &&
                 !overlap(view.mdp,kMdpBytes,view.link,kLinkBytes) &&
                 !overlap(view.ahb,kAhbBytes,view.link,kLinkBytes);
-            // An edge can bisect the initial bracket even on a healthy
-            // panel. Repeat just that observation once under the same pin.
-            // An MMIO fault, revocation or bad fingerprint ends the probe.
-            Status result=mapped?beam(probe):Status::BadGrant;
-            if(result==Status::Unstable && current()) result=beam(probe);
-            if(result!=Status::Ready && owner.probeRejected) owner.probeRejected(owner.ctx,result);
-            accepted = result==Status::Ready &&
-                (!flip || (is(kCtlFlush,0) && planes(b.boot.iova) && is(kFrame,probe.frame)));
+            // An edge can bisect the timing sample or the following CTL/VIG
+            // inspection. Share one retry under this pin and never reuse the
+            // old plane checks. A failed read or layout mismatch is terminal.
+            for (unsigned attempt=0; attempt<2; ++attempt) {
+                Status result = mapped ? beam(probe) : Status::BadGrant;
+                if (result==Status::Ready && flip) {
+                    uint32_t after=0;
+                    if (!is(kCtlFlush,0) || !planes(b.boot.iova) || !read(kFrame,after)) break;
+                    if (after!=probe.frame)
+                        result = uint32_t(after-probe.frame)==1u ? Status::Unstable : Status::RateMismatch;
+                }
+                if (!attempt && result==Status::Unstable && current()) continue;
+                accepted = result==Status::Ready;
+                if (!accepted && owner.probeRejected) owner.probeRejected(owner.ctx,result);
+                break;
+            }
             hz = probe.hz;
             accepted = leave() && accepted;
         }

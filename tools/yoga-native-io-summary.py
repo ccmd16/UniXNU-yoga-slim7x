@@ -28,6 +28,9 @@ BUFFER = "Good NoReservation BadRanges BadDescriptor BadMapping BadPage Cache St
 GATE = ("Ready Power GdscBefore GccHfAxi Ahb Mdp MdpLut Vsync Dp3Link Dp3Intf "
         "Dp3Pixel0 GdscAfter").split()
 REASON = "Ready Power Read DomainOff NotEnabled Halted".split()
+ARM_STAGE = ("None OpenType OpenBank OpenConfig OpenCheck OpenParent BeginCheck WatchCheck "
+             "FinishCheck ArmSample ArmLevel AckCheck AckWrite AckReadback AckResample AckLevel ArmParent").split()
+ARM_CAUSE = "None InvalidState Lease Read Write Pin PdcInfo Config Bank Attention Sticky Parent Pending".split()
 
 # YogaBootLog.cpp checkpoint. Unknown fields are deliberately discarded.
 SIZES = {
@@ -38,6 +41,7 @@ SIZES = {
     **dict.fromkeys("ykb_state ykb_why ykb_init_rc ykb_cancel ykb_empty ykb_invalid ykb_filtered".split(), (16,)),
     "ykb_down": (32,), "ykb_up": (32,), "ykb_irq": (16,)*4, "ykb_hold": (16,)*4,
     "ykb_recheck": (16, 16, 16, 8, 8), "ykb_cancel_stage": (16,)*3, "ykb_tail": (16,),
+    "ykb_arm": (8, 8, 16, 16, 16),
     "ykb_sync": (16,)*4, "ypoll_us": (24, 24, 16), "ytp_evt": (8, 8, 16, 16, 16),
     "fb_mdss": (8,)*4, "fb_flip": (32,)*5, "fb_dp3": (32,)*5,
     "fb_gate": (32,), "fb_clk": (32, 32), "xr10_retry": (32,)*3,
@@ -140,6 +144,10 @@ def keyboard(row):
                   irq=named(irq, "state wakes reports fallbacks"),
                   poll=named(row.get("ypoll_us"), "max_gap_us max_work_us gaps_over_16ms"),
                   sync=named(row.get("ykb_sync"), "queries held invalid released"))
+    if "ykb_arm" in row:
+        arm = named(row["ykb_arm"], "stage cause attempts ok drain")
+        arm.update(stage_name=label(ARM_STAGE, arm["stage"]), cause_name=label(ARM_CAUSE, arm["cause"]))
+        result["arm"] = arm
     if "ykb_recheck" in row:
         check = named(row["ykb_recheck"], "attempts commands relatched exit_reason max_gap_us")
         code = check["exit_reason"]
@@ -197,6 +205,10 @@ def clock_gate(word):
                       retries=(word >> 8) & 15, high_nibble=(word >> 12) & 15,
                       enable_bits=(word >> 16) & 3, hwcg_seen=bool(word & (1 << 18)),
                       fsm_on_seen=bool(word & (1 << 19)))
+        if result["gate"] == "MdpLut" and result["reason"] == "NotEnabled":
+            # A missing local vote on a shared, voted clock is a failed
+            # ownership prerequisite. It says nothing about other voters.
+            result.update(local_lut_vote=False, physical_clock_running=None)
     return result
 
 

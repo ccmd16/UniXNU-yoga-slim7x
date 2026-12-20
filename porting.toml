@@ -100,6 +100,7 @@ inputs = ["Stock Lenovo ARM64 UEFI firmware with GOP 2944x1840 eDP scanout and e
 configuration = ["Boot UniXNU.efi / Payloads/DarwinBoot.efi directly from external USB ESP without modifying internal NVMe."]
 procedure = ["Build DarwinBoot.efi and verify UEFI handoff to EL1 kernel entry."]
 findings = [
+  "Optional paired RAM live CDC preserves the media suffix. The #135 menu replay is 998 bytes with live diagnostics and 1000 bytes without. The reserved maximum is 1004 of 1023 bytes. The default and installed menu are unchanged.",
   "The next paired overlay requires the strong keyboard recheck symbol as well as the original owner and GPIO domain. This changes validation only. Keep the existing firmware inputs, DP3 handoff, boot arguments and memory placement.",
   "The display provider requires a running firmware-established DP3 pipeline. It observes clock and interface state and does not replace firmware or train a link.",
   "Prefer the highest fitting conventional range in the high bank, leaving 256 MiB for firmware allocations. Keep the loader's original bias and low placement retry. Smaller fallback profiles do not opt in.",
@@ -206,6 +207,7 @@ inputs = ["UEFI GOP framebuffer for 14.5-inch 2944x1840 OLED eDP panel."]
 configuration = ["Stage 1 uses macos-verbose-text-console (vc-text=1) on DarwinBoot GOP PE_state.video; GopFramebuffer is enabled for the IOBSD transition."]
 procedure = ["Confirm vc-text=1 kernel console renders on panel during Stage 1 boot."]
 findings = [
+  "On #135 the MDP LUT local vote was absent. Shared clock status is unknown. No DP3 owner or confirmed flip. Permit one bounded calibration retry when only the final frame advanced by one after plane validation. Do not retry access failures or lost ownership.",
   "#133 never reached DP3 or a native latch. Retain live enable and power checks and account for clock hardware gating and FSM ON. Verify the leading 80 rows on both outputs. Packed GOP retries carry unpublished damage only across verified same-generation attempts.",
   "The release checks the MDSS slot reservation and late display entry in the same linked kernel used for the ESP.",
   "The two VIGs retain the last confirmed buffer until a valid replacement is latched. The original buffer receives a verified copy before GOP restoration. Paired BGRA and scalar XR10 fallback stage a complete frame and reject changed requests. Power cycling during initial calibration now restarts it.",
@@ -315,6 +317,7 @@ inputs = ["Yoga right-side USB 1 SS2, the 26C5035r IPSW System and cryptex volum
 configuration = ["Use the right xHCI controller with 512-byte logical USB sectors, the verified System and cryptex windows, and a packed APFS Data seed held in RAM."]
 procedure = ["Build and verify the root windows, confirm the physical external USB sector ranges, and publish the System and Data devices from the native USB transport."]
 findings = [
+  "Separate live CDC replies from persisted log bytes. Defer streaming through an in-progress append and keep the existing snapshot layout and CRC. No root image, extent or Data policy changes.",
   "The post-133 shared USB sources change in-memory counters only. Retain the log extent, header, CRC, rollback, RAM Data and external root.",
   "Keep external root and RAM Data policy unchanged. Seal the same disposable account image for the pinned local recipient.",
   "The frame copies introduced by the driver review are short-lived kernel-memory buffers. They require no Data backing, external root changes, storage driver changes or additional boot arguments. The scoped workflow exits before media preparation.",
@@ -591,6 +594,7 @@ inputs = ["Built-in I2C-HID keyboard and precision touchpad on Yoga Slim 7x."]
 configuration = ["Staged for Stage 4 after Stage 2 userland bring-up."]
 procedure = ["Port I2C-HID keyboard and touchpad driver to UniXNU."]
 findings = [
+  "On #135 the keyboard delivered 28 frames overall and no IRQ reports across eight wakes before fallback. Preserve the first rearm failure stage and reason in ykb_arm along with attempt, success and drain counts. No extra input reads or key contents. Device validation pending.",
   "On #133 the HID parser saw no keyboard frames. Preserve low-at-command checks, remove duplicate owner scans and revalidate a staged receive with bounded read-only samples. Do not lose a PDC relatch after a verified clear. Record the original exit before closing the interrupt source.",
   "Require #132 paired owner and GPIO67 imports again in the actual RAM package job.",
   "The low-level interrupt worker separates bounded drain retries from independent empty wakes. It keeps processing touch reports during a masked low level, rechecks a high line and retries a quiet parent after cooldown. A vanished pulse can schedule a second verified physical release query.",
@@ -771,11 +775,12 @@ evidence = [
 id = "diagnostics"
 status = "planned"
 components = []
-paths = ["tests/yoga-native-io-summary.py", "tools/yoga-native-io-summary.py", "tests/yoga-driver-review.py", "tests/yoga-worker.cpp", "tests/yoga-worker.py", "tests/yoga-boot-evidence.py", "tests/yoga-114-host.sh", "package/yoga-usb/YogaWatchdog*", "tests/yoga-worker*", "tests/yoga-xr10-intervals.py", "package/yoga-usb/YogaKeySession.h", "patches/xnu/yoga-console-scroll.patch", "patches/xnu/yoga-macos-startup.patch", "package/yoga-usb/YogaKeyEvents.cpp", "patches/xnu/yoga-launch-progress.patch", "package/yoga-usb/YogaBootLog.cpp", "scripts/*diag*", "tools/patch-darwinboot-el2.py", "tools/pack-stage1-esp.py", "tools/read-yoga-boot-log.py", "tools/capture-yoga-cdc.ps1", "package/yoga-cdc/*", "patches/unixnu/**", "patches/xnu/series", "patches/xnu/yoga-arm-init-markers.patch", "patches/xnu/yoga-early-boot-log.patch", "patches/xnu/yoga-boot-diagnostics.patch"]
+paths = ["docs/yoga-135-review.md", "docs/yoga-cdc-x86.md", "tests/yoga-cdc-capture.ps1", "tests/yoga-cdc-device.*", "tests/yoga-native-io-summary.py", "tools/yoga-native-io-summary.py", "tests/yoga-driver-review.py", "tests/yoga-worker.cpp", "tests/yoga-worker.py", "tests/yoga-boot-evidence.py", "tests/yoga-114-host.sh", "package/yoga-usb/YogaWatchdog*", "tests/yoga-worker*", "tests/yoga-xr10-intervals.py", "package/yoga-usb/YogaKeySession.h", "patches/xnu/yoga-console-scroll.patch", "patches/xnu/yoga-macos-startup.patch", "package/yoga-usb/YogaKeyEvents.cpp", "patches/xnu/yoga-launch-progress.patch", "package/yoga-usb/YogaBootLog.cpp", "scripts/*diag*", "tools/patch-darwinboot-el2.py", "tools/pack-stage1-esp.py", "tools/read-yoga-boot-log.py", "tools/capture-yoga-cdc.ps1", "package/yoga-cdc/*", "patches/unixnu/**", "patches/xnu/series", "patches/xnu/yoga-arm-init-markers.patch", "patches/xnu/yoga-early-boot-log.patch", "patches/xnu/yoga-boot-diagnostics.patch"]
 inputs = ["GOP vc-text=1 framebuffer console and USB CDC serial logging."]
 configuration = ["Add vc-text=1 when on-screen kernel text and serial mirroring are needed."]
 procedure = ["Capture early DarwinBoot and XNU console output on screen and serial."]
 findings = [
+  "The opt-in CDC status query requires an active DTR session, has a bounded request grammar and returns counters only. The host separates PnP, port open, first bytes and fresh replies. Offline tests cover 285 frame splits, reconnect and stale requests. No physical USB enumeration has been demonstrated for this change.",
   "Decode optional ykb_recheck, fb_gate, xr10_retry and gpu_move without inventing zero-valued evidence on older captures. No input contents. A configured timer does not establish panel frequency.",
   "Retain per-job compile and link evidence. Test the paired RAM release condition in the event matrix.",
   "The heartbeat separates tracked and global producer captures, rejected changes and unavailable reads. Confirmed native frames report preparation and observed latch costs separately from GOP copies.",
@@ -900,6 +905,7 @@ inputs = ["UniXNU Format 2 packaging and macos-26 GitHub Actions CI."]
 configuration = ["stage1-kernel.yml validates the porting record, signs and validates the pinned IPSW windows, prelinks the native EL1 4 KiB kernel, and packages it with the EFI loaders, verified policy bundle and Data seed."]
 procedure = ["Run stage1-kernel.yml and porting-record.yml on every push to main."]
 findings = [
+  "#134 and #135 share a package tree. Keep live CDC opt-in on a verified paired RAM profile and require strong console, DWC3, status and keyboard arm entries in the paired link. No new native kernel build, release or deployment yet.",
   "The paired RAM release at #133 used the reviewed #132 source. Require a strong keyboard recheck entry from the primary owner for the next driver-only receipt. The independent link lane advances from 773bd66b626632e83eb1d48fd86cd4922f349682 by one non-forced fast-forward and never creates a boot archive.",
   "Stage1 #131 and #132 verified the three producer imports separately from 13 driver entries. The post-133 profile requires 14 driver entries. Earlier controls remain associated with their own source revisions.",
   "The scoped stage1-kernel branch runs compilation and link checks with JSON receipts only. It does not create an installation or boot artifact.",
