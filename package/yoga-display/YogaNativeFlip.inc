@@ -141,11 +141,14 @@ PanelStep yogaSubmit(uint64_t ticket,const OriginalLegacySwapRequest *r,unsigned
     // and after cache maintenance. A pure restore has no producer to poll.
     auto current=[&] { return owned() && (!producer || producer->validate()); };
     const auto started=nowUs();
-    const auto step=PanelQueue::queue(console,src,bytes,dispatch,current,ticket,input);
+    bool recapture=false;
+    const auto step=PanelQueue::queue(console,src,bytes,dispatch,current,ticket,input,&recapture);
     // A changed pixel at a sample site can itself abort Prepare::run
     // before the post-copy current() call. Classify that race too, after
     // the writer has been dropped but before the caller can start a drain.
-    if(step==PanelStep::Blocked && producer && producer->ok()) (void)current();
+    if(step==PanelStep::Blocked && producer && producer->ok() && current() &&
+       recapture && producer->read)
+        producer->result=yoga::producer::Check::Retry;
     if(step==PanelStep::Submitted) {
         yogaPrepareUs=started;
         yogaSubmittedUs=nowUs();

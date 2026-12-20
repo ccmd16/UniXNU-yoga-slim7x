@@ -90,16 +90,52 @@ struct BootMode {
                read(reinterpret_cast<const volatile uint32_t *>(v->getVirtualAddress()+off),value) &&
                value!=UINT32_MAX;
     }
-    // Linux dispcc-x1e80100.c, gcc-x1e80100.c and gdsc.c. CBCR bit 31
-    // must be clear AND the enable bit asserted. Check MDSS GDSC both sides.
-    static bool running(IOMemoryMap *disp,IOMemoryMap *gcc) {
-        uint32_t state;
-        auto on=[&] {return word(disp,0x1000,state) && (state&0x80000000u);};
-        if(!on() || !word(gcc,0xc,state) || (state&0x80000001u)!=1) return false;
-        constexpr unsigned branches[]={0xa8,0xc,0x18,0x24,0x98,0x9c,0x94};
-        for(auto off:branches)
-            if(!word(disp,off,state) || (state&0x80000001u)!=1) return false;
-        return on();
+    // Stable fb_gate identifiers. Do not derive an MMIO address from a
+    // telemetry field. Only the existing two read-only windows are used.
+    enum class Gate : uint8_t {
+        Ready, Power, GdscBefore, GccHfAxi, Ahb, Mdp, MdpLut, Vsync,
+        Dp3Link, Dp3Intf, Dp3Pixel0, GdscAfter
+    };
+    enum class Reason : uint8_t { Ready, Power, Read, DomainOff, NotEnabled, Halted };
+    enum : uint32_t { Hwcg=1u<<18, FsmOn=1u<<19 };
+    struct Clocks {
+        Gate gate=Gate::Ready;
+        Reason why=Reason::Ready;
+        uint32_t flags=0;
+        bool ready() const {return why==Reason::Ready;}
+        bool settling() const {return why==Reason::Halted || why==Reason::DomainOff;}
+        uint32_t packed() const {return unsigned(gate)|(unsigned(why)<<4)|flags;}
+    };
+    // Linux drivers/clk/qcom/{gcc-x1e80100,dispcc-x1e80100,clk-branch,gdsc}.c
+    // clk_branch2_check_halt accepts CLK_OFF=0 or NOC_FSM_STATUS=ON.
+    // GCC DISP HF AXI is HALT_SKIP with HWCG at bit 1. Inherited firmware
+    // must still explicitly enable it. Only this branch may idle under HWCG.
+    static Clocks running(IOMemoryMap *disp,IOMemoryMap *gcc) {
+        constexpr struct {Gate gate; uint16_t off;} checks[]={
+            {Gate::GdscBefore,0x1000}, {Gate::GccHfAxi,0x0c}, {Gate::Ahb,0xa8},
+            {Gate::Mdp,0x0c}, {Gate::MdpLut,0x18}, {Gate::Vsync,0x24},
+            {Gate::Dp3Link,0x98}, {Gate::Dp3Intf,0x9c}, {Gate::Dp3Pixel0,0x94},
+            {Gate::GdscAfter,0x1000}
+        };
+        uint32_t flags=0;
+        for(const auto &c:checks) {
+            const bool axi=c.gate==Gate::GccHfAxi;
+            uint32_t state=0;
+            if(!word(axi?gcc:disp,c.off,state)) return {c.gate,Reason::Read,flags};
+            const auto detail=flags|((state>>28)<<12)|((state&3u)<<16);
+            const bool high=state>>31;
+            if(c.gate==Gate::GdscBefore || c.gate==Gate::GdscAfter) {
+                if(!high) return {c.gate,Reason::DomainOff,detail};
+                continue;
+            }
+            if(!(state&1u)) return {c.gate,Reason::NotEnabled,detail};
+            const bool hwcg=axi && (state&2u);
+            if(hwcg) flags|=Hwcg;
+            if(!high) continue;
+            if(((state>>28)&7u)==2u) flags|=FsmOn;
+            else if(!hwcg) return {c.gate,Reason::Halted,detail};
+        }
+        return {Gate::Ready,Reason::Ready,flags};
     }
 };
 
@@ -119,8 +155,8 @@ class HamoaPanel final {
     scanout::Backing backing{};
     uint64_t serial{},console{};
     uint32_t live{},closing{},attempt{},history{},published{},drained{},halted{};
-    uint32_t standby{},systemStop{};
-    bool pause{},wake{};
+    uint32_t standby{},systemStop{},gateReport{},clockRetry{};
+    bool pause{},wake{},clockDenied{},probeReadDenied{};
     bool opened{},pinned{},connected{},mapperOpen{},dma{},failed{};
     Resource state{};
     void *sleepRef{};
@@ -149,7 +185,30 @@ class HamoaPanel final {
             root->getPMAssertionLevel(idleBit)==kIOPMDriverAssertionLevelOn &&
             (stopping() || (!display->isInactive() && display->getPowerState()==1));
     }
-    bool clocked() const { return powered() && BootMode::running(disp,gcc); }
+    // The display workloop is the only writer. The log thread only reads
+    // the last complete word. Closing a failed session preserves the cause.
+    static constexpr uint32_t kTimingMask=31u<<20, kReservation=1u<<25,
+                              kReservationChecked=1u<<26, kChecked=1u<<27;
+    void timingIssue(Status status) {
+        const uint32_t old=clockStatus();
+        if(status!=Status::Ready && !(old&kTimingMask))
+            __atomic_store_n(&gateReport,old|((unsigned(status)+1u)<<20),__ATOMIC_RELEASE);
+    }
+    BootMode::Clocks checkClocks() {
+        const auto result=powered()?BootMode::running(disp,gcc):
+            BootMode::Clocks{BootMode::Gate::Power,BootMode::Reason::Power};
+        const auto previous=clockStatus();
+        const auto next=(previous&~0x3ffffu)|kChecked|(clockRetry<<8)|result.packed();
+        if(previous!=next) __atomic_store_n(&gateReport,next,__ATOMIC_RELEASE);
+        return result;
+    }
+    bool clocked() {
+        // A failed gate check after acquisition ends the claim. In particular,
+        // a fallback timing-only bind must not retry the failed register.
+        if(!clockDenied && checkClocks().ready()) return true;
+        clockDenied=true;
+        return false;
+    }
     bool domainCurrent() const {
         return !dma || ((!mapper || (mapperOpen && mapper->isOpen(display))) && buffers.current());
     }
@@ -239,6 +298,11 @@ class HamoaPanel final {
             },
             [](void *ctx,uint64_t epoch,uint32_t front) {
                 return static_cast<HamoaPanel *>(ctx)->prepareBoot(epoch,front);
+            },
+            [](void *ctx,Status status) {
+                auto &s=*static_cast<HamoaPanel *>(ctx);
+                if(status==Status::ReadFailed) s.probeReadDenied=true;
+                s.timingIssue(status);
             }};
     }
     static bool begin(void *arg,uint64_t epoch,unsigned slot) {
@@ -268,8 +332,10 @@ class HamoaPanel final {
     }
     Resource allocate() {
         uint32_t left=0,right=0;
-        if(!clocked() || !BootMode::word(mdp,0x4014,left) || !BootMode::word(mdp,0x6014,right) ||
-           !left || left!=right || (left&4095u)) return Resource::NotBootPlanes;
+        if(!clocked()) return Resource::ClockOff;
+        if(!BootMode::word(mdp,0x4014,left) || !BootMode::word(mdp,0x6014,right))
+            return Resource::WrongDisplay;
+        if(!left || left!=right || (left&4095u)) return Resource::NotBootPlanes;
         // The XNU mapper lookup can wait forever on a bare phandle. Accept
         // only an already published, dedicated, exclusively openable instance.
         OSObject *parent=nub->copyProperty("iommu-parent");
@@ -294,10 +360,30 @@ class HamoaPanel final {
            !firmwareCurrent(console)) {
             refuse(Resource::NoPower); return;
         }
-        disp=BootMode::map(BootMode::clocks);
-        gcc=BootMode::map(BootMode::clocks+2);
+        if(!disp && !gcc) {
+            auto *parent=nub->copyProperty("iommu-parent");
+            if(parent) parent->release();
+            else {
+                const unsigned evidence=kReservationChecked|
+                    (DisplayBuffers::hasReservation(console)?kReservation:0u);
+                __atomic_store_n(&gateReport,evidence,__ATOMIC_RELEASE);
+            }
+            disp=BootMode::map(BootMode::clocks);
+            gcc=BootMode::map(BootMode::clocks+2);
+        }
         if(!disp || !gcc) {refuse(Resource::NoClocks);return;}
-        if(!clocked()) {refuse(Resource::ClockOff);return;}
+        const auto clocks=checkClocks();
+        if(!clocks.ready()) {
+            // Asynchronous, cold acquisition only. Recheck ownership,
+            // policy and both GDSC samples before mapping MDP/DP3. Do not
+            // retry lost enables, failed reads or a live session.
+            if(clocks.settling() && clockRetry<4 && !stopping() && !revoked() &&
+               timer->setTimeoutMS(1)==kIOReturnSuccess) {
+                ++clockRetry;
+                return;
+            }
+            refuse(Resource::ClockOff);return;
+        }
         mdp=BootMode::map(BootMode::blocks);
         ahb=BootMode::map(BootMode::blocks+2);
         link=BootMode::map(BootMode::blocks+4);
@@ -306,8 +392,11 @@ class HamoaPanel final {
         if(!bind(false)) {refuse(Resource::NoCounter);return;}
         // Measure actual activity independently from the software heartbeat.
         // The firmware presentation path remains live during this interval.
-        if(dp3::sampleTiming(grant.epoch,baseline)!=Status::Ready ||
-           timer->setTimeoutMS(1020)!=kIOReturnSuccess) refuse(Resource::NoCounter);
+        auto start=dp3::sampleTiming(grant.epoch,baseline);
+        if(start==Status::Unstable && !stopping() && !revoked())
+            start=dp3::sampleTiming(grant.epoch,baseline);
+        if(start!=Status::Ready) {timingIssue(start);refuse(Resource::NoCounter);return;}
+        if(timer->setTimeoutMS(1020)!=kIOReturnSuccess) refuse(Resource::NoTimer);
     }
     void calibrate() {
         Beam last{};
@@ -315,10 +404,11 @@ class HamoaPanel final {
         if((status==Status::Busy || status==Status::Unstable) && ++attempt<=4 &&
            timer->setTimeoutMS(3)==kIOReturnSuccess) return;
         attempt=0;
-        if(status!=Status::Ready || last.hz!=baseline.hz || last.ns<=baseline.ns ||
-           panel::measure(last.hz,last.frame-baseline.frame,last.ns-baseline.ns).status!=Status::Ready) {
-            refuse(Resource::NoCounter);return;
-        }
+        const auto check=status!=Status::Ready ? status :
+            last.hz!=baseline.hz ? Status::RateMismatch :
+            last.ns<=baseline.ns ? Status::Clock :
+            panel::measure(last.hz,last.frame-baseline.frame,last.ns-baseline.ns).status;
+        if(check!=Status::Ready) {timingIssue(check);refuse(Resource::NoCounter);return;}
         baseline={};
         // A matching, advancing DP3+INTF5 timing is mandatory before any
         // attempt to inspect an already configured display DMA domain.
@@ -326,11 +416,15 @@ class HamoaPanel final {
         connected=false;
         grant.epoch=++serial;
         const auto route=allocate();
+        if(route==Resource::ClockOff || route==Resource::WrongDisplay) {refuse(route);return;}
         if(route==Resource::Native) {
             mdp->release();
             mdp=BootMode::map(BootMode::blocks,true);
             if(mdp && bind(true)) {report(Resource::Native);return;}
-            if(connected || failed) {refuse(Resource::NotBootPlanes);return;}
+            // A different but readable boot layout may retain timing.
+            // A guarded DP3 or VIG fault forbids any subsequent re-probe.
+            if(probeReadDenied) {refuse(Resource::WrongDisplay);return;}
+            if(connected || failed || clockDenied) {refuse(Resource::NotBootPlanes);return;}
             if(mdp) mdp->release();
             mdp=BootMode::map(BootMode::blocks);
         }
@@ -382,7 +476,11 @@ class HamoaPanel final {
         if(ref) acknowledgeSleepWakeNotification(ref);
     }
     static void clearMap(IOMemoryMap *&v) {if(v) v->release(); v=nullptr;}
-    void refuse(Resource r) { pause=wake=false; report(r); drain(); }
+    void refuse(Resource r) {
+        pause=wake=false;
+        report(clockDenied && r!=Resource::Quarantined?Resource::ClockOff:r);
+        drain();
+    }
     void drain() {
         __atomic_store_n(&closing,1u,__ATOMIC_RELEASE);
         if(connected && !scanout::unbindPanel(grant.epoch)) {
@@ -494,6 +592,9 @@ class HamoaPanel final {
     }
     void claim() {
         attempt=0;
+        clockRetry=0;
+        clockDenied=probeReadDenied=false;
+        __atomic_store_n(&gateReport,0u,__ATOMIC_RELEASE);
         baseline={};
         __atomic_store_n(&drained,0u,__ATOMIC_RELEASE);
         __atomic_store_n(&closing,0u,__ATOMIC_RELEASE);
@@ -532,6 +633,7 @@ class HamoaPanel final {
     }
 public:
     uint32_t status() const {return __atomic_load_n(&published,__ATOMIC_ACQUIRE);}
+    uint32_t clockStatus() const {return __atomic_load_n(&gateReport,__ATOMIC_ACQUIRE);}
     bool active() const { return __atomic_load_n(&live,__ATOMIC_ACQUIRE)!=0; }
     bool parked() const { return __atomic_load_n(&standby,__ATOMIC_ACQUIRE)!=0; }
     void stop(IOService *owner=nullptr) {
@@ -559,6 +661,7 @@ public:
            __atomic_load_n(&halted,__ATOMIC_ACQUIRE) || !fb || fb->isInactive() ||
            !address || !fb->getWorkLoop()) return;
         history=0;
+        __atomic_store_n(&gateReport,0u,__ATOMIC_RELEASE);
         if(!validGop(address,gop)) {report(Resource::WrongDisplay);return;}
         if(!findBoard()) return;
         display=fb;

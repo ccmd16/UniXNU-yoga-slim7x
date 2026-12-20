@@ -82,7 +82,7 @@ inline bool select(IOSurfaceRef surface, void *base, size_t size, size_t count,
 // the four-byte b3a8 plane, even when a subrectangle fits a padded pitch.
 inline uint64_t viewFormat(uint32_t code, size_t plane, uint64_t requested) {
     if (code != fourCC) return requested;
-    if (requested == 552u || requested == 553u) return 0;
+    if (requested >= 552u && requested <= 555u) return 0;
     if (plane == 1 && (requested == 550u || requested == 551u)) return 10u; // R8Unorm
     return requested;
 }

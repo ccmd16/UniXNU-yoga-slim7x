@@ -20,7 +20,22 @@ static void *IOSurfaceGetBaseAddressOfPlane(Surface *s, size_t i) { return s->st
 static size_t IOSurfaceGetBytesPerRowOfPlane(Surface *s, size_t i) { return s->stride[i]; }
 static size_t IOSurfaceGetHeightOfPlane(Surface *s, size_t i) { return s->rows[i]; }
 #include "YogaB3A8.h"
+#include "NativeMetalXR10.h"
 using namespace yoga::b3a8;
+
+// The private compositor intermediate can be FP16. A packed Yoga scanout
+// and a general-purpose XR10 surface have separate storage contracts.
+namespace xr = nm_v2_xr10;
+static_assert(xr::usesFP16(552, xr::windowServer("WindowServer")));
+static_assert(!xr::usesFP16(552, xr::windowServer("WindowServerOther")));
+static_assert(!xr::usesFP16(550, true) && !xr::usesFP16(554, true));
+static_assert(xr::private2D(MTLStorageModePrivate, MTLTextureType2D));
+static_assert(!xr::private2D(0, MTLTextureType2D));
+static_assert(!xr::scanout(nullptr, fourCC, 1, 0, 2944, 1840, 1840, 0,
+                           23552, 43335680, 43335680));
+static_assert(!xr::scanout([](uint32_t, uint32_t, uint64_t, uint64_t, uint64_t, uint64_t,
+                              uint64_t) { return true; }, fourCC, 2, 0, 2944, 1840, 1840, 0,
+                           23552, 43335680, 43335680));
 
 static Plane upstream(Surface *iosurface, void *surfBase, size_t allocSize, size_t plane) {
     constexpr size_t planeCount = 2;
@@ -115,7 +130,7 @@ int main() {
         assert(viewFormat(fourCC,1,code)==10u);
         assert(viewFormat(0x34323076u,1,code)==code);
     }
-    for (auto code: {552u,553u}) {
+    for (auto code: {552u,553u,554u,555u}) {
         assert(!viewFormat(fourCC,0,code) && !viewFormat(fourCC,1,code));
         assert(viewFormat(0,0,code)==code);
     }

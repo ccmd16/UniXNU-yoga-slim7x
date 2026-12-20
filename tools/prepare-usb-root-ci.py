@@ -182,7 +182,7 @@ def yoga_watchdog_policy(volume, verify):
 
 
 NATIVE_LINK_REF = "refs/heads/codex/yoga-83ed-gpio67-mdss"
-NATIVE_LINK_BASE = "575316d7fcd9a7626761dfa943e5f9cc907f3edb"
+NATIVE_LINK_BASE = "773bd66b626632e83eb1d48fd86cd4922f349682"
 
 
 def driver_link_scope(env):

@@ -25,6 +25,9 @@ MDSS = ("None Unpublished Ambiguous WrongBoard OpenBusy MissingPolicy NoRoot NoT
 DMA = ("None Owner Properties Console Descriptor Geometry Routes Context NotIdentity Fault "
        "Changed Access TooMany Extended WrongBank Bypass").split()
 BUFFER = "Good NoReservation BadRanges BadDescriptor BadMapping BadPage Cache StaleDomain".split()
+GATE = ("Ready Power GdscBefore GccHfAxi Ahb Mdp MdpLut Vsync Dp3Link Dp3Intf "
+        "Dp3Pixel0 GdscAfter").split()
+REASON = "Ready Power Read DomainOff NotEnabled Halted".split()
 
 # YogaBootLog.cpp checkpoint. Unknown fields are deliberately discarded.
 SIZES = {
@@ -34,8 +37,11 @@ SIZES = {
                     "fb_rejected fb_retired gpu_wait gpu_ready gpu_na xr10_unstable p0_bad".split(), (32,)),
     **dict.fromkeys("ykb_state ykb_why ykb_init_rc ykb_cancel ykb_empty ykb_invalid ykb_filtered".split(), (16,)),
     "ykb_down": (32,), "ykb_up": (32,), "ykb_irq": (16,)*4, "ykb_hold": (16,)*4,
+    "ykb_recheck": (16, 16, 16, 8, 8), "ykb_cancel_stage": (16,)*3, "ykb_tail": (16,),
     "ykb_sync": (16,)*4, "ypoll_us": (24, 24, 16), "ytp_evt": (8, 8, 16, 16, 16),
     "fb_mdss": (8,)*4, "fb_flip": (32,)*5, "fb_dp3": (32,)*5,
+    "fb_gate": (32,), "fb_clk": (32, 32), "xr10_retry": (32,)*3,
+    "gpu_move": (32,)*3,
     "fb_native": (64,)*6, "gpu_guard": (32,)*5,
     "fb_pulse": (32,)*2, "fb_wash": (32,)*5,
     "gpu_sw": (32,)*3, "gpu_wake": (32,)*4, "gpu_us": (64, 32, 32),
@@ -134,6 +140,11 @@ def keyboard(row):
                   irq=named(irq, "state wakes reports fallbacks"),
                   poll=named(row.get("ypoll_us"), "max_gap_us max_work_us gaps_over_16ms"),
                   sync=named(row.get("ykb_sync"), "queries held invalid released"))
+    if "ykb_recheck" in row:
+        check = named(row["ykb_recheck"], "attempts commands relatched exit_reason max_gap_us")
+        code = check["exit_reason"]
+        check["exit_name"] = label(IRQ, code) if code else None
+        result["recheck"] = check
     if irq:
         mode, wakes, reports, fallbacks = irq
         path = None
@@ -173,11 +184,35 @@ def native_cost(values, confirmed):
     return result
 
 
+def clock_gate(word):
+    # Reservation is checked separately from the live clock claim. Never
+    # treat unset fields or a reserved bit in a future layout as success.
+    if word >> 28:
+        return None
+    first = (word >> 20) & 31
+    result = dict(reserved_slots=bool(word & (1 << 25)) if word & (1 << 26) else None,
+                  first_dp3_issue=label(DP3, first-1) if first else None)
+    if word & (1 << 27):
+        result.update(gate=label(GATE, word & 15), reason=label(REASON, (word >> 4) & 15),
+                      retries=(word >> 8) & 15, high_nibble=(word >> 12) & 15,
+                      enable_bits=(word >> 16) & 3, hwcg_seen=bool(word & (1 << 18)),
+                      fsm_on_seen=bool(word & (1 << 19)))
+    return result
+
+
 def display(row):
     dp, mdss, flip = row.get("fb_dp3"), row.get("fb_mdss"), row.get("fb_flip")
     result = dict(generation=row.get("fb_gen"), mdss=named(mdss, "stage reject dma buffer"),
                   dp3=named(dp, "status frames milli_hz samples gaps"),
                   flips=named(flip, "installed queued confirmed gop_restored refused"))
+    if "fb_gate" in row:
+        result["clock_gate"] = clock_gate(row["fb_gate"])
+    if "fb_clk" in row:
+        result["timer"] = named(row["fb_clk"], "configured_hz flags")
+    if "xr10_retry" in row:
+        result["retry"] = named(row["xr10_retry"], "baseline_retained damage_retained leading_changed")
+    if "gpu_move" in row:
+        result["movement"] = named(row["gpu_move"], "writer global_epoch unidentified_prefix")
     if flip and "fb_native" in row:
         result["native_cost"] = native_cost(row["fb_native"], flip[2])
     if mdss:
@@ -199,14 +234,15 @@ def interval(a, b):
     # or records across display generations. No interpolation across holes.
     window = dict(start_us=a["us"], end_us=b["us"])
     for key in ("ykb_frames", "ykb_down", "ykb_up", "yinput_ticks", "ytp_frames", "ykb_irq",
-                "fb_flip", "gpu_wait", "gpu_ready", "gpu_na", "gpu_guard", "xr10_copies", "xr10_changed"):
+                "fb_flip", "gpu_wait", "gpu_ready", "gpu_na", "gpu_guard", "xr10_copies", "xr10_changed",
+                "gpu_move", "xr10_retry", "ykb_cancel_stage"):
         if key not in a or key not in b:
             continue
         if key.startswith(("fb_", "gpu_", "xr10_")) and ("fb_gen" not in a or a["fb_gen"] != b.get("fb_gen")):
             continue
         if key == "ykb_irq":
             delta = [y-x for x, y in zip(a[key][1:], b[key][1:])]
-        elif key in ("fb_flip", "gpu_guard"):
+        elif key in ("fb_flip", "gpu_guard", "gpu_move", "xr10_retry", "ykb_cancel_stage"):
             delta = [y-x for x, y in zip(a[key], b[key])]
         else:
             delta = [b[key]-a[key]]
@@ -254,7 +290,7 @@ def summarize(payload):
     if before and not delta:
         boundary = "incomparable_counters"
     counts = {key: row[key] for key in (
-        "yinput_ticks ykb_cancel ykb_invalid ykb_empty ykb_filtered ykb_init_rc ykb_open "
+        "yinput_ticks ykb_cancel ykb_cancel_stage ykb_tail ykb_invalid ykb_empty ykb_filtered ykb_init_rc ykb_open "
         "ytp_frames ytp_evt gpu_wait gpu_ready gpu_na gpu_us gpu_sw gpu_guard gpu_wake "
         "fb_faults fb_rejected fb_retired p0_bad fb_pulse fb_wash xr10_copies xr10_changed "
         "xr10_total_ticks xr10_map_ticks xr10_flush_ticks xr10_over_budget xr10_unstable"

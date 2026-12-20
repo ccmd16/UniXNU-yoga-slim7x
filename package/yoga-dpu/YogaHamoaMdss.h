@@ -61,6 +61,8 @@ struct Platform {
     // The boot owner can write only its existing console mapping. The
     // source is the confirmed active private slot, never a producer VA.
     bool (*prepareBoot)(void *,uint64_t epoch,uint32_t active)=nullptr;
+    // A failed timing or boot-plane probe precedes DP3 registration.
+    void (*probeRejected)(void *,Status)=nullptr;
 };
 
 // SDK constants are supplied by the IOKit caller. The three IOMemoryMaps
@@ -190,7 +192,11 @@ class Provider final {
     }
     bool read(uint32_t off,uint32_t &out) const {
         if (!current()) return false;
-        if (owner.load) return owner.load(view.mdp+off/4,out);
+        if (owner.load) {
+            if (owner.load(view.mdp+off/4,out)) return true;
+            if (!registration && owner.probeRejected) owner.probeRejected(owner.ctx,Status::ReadFailed);
+            return false;
+        }
         out = view.mdp[off / 4];
         return true;
     }
@@ -306,11 +312,17 @@ public:
             if (view.mdp && current()) view.ahb = check(ahb,kernelTask,options,kAhb,kAhbBytes,false);
             if (view.ahb && current()) view.link = check(link,kernelTask,options,kLink,kLinkBytes,false);
             Beam probe{};
-            accepted = view.link &&
+            const bool mapped = view.link &&
                 !overlap(view.mdp,kMdpBytes,view.ahb,kAhbBytes) &&
                 !overlap(view.mdp,kMdpBytes,view.link,kLinkBytes) &&
-                !overlap(view.ahb,kAhbBytes,view.link,kLinkBytes) &&
-                beam(probe) == Status::Ready &&
+                !overlap(view.ahb,kAhbBytes,view.link,kLinkBytes);
+            // An edge can bisect the initial bracket even on a healthy
+            // panel. Repeat just that observation once under the same pin.
+            // An MMIO fault, revocation or bad fingerprint ends the probe.
+            Status result=mapped?beam(probe):Status::BadGrant;
+            if(result==Status::Unstable && current()) result=beam(probe);
+            if(result!=Status::Ready && owner.probeRejected) owner.probeRejected(owner.ctx,result);
+            accepted = result==Status::Ready &&
                 (!flip || (is(kCtlFlush,0) && planes(b.boot.iova) && is(kFrame,probe.frame)));
             hz = probe.hz;
             accepted = leave() && accepted;

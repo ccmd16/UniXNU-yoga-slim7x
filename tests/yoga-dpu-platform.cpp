@@ -149,6 +149,9 @@ uint64_t mach_absolute_time() {return rig.time;}
 void absolutetime_to_nanoseconds(uint64_t v,uint64_t *ns) {*ns=v;}
 void IOLog(const char *,...) {}
 unsigned ioReads,mmuReads;
+const volatile uint32_t *readFault;
+unsigned denyNth, faultReads, faultAt;
+unsigned crossedFrame,frameReads,gdscDrop,gdscReads;
 extern "C" bool yoga_safe_mmio_wr32(volatile uint32_t *p,uint32_t value,uint64_t *esr) {
     assert(board.isOpen(&fb) && powerRoot.level && priority.fn);
     assert(p==rig.mdp+first || p==rig.mdp+second || (p==rig.mdp+flush && value==3));
@@ -164,7 +167,12 @@ extern "C" bool yoga_safe_mmio_rd32(const volatile uint32_t *p,uint32_t *v,uint6
     assert(board.isOpen(&fb) && powerRoot.level && priority.fn);
     ++ioReads;
     if(uintptr_t(p)>=uintptr_t(smmu) && uintptr_t(p)<uintptr_t(smmu)+sizeof(smmu)) ++mmuReads;
-    *v=*p;
+    if(p==readFault && ++faultReads>=denyNth) {
+        if(!faultAt) faultAt=ioReads;
+        *esr=1;*v=1;return false;
+    }
+    if(p==rig.mdp+frame && crossedFrame && ++frameReads==crossedFrame) ++rig.mdp[frame];
+    *v=(p==disp+0x1000/4 && gdscDrop && ++gdscReads==gdscDrop)?0:*p;
     *esr=0;
     return true;
 }
@@ -480,6 +488,156 @@ void rejectWake(unsigned why) {
     if(why==7) {adopt();assert(ioReads==reads);freshBoot();}
     clean();
 }
+void clockChecks() {
+    using Gate=BootMode::Gate;
+    using Why=BootMode::Reason;
+    constexpr unsigned checked=1u<<27, slots=(1u<<25)|(1u<<26);
+    const auto before=mmuReads;
+    auto expect=[](Gate gate,Why why,unsigned retry) {
+        const auto v=bootPanel.clockStatus();
+        assert((v&0xfff)==(unsigned(gate)|(unsigned(why)<<4)|(retry<<8)));
+        assert((v&checked) && !(v&(31u<<20)));
+    };
+    // The order is the hardware read whitelist. In particular a failed
+    // MMIO access must never be mistaken for an idle, retryable branch.
+    struct Probe {uint32_t *word; Gate gate;};
+    const Probe branches[]={{gcc+3,Gate::GccHfAxi}, {disp+0xa8/4,Gate::Ahb},
+        {disp+3,Gate::Mdp}, {disp+6,Gate::MdpLut}, {disp+9,Gate::Vsync},
+        {disp+0x98/4,Gate::Dp3Link}, {disp+0x9c/4,Gate::Dp3Intf}, {disp+0x94/4,Gate::Dp3Pixel0}};
+    unsigned n=1;
+    for(const auto &b:branches) {
+        ++n;
+        auto single=[&](Why why) {
+            const unsigned reads=ioReads;
+            const unsigned maps=IODeviceMemory::maps;
+            adopt();wakeTimer.fire();
+            assert(cause()==Resource::ClockOff && phase()==Resource::Released);
+            expect(b.gate,why,0);
+            assert(ioReads==reads+n && IODeviceMemory::maps==maps+2 && mmuReads==before);
+            assert((bootPanel.clockStatus()&slots)==slots);
+            clean();
+        };
+        readFault=b.word;single(Why::Read);readFault=nullptr;
+        *b.word=UINT32_MAX;single(Why::Read);
+        // An ON FSM or HWCG flag is insufficient without the enable.
+        *b.word=0xa0000002;single(Why::NotEnabled);
+        assert(((bootPanel.clockStatus()>>12)&63)==0x2a);
+        // HWCG applies only to GCC. A different FSM must not pass.
+        *b.word=b.gate==Gate::GccHfAxi?0x90000001:0x90000003;
+        const auto mappings=IODeviceMemory::maps;
+        adopt();
+        for(unsigned retry=0;retry<=4;++retry) {
+            wakeTimer.fire();
+            expect(b.gate,Why::Halted,retry);
+            if(retry<4) assert(wakeTimer.armed==1 && phase()==Resource::WaitingPower);
+            assert(IODeviceMemory::maps==mappings+2 && mmuReads==before && !wired);
+        }
+        assert(cause()==Resource::ClockOff);
+        clean();
+        *b.word=1;
+    }
+    // Loss of power at the second sample is just as decisive. No mapping
+    // outlives the claim if the policy changes during deferred setup.
+    gdscReads=0;gdscDrop=2;
+    const auto maps=IODeviceMemory::maps;
+    adopt();wakeTimer.fire();
+    expect(Gate::GdscAfter,Why::DomainOff,0);
+    assert(wakeTimer.armed==1 && IODeviceMemory::maps==maps+2);
+    gdscDrop=0;
+    const auto reads=ioReads;
+    disabled=0;wakeTimer.fire();disabled=1;
+    assert(cause()==Resource::NoPower && ioReads==reads);
+    clean();
+    // Missing low-memory reservations are observable before DMA opens.
+    dmaFault=NoRange;readFault=gcc+3;
+    adopt();wakeTimer.fire();
+    assert((bootPanel.clockStatus()&slots)==(1u<<26));
+    dmaFault=None;readFault=nullptr;clean();
+    // A disabled timing counter is never enabled by this driver. Preserve
+    // the failed registration reason even after its monitor is detached.
+    const auto count=(kDpuIntf5Off+0xa8u)/4;
+    rig.mdp[count]=0;adopt();wakeTimer.fire();clean();
+    assert(rig.mdp[count]==0 && mmuReads==before && cause()==Resource::NoCounter);
+    assert(((bootPanel.clockStatus()>>20)&31u)==1+unsigned(Status::CountersOff));
+    rig.mdp[count]=3;
+    puts("PASS MDSS: GDSC bracket, 8 gated branches, no-vote/fault refusals, deferred probe, DP3 cause");
+}
+void settledBoot() {
+    const auto before=mmuReads;
+    const auto maps=IODeviceMemory::maps;
+    gcc[3]=0x80000001;
+    adopt();wakeTimer.fire();
+    assert(wakeTimer.armed==1 && mmuReads==before && IODeviceMemory::maps==maps+2);
+    // X1E HF-AXI idles under HWCG. The DISP MDP clock reports FSM ON.
+    gcc[3]=0x80000003;disp[3]=0xa0000001;
+    // Cross the frame boundary during the initial timing bracket.
+    frameReads=0;crossedFrame=2;
+    wakeTimer.fire();
+    assert(frameReads>=4 && wakeTimer.armed==1020 && mmuReads==before && !wired);
+    crossedFrame=0;
+    rig.time+=1020000000;
+    rig.mdp[frame]+=61;
+    wakeTimer.fire();
+    assert(phase()==Resource::Native && Queue::attached() && wired==3 && mmuReads>before);
+    const auto v=bootPanel.clockStatus();
+    assert((v&0xfff)==0x100 && (v&(3u<<18))==(3u<<18));
+    const auto stores=cacheStores;
+    assert(Queue::queue(boot,image,kBytes,stripe,[]{return true;})==Step::Submitted);
+    assert(cacheStores==stores+1);
+    rig.edge();
+    assert(Queue::poll()==Step::Visible);
+    bootPanel.stop();rig.edge();wakeTimer.fire();clean();
+    gcc[3]=disp[3]=1;
+    puts("PASS MDSS: gated AXI, FSM ON, transient halt, frame-edge retry, actual dual-pipe fixture latch");
+}
+void lostGate() {
+    // Count gate checks through cold timing, calibration and native bind,
+    // then force a guarded-read failure at each one, including the first
+    // attempt to transition out of the timing-only owner.
+    readFault=gcc+3;
+    denyNth=~0u;
+    faultReads=0;
+    activate();
+    assert(phase()==Resource::Native);
+    const auto checks=faultReads;
+    assert(checks>=6);
+    bootPanel.stop();clean();
+    for(unsigned n=1;n<=checks;++n) {
+        faultAt=faultReads=0;denyNth=n;
+        adopt();wakeTimer.fire();
+        if(wakeTimer.armed==1020) {
+            rig.time+=1020000000;
+            rig.mdp[frame]+=61;
+            wakeTimer.fire();
+        }
+        assert(faultAt==ioReads && !wakeTimer.armed && faultReads==n);
+        assert((bootPanel.clockStatus()&255u)==0x23 && cause()==Resource::ClockOff);
+        clean();
+    }
+    denyNth=0;
+    for(const auto index:{first,second}) {
+        readFault=rig.mdp+index;
+        faultAt=faultReads=0;
+        activate();
+        assert(faultAt==ioReads && faultReads==1 && cause()==Resource::WrongDisplay);
+        clean();
+    }
+    // First three DP3 reads are timing probe, baseline and calibration.
+    // The native bind rechecks the counters and both source addresses.
+    constexpr unsigned count=(kDpuIntf5Off+0xa8u)/4;
+    for(const auto index:{count,first,second,flush}) {
+        readFault=rig.mdp+index;
+        denyNth=index==count?4:(index==flush?1:2);
+        faultAt=faultReads=0;
+        activate();
+        assert(faultAt==ioReads && faultReads==denyNth && cause()==Resource::WrongDisplay);
+        assert(((bootPanel.clockStatus()>>20)&31u)==1+unsigned(Status::ReadFailed));
+        clean();
+    }
+    denyNth=0;
+    readFault=nullptr;
+    printf("PASS MDSS: all %u acquisition gate failures, DP3, CTL and both VIG read faults stop I/O\n",checks);
+}
 int main() {
     consoleMapping.pa=boot;consoleMapping.len=kBytes;consoleMapping.va=uintptr_t(framebuffer);
     consoleMapping.opts=kIOMapWriteCombineCache;
@@ -493,10 +651,13 @@ int main() {
     fb.power=0;
     adopt();wakeTimer.fire();assert(wakeTimer.armed && !ioReads);
     fb.power=1;
-    wakeTimer.fire();assert(cause()==Resource::ClockOff);clean();
+    for(unsigned i=0;i<=4;++i) wakeTimer.fire();
+    assert(cause()==Resource::ClockOff && (bootPanel.clockStatus()&255)==0x32);clean();
     disp[0x1000/4]=0x80000000;gcc[3]=1;
     for(auto off:{0xa8,0xc,0x18,0x24,0x94,0x98,0x9c}) disp[off/4]=1;
+    clockChecks();
     activate(false);assert(!mmuReads && cause()==Resource::NoCounter);clean();
+    assert(((bootPanel.clockStatus()>>20)&31u)==1+unsigned(Status::RateMismatch));
     smmu[0][8]=0x48000000|(13<<9)|1;
     smmu[0][9]=0x60000080;
     smmu[0][0x800/4]=0x80021c00;
@@ -507,6 +668,8 @@ int main() {
     fallback(Resource::NoDomain);
     assert((bootPanel.status()>>16)==DmaWindow::NotIdentity);
     smmu[2][0]=0;
+    settledBoot();
+    lostGate();
     for(auto f:{NoRange,High,Duplicate,InVideo,Hole,MapMissing,MapShort,WrongPa,ReadOnly,Uncached}) {
         reservedMaps=0;
         dmaFault=f;
@@ -544,11 +707,12 @@ int main() {
     mapperAttached=false;
     assert(!reservedUse);
     mmuReads=0;activate();
-    assert(reservedUse==1);
+    assert(reservedUse==2); // Independent range preview and the live checked mapping.
     assert(phase()==Resource::Native && wired==3 && mmuReads>0 && mmuReads<128);
     const auto before=mmuReads;
     dp3::observe(generation);
     assert(before==mmuReads);
+    const auto stores=cacheStores;
     badSync=true;
     assert(Queue::queue(boot,image,kBytes,stripe,[]{return true;})==Step::Blocked);
     assert(rig.mdp[first]==boot && !rig.mdp[flush]);
@@ -557,7 +721,7 @@ int main() {
     memset(framebuffer,0xff,kBytes);
     for(unsigned i=0;i<kBytes/4;++i) image[i]=i*0x31ab8fu;
     assert(Queue::queue(boot,image,kBytes,stripe,[]{return true;})==Step::Submitted);
-    assert(rig.mdp[first]==dmaBase && rig.mdp[second]==dmaBase && cacheStores==2);
+    assert(rig.mdp[first]==dmaBase && rig.mdp[second]==dmaBase && cacheStores==stores+2);
     rig.edge();
     assert(Queue::poll()==Step::Visible);
     for(unsigned i=0;i<kBytes/4;++i) image[i]^=0x328afc51u;
@@ -596,6 +760,7 @@ int main() {
     disp[0x94/4]=0;
     dp3::observe(generation);
     assert(phase()==Resource::Quarantined && cause()==Resource::ClockOff && !rig.mdp[flush]);
+    assert((bootPanel.clockStatus()&0xfff)==0x4a && !wakeTimer.armed);
     bootPanel.stop();clean();
     // A synchronous halt on the display gate cannot wait for itself.
     // Neither delayed wake nor a stale timer may re-read the controller.

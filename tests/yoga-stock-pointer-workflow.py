@@ -52,7 +52,9 @@ count = 0
 for ref, event, before, created, deleted, forced, mode, keyboard, profile, eligible in product(
         (POINTER, NATIVE, RELEASE, "refs/heads/main", "refs/heads/lab/unrelated"),
         ("push", "workflow_dispatch", "pull_request"),
-        (NATIVE_BASE, RELEASE_BASE, BASE, "7444b6dc53c23932370f5369631f7144fd2ae24e", "0"*40, "f"*40), (False, True), (False, True), (False, True),
+        (NATIVE_BASE, RELEASE_BASE, BASE, "7444b6dc53c23932370f5369631f7144fd2ae24e",
+         "575316d7fcd9a7626761dfa943e5f9cc907f3edb", "cfa4afed9584eba47ae20ebfd7583297cc91acc1",
+         "0"*40, "f"*40), (False, True), (False, True), (False, True),
         ("", "off", "stock-only", "link-contract"), (False, True), ("default", "input-display-2424"),
         ("true", "false")):
     env = {"github.ref": ref, "github.event_name": event, "github.event.before": before,

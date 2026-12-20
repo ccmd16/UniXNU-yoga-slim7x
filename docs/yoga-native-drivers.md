@@ -1,6 +1,6 @@
 # Yoga 83ED 内置键盘、图形渲染与屏幕输出
 
-最近的实机证据为 [#130](yoga-130-review.md)。以下内容针对独立分支 `codex/yoga-83ed-gpio67-mdss` 的源码与离线测试。**Hardware: NOT RUN**。该分支只生成编译和链接证据，未更新启动介质。
+最新实机证据和后续修复见 [#133 复盘](yoga-133-review.md)。下表和离线结果保留 [#130 对照](yoga-130-review.md) 到 #132 的历史记录。独立驱动分支只生成编译和链接证据。
 
 | 部分 | 原机已知现象 | 本次进入实际代码的改动 | 还缺哪一步 |
 | --- | --- | --- | --- |
@@ -42,7 +42,7 @@ DP3 接管期间，纯 BGRA 首帧和清屏请求也按队首身份处理。等�
 
 ## 离线复现
 
-使用 AArch64 Linux、Clang、LLVM、QEMU 用户态及已缓存的 Rust 依赖。沿用 [固定源版本](yoga-130-review.md) 的 `S`（Snapintosh 源根）、`U`（国光 native-display）、`G`（GopFramebuffer Git 检出）和 `n`（NativeMetal 源根）。`m/gpu-review-kits` 包含 AdrenoPM4 `282606b528b2595bc4274ea7490b62b323f35a5f` 与 ArmSmmu4K `83969cd874503e65997ff7639f7dcf3d0a92cd17`。若框架已备齐两个 kit，可省略 `--kits`。
+使用 AArch64 Linux、Clang、LLVM、QEMU 用户态及已缓存的 Rust 依赖。沿用 [固定源版本](yoga-130-review.md) 的 `S`（Snapintosh 源根）、`U`（国光 native-display）、`G`（GopFramebuffer Git 检出）和 `n`（当前 NativeMetal 源根见 [#133 复盘](yoga-133-review.md#离线对照)）。`m/gpu-review-kits` 包含 AdrenoPM4 `282606b528b2595bc4274ea7490b62b323f35a5f` 与 ArmSmmu4K `83969cd874503e65997ff7639f7dcf3d0a92cd17`。若框架已备齐两个 kit，可省略 `--kits`。
 
 ```sh
 python3 -B tests/yoga-driver-review.py ../../UniXNU "$S" "$U" "$G" "$n" \

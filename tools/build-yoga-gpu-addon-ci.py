@@ -22,10 +22,10 @@ BASE_TRUST_SHA256 = '002db2e6ee9000c891bad43247bfa9c55ad6d3b2ee62e6c0b9e1965e789
 # Pinned standalone UniXNU/NativeMetal (zero metal2vulkan, zero Vulkan/Turnip runtime, zero libLLVM).
 NATIVEMETAL_PIN = {
     'repository': 'https://github.com/UniXNU/NativeMetal.git',
-    'commit': '82c2454f2289ec37954a408a5d9f8cbb690046c2',
+    'commit': 'cb6ca421255af4d34d3e05e18195835dc6f2e3f8',
 }
-# This revision includes upstream's SYSMEM barriers, small-heap TILE6_3 policy,
-# deferred UBWC flag initialization and command-buffer state reuse together.
+# Includes the A740 overlap flush, descriptor restore after an IB split, and
+# matching CPU/PM4 UBWC 4.0 metadata initialization for eight-byte formats.
 PM4_SOURCES = (
     'src/ib_writer.cpp',
     'src/emitter.cpp',
@@ -276,14 +276,18 @@ def patch_nativemetal_for_x185(nm: Path) -> None:
     replace_once(
         nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm',
         '- (BOOL)supportsBGR10A2 { return YES; }\n'
-        '- (BOOL)supportsExtendedXR10Formats { return YES; }',
+        '- (BOOL)supportsExtendedXR10Formats { return NM_V2_ADVERTISE_EXTENDED_XR10; }',
         '- (BOOL)supportsBGR10A2 { return NO; }\n'
         '- (BOOL)supportsExtendedXR10Formats { return NO; }\n'
         '- (BOOL)isRGB10A2GammaSupported { return NO; }',
     )
     replace_once(
         nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm',
-        '    const uint16_t fmt = bindBiPlanarYCbCr ? ycbcrFmt : nm_v2_map_mtl_pixel_format(rawMtlFmt);',
+        '    const uint16_t fmt = bindBiPlanarYCbCr ? ycbcrFmt :\n'
+        '        nm_v2_map_mtl_pixel_format(xr10Panel ? (uint64_t)MTLPixelFormatRGBA16Float : rawMtlFmt);',
+        '    // No FP16 panel layout is registered on Yoga. Keep the private\n'
+        '    // WindowServer convention confined to its offscreen textures.\n'
+        '    if (xr10Panel) return nil;\n'
         '    if (rawMtlFmt >= 550u && rawMtlFmt <= 555u) {\n'
         '        static std::atomic<uint32_t> sXrLogCount{0u};\n'
         '        if (sXrLogCount.fetch_add(1u, std::memory_order_relaxed) < 8u) {\n'
@@ -307,10 +311,9 @@ def patch_nativemetal_for_x185(nm: Path) -> None:
         '        325 => PixelFormat::Rgba32Float as u16,         // MTLPixelFormatRGB32Float\n'
         '        _ => PixelFormat::None as u16,',
         '        325 => PixelFormat::Rgba32Float as u16,         // MTLPixelFormatRGB32Float\n'
-        '        // Legacy internal storage choices, not native extended-range conversions.\n'
-        '        // The IOSurface importer rejects 552/553 on b3a8 before this FP16 fallback.\n'
-        '        550 | 551 | 554 | 555 => PixelFormat::Bgr10A2Unorm as u16,\n'
-        '        552 | 553 => PixelFormat::Rgba16Float as u16,\n'
+        '        // Compatibility for the packed b3a8 color plane only. Keep the\n'
+        '        // frontend-only XR10 aliases out of general resource mapping.\n'
+        '        550 | 551 => PixelFormat::Bgr10A2Unorm as u16,\n'
         '        _ => PixelFormat::None as u16,',
     )
     print('Patched UniXNU/NativeMetal for Adreno X1-85 (0x43050c01 / Mesa 0xffff43050c01)', flush=True)

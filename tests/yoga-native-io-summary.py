@@ -42,6 +42,21 @@ assert result["interval"]["release_observed_balanced_at_end"]
 assert result["interval"]["activity"] == "flip_confirmed"
 assert result["interval"]["fb_flip"]["confirmed"] == 13
 assert "native_cost" not in result["display"]  # pre-timing logs
+assert "clock_gate" not in result["display"] and "recheck" not in result["keyboard"]
+gate = 0x0c082053 | (8 << 20)
+new = summary(beat(65, f"fb_gate={gate} fb_clk=60/16 ykb_recheck=16/5/3/11/88 "
+                   "ykb_cancel_stage=11/0/28 ykb_tail=12 xr10_retry=2/4/1 gpu_move=3/6/1 fb_dp3=0/0/0/0/0"))
+assert new["display"]["movement"] == dict(writer=3, global_epoch=6, unidentified_prefix=1)
+assert new["display"]["clock_gate"] == dict(gate="GccHfAxi", reason="Halted", retries=0,
+    high_nibble=2, enable_bits=0, hwcg_seen=False, fsm_on_seen=True, reserved_slots=False,
+    first_dp3_issue="Clock")
+assert new["display"]["timer"]["configured_hz"] == 60 and new["display"]["dp3"]["measured_milli_hz"] is None
+assert new["display"]["retry"]["damage_retained"] == 4
+assert new["keyboard"]["recheck"]["exit_name"] == "CommitFailed"
+assert new["keyboard"]["recheck"]["commands"] == 5 and new["keyboard"]["frames"] is None
+assert new["counters"]["ykb_cancel_stage"] == (11, 0, 28)
+assert summary(beat(65, "fb_gate=0"))["display"]["clock_gate"] == dict(reserved_slots=None, first_dp3_issue=None)
+assert summary(beat(65, "fb_gate=4294967295"))["display"]["clock_gate"] is None
 cost0 = beat(10, screen("1/2/2/0/0", 7) + " fb_native=1/1/0/3000/11000/0")
 def cost1(values, gen=3):
     return beat(15, screen("1/7/6/0/0", 7, gen) + " fb_native=" + values)

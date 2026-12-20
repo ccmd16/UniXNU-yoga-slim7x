@@ -19,8 +19,8 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 OBJC = "objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm"
-METAL = "82c2454f2289ec37954a408a5d9f8cbb690046c2"
-OBJC_SHA256 = "0c633ed5790ef92b3c4792d977be6641a9a07717b9c5bb93917dcc0b1828a3d3"
+METAL = "cb6ca421255af4d34d3e05e18195835dc6f2e3f8"
+OBJC_SHA256 = "985a3e829781ba347e0be4c1564a3ae3966bf8a1ef852b966a1986689537a68d"
 
 
 def one(text, expr):

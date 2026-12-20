@@ -61,12 +61,19 @@ private:
             if(!translation(iova+off,pa+off)) return false;
         return true;
     }
-    bool reservations(uint64_t console,uint64_t (&pa)[3]) {
-        if(!yoga_mdss_reserved_slots(pa,kBytes)) return fail(NoReservation);
+    static Reason reservedRanges(uint64_t console,uint64_t (&pa)[3]) {
+        if(!yoga_mdss_reserved_slots(pa,kBytes)) return NoReservation;
         for(unsigned i=0;i<3;++i) {
             if(!aperture(pa[i],kBytes) || pa[i]<0x80000000ull || !separate(pa[i],console))
-                return fail(BadRanges);
-            for(unsigned j=0;j<i;++j) if(!separate(pa[i],pa[j])) return fail(BadRanges);
+                return BadRanges;
+            for(unsigned j=0;j<i;++j) if(!separate(pa[i],pa[j])) return BadRanges;
+        }
+        return Good;
+    }
+    bool reservations(uint64_t console,uint64_t (&pa)[3]) {
+        const auto check=reservedRanges(console,pa);
+        if(check!=Good) return fail(check);
+        for(unsigned i=0;i<3;++i) {
             for(uint64_t off=0;off<kBytes;off+=4096)
                 if(!translation(pa[i]+off,pa[i]+off)) return fail(BadRanges);
         }
@@ -134,6 +141,13 @@ private:
         return true;
     }
 public:
+    // Read only the early kernel reservation record. This makes missing
+    // low RAM visible even when the clock check prevents DMA inspection.
+    // Never publish or reuse the addresses. open() validates them again.
+    static bool hasReservation(uint64_t console) {
+        uint64_t ranges[3]{};
+        return reservedRanges(console,ranges)==Good;
+    }
     DisplayBuffers()=default;
     DisplayBuffers(const DisplayBuffers &)=delete;
     DisplayBuffers &operator=(const DisplayBuffers &)=delete;

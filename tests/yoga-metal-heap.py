@@ -2,6 +2,7 @@
 """Run the patched NativeMetal planner/heap/manifest regressions with its Linux mock transport."""
 from pathlib import Path
 import os
+import re
 import runpy
 import shutil
 import subprocess
@@ -15,6 +16,7 @@ source = Path(sys.argv[1]).resolve()
 objc = Path('objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm')
 ffi = Path('rust/native-metal-v2-ffi/src/lib.rs')
 transport = Path('rust/backend-xnu-adreno/src/transport.rs')
+runner = [os.environ['YOGA_QEMU']] if os.environ.get('YOGA_QEMU') else []
 
 
 def exercise_planes(root, patched, upstream):
@@ -33,12 +35,30 @@ def exercise_planes(root, patched, upstream):
     assert (header/'YogaB3A8.h').read_bytes() == (
         Path(__file__).resolve().parents[1]/'package/yoga-metal/YogaB3A8.h').read_bytes()
     assert patched.count('yoga::b3a8::viewFormat(') == patched.count('yoga::b3a8::fits(') == 2
+    # Exercise upstream's actual XR10 predicates against both Yoga planes.
+    # Only the SDK enum names and the platform macro are needed for this test.
+    assert patched.count('if (xr10Panel) return nil;') == 1
+    assert patched.count('- (BOOL)supportsExtendedXR10Formats { return NO; }') == 1
+    assert 'nm_v2_xr10::private2D(desc.storageMode, desc.textureType)' in patched
+    (root/'Metal').mkdir()
+    (root/'Metal/Metal.h').write_text('''
+using MTLPixelFormat = unsigned;
+using MTLStorageMode = unsigned;
+using MTLTextureType = unsigned;
+constexpr MTLPixelFormat MTLPixelFormatBGRA10_XR = 552;
+constexpr MTLStorageMode MTLStorageModePrivate = 2;
+constexpr MTLTextureType MTLTextureType2D = 2;
+#ifndef __APPLE__
+extern "C" const char *getprogname();
+#endif
+''')
+    (root/'TargetConditionals.h').write_text('#define TARGET_OS_OSX 1\n')
     flags = [os.environ.get('CXX', 'clang++'), '-std=c++20', '-Wall', '-Wextra', '-Werror',
              '-I', str(root), '-I', str(header), str(Path(__file__).with_name('yoga-metal-b3a8.cpp').resolve())]
     if os.environ.get('SANITIZE'):
         flags += ['-fsanitize=address,undefined', '-fno-sanitize-recover=all']
     subprocess.run([*flags, '-o', 'planes'], cwd=root, check=True)
-    subprocess.run([root/'planes'], check=True)
+    subprocess.run([*runner, root/'planes'], check=True)
 
 
 def check_patches(root):
@@ -81,7 +101,7 @@ int main() {
 ''')
     subprocess.run([os.environ.get('CXX', 'clang++'), '-std=c++20', '-Wall', '-Wextra', '-Werror',
                     'tags.cpp', '-o', 'tags'], cwd=root, check=True)
-    subprocess.run([root/'tags'], check=True)
+    subprocess.run([*runner, root/'tags'], check=True)
     assert 'NMV2DeviceState *commitSt = cb->_deviceState ?: nm_v2_state(_device);' in patched
     assert 'isWs && !sWsInlineCommit && hasExtIosWrite && !wsAsyncOk' in patched
     exercise_planes(root, patched, (source/objc).read_text())
@@ -96,6 +116,30 @@ int main() {
     upstream = (source/objc).read_text()
     assert patched[patched.index(selector):patched.index(end, patched.index(selector))] == \
         upstream[upstream.index(selector):upstream.index(end, upstream.index(selector))]
+
+
+def draw_bundle_abi(root):
+    """Match ObjC++'s real draw record to Rust, including the cached PSO tail."""
+    header = source / objc.with_name('NativeMetalV2FFI.h')
+    record = 'NmV2DrawBundle'
+    text = header.read_text().split(f'typedef struct {record} {{', 1)[1].split('}', 1)[0]
+    fields = re.findall(r'\b(\w+)(?:\[\d+\])?;', re.sub(r'/\*.*?\*/', '', text, flags=re.S))
+    assert len(fields) == 117 and fields[-3:] == ['cached_pso', 'cached_cull_mode', 'cached_front_facing_cw']
+    probes = [('sizeof', 'size_of'), ('alignof', 'align_of')]
+    pairs = [(f'{op}({record})', f'{rs}::<{record}>()') for op, rs in probes]
+    pairs.extend((f'offsetof({record},{field})', f'offset_of!({record},{field})') for field in fields)
+    cpp = ['#include "NativeMetalV2FFI.h"', '#include <cstdio>', 'int main() {']
+    cpp.extend(f'std::printf("%zu\\n", {c});' for c, _ in pairs)
+    (root/'draw.cpp').write_text('\n'.join(cpp + ['}']))
+    subprocess.run([os.environ.get('CXX', 'clang++'), '-std=c++20', '-I', str(header.parent),
+                    'draw.cpp', '-o', 'draw'], cwd=root, check=True)
+    values = subprocess.check_output([*runner, root/'draw'], text=True).splitlines()
+    assert len(values) == len(pairs)
+    with (root/ffi).open('a') as out:
+        out.write('\n#[test]\nfn yoga_draw_bundle_layout() {\n')
+        for (_, rs), value in zip(pairs, values):
+            out.write(f'    assert_eq!(std::mem::{rs}, {int(value)});\n')
+        out.write('}\n')
 
 
 def exercise_x185(root):
@@ -116,8 +160,7 @@ def exercise_x185(root):
     replace(root/ffi, case, case + '\n\n    #[test]\n' + large)
     with (root/ffi).open('a') as out:
         out.write(r"""
-// Upstream wait_spin_budget_timeout_and_status_page_guards still hard-codes
-// 45 us. Keep that test intact and separately verify this pin's actual policy.
+// Check the actual Yoga wait policy independently of the upstream default.
 #[test]
 fn yoga_wait_policy_and_poisoned_status() {
     use backend_xnu_adreno::abi::status_page::{FLAG_IRQ_RETIRE, FLAG_POISONED};
@@ -144,12 +187,12 @@ fn yoga_device_and_xr_compat() {
     assert_eq!(info.chip_id, 0x43050c01);
     assert!(!native_metal_schema::is_supported_adreno_chip(0));
     assert_eq!(nm_v2_map_mtl_pixel_format(0), PixelFormat::None as u16);
-    for fmt in [550, 551, 554, 555] {
+    for fmt in [550, 551] {
         assert_eq!(nm_v2_map_mtl_pixel_format(fmt), PixelFormat::Bgr10A2Unorm as u16);
         assert_eq!(nm_v2_required_linear_bytes_per_row(nm_v2_map_mtl_pixel_format(fmt), 2944), 11776);
     }
-    for fmt in [552, 553] {
-        assert_eq!(nm_v2_required_linear_bytes_per_row(nm_v2_map_mtl_pixel_format(fmt), 2944), 23552);
+    for fmt in 552..=555 {
+        assert_eq!(nm_v2_map_mtl_pixel_format(fmt), PixelFormat::None as u16);
     }
     // Owned R8 allocations use a 256-byte pitch alignment. The b3a8 fallback
     // for imported IOSurfaces is only 64-byte aligned. Test both real views.
@@ -194,8 +237,11 @@ fn yoga_device_and_xr_compat() {
     nm_v2_device_destroy(dev);
 }
 """)
+    draw_bundle_abi(root)
     required = ('yoga_large_heap', 'yoga_device_and_xr_compat', 'yoga_wait_policy_and_poisoned_status',
+                'yoga_draw_bundle_layout', 'wait_spin_budget_timeout_and_status_page_guards',
                 'nm03_opt_nm1_gmem_fb_fetch_and_status_page_view_retire', test,
+                'xr10_is_a_frontend_alias_only_and_fp16_views_share_their_backing',
                 'v417_lazy_gpu_ubwc_flag_init_for_aliased_heap_textures',
                 'rule1_3_5_heap_aliasing_inserts_barrier_and_retains_parent_heap',
                 'xnu_backend_method19_submit_manifest_seed_and_legacy',
@@ -203,7 +249,8 @@ fn yoga_device_and_xr_compat() {
     env = {k:v for k,v in os.environ.items() if not k.startswith(('NATIVE_METAL_', 'NM_V2_'))}
     result = subprocess.run(['cargo', 'test', '--locked', '--offline', '--lib',
                              '-p', 'backend-xnu-adreno', '-p', 'metal-plan', '-p', 'native-metal-v2-ffi',
-                             '--', 'yoga_', 'ubwc', 'heap', 'manifest', 'view', 'fence', 'destroy_ex'], env=env, cwd=root,
+                             '--', 'yoga_', 'ubwc', 'heap', 'manifest', 'view', 'fence', 'destroy_ex',
+                             'wait_spin_budget_timeout_and_status_page_guards'], env=env, cwd=root,
                             stdout=subprocess.PIPE, text=True)
     print(result.stdout)
     result.check_returncode()
@@ -215,7 +262,7 @@ with tempfile.TemporaryDirectory() as temp:
     root = Path(temp)
     for sub in ('schema', 'rust', 'cpp/air-to-nir/include'):
         shutil.copytree(source/sub, root/sub)
-    for rel in (objc, 'Cargo.toml', 'Cargo.lock', 'cpp/air-to-nir/src/air_to_nir_cabi.cpp',
+    for rel in (objc, objc.with_name('NativeMetalXR10.h'), 'Cargo.toml', 'Cargo.lock', 'cpp/air-to-nir/src/air_to_nir_cabi.cpp',
                 'cpp/pm4-a740/src/emitter.cpp'):
         (root/rel).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source/rel, root/rel)

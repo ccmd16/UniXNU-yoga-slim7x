@@ -32,10 +32,10 @@ using vm_size_t = size_t;
 constexpr int kIOReturnSuccess=0, kIOReturnNotReady=-1, kIOReturnBadArgument=-2, kIOReturnNoMemory=-3;
 constexpr int noReport=1, timerError=-17;
 alignas(4096) uint32_t plane[pixels+2*height], panel[pixels+4*height];
-bool tear;
+bool tear, repaintTop;
 using IOByteCount=uint64_t;
 constexpr auto kIOMemoryMapperNone=2;
-struct PanelQueue {static unsigned ticket(){return 88;}};
+struct PanelQueue {static unsigned ticket(){return 0;}};
 struct Backing {
     unsigned pins=0, calls=0;
     int failed=0;
@@ -52,7 +52,8 @@ struct Backing {
 bool yoga_copy_stripes(uintptr_t p,uint64_t n,void (*fn)(void *,unsigned),void *ctx) {
     assert(p==uintptr_t(plane) && n==planeBytes);
     for(unsigned i=stripes;i;--i) fn(ctx,i-1);
-    if(tear) plane[40*width+368]^=4; // mutate a checkpoint after capture
+    if(tear) plane[120*width+368]^=4; // mutate a checkpoint after capture
+    if(repaintTop) plane[3]^=4; // outside the sparse grid
     return true;
 }
 struct Mapping {
@@ -89,10 +90,10 @@ struct Display {
     bool yogaPaused=false, yogaStopping=false, yogaInvalid=false;
     const int *yogaRequest=nullptr;
     unsigned resets=0;
-    unsigned captures[5]{};
+    unsigned captures[11]{};
     void yoga_xr10_fence(unsigned n){
         if(n==5) ++resets;
-        else {assert(n>=6 && n<=10);++captures[n-6];}
+        else {assert(n>=6 && n<=16);++captures[n-6];}
     }
     Backing backing;
 
@@ -182,7 +183,7 @@ struct Display {
         constexpr bool xr10=true;
 #if defined(YOGA_IOSURFACE_PROVIDER)
         constexpr bool slotBgra=false;
-        constexpr unsigned frameTicket=88, fenceTarget=42;
+        constexpr unsigned frameTicket=0, fenceTarget=42;
         auto *memory=&backing;
         yoga::producer::Snapshot yogaCaptured{42,39,4,2,0x100000002ull};
         yoga::producer::Surface yogaSurfaceKey{{0x300000,0x302000,0x303000,16384}};
@@ -198,7 +199,7 @@ struct Display {
 #undef __asm__
 #endif
     }
-    void run(int expected) {
+    void run(int expected,bool retained=false) {
         fenceCaptured=true;
         const auto priorRetired=retired, alarms=timer.calls;
         ++attempts;
@@ -211,19 +212,36 @@ struct Display {
         assert(transferred==waiting && fenceFor==(waiting ? request : nullptr));
         if(waiting && yogaInvalid) assert(timer.calls==alarms && resets==1);
         else if(waiting) assert(timer.calls==alarms+1 && !fenceCaptured && !fenceSlow && !fenceSince);
-        if(expected!=0) assert(!shadowValid);
+        if(expected!=0) assert(shadowValid==retained);
     }
-    void retry() {
+    void wake() {
         assert(transferred && fenceFor==request);
         transferred=false; // fenceTick, followed by successful gpuWrote
         fenceFor=nullptr;
+    }
+    void retry(uint64_t expectedBytes=planeBytes) {
+        wake();
         run(0);
-        assert(written==planeBytes && shadowValid);
+        assert(written==expectedBytes && shadowValid);
     }
 };
 }
 
 int main() {
+    {
+        using namespace yoga::producer;
+        auto loses=[](uint64_t start,uint64_t finish,Movement cause) {
+            Snapshot later{43,43,8,1,finish};
+            Guard guard{{42,42,8,1,start},&later,[](void *ctx,Snapshot &s) {
+                s=*static_cast<const Snapshot *>(ctx);
+                return true;
+            }};
+            assert(!guard.validate() && guard.changed && guard.movement==cause);
+        };
+        loses(0x100000002ull,0x100000003ull,Movement::Writer);
+        loses(0x100000002ull,0x200000003ull,Movement::GlobalEpoch);
+        loses(0x100000000ull,0x100000000ull,Movement::UnidentifiedPrefix);
+    }
     {
         Backing m;
         yoga::producer::Surface surface{};
@@ -380,26 +398,64 @@ int main() {
         plane[0]=16;
         const auto old=panel[0];
         changeAt=2; // after private capture, immediately before visible stores
-        guarded.run(noReport);
-        assert(guarded.timer.last==1000 && panel[0]==old && !guarded.shadowValid);
+        guarded.run(noReport,true);
+        assert(guarded.timer.last==1000 && panel[0]==old);
         changeAt=0;
-        guarded.retry();
+        guarded.retry(block*4);
         assert(panel[0]!=old);
         unknownAt=1;
-        guarded.run(noReport);
+        guarded.run(noReport,true);
         unknownAt=0;
-        guarded.retry();
+        guarded.retry(0);
         guarded.fenceSince=1;
         guarded.backing.base+=4096;
-        guarded.run(noReport);
+        guarded.run(noReport,true);
         assert(!queries); // backed by different pages across the workloop wait
         guarded.backing.base-=4096;
-        guarded.retry();
+        guarded.retry(0);
+        assert(guarded.captures[5]==2 && guarded.captures[6]==1);
+        assert(guarded.captures[8]==1 && !guarded.captures[9] && !guarded.captures[10]);
         resetAt=2;
         guarded.run(noReport);
+        resetAt=0;
         assert(guarded.yogaInvalid && guarded.resets==1 && !guarded.shadowValid);
         assert(guarded.captures[0]==8 && !guarded.captures[1] && guarded.captures[2]==1 &&
                guarded.captures[3]==1 && guarded.captures[4]==1);
+    }
+    {
+        Display repair;
+        repair.run(0);
+        const auto left=panel[0], end=panel[pixels-1], bar=panel[3];
+        const auto original=plane[0];
+        plane[0]^=8;
+        changeAt=2;
+        repair.run(noReport,true);
+        repair.wake();
+        plane[pixels-1]^=16;
+        repair.run(noReport,true);
+        repair.wake();
+        unknownAt=1; changeAt=0;
+        repair.run(noReport,true);
+        repair.wake();
+        unknownAt=0;
+        plane[0]=original;
+        repaintTop=true;
+        repair.run(noReport,true);
+        assert(panel[0]==left && panel[3]==bar && panel[pixels-1]==end && repair.retired==1);
+        repaintTop=false;
+        repair.retry(2*block*4);
+        assert(panel[0]==left && panel[3]==(bar^1u) && panel[pixels-1]==(end^4u));
+        assert(repair.captures[5]==1 && repair.captures[6]==3 && repair.captures[7]==1);
+        repair.run(0);
+        assert(!repair.written);
+        // A failed timer must not leave a pending map eligible for reuse.
+        repair.timer.status=timerError;
+        plane[pixels-1]^=16;
+        changeAt=2;
+        repair.run(timerError);
+        changeAt=0;
+        repair.run(0);
+        assert(repair.written==planeBytes && panel[pixels-1]==end);
     }
     std::puts("PASS XR10 raw and staged BGRA, padded rows, producer retry, reset, OOM, PM, cancellation, redraw");
 #else

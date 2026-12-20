@@ -38,7 +38,7 @@ unsigned offered, retired, copied, rejected, faults, clients, stage, lastHz;
 unsigned opens, validated, invalidSurfaces, powerEvents, vsyncs, missed;
 unsigned lastPower = UINT32_MAX;
 unsigned scanoutGeneration, stripedCopies, unstableCopies;
-unsigned fenceStats[11], planeBad;
+unsigned fenceStats[17], planeBad;
 uint64_t planeBase,planeOffset,planePitch,planeElement;
 uint64_t xr10FirstUs, xr10Copies, xr10Ticks, xr10StoredBytes;
 uint64_t xr10TotalTicks, xr10Changed, xr10Slow, xr10MapTicks, xr10FlushTicks;
@@ -95,6 +95,7 @@ void logicalPower(IOService *owner,IOMemoryMap *view,bool on) {bootPanel.logical
 
 extern "C" {
 uint32_t yoga_mdss_status(void) {return yoga::dpu::hamoa::bootPanel.status();}
+static uint32_t mdssGate() {return yoga::dpu::hamoa::bootPanel.clockStatus();}
 bool yoga_flush_stripes(uintptr_t address,uint64_t bytes,yoga::FlushPool::Flush op) {
     return stripes.run(address,bytes,op);
 }
@@ -405,6 +406,9 @@ void yoga_display_sample(yoga::DisplaySample *out)
     out->ready=sample(fenceStats[2]);
     for(unsigned i=0;i<3;++i) out->retirement[i]=sample(fenceStats[3+i]);
     for(unsigned i=0;i<5;++i) out->capture[i]=sample(fenceStats[6+i]);
+    for(unsigned i=0;i<3;++i) out->retry[i]=sample(fenceStats[11+i]);
+    for(unsigned i=0;i<3;++i) out->movement[i]=sample(fenceStats[14+i]);
+    out->mdssGate=mdssGate();
     out->planeBad=sample(planeBad);
     out->gopWcRequested=sample(gopWcRequested);
     out->largeCopies=__atomic_load_n(&largeCopies,__ATOMIC_ACQUIRE);

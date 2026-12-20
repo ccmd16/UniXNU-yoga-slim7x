@@ -281,7 +281,8 @@ static void exerciseGpio67(const IOPlatformDevice &board) {
         Passthrough, NoPM, ColdKey, LatePM, Revoke, Remux, UnexpectedLatch, PdcChanged, ParentChanged, ChangedInfo, ReadFail,
         FailAck, AckSticky, Rearm, DenyFinish, DenyRearm, LongDrain, Storm, StormV32,
         StormRevoke, StormStop, PendingStop, TimerStop, Restart, Halt, Backlog, Mixed,
-        TimerFirst, QuietFail, ReleaseFail, IdleRemux, IdlePdc, SiblingChanged, AckRace, Count };
+        TimerFirst, QuietFail, ReleaseFail, IdleRemux, IdlePdc, SiblingChanged, AckRace,
+        NewPulse, NewPulseV32, PulseTrain, PulsePoll, Count };
     // Additional one-shot refusals at each live GPIO/PDC read on entry.
     // A second check would succeed, so the driver must latch the first denial.
     unsigned rearmProof=0;
@@ -314,7 +315,7 @@ static void exerciseGpio67(const IOPlatformDevice &board) {
         if(what==PdcType) tlmm.pdcConfig|=1;
         if(what==PdcPending) tlmm.pdcConfig|=16;
         if(what==PdcVersion) tlmm.revision=0;
-        if(what==Pdc32Busy || what==V32 || what==StormV32) {
+        if(what==Pdc32Busy || what==V32 || what==StormV32 || what==NewPulseV32) {
             tlmm.revision=0x30200;
             tlmm.pdcConfig=what==Pdc32Busy?24:16;
         }
@@ -385,7 +386,7 @@ static void exerciseGpio67(const IOPlatformDevice &board) {
         } else {
             assert(tlmm.client && !tlmm.masked && tlmm.cfg==original && tlmm.enabled() &&
                    wl->irq && wl->irq->enabled && status()==Irq::Active);
-            const unsigned initial=(what==V32 || what==StormV32 || what==Passthrough)?1:2;
+            const unsigned initial=(what==V32 || what==StormV32 || what==NewPulseV32 || what==Passthrough)?1:2;
             const unsigned idle=writes;
             wl->timer->tick();
             assert(!keys && writes==idle && tlmm.changes==initial);
@@ -415,7 +416,9 @@ static void exerciseGpio67(const IOPlatformDevice &board) {
                         // One joint lease proof per TLMM/PDC read. No
                         // separate QUP check for those exact same reads.
                         assert(tlmm.jointAtCmd-joint==(what==V32 ? 6u:7u));
-                        assert(tlmm.maskedAtCmd-solo==110);
+                        // Two immediately duplicated ownership scans
+                        // removed. Each MMIO still has a fresh lease.
+                        assert(tlmm.maskedAtCmd-solo==108);
                         assert(tlmm.readsAtCmd-reads==(what==V32 ? 105u:106u));
                         // The stub makes one last self-check inside rearm.
                         if(what==Ordinary) rearmProof=tlmm.jointChecks-joint-1;
@@ -436,6 +439,67 @@ static void exerciseGpio67(const IOPlatformDevice &board) {
                 assert(keys==4 && pointers==2u*unsigned(what==Mixed) && !tlmm.masked &&
                        tlmm.cfg==original && tlmm.acks==1 && wl->timer->delay==1000);
                 assert(yoga_key_irq_snapshot()==(1ull|(1ull<<16)|(4ull<<32)));
+            } else if(what==PulsePoll) {
+                // Reproduce the visible 11/0/1 IRQ counters, without
+                // assuming a sticky ACK was the actual hardware cause.
+                for(unsigned i=1;i<=11;++i) {
+                    if(i==11) tlmm.stickyStatus=true;
+                    signal();wl->irq->deliver();
+                    if(i>=8) {fixture_delay(260000);wl->timer->tick();}
+                }
+                assert(status()==Domain::Unrestored && !keys && !tlmm.client && tlmm.masked);
+                assert((yoga_key_irq_snapshot()>>16)==(11ull|(1ull<<32)));
+                // Warm the regular timer path with a cancelled cold
+                // admission. Then replay periodic levels as a function
+                // of elapsed MMIO work, independent of GPIO read count.
+                transientKey=true;wl->timer->tick();
+                assert(!keys && !wl->irq && writes==idle);
+                unsigned n=0;
+                for(unsigned period:{17u,24u,30u,32u,35u,67u}) {
+                    pulsePeriod=period;
+                    for(unsigned i=0;i<2;++i) {
+                        fixture_queue(1-i,0);fixture_queue(1-i,2);
+                        pulseStart=pulseToCommand=0;pulseLimit=8;
+                        fixture_delay(1000);wl->timer->tick();
+                        ++n;
+                        assert(keys==n && pointers==n && !pulseLimit && pulseToCommand<8);
+                        assert(uint32_t(yoga_key_recheck_snapshot())==n*0x10001u);
+                        assert(uint8_t(yoga_key_recheck_snapshot()>>48)==Domain::CommitFailed);
+                    }
+                }
+                pulsePeriod=0;
+                assert(!yoga_key_sync_snapshot() && !tlmm.client && tlmm.masked && !wl->irq);
+                printf("PASS GPIO67 poll fallback: 11 empty IRQs, 6 pulse periods, %u key + %u pointer reports\n",
+                       keys,pointers);
+            } else if(what==PulseTrain) {
+                // Each pulse ends before the original post-clock check.
+                // Only a *new* physical low can admit a single CMD0.
+                for(unsigned i=0;i<20;++i) {
+                    fixture_queue(!(i&1),0);fixture_queue(!(i&1),2);
+                    pulseStart=pulseToCommand=0; pulseLimit=8;
+                    nextPulseAt=2+i%3;
+                    signal();wl->irq->deliver();
+                    assert(keys==i+1 && pointers==i+1 && !nextPulseAt && !pulseLimit);
+                    assert(pulseToCommand && pulseToCommand<8 && status()==Irq::Active && !tlmm.masked);
+                    assert(uint32_t(yoga_key_recheck_snapshot())==((i+1)*0x10001u));
+                }
+                assert(!yoga_key_sync_snapshot());
+            } else if(what==NewPulse || what==NewPulseV32) {
+                // Old latch read back clear, then a *different* edge
+                // ended during the pin/owner checks. Do not quarantine,
+                // synthesize a key, issue a query or rearm over the latch.
+                tlmm.relatchAfterAck=2;
+                signal();wl->irq->deliver();
+                assert(tlmm.masked && !keys && tlmm.acks==1 && wl->timer->delay==500 &&
+                       tlmm.client && !tlmm.relatchAfterAck && writes==idle);
+                assert(yoga_key_recheck_snapshot()==(1ull<<32));
+                wl->timer->tick();
+                assert(!keys && !tlmm.masked && tlmm.acks==2 &&
+                       status()==Irq::Active && writes==idle);
+                for(unsigned i=0;i<2;++i) {
+                    fixture_queue(1-i,0);signal();wl->irq->deliver();
+                    assert(!tlmm.masked && keys==i+1 && status()==Irq::Active);
+                }
             } else if(what==AckRace) {
                 fixture_queue(1,0);
                 tlmm.raceAck=true;
@@ -567,7 +631,10 @@ static void exerciseGpio67(const IOPlatformDevice &board) {
                 if(what>=Revoke && what<=ReadFail)
                     assert(status()==Domain::Unrestored && tlmm.changes==initial && !tlmm.acks);
                 if(what==FailAck) assert(status()==Domain::Unrestored && !tlmm.acks);
-                if(what==AckSticky) assert(status()==Domain::Unrestored && tlmm.acks==1);
+                if(what==AckSticky) {
+                    assert(status()==Domain::Unrestored && tlmm.acks==1);
+                    assert(uint8_t(yoga_key_recheck_snapshot()>>48)==Domain::CommitFailed);
+                }
                 if(what==Rearm) assert(status()==Domain::ArmFailed && tlmm.acks==1);
                 if(what==DenyFinish || what==DenyRearm)
                     assert(tlmm.noMorePdc && status()==Domain::Unrestored &&

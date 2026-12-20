@@ -2,13 +2,23 @@
 // Inside NativeLegacyDisplay::kickOnce, with the source map retained. Both
 // the private DPU slot and the firmware shadow use this same producer stamp.
 yoga::producer::Guard yogaProducer{};
-const auto yogaRetryCapture=[&] {
+const auto yogaRetryCapture=[&](bool capturedDelta=false) {
+#if defined(YOGA_IOSURFACE_PROVIDER)
+    // Only packed firmware output owns a repair bitmap. A DPU ticket,
+    // reset, power change, stale mapping or failed rearm discards it.
+    const bool reusable=xr10 && !frameTicket && xr10ShadowLayout.raw() &&
+        (capturedDelta || shadowValid) && generation==shadowGeneration;
+#else
+    (void)capturedDelta;
+#endif
     shadowValid=false;
     if(xr10) yoga_xr10_unstable();
     OSSafeReleaseNULL(source);
 #if defined(YOGA_IOSURFACE_PROVIDER)
-    if(yogaProducer.result!=yoga::producer::Check::Reset)
+    if(yogaProducer.result!=yoga::producer::Check::Reset) {
         yoga_xr10_fence(yogaProducer.unavailable?9:yogaProducer.changed?8:10);
+        if(yogaProducer.changed) yoga_xr10_fence(14+unsigned(yogaProducer.movement));
+    }
     if(!yogaPaused && !yogaStopping && !yogaRequest && !directOn && !fenceFor &&
        primary && logicalPM && bootMapping && fenceTimer &&
        request==pendingSwapRequest() && isValidated(request) &&
@@ -28,7 +38,13 @@ const auto yogaRetryCapture=[&] {
         fenceSlow=false;
         fenceSince=0;
         const auto error=fenceTimer->setTimeoutUS(1000);
-        if(error==kIOReturnSuccess) return;
+        if(error==kIOReturnSuccess) {
+            if(reusable) {
+                shadowValid=true;
+                yoga_xr10_fence(capturedDelta?12:11);
+            }
+            return;
+        }
         transferred=false;
         fenceFor=nullptr;
         native_legacy_transfer_observed(error,request,0);

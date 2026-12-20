@@ -34,9 +34,7 @@ const auto current=[&] {
     return active() && generation==yoga_scanout_generation();
 };
 const auto defer=[&] {
-    // A producer mismatch before the first store leaves the framebuffer
-    // untouched. Loss during a store cannot undo the writes. In either case
-    // do not retire a stale swap or reuse any of its candidate as a delta.
+    // Untracked or stale mapping. Do not retire or reuse this candidate.
     yoga_xr10_unstable();
     OSSafeReleaseNULL(source);
     if(fenceTimer && !directOn && active()) {
@@ -56,7 +54,7 @@ const auto defer=[&] {
 };
 const bool prior=xr10ShadowLayout.usable(canShadow && shadowValid &&
     generation==shadowGeneration,useRaw,layout);
-shadowValid=false; // Every early return discards the uncommitted candidate.
+shadowValid=false; // Re-arm only with a proven, same-generation repair map.
 if(!current()) {defer();return;}
 const auto copyStart=yogaXrTicks();
 const auto *src=reinterpret_cast<const uint32_t *>(baseVA);
@@ -68,8 +66,16 @@ if(useRaw) {
     const yoga::xr10::Frame frame{src,mappedBytes-skip,dst,bootMapping->getLength(),raw,shadowBytes};
     using Result=yoga::xr10::Frame::Result;
     const auto result=frame.present(prior,yoga_copy_stripes,
-        [&] {return current() && yogaProducer.validate();},stored,band);
-    if(!yogaProducer.ok()) {yogaRetryCapture();return;}
+        [&] {return current() && yogaProducer.validate();},stored,band,pairedXr10);
+    if(result==Result::HeaderChanged) {
+        if(pairedXr10) {
+            yoga_xr10_fence(13);
+            if(yogaProducer.validate()) yogaProducer.result=yoga::producer::Check::Retry;
+            yogaRetryCapture(prior);
+        } else defer();
+        return;
+    }
+    if(!yogaProducer.ok()) {yogaRetryCapture(prior && result==Result::Stale);return;}
     if(result==Result::Stale) {defer();return;}
     if(result==Result::Invalid) stored=UINT64_MAX;
 } else if(pairedXr10) {

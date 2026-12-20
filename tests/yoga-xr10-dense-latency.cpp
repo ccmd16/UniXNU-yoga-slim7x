@@ -47,7 +47,7 @@ void check() {
     mode=Incomplete;
     invalid(f);
     mode=Moved;
-    assert(f.present(false,reverse,current,stored,band)==Result::Stale && !stored);
+    assert(f.present(false,reverse,current,stored,band)==Result::HeaderChanged && !stored);
     mode=Ok;
     assert(f.present(false,reverse,[] {return false;},stored,band)==Result::Stale && !stored);
     assert(!std::memcmp(dst,reference,sizeof(dst)));
@@ -74,6 +74,34 @@ void check() {
         assert(!std::memcmp(dst,reference,sizeof(dst)));
     }
 }
+void retryBudget() {
+    uint64_t bytes, published=0, old=0;
+    int band;
+    const auto stable=[] {return true;};
+    const auto lost=[] {return false;};
+    // A cold display has no usable mask, regardless of allocator contents.
+    std::memset(mem,0x5a,sizeof(mem));
+    assert(f.present(false,reverse,stable,bytes,band,true)==Result::Presented && bytes==planeBytes);
+    for(unsigned rows:{0u,1u,80u,120u,920u,height}) {
+        for(unsigned i=0;i<rows*width;++i) src[i]^=0x3fcff3fcu;
+        // Two cancelled captures. Some blocks revert to the visible colour
+        // and others keep the last private colour, including full mask words.
+        for(unsigned attempt=0;attempt<2;++attempt) {
+            assert(f.present(true,reverse,lost,bytes,band,true)==Result::Stale && !bytes);
+            assert(!std::memcmp(dst,reference,sizeof(dst)));
+            for(unsigned i=attempt;i<rows*width;i+=3) src[i]^=0x3fcff3fcu;
+        }
+        assert(f.present(true,reverse,stable,bytes,band,true)==Result::Presented);
+        assert(bytes==uint64_t(rows)*pitch);
+        published+=bytes;
+        old+=planeBytes;
+        yoga::copyXr10Rows(reference,planeBytes,pitch,src,planeBytes,pitch,width,height,nullptr,false);
+        assert(!std::memcmp(dst,reference,sizeof(dst)));
+        assert(f.present(true,reverse,stable,bytes,band,true)==Result::Presented && !bytes);
+    }
+    std::printf("PASS XR10 two retries per workload, all pixels match, live bytes %llu vs full redraw %llu\n",
+                (unsigned long long)published,(unsigned long long)old);
+}
 void bench() {
     using Clock=std::chrono::steady_clock;
     constexpr unsigned runs=31;
@@ -84,7 +112,7 @@ void bench() {
             auto start=Clock::now();
             int band;
             uint64_t stores;
-            auto result=f.present(true,reverse,[]{ return true; },stores,band);
+            auto result=f.present(true,reverse,[]{ return true; },stores,band,true);
             t=std::chrono::duration_cast<std::chrono::microseconds>(Clock::now()-start).count();
             assert(result==Result::Presented && stores==uint64_t(rows)*pitch);
         }
@@ -95,6 +123,7 @@ void bench() {
 }
 int main(int argc,char **) {
     check();
+    retryBudget();
     std::puts("PASS XR10 capture, stale and short jobs, ordered damage, parity and alias checks");
     if(argc==2) bench();
 }

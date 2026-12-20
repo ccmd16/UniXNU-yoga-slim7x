@@ -40,6 +40,8 @@ struct KeyboardIrq {
 
     State state=Polling;
     uint16_t wakes=0, reports=0, fallbacks=0;
+    uint16_t relatches=0;
+    uint8_t exitReason=0;
     unsigned empty=0, missed=0, drains=0;
     uint64_t lastSignal=0, lastPinCheck=0;
     IOService *line=nullptr, *controller=nullptr, *client=nullptr;
@@ -91,6 +93,7 @@ struct KeyboardIrq {
     void disable(State why) {
         if(state!=Active) return;
         state=why;
+        exitReason=uint8_t(why);
         draining=cooling=false;
         if(why!=Stopped) ++fallbacks;
         if(!domain.close()) state=State(Gpio67Domain::Unrestored);
@@ -127,6 +130,7 @@ struct KeyboardIrq {
             source->enable();
             const auto result=domain.open(claim,source);
             if(result!=Gpio67Domain::Ok) {
+                exitReason=uint8_t(result);
                 state=State(domain.close()?result:Gpio67Domain::Unrestored);
                 source->disable();
                 detach();
@@ -229,7 +233,7 @@ struct KeyboardIrq {
                 draining=low!=0;
                 if(draining) return false;
                 bool verified=false;
-                const auto result=domain.arm(verified);
+                const auto result=domain.arm(verified,&relatches);
                 if(result==Gpio67Domain::Drain) {draining=true;return false;}
                 if(result!=Gpio67Domain::Ok) {disable(State(result));return false;}
                 lastPinCheck=now;

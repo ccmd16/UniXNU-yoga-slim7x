@@ -249,7 +249,8 @@ def compile_owned_yoga(core, tree, donor, out, target, helpers, upstream, workdi
         irq={"_armcpu_yoga_gpio67_"+op for op in ("claim","owned","rearm","quiesce","release")}
         need(irq <= set(report["owner_imports"]), "GPIO67 domain API not consumed by the compiled owner")
         report["gpio67_imports"]=sorted(irq)
-        owner_defs={"_yoga_qup0_bootstrap","_yoga_kbd_snapshot","_yoga_key_irq_snapshot"}
+        owner_defs={"_yoga_qup0_bootstrap","_yoga_kbd_snapshot","_yoga_key_irq_snapshot",
+                    "_yoga_key_recheck_snapshot"}
         need(owner_defs<=set(names(own_out,"-gU")), "compiled primary owner does not define bootstrap and telemetry")
         report["gpio67_owner_entries"]=sorted(owner_defs)
         save_report(out/"report.json",report)

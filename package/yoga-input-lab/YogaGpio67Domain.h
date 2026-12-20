@@ -199,16 +199,22 @@ private:
         return sample(cfg,bank) && (!restore || cfg==baseline);
     }
     // Normal enable, mask and W0C updates cannot change TYPE.
-    bool setConfig(uint32_t next,bool ack=false) {
+    bool setConfig(uint32_t next,bool ack=false,bool *cleared=nullptr) {
         uint32_t cfg=0,bank=0;
+        if(cleared) *cleared=false;
         if((current&typeMask) || (next!=online() && next!=dormant()) ||
            (ack && next!=current) || !sample(cfg,bank)) return false;
-        if(ack && !(cfg&status())) return true;
+        if(ack && !(cfg&status())) {
+            if(cleared) *cleared=true;
+            return true;
+        }
         if(!ack && current==next) return true;
         if(!store(cfgOffset,next|(ack?0u:cfg&status()))) return false;
         current=next;
         if(!banked()) enabled=bool(next&8u);
-        return state(cfg,bank);
+        if(!state(cfg,bank)) return false;
+        if(cleared) *cleared=ack && !(cfg&status());
+        return true;
     }
 public:
     bool checkArmed(bool *latched=nullptr) {
@@ -217,7 +223,7 @@ public:
         if(latched) *latched=(cfg&status())!=0;
         return true;
     }
-    Result arm(bool &verified) {
+    Result arm(bool &verified,uint16_t *relatches=nullptr) {
         uint32_t cfg=0,bank=0;
         verified=false;
         if(!enabled || current!=online() || !sample(cfg,bank)) return CommitFailed;
@@ -226,12 +232,23 @@ public:
             // mode there is no latch. Never clear a still-asserted source.
             const int low=claim->attentionLevel();
             if(low>0) return Drain;
-            if(low<0 || !setConfig(current,true) || !sample(cfg,bank)) {
+            bool cleared=false;
+            if(low<0 || !setConfig(current,true,&cleared) || !sample(cfg,bank)) {
                 uncertain=true;
                 return CommitFailed;
             }
             if(cfg&status()) {
-                if(claim->attentionLevel()>0) return Drain;
+                // A verified clear followed by a new status is a second
+                // edge, even when the pin already returned high. Keep the
+                // parent masked for one ordinary work-loop drain. A sticky
+                // bit with no witnessed clear still fails closed on high.
+                const int next=claim->attentionLevel();
+                if(next>0 || (next==0 && cleared)) {
+                    if(cleared && relatches && *relatches!=UINT16_MAX) ++*relatches;
+                    freshLatch=false;
+                    consumedLatch=true;
+                    return Drain;
+                }
                 uncertain=true;
                 return CommitFailed;
             }

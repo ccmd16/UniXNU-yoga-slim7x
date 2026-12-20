@@ -37,7 +37,8 @@ namespace display_test {
 static unsigned yoga_scanout_generation() { return 2; }
 unsigned validated, retired, rejected, faults, vsyncs, missed;
 unsigned stripedCopies=1, unstableCopies=1, scanoutGeneration=2;
-unsigned fenceStats[11]={0,1,3,9,4,1,14,7,6,3,1}, planeBad;
+unsigned fenceStats[17]={0,1,3,9,4,1,14,7,6,3,1,2,4,1,1,2,3}, planeBad;
+static uint32_t mdssGate() {return 0x0c082053u;}
 uint64_t planeBase,planeOffset,planePitch,planeElement;
 unsigned count(unsigned &v) { return __atomic_add_fetch(&v,1u,__ATOMIC_RELAXED); }
 unsigned sample(const unsigned &v) { return __atomic_load_n(&v, __ATOMIC_RELAXED); }
@@ -108,6 +109,7 @@ extern "C" uint64_t yoga_key_hold_snapshot() {
 }
 extern "C" uint64_t yoga_key_sync_snapshot() {return 6ull|(3ull<<16)|(1ull<<32)|(1ull<<48);}
 extern "C" uint64_t yoga_key_attention_snapshot() {return (19ull<<48)|(1ull<<32);}
+extern "C" uint64_t yoga_key_recheck_snapshot() {return (88ull<<56)|(11ull<<48)|(3ull<<32)|(5ull<<16)|16;}
 extern "C" uint64_t yoga_data_health() { return (1ull << 32) | (3u<<24) | 42; }
 extern "C" uint64_t yoga_data_shape() {
     return getenv("YOGA_TEST_RETIRED") ? (1432100ull<<42) | (291123ull<<21) | 123456 :
@@ -165,6 +167,9 @@ extern "C" unsigned test_yoga_bootstrap_count() { return calls; }
     assert b" ykb_irq=1/10/5/3 " in strong
     assert b" fb_dp3=0/0/0/0/0 " in strong
     assert b" fb_mdss=17/14/8/0 " in strong
+    assert f" fb_gate={0x0c082053} xr10_retry=2/4/1 ".encode() in strong
+    assert b" gpu_move=1/2/3 " in strong
+    assert b" ykb_recheck=16/5/3/11/88 " in strong
     assert b"root_err=0 ram_err=0 isc_err=7" in strong
     assert b" data_pages=42 data_reason=3 data_short=1" in strong
     assert b" data_shape=9/7/45 " in strong

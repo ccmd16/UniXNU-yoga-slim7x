@@ -38,6 +38,7 @@ struct Prepare {
     static_assert(xr10::stripes>0 && xr10::stripes<32);
     uint32_t completed;
     Input input;
+    bool pixelsChanged=false;
 
     static inline uint32_t bgra(uint32_t x) {
         // NativeMetal's X1-85 emitter writes UNORM, NOT extended XR.
@@ -66,9 +67,15 @@ struct Prepare {
         if(__atomic_load_n(&completed,__ATOMIC_ACQUIRE)!=(1u<<xr10::stripes)-1) return false;
         // This check supplements the real producer fence. It cannot replace it.
         const volatile uint32_t *r=in;
-        for(unsigned i=0;i<xr10::stripes;++i) for(unsigned j=1;j<=7;++j) {
+        const auto stable=[&](unsigned k) {
+            if((input==Input::Bgra ? (0xff000000u|r[k]) : bgra(r[k]))==out[k]) return true;
+            pixelsChanged=true;
+            return false;
+        };
+        for(unsigned k=0;k<xr10::leadingPixels;++k) if(!stable(k)) return false;
+        for(unsigned i=1;i<xr10::stripes;++i) for(unsigned j=1;j<=7;++j) {
             const unsigned k=(80*i+40)*xr10::width+j*368;
-            if((input==Input::Bgra ? (0xff000000u|r[k]) : bgra(r[k]))!=out[k]) return false;
+            if(!stable(k)) return false;
         }
         return true;
     }
@@ -154,8 +161,9 @@ public:
     }
     template<class Current>
     Step queue(uint64_t console,const uint32_t *source,uint64_t bytes,
-               xr10::Dispatch dispatch,Current current,Input input=Input::Xr10) {
+               xr10::Dispatch dispatch,Current current,Input input=Input::Xr10,bool *recapture=nullptr) {
         using namespace xr10;
+        if(recapture) *recapture=false;
         if(!device) return Step::Firmware;
         if(unknown || pending!=idle || console!=maps.consolePa || device->epoch()!=epoch)
             return Step::Blocked;
@@ -174,7 +182,14 @@ public:
         if(!maps.begin(maps.owner,epoch,slot)) return restore();
         Prepare job{source,maps.slots[slot].cpu,{},input};
         const bool ready=job.run(dispatch) && current();
-        if(!maps.end(maps.owner,epoch,slot,ready) || !ready || !current()) return Step::Blocked;
+        if(!maps.end(maps.owner,epoch,slot,ready)) return Step::Blocked;
+        if(!ready) {
+            // Report an observed source race only after the private writer
+            // has been released. A failed end() is not a writer race.
+            if(recapture) *recapture=job.pixelsChanged;
+            return Step::Blocked;
+        }
+        if(!current()) return Step::Blocked;
         const auto f=device->submit(epoch,address(int(slot)),pitch);
         using F=decltype(f);
         if(f==F::Refused) return restore();

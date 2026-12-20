@@ -15,7 +15,7 @@ inputs = ["Lenovo Yoga Slim 7x (Qualcomm Snapdragon X Elite X1E-78-100, 12x Oryo
 configuration = ["Format 2 board.toml targets macos-27.3-26C5035r with yoga_slim7x_macos_defconfig and the verified source storage runtime."]
 procedure = ["Validate configuration with ./unixnu defconfig yoga_slim7x_macos_defconfig -D ../UniXNU-yoga-slim7x and porting-record.py check."]
 findings = [
-  "The paired release reuses the exact driver, profile, tree, firmware and boot configuration from #132. The independent driver-only branch remains link-only.",
+  "Release #133 reused the driver sources reviewed for #132. Subsequent driver-only builds keep the same 26C5035r system and board configuration and validate the updated rendering and input contracts independently.",
   "The paired display and GPIO profile still passes the actual FDT-to-ADT conversion with its maximum argument suffix. The scoped link check now requires three additional strong GPU entries.",
   "The independent driver-link profile binds board-specific PDC and display resources from the converted ADT. Unknown profiles and missing link receipts are rejected.",
   "Keep the existing board profile unchanged. Missing interrupt or display grants select the polling and GOP paths. See docs/yoga-native-drivers.md.",
@@ -202,6 +202,7 @@ inputs = ["UEFI GOP framebuffer for 14.5-inch 2944x1840 OLED eDP panel."]
 configuration = ["Stage 1 uses macos-verbose-text-console (vc-text=1) on DarwinBoot GOP PE_state.video; GopFramebuffer is enabled for the IOBSD transition."]
 procedure = ["Confirm vc-text=1 kernel console renders on panel during Stage 1 boot."]
 findings = [
+  "#133 never reached DP3 or a native latch. Retain live enable and power checks and account for clock hardware gating and FSM ON. Verify the leading 80 rows on both outputs. Packed GOP retries carry unpublished damage only across verified same-generation attempts.",
   "The release checks the MDSS slot reservation and late display entry in the same linked kernel used for the ESP.",
   "The two VIGs retain the last confirmed buffer until a valid replacement is latched. The original buffer receives a verified copy before GOP restoration. Paired BGRA and scalar XR10 fallback stage a complete frame and reject changed requests. Power cycling during initial calibration now restarts it.",
   "Hamoa acquires a live VIG0/VIG1 pair and three private DMA slots. Commit requires matching scanout state and guarded plane and flush writes. Retirement waits for measured progress. Shutdown restores firmware addresses before releasing visible storage.",
@@ -265,8 +266,9 @@ findings = [
 ]
 completion = ["Kernel console and macOS WindowServer scanout present cleanly."]
 limits = ["No panel handoff observed on hardware. Output still uses a CPU conversion of packed XR10. A running DP3, a verified DMA path and sufficient disjoint buffers are required."]
-next_action = ["Check fb_mdss, observed fb_flip latches and fb_native preparation and wait costs on the same boot. Keep fallback timing separate."]
+next_action = ["Read fb_gate with fb_mdss and fb_flip. Require confirmed latches before attributing any improvement to DPU. Compare xr10_retry and gpu_move separately on the firmware fallback."]
 evidence = [
+  { kind = "device", revision = "cfa4afed9584eba47ae20ebfd7583297cc91acc1", command = "python3 -B tools/yoga-native-io-summary.py --snapshot kernel-boot-log.bin", reference = "docs/yoga-133-review.md", result = "#133 seq 3268 reached the desktop. ClockOff, zero native flips, 2315 packed GOP copies, 417 unstable attempts. User saw corruption and drag stalls, no white flash in this session." },
   { kind = "host", revision = "033b7fd3fab89e7116d4ef629be6064f9277f10f", command = "python3 -B tests/yoga-driver-review.py ../../UniXNU \"$S\" \"$U\" \"$G\" \"$n\" --arm-vm-init \"$D/mdss-reservation/xnu/osfmk/arm64/arm_vm_init.c\" --owned-armcpu \"$D/gpio-gic/yoga-qup0-irq-lease.cpp\" --layout-git git.exe --kits \"$m/gpu-review-kits\"", reference = "docs/yoga-native-drivers.md", result = "ASan/UBSan and AArch64 QEMU passed staged transfers, cancellation, verified restore and late producer rejection. Hardware: NOT RUN." },
   { kind = "host", revision = "f24b113f3e6bdfd87ff60e2d530968accb739552", command = "python3 -B tests/yoga-driver-review.py ../../UniXNU \"$S\" \"$U\" \"$G\" \"$n\" --arm-vm-init \"$D/mdss-reservation/xnu/osfmk/arm64/arm_vm_init.c\" --owned-armcpu \"$D/gpio-gic/yoga-qup0-irq-lease.cpp\" --layout-git git.exe --kits \"$m/gpu-review-kits\"", reference = "docs/yoga-native-drivers.md", result = "Passed Hamoa provider, DMA range, protected writes, panel power transitions and QEMU scanout tests. Hardware: NOT RUN." },
   { kind = "host", revision = "a7198e2a56a35f90ba1828376c41e796fcb6b312", command = "python3 -B tests/yoga-driver-review.py ../../UniXNU \"$S\" \"$U\" \"$G\" \"$n\" --layout-git git.exe --kits \"$m/gpu-review-kits\"", reference = "docs/yoga-native-drivers.md", result = "Two full slot rotations, timer failures, cancellation, power transitions, old tickets, GOP restoration, 45 submit and 41 latch revocations, AArch64 QEMU and a standalone arm64e channel link. Hardware: NOT RUN." },
@@ -308,6 +310,7 @@ inputs = ["Yoga right-side USB 1 SS2, the 26C5035r IPSW System and cryptex volum
 configuration = ["Use the right xHCI controller with 512-byte logical USB sectors, the verified System and cryptex windows, and a packed APFS Data seed held in RAM."]
 procedure = ["Build and verify the root windows, confirm the physical external USB sector ranges, and publish the System and Data devices from the native USB transport."]
 findings = [
+  "The post-133 shared USB sources change in-memory counters only. Retain the log extent, header, CRC, rollback, RAM Data and external root.",
   "Keep external root and RAM Data policy unchanged. Seal the same disposable account image for the pinned local recipient.",
   "The frame copies introduced by the driver review are short-lived kernel-memory buffers. They require no Data backing, external root changes, storage driver changes or additional boot arguments. The scoped workflow exits before media preparation.",
   "The driver-only CI path stops before any RAM Data, account, EFI or media preparation. The existing external-root configuration remains the control.",
@@ -433,6 +436,7 @@ inputs = ["Qualcomm Adreno X1-85 (chip_id 0x43050c01, A7xx architecture)."]
 configuration = ["Target UniXNU/Adreno740 + UniXNU/AdrenoMetal (ADRENO_7XX_GEN2 lineage) with live EL1 X1E GMU/SMMU/GX bring-up."]
 procedure = ["Keep X1-85 GPUCC/SMMU-CB1/GMU/HFI/OOB GX live from EL1, hand off to Adreno740 SMMU CB0 + NativeAdrenoRing + NativeAdrenoSubmit + native_adreno_publish + AGXAccelerator (IOAccelerator), and pair with macOS 27.3 AdrenoMetal/Turnip bundle."]
 findings = [
+  "The X1-85 control lacked the overlap flag and lost descriptor bindings across a split. Pin NativeMetal cb6ca421255af4d34d3e05e18195835dc6f2e3f8, compare all 117 draw fields, and keep the b3a8 adapter separate from offscreen aliases. Classify writer, global alias epoch and unidentified-prefix changes independently.",
   "Recheck all three GPU producer entries against the #132 contract in the packaging run.",
   "A 256 by 800 late-writer replay let half a frame through a sampled check. Frame capture now verifies the submitted surface generation, or a stable global prefix, before publication. An active paired GPU gates a first BGRA frame as well as XR10.",
   "The native link profile builds the arm64e GPU plug-in with production dependencies and validates the link map separately from the display owner.",
@@ -486,8 +490,9 @@ findings = [
 "Prior hardware testing confirmed X1-85 requires A7xx sysmem buffers_location and disabled FS tex prefetch."]
 completion = ["Hardware-accelerated Metal WindowServer desktop on Adreno X1-85."]
 limits = ["Independent CPU writes outside the GPU submission tracker remain unobserved. A leak check of the upstream submission fixture fails identically on both sides. Hardware timing is unknown."]
-next_action = ["Compare gpu_guard deltas with confirmed latches and visual corruption in separate test intervals."]
+next_action = ["Check overlap, menu opening and scrolling separately. Compare producer changes with confirmed output and watch for corruption when all presentation guards remain stable."]
 evidence = [
+  { kind = "device", revision = "cfa4afed9584eba47ae20ebfd7583297cc91acc1", command = "python3 -B tools/yoga-native-io-summary.py --snapshot kernel-boot-log.bin", reference = "docs/yoga-133-review.md", result = "#133 logged 293 producer changes and 124 unavailable samples. The aggregate cannot distinguish global invalidations from writes to the visible allocation." },
   { kind = "host", revision = "033b7fd3fab89e7116d4ef629be6064f9277f10f", command = "python3 -B tests/yoga-driver-review.py ../../UniXNU \"$S\" \"$U\" \"$G\" \"$n\" --arm-vm-init \"$D/mdss-reservation/xnu/osfmk/arm64/arm_vm_init.c\" --owned-armcpu \"$D/gpio-gic/yoga-qup0-irq-lease.cpp\" --layout-git git.exe --kits \"$m/gpu-review-kits\"", reference = "docs/yoga-native-drivers.md", result = "Reproduced a 102400 of 204800 stale-pixel control, then rejected late writes on both outputs. Unchanged upstream fixture leak 644 allocations. Hardware: NOT RUN." },
   { kind = "host", revision = "f24b113f3e6bdfd87ff60e2d530968accb739552", command = "python3 -B tests/yoga-driver-review.py ../../UniXNU \"$S\" \"$U\" \"$G\" \"$n\" --arm-vm-init \"$D/mdss-reservation/xnu/osfmk/arm64/arm_vm_init.c\" --owned-armcpu \"$D/gpio-gic/yoga-qup0-irq-lease.cpp\" --layout-git git.exe --kits \"$m/gpu-review-kits\"", reference = "docs/yoga-native-drivers.md", result = "Passed the pinned Rust/Metal and submission checks with the known leak tracked separately. Hardware: NOT RUN." },
   { kind = "host", revision = "a7198e2a56a35f90ba1828376c41e796fcb6b312", command = "python3 -B tests/yoga-driver-review.py ../../UniXNU \"$S\" \"$U\" \"$G\" \"$n\" --layout-git git.exe --kits \"$m/gpu-review-kits\"", reference = "docs/yoga-native-drivers.md", result = "Single-ring mismatch reproduced and corrected. CP 2 while software 0, then 1 and 2. 29 Rust tests, 54 SYSMEM and 9 GMEM cases. Both submission fixtures report 644 retained allocations (2621832 bytes). Differential check only. Hardware: NOT RUN." },
@@ -579,6 +584,7 @@ inputs = ["Built-in I2C-HID keyboard and precision touchpad on Yoga Slim 7x."]
 configuration = ["Staged for Stage 4 after Stage 2 userland bring-up."]
 procedure = ["Port I2C-HID keyboard and touchpad driver to UniXNU."]
 findings = [
+  "On #133 the HID parser saw no keyboard frames. Preserve low-at-command checks, remove duplicate owner scans and revalidate a staged receive with bounded read-only samples. Do not lose a PDC relatch after a verified clear. Record the original exit before closing the interrupt source.",
   "Require #132 paired owner and GPIO67 imports again in the actual RAM package job.",
   "The low-level interrupt worker separates bounded drain retries from independent empty wakes. It keeps processing touch reports during a masked low level, rechecks a high line and retries a quiet parent after cooldown. A vanished pulse can schedule a second verified physical release query.",
   "GPIO67 runs from the dedicated PDC parent. GIC delivery masks the source and wakes the paired work loop. The worker drains and rearms with a line recheck. Revocation blocks further reads.",
@@ -632,9 +638,10 @@ findings = [
 "Guarded GENI delays now run in slices of at most 100 us. Lease loss or deadline overrun stops subsequent FIFO access. Run 50249085944 stopped before HID compilation on a missing YOGA_ISC_HEADER. The isolated audit now requests bootstrap records only.",
 ]
 completion = ["Built-in keyboard and trackpad input work in macOS."]
-limits = ["PDC ownership, GIC accessibility and release latency on the physical keyboard remain unverified. Polling is retained if IRQ acquisition is refused."]
-next_action = ["Measure event reception, transitions through ykb_irq states 17 and 18, ordinary press/release balance, and touch during held keys."]
+limits = ["The #133 parent delivered 11 wakes but no reports. Actual pulse width, original exit reason and physical releases remain unverified. No command from a high line or interrupt alone."]
+next_action = ["Compare ykb_recheck attempts and commands with ykb_frames, down/up and hold. Test the shared pointer during typing and confirm no stuck key."]
 evidence = [
+  { kind = "device", revision = "cfa4afed9584eba47ae20ebfd7583297cc91acc1", command = "python3 -B tools/yoga-native-io-summary.py --snapshot kernel-boot-log.bin", reference = "docs/yoga-133-review.md", result = "#133 recorded 0 keyboard and 6571 touchpad frames. 1798 of 3471 cancellations followed RX staging. IRQ fallback reported Unrestored." },
   { kind = "host", revision = "033b7fd3fab89e7116d4ef629be6064f9277f10f", command = "python3 -B tests/yoga-driver-review.py ../../UniXNU \"$S\" \"$U\" \"$G\" \"$n\" --arm-vm-init \"$D/mdss-reservation/xnu/osfmk/arm64/arm_vm_init.c\" --owned-armcpu \"$D/gpio-gic/yoga-qup0-irq-lease.cpp\" --layout-git git.exe --kits \"$m/gpu-review-kits\"", reference = "docs/yoga-native-drivers.md", result = "Passed 71 GPIO routes, 81 PDC cases, 28 pulse cases and 548 refusals with no subsequent access. Hardware: NOT RUN." },
   { kind = "host", revision = "f24b113f3e6bdfd87ff60e2d530968accb739552", command = "python3 -B tests/yoga-driver-review.py ../../UniXNU \"$S\" \"$U\" \"$G\" \"$n\" --arm-vm-init \"$D/mdss-reservation/xnu/osfmk/arm64/arm_vm_init.c\" --owned-armcpu \"$D/gpio-gic/yoga-qup0-irq-lease.cpp\" --layout-git git.exe --kits \"$m/gpu-review-kits\"", reference = "docs/yoga-native-drivers.md", result = "Passed paired IRQ, PDC reconfiguration and revocation checks and actual ADT conversion. Hardware: NOT RUN." },
   { kind = "host", revision = "a7198e2a56a35f90ba1828376c41e796fcb6b312", command = "python3 -B tests/yoga-driver-review.py ../../UniXNU \"$S\" \"$U\" \"$G\" \"$n\" --layout-git git.exe --kits \"$m/gpu-review-kits\"", reference = "docs/yoga-native-drivers.md", result = "1248 donor checks, 17 owner scenarios, 553 refusals with no subsequent access. Short-pulse fixture measured 90 cold reads versus 14 warm. Transport arm64e objects only. Hardware: NOT RUN." },
@@ -761,6 +768,7 @@ inputs = ["GOP vc-text=1 framebuffer console and USB CDC serial logging."]
 configuration = ["Add vc-text=1 when on-screen kernel text and serial mirroring are needed."]
 procedure = ["Capture early DarwinBoot and XNU console output on screen and serial."]
 findings = [
+  "Decode optional ykb_recheck, fb_gate, xr10_retry and gpu_move without inventing zero-valued evidence on older captures. No input contents. A configured timer does not establish panel frequency.",
   "Retain per-job compile and link evidence. Test the paired RAM release condition in the event matrix.",
   "The heartbeat separates tracked and global producer captures, rejected changes and unavailable reads. Confirmed native frames report preparation and observed latch costs separately from GOP copies.",
   "The offline summary separates GPIO delivery, MDSS readiness, confirmed flips and old counters. Ambiguous or incomplete log records are not evidence of a native flip.",
@@ -840,6 +848,7 @@ completion = ["Early boot logs captured cleanly for every stage."]
 limits = ["XNU USB persistence depends on the controller and the external log extent becoming available. The writer preserves the first and last MiB if the log exceeds 2 MiB. CDC preserves console output from before enumeration once the native poller starts; failures before that startup point cannot be transmitted by the poller."]
 next_action = ["Compare IRQ, software retirement, hardware latch and source-brightness deltas over distinct keyboard-only, window-only and dragging intervals."]
 evidence = [
+  { kind = "device", revision = "cfa4afed9584eba47ae20ebfd7583297cc91acc1", command = "python3 -B tools/yoga-native-io-summary.py --snapshot kernel-boot-log.bin", reference = "docs/yoga-133-review.md", result = "#133 snapshot 3268 valid at 267980879 us with no panic flag. Retained 69 complete writer heartbeats." },
   { kind = "host", revision = "033b7fd3fab89e7116d4ef629be6064f9277f10f", command = "python3 -B tests/yoga-driver-review.py ../../UniXNU \"$S\" \"$U\" \"$G\" \"$n\" --arm-vm-init \"$D/mdss-reservation/xnu/osfmk/arm64/arm_vm_init.c\" --owned-armcpu \"$D/gpio-gic/yoga-qup0-irq-lease.cpp\" --layout-git git.exe --kits \"$m/gpu-review-kits\"", reference = "docs/yoga-native-drivers.md", result = "Offline summary tests covered matched windows, resets and incomplete records. Hardware: NOT RUN." },
   { kind = "host", revision = "f24b113f3e6bdfd87ff60e2d530968accb739552", command = "python3 -B tests/yoga-driver-review.py ../../UniXNU \"$S\" \"$U\" \"$G\" \"$n\" --arm-vm-init \"$D/mdss-reservation/xnu/osfmk/arm64/arm_vm_init.c\" --owned-armcpu \"$D/gpio-gic/yoga-qup0-irq-lease.cpp\" --layout-git git.exe --kits \"$m/gpu-review-kits\"", reference = "docs/yoga-native-drivers.md", result = "Passed snapshot summaries including the original format and malformed inputs. Hardware: NOT RUN." },
   { kind = "host", revision = "a7198e2a56a35f90ba1828376c41e796fcb6b312", command = "python3 -B tests/yoga-driver-review.py ../../UniXNU \"$S\" \"$U\" \"$G\" \"$n\" --layout-git git.exe --kits \"$m/gpu-review-kits\"", reference = "docs/yoga-native-drivers.md", result = "The real log writer emitted all three counters. Host recovery, CRC and endpoint refusal checks passed. QEMU user-mode checks used simulated peripherals. Hardware: NOT RUN." },
@@ -882,8 +891,8 @@ inputs = ["UniXNU Format 2 packaging and macos-26 GitHub Actions CI."]
 configuration = ["stage1-kernel.yml validates the porting record, signs and validates the pinned IPSW windows, prelinks the native EL1 4 KiB kernel, and packages it with the EFI loaders, verified policy bundle and Data seed."]
 procedure = ["Run stage1-kernel.yml and porting-record.yml on every push to main."]
 findings = [
-  "The existing paired RAM release branch accepts a single non-forced fast-forward from #130. Its sole parent must be #132. Compare all build sources and the full linked driver contract before using the existing recipient-sealed ESP path.",
-  "Stage1 #131 at 575316d7 linked the kernel and plug-in with matching JSON receipts and 13 strong entries. The next link-only CI run must be a non-forced fast-forward from that exact revision and prove the three producer imports independently.",
+  "The paired RAM release at #133 used the reviewed #132 source. Require a strong keyboard recheck entry from the primary owner for the next driver-only receipt. The independent link lane advances from 773bd66b626632e83eb1d48fd86cd4922f349682 by one non-forced fast-forward and never creates a boot archive.",
+  "Stage1 #131 and #132 verified the three producer imports separately from 13 driver entries. The post-133 profile requires 14 driver entries. Earlier controls remain associated with their own source revisions.",
   "The scoped stage1-kernel branch runs compilation and link checks with JSON receipts only. It does not create an installation or boot artifact.",
   "Materialize the Adreno producer in build output with exact source hashes. The paired display requires the retirement symbol. Include the b3a8 geometry header in display provenance and copy it to the plugin source.",
   "Pin the render producer, materialize the board display changes in isolation and retain the existing profile gates. Reusing a payload directory before menu switch remains an interruption risk.",
@@ -925,7 +934,7 @@ findings = [
   "New reusable PowerShell and Python preflights reject overlength DarwinBoot menus at 1024/1025 bytes; packaging checks a bounded RAM suffix and installation checks the selected Data/RAM suffix too.",
   "Workflow dispatch input-display-2424, or a push to the one isolated lab/yoga-internal-input-2424 ref, packs exactly two new lab arguments through the normal seal path; default leaves both off. Test that contradictory flags and implicit enablement are refused, and run the XR10 raw-shadow test before packaging.",
   "Run the XR10 conversion regression on the macOS runner before assembling Yoga ESP artifacts.",
-  "Extended tools/build-yoga-gpu-addon-ci.py to withhold supportsBGR10A2 and isRGB10A2GammaSupported alongside supportsExtendedXR10Formats=NO in NativeAdrenoMetalV2.mm, log exact XR10 IOSurface fourcc/plane/bpr/alloc, and map XR10 pixel formats (550/551/554/555 -> Bgr10A2Unorm + plane-1 R8Unorm, 552/553 -> Rgba16Float) in rust/native-metal-v2-ffi/src/lib.rs.",
+  "Earlier versions supplied global aliases for 550 through 555. The current X1-85 mapping retains packed 550/551 and alpha R8. Leave the private offscreen FP16 case to the pinned frontend and do not advertise general extended XR scanout.",
   "Patched NativeAdrenoMetalV2.mm supportsExtendedXR10Formats to NO in tools/build-yoga-gpu-addon-ci.py so macOS 27.3 WindowServer does not select unmapped MTLPixelFormatRGB10A8_2P_XR10 (550) for its 2944x1840 composite destination IOSurface.",
   "Extended tools/build-yoga-gpu-addon-ci.py to patch A740_GEN2 chip_id checks in pm4-a740/src/emitter.cpp for Adreno X1-85 (0x43050c01) and mirror nm_v2_oslog_err (ensuring cache dir via mkdir and warning-clean write) into plain ASCII at /private/var/tmp/NativeAdrenoMetal.cache/nmv2-err.log for direct host inspection.",
   "Replaced the metal2vulkan/Turnip userspace bundle in tools/build-yoga-gpu-addon-ci.py and stage1-kernel.yml with standalone UniXNU/NativeMetal (aaaa1f9b, NativeAdrenoMetalV2: Apple AIR 2.9 -> Mesa NIR -> Adreno IR3 + PM4 over our existing NativeAdrenoABI v2 AGXAccelerator, zero Vulkan/Turnip/libLLVM), adding Adreno X1-85 (0x43050c01 / Mesa 0xffff43050c01 a7xx_gen2) support and caching both NativeMetal Rust target and Mesa NIR/IR3 static compiler archives.",
@@ -970,8 +979,8 @@ findings = [
   "tools/capture-yoga-cdc.ps1 writes a separate raw CDC capture and listener log on the x86 host; it identifies the USB device using the UniXNU CDC serial string.",
 ]
 completion = ["CI produces verified DTB, DarwinBoot.efi, and macOS 27.3 kernelcache."]
-limits = ["#132 is link evidence only. The paired RAM test needs its own verified sealed archive and on-device checks."]
-next_action = ["Verify the fresh archive against the same-run manifest, input and display receipts, menu length, external root extents and previous bootable entry."]
+limits = ["A driver-only receipt cannot be deployed. A separate paired build must match the reviewed driver source, system image, kernel and plugin contracts."]
+next_action = ["Check matching link receipts before considering a paired RAM release. Preserve #133 as the known bootable control."]
 evidence = [
   { kind = "host", revision = "033b7fd3fab89e7116d4ef629be6064f9277f10f", command = "python3 -B tests/yoga-native-link.py --self-test && python3 -B tests/yoga-stock-pointer-workflow.py", reference = "docs/yoga-native-drivers.md", result = "Passed 24 negative receipt checks and 15360 event/input combinations. No full link claimed by these checks. Hardware: NOT RUN." },
   { kind = "host", revision = "f24b113f3e6bdfd87ff60e2d530968accb739552", command = "python3 -B tests/yoga-driver-review.py ../../UniXNU \"$S\" \"$U\" \"$G\" \"$n\" --arm-vm-init \"$D/mdss-reservation/xnu/osfmk/arm64/arm_vm_init.c\" --owned-armcpu \"$D/gpio-gic/yoga-qup0-irq-lease.cpp\" --layout-git git.exe --kits \"$m/gpu-review-kits\"", reference = "docs/yoga-native-drivers.md", result = "Passed profile gates, native link receipt rejection cases and workflow selection tests. Hardware: NOT RUN." },

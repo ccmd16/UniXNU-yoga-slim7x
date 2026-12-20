@@ -57,7 +57,10 @@ with tempfile.TemporaryDirectory() as temp:
             want.insert(want.end(), {writes, idle, CCU_INVALIDATE_COLOR});
             if (!fetch) want.push_back(CCU_INVALIDATE_DEPTH);
             want.insert(want.end(), {CACHE_INVALIDATE7, idle});
-        } else if (std::getenv("NATIVE_METAL_SPLIT_ALL_BARRIERS")) {
+        } else if (std::getenv("NATIVE_METAL_SPLIT_ALL_BARRIERS") ||
+                   (!fetch && chip == NM_ADRENO750_CHIP_ID)) {
+            // v455: A750 splits a clean+invalidate of the same CCU domain.
+            // The fetch-only path here invalidates UCHE, a different domain.
             // Preserve the dirty-domain decisions but fence clean before invalidate.
             want.insert(want.end(), {writes, idle});
             if (!fetch) want.insert(want.end(), {CCU_INVALIDATE_COLOR, CCU_INVALIDATE_DEPTH});
@@ -114,9 +117,26 @@ with tempfile.TemporaryDirectory() as temp:
         assert(::last_reg_value(words, expectedPitch.reg, &value) && value == expectedPitch.value);
 ''')
     assert 'const auto expectedInfo' in linear
+    # Re-run the real upstream end-to-end feedback, null descriptor and
+    # continuation tests with the X1-85 ID. Keep the A740/A750 suite intact.
+    begin = src.index('    // Unit test: sysmem_fast_chain_ triggers')
+    end = src.index('    std::printf("PASS: pm4_a740_test', begin)
+    composition = src[begin:end]
+    for old, new in (
+        ('{NM_ADRENO740_CHIP_ID, NM_ADRENO750_CHIP_ID}', '{NM_ADRENO_X185_CHIP_ID}'),
+        ('lim.emit_ib1_preamble = false;\n            nm::pm4::SegmentedBatch sb{};',
+         'lim.emit_ib1_preamble = false;\n            lim.chip_id = NM_ADRENO_X185_CHIP_ID;\n'
+         '            nm::pm4::SegmentedBatch sb{};'),
+        ('lim.chip_id = NM_ADRENO740_CHIP_ID;', 'lim.chip_id = NM_ADRENO_X185_CHIP_ID;'),
+        ('PASS: NM-1 A740 ', 'PASS: NM-1 X1-85 '),
+    ):
+        if composition.count(old) != 1:
+            raise SystemExit(f'Unexpected NativeMetal composition fixture near {old}')
+        composition = composition.replace(old, new)
     check = root/'check.cpp'
     check.write_text('#define main upstream_main\n#include "pm4_a740_test.cpp"\n'
-                     + '#undef main\n' + case + '\n' + linear + r'''
+                     + '#undef main\n' + case + '\n' + linear
+                     + '\nvoid check_composition() {\n' + composition + '\n}\n' + r'''
 // Upstream test_mesa_tu6_emit_flushes_barrier_and_gmem_epilogue_order
 // selects expectations by DISABLE_FAST_SYNC only. Independently decode
 // the producer's forced-split mode, including the X1-85, without editing
@@ -162,6 +182,7 @@ static void check_epilogue(uint32_t chip) {
     assert(actual==expected);
 }
 int main(int argc, char **argv) {
+    check_composition();
     for (auto chip : {NM_ADRENO_X185_CHIP_ID, NM_ADRENO740_CHIP_ID, NM_ADRENO750_CHIP_ID}) {
         check_epilogue(chip);
         for (bool fetch : {false, true}) {
@@ -184,11 +205,12 @@ int main(int argc, char **argv) {
     subprocess.run([*cxx, '-Icpp/pm4-a740/tests', check, *root.glob('*.o'), '-pthread',
                     '-o', 'check'], cwd=root, check=True)
     env = {k:v for k,v in os.environ.items() if not k.startswith('NATIVE_METAL_')}
+    run = ([os.environ['YOGA_QEMU']] if os.environ.get('YOGA_QEMU') else []) + [root/'check']
     for controls in ({}, {'NATIVE_METAL_DISABLE_FAST_SYNC':'1'}):
-        subprocess.run([root/'check'], cwd=root, env={**env, **controls}, check=True)
+        subprocess.run(run, cwd=root, env={**env, **controls}, check=True)
     # Experimental split is deliberately separate. The original upstream
     # suite fails its one-WFI assertion in that mode at the current pin.
-    subprocess.run([root/'check','--yoga-only'], cwd=root,
+    subprocess.run([*run,'--yoga-only'], cwd=root,
                    env={**env, 'NATIVE_METAL_SPLIT_ALL_BARRIERS':'1'}, check=True)
     print('PASS: 54 Yoga SYSMEM and 9 GMEM cases on X1-85/A740/A750 across default, legacy and split')
-    print('PASS: upstream PM4 default and legacy. Forced split is Yoga-only (upstream assertion 8158).')
+    print('PASS: upstream PM4 default and legacy. Forced split is Yoga-only (upstream single-WFI check).')

@@ -12,6 +12,7 @@ constexpr unsigned pixels=width*height, planeBytes=pixels*4;
 constexpr unsigned block=16, pixelsPerWord=64*block;
 static_assert(pixels%(stripes*pixelsPerWord)==0 && width%block==0);
 constexpr unsigned words=pixels/pixelsPerWord;
+constexpr unsigned leadingPixels=pixels/stripes;
 constexpr unsigned workspace=planeBytes+words*sizeof(uint64_t);
 constexpr uint64_t visible=0x3fcff3fc3fcff3fcull;
 
@@ -21,18 +22,22 @@ struct Capture {
     uint64_t *damage;
     bool valid;
     bool done[stripes];
+    bool carry=false;
 
     static void stripe(void *ctx,unsigned index) {
         auto &c=*static_cast<Capture *>(ctx);
         constexpr unsigned span=words/stripes;
         for(unsigned w=index*span;w<(index+1)*span;++w) {
             const auto start=w*pixelsPerWord;
-            if(!c.valid) {
+            // Packed GOP retries can have a newer private block that has
+            // never been published. Carry that obligation over any number
+            // of abandoned captures, refreshing it from this source only.
+            uint64_t changes=c.valid && c.carry ? c.damage[w] : 0;
+            if(!c.valid || changes==UINT64_MAX) {
                 __builtin_memcpy(c.raw+start,c.source+start,pixelsPerWord*4);
                 c.damage[w]=UINT64_MAX;
                 continue;
             }
-            uint64_t changes=0;
             for(unsigned bit=0;bit<64;++bit) {
                 const auto pos=start+bit*block;
                 const auto *in=c.source+pos;
@@ -41,7 +46,7 @@ struct Capture {
                 __builtin_memcpy(current,in,sizeof(current));
                 __builtin_memcpy(previous,last,sizeof(previous));
                 for(unsigned i=0;i<block/2;++i) difference|=current[i]^previous[i];
-                if(!(difference&visible)) continue;
+                if(!(difference&visible) && !(changes&(uint64_t(1)<<bit))) continue;
                 __builtin_memcpy(last,current,sizeof(current));
                 changes|=uint64_t(1)<<bit;
             }
@@ -115,20 +120,27 @@ struct Frame {
                distinct(s,planeBytes,r,workspace) && distinct(d,planeBytes,r,workspace);
     }
 
-    enum class Result { Invalid, Stale, Presented };
+    enum class Result { Invalid, Stale, Presented, HeaderChanged };
     template<class Current>
-    Result present(bool prior,Dispatch dispatch,Current current,uint64_t &bytes,int &band) const {
+    Result present(bool prior,Dispatch dispatch,Current current,uint64_t &bytes,int &band,
+                   bool carry=false) const {
         bytes=0;
         band=-1;
         if(!safe()) return Result::Invalid;
         auto *damage=reinterpret_cast<uint64_t *>(raw+pixels);
-        Capture c{src,raw,damage,prior,{}};
+        Capture c{src,raw,damage,prior,{},carry};
         if(!c.prepare(dispatch)) return Result::Invalid;
-        // This probes visible bits, not producer completion. The producer
-        // fence is mandatory upstream. A mismatch must invalidate the entire
-        // candidate even though raw may already contain some new blocks.
+        // The sparse grid misses everything above line 40. Recheck the
+        // entire leading stripe after the join, before the final writer
+        // check. An unstable sample never reaches the live aperture.
+        const volatile uint32_t *live=src;
+        for(unsigned i=0;i<leadingPixels;++i)
+            if((live[i]^raw[i])&uint32_t(visible)) return Result::HeaderChanged;
         if(!xr10SamplesMatch(src,pitch,raw,&band) || !current()) return Result::Stale;
         bytes=publish(dst,raw,damage);
+        // A cold entry ignores the bitmap. Only a completed live write
+        // establishes a clean baseline for future guarded retries.
+        if(carry) __builtin_memset(damage,0,words*sizeof(*damage));
         return Result::Presented;
     }
 };

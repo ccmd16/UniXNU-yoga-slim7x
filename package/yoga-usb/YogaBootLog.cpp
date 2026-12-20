@@ -28,6 +28,7 @@ extern "C" __attribute__((weak,noinline)) uint64_t yoga_key_sync_snapshot() { re
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_key_irq_snapshot() { return 0; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_key_hold_snapshot() { return UINT64_MAX; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_key_attention_snapshot() { return 0; }
+extern "C" __attribute__((weak,noinline)) uint64_t yoga_key_recheck_snapshot() { return 0; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_data_health() { return UINT64_MAX; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_data_shape() { return UINT64_MAX; }
 extern "C" __attribute__((weak,noinline)) uint32_t yoga_isc_errors() { return UINT32_MAX; }
@@ -280,6 +281,11 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
         literal("/");decimal((mdss>>8)&255u);
         literal("/");decimal((mdss>>16)&255u);
         literal("/");decimal(mdss>>24);
+        literal(" fb_gate=");decimal(display.mdssGate);
+        literal(" xr10_retry=");decimal(display.retry[0]);
+        literal("/");decimal(display.retry[1]);literal("/");decimal(display.retry[2]);
+        literal(" gpu_move=");decimal(display.movement[0]);
+        literal("/");decimal(display.movement[1]);literal("/");decimal(display.movement[2]);
         literal(" fb_keys=");
         for (unsigned i=0;i<yoga::WashInput::Count;i++) {
             if (i) literal("/");
@@ -371,6 +377,14 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
             literal(" ykb_tail="); decimal(at>>48);
         }
         const auto irq=yoga_key_irq_snapshot();
+        const auto recheck=yoga_key_recheck_snapshot();
+        if(recheck) {
+            literal(" ykb_recheck="); decimal(recheck&65535);
+            literal("/"); decimal((recheck>>16)&65535);
+            literal("/"); decimal((recheck>>32)&65535);
+            literal("/"); decimal((recheck>>48)&255);
+            literal("/"); decimal(recheck>>56);
+        }
         literal(" ykb_irq="); decimal(irq&65535);
         for(unsigned i=1;i<4;++i) {literal("/"); decimal((irq>>(16*i))&65535);}
         const auto sync=yoga_key_sync_snapshot();

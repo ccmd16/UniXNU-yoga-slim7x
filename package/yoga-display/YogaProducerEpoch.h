@@ -23,6 +23,7 @@ struct Snapshot {
     uint64_t generation;
 };
 enum class Check : uint8_t { Stable, Retry, Reset };
+enum class Movement : uint8_t { Writer, GlobalEpoch, UnidentifiedPrefix };
 
 inline bool identified(const Snapshot &t) {
     return (t.generation>>32)!=0 && uint32_t(t.generation)!=0;
@@ -48,6 +49,7 @@ struct Guard {
     Read read=nullptr;
     Check result=Check::Stable;
     bool unavailable=false, changed=false;
+    Movement movement=Movement::Writer; // meaningful only for a changed snapshot
 
     bool ok() const {return result==Check::Stable;}
     bool validate() {
@@ -59,6 +61,13 @@ struct Guard {
         unavailable=!known;
         changed=known && (target.generation!=sample.generation ||
                            (!identified(target) && target.issued!=sample.issued));
+        if(changed) {
+            // A global alias rollover can invalidate many unrelated targets.
+            // Do not count this as a confirmed write to this frame.
+            if((target.generation^sample.generation)>>32) movement=Movement::GlobalEpoch;
+            else if(target.generation==sample.generation) movement=Movement::UnidentifiedPrefix;
+            else movement=Movement::Writer;
+        }
         return ok();
     }
 };

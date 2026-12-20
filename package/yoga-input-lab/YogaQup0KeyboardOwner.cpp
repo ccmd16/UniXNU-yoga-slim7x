@@ -29,6 +29,10 @@ static uint64_t gYogaKeyAttention;
 static uint64_t gYogaKeySync;
 static uint64_t keyHold;
 static uint64_t keyIrq;
+static uint64_t keyRecheck;
+extern "C" uint64_t yoga_key_recheck_snapshot() {
+    return __atomic_load_n(&keyRecheck,__ATOMIC_ACQUIRE);
+}
 extern "C" uint64_t yoga_key_irq_snapshot() {
     return __atomic_load_n(&keyIrq,__ATOMIC_ACQUIRE);
 }
@@ -104,6 +108,11 @@ class YogaQup0KeyboardOwner final : public IOService {
     uint64_t nextOffer=0, releasedAt=0;
     IONotifier *shutdownNotice=nullptr;
     void recordIrq() {
+        // Counts only. A successful late CMD0 does not imply a valid
+        // HID report. Preserve the initial exit cause across close().
+        const uint64_t aggregate=uint64_t(device.resampled)|(uint64_t(device.reacquired)<<16)|
+            (uint64_t(irq.relatches)<<32)|(uint64_t(irq.exitReason)<<48)|(uint64_t(device.maxCheckUs)<<56);
+        __atomic_store_n(&keyRecheck,aggregate,__ATOMIC_RELEASE);
         __atomic_store_n(&keyIrq,irq.snapshot(),__ATOMIC_RELEASE);
     }
     void stopInterrupts() {
@@ -338,8 +347,10 @@ class YogaQup0KeyboardOwner final : public IOService {
 #else
                 (void)pulse;
 #endif
-                owner->recordIrq();
             }
+            // Polling continues to service the same device after a
+            // domain withdrawal and can see new pulses on its own.
+            owner->recordIrq();
             delay=owner->cadence.delayMs(start,finish,frames || pointerReport || dev.initPublished,
                                           priorWithdrawn!=k.withdrawn || sender);
         }

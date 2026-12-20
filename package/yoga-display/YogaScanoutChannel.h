@@ -114,10 +114,11 @@ public:
     template<class Current>
     static Step queue(uint64_t console,const uint32_t *src,uint64_t bytes,
                       xr10::Dispatch dispatch,Current current,uint64_t expected=0,
-                      Input input=Input::Xr10) {
+                      Input input=Input::Xr10,bool *recapture=nullptr) {
+        if(recapture) *recapture=false;
         Guard lock;
         if(!lock.held || (expected && ticket()!=expected)) return Step::Blocked;
-        const auto state=ring.queue(console,src,bytes,dispatch,current,input);
+        const auto state=ring.queue(console,src,bytes,dispatch,current,input,recapture);
         if(state==Step::Submitted) { awaiting=true; note(Queued); }
         if(state==Step::Blocked) note(Refused);
         return state;

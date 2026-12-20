@@ -75,7 +75,7 @@ struct Gpio67Registers {
     enum TypeTest { Normal, KeyOnChange, Phantom, IgnoreType, BadTypeReadback, BadRestore,
                     PendingOnRestore, PendingBeforeType, KeyBeforeType, KeyBeforeRestore,
                     WriteFailed, ArmFailed } typeTest=Normal;
-    unsigned typeWrites=0, configReads=0;
+    unsigned typeWrites=0, configReads=0, relatchAfterAck=0;
     bool noMorePdc=false, heldLow=false;
     bool separate() const {return (revision>>8)!=0x302;}
     uint32_t pending() const {return separate()?16:32;}
@@ -162,6 +162,12 @@ static bool withdrawAfterSend=false;
 // Limit the GPIO assertion to a number of modeled MMIO reads following
 // the first level sample. This bounds work, not time on real hardware.
 static unsigned pulseLimit=0,pulseStart=0,pulseToCommand=0,queueAtSample=0;
+static unsigned nextPulseAt=0,nextPulseDelay=0;
+static unsigned pulsePeriod=0;
+static unsigned pulseAge() {
+  const auto age=mmioReads-pulseStart;
+  return pulsePeriod?age%pulsePeriod:age;
+}
 static bool sim=false,refusedProbe=false,hideAck=false;
 static unsigned waitedUs=0;
 static unsigned failCommand=0,probeCommands=0;
@@ -206,6 +212,10 @@ extern "C" bool yoga_safe_mmio_rd32(const volatile uint32_t *v,uint32_t *out,uin
         case 0xb221000:*out=tlmm.revision;return true;
         case 0xb22100c:*out=tlmm.count;return true;
         case 0xb220270:
+            if(tlmm.acks && tlmm.relatchAfterAck && !--tlmm.relatchAfterAck) {
+                assert(tlmm.masked && !(tlmm.pdcConfig&tlmm.pending()) && fixture_line(0));
+                tlmm.pdcConfig|=tlmm.pending();
+            }
             if(++tlmm.configReads==3) {
                 if(tlmm.typeTest==Gpio67Registers::PendingBeforeType)
                     tlmm.pdcConfig|=tlmm.pending();
@@ -233,7 +243,11 @@ extern "C" bool yoga_safe_mmio_rd32(const volatile uint32_t *v,uint32_t *out,uin
       if(addr==0xf143004 && queueAtSample && !--queueAtSample) fixture_queue(0,0);
       if(addr==0xf143004 && pulseLimit && !fixture_line(0)) {
         if(!pulseStart) pulseStart=mmioReads;
-        *out=mmioReads-pulseStart>=pulseLimit;
+        if(mmioReads-pulseStart>=pulseLimit && nextPulseAt && !--nextPulseAt) {
+          if(nextPulseDelay) fixture_delay(nextPulseDelay);
+          pulseStart=mmioReads;
+        }
+        *out=pulseAge()>=pulseLimit;
         return true;
       }
       if(hideAck && addr==0xf143004) {*out=1;return true;}
@@ -331,8 +345,8 @@ extern "C" bool yoga_safe_mmio_wr32(volatile uint32_t *p,uint32_t v,uint64_t*) {
   }
 #endif
   if(off==GENI_M_CMD0 && pulseLimit) {
-    assert(pulseStart && mmioReads-pulseStart<pulseLimit);
-    pulseToCommand=mmioReads-pulseStart;
+    assert(pulseStart && pulseAge()<pulseLimit);
+    pulseToCommand=pulseAge();
     pulseLimit=0;
   }
   if(off==GENI_M_CMD0 && failCommand && ++probeCommands==failCommand) {
@@ -435,12 +449,13 @@ void yoga_event_pointer_stop(void*) {++stops;}
 static void sweepRelease(const IOPlatformDevice &board) {
   // Recreate the paired controller, client and reservation for every trial.
   // A quarantined board cannot legally be reused by another owner.
-  auto run=[&](unsigned failCheck,unsigned failRead) {
+  auto run=[&](unsigned failCheck,unsigned failRead,bool shortPulse) {
     assert(!liveMaps);
     IOPlatformDevice nub=board;
     IOService client;client.parent=&nub;
     currentlyOwned=false;
     sweep={};
+    pulseStart=pulseLimit=nextPulseAt=0;
     keys=pointers=stops=mmioReads=0;
     fixture_reset();
     yoga::keylease::NativeKeyboardTransport live;
@@ -454,6 +469,7 @@ static void sweepRelease(const IOPlatformDevice &board) {
     fixture_queue(0,0);
     fixture_delay(1000);
     maskedChecks=mmioReads=0;
+    if(shortPulse) {pulseLimit=8;nextPulseAt=4;}
     sweep.active=true;
     sweep.failCheck=failCheck;
     sweep.failRead=failRead;
@@ -462,6 +478,7 @@ static void sweepRelease(const IOPlatformDevice &board) {
     assert(!live.queries && !pointers);
     if(!failCheck && !failRead) {
       assert(result==YOGA_INPUT_FRAME && keys==2 && !sweep.blocked);
+      assert(live.resampled==shortPulse && live.reacquired==shortPulse && !nextPulseAt);
       assert(!yoga_key_held(&live.worker.input.route.keys) && checks && reads);
       sweep.active=false;
       live.stopSerialized();
@@ -478,11 +495,13 @@ static void sweepRelease(const IOPlatformDevice &board) {
     assert(!liveMaps && stops==2);
     return std::make_pair(checks,reads);
   };
-  const auto [checks,reads]=run(0,0);
-  for(unsigned i=1;i<=checks;++i) run(i,0);
-  for(unsigned i=1;i<=reads;++i) run(0,i);
-  printf("PASS physical release sweep: %u owner checks + %u MMIO reads = %u refusals, no subsequent access\n",
-         checks,reads,checks+reads);
+  for(bool shortPulse : {false,true}) {
+    const auto [checks,reads]=run(0,0,shortPulse);
+    for(unsigned i=1;i<=checks;++i) run(i,0,shortPulse);
+    for(unsigned i=1;i<=reads;++i) run(0,i,shortPulse);
+    printf("PASS %srelease sweep: %u owner checks + %u MMIO reads = %u refusals, no subsequent access\n",
+           shortPulse?"reasserted ":"physical ",checks,reads,checks+reads);
+  }
 }
 #else
 constexpr bool paired=false;
@@ -751,6 +770,15 @@ int main() {
         assert(cycle(1000)==YOGA_INPUT_IDLE && keys==13 && !pulseToCommand && !fixture_line(0));
         assert(k.withdrawn_restored_length==restored+1 && waitedUs==armedWaits);
         assert(fixture_read(GENI_I2C_RX_TRANS_LEN)==live.origRx && !k.first_denial);
+        const auto withdrawn=live.resampled;
+        assert(withdrawn && !live.reacquired);
+        // A genuine second edge after the transfer budget is stale. It
+        // must not trigger a command, fake an up or prevent rollback.
+        pulseStart=0; nextPulseAt=2; nextPulseDelay=420;
+        assert(cycle(1000)==YOGA_INPUT_IDLE && !nextPulseAt && !pulseToCommand && keys==13);
+        assert(!live.reacquired && live.resampled==withdrawn+1 && waitedUs==armedWaits);
+        assert(fixture_read(GENI_I2C_RX_TRANS_LEN)==live.origRx && !k.first_denial);
+        nextPulseDelay=0;
         pulseStart=0; pulseLimit=16;
         assert(cycle(1000)==YOGA_INPUT_FRAME && keys==14 && pulseToCommand && !pulseLimit);
         assert(!k.route.keys.keys[0] && !live.queryReleased && !live.pair.ready_polls);

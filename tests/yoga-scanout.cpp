@@ -262,8 +262,8 @@ void normalSlots() {
     assert(f.client.disconnect(epoch));
     std::puts("PASS guarded blank/XR10/BGRA transitions, opaque pixels and latch-only completion");
 }
-// Change a pixel after the worker copied it. Pixel zero is outside all
-// 161 sample points. A new producer must still block the first VIG write.
+// Pixel zero is outside the old sparse grid. A leading-stripe change must
+// stop the first VIG write even if the producer counters did not change.
 bool raceAfterFirstStripe(uintptr_t input,uint64_t length,void (*stripe)(void *,unsigned),void *ctx) {
     assert(input==uintptr_t(sourceImage) && length==kBytes);
     stripe(ctx,0);
@@ -312,10 +312,12 @@ void producerRace(Input input,unsigned where) {
         return d.yogaSubmit(t,d.head,d.pm,console,sourceImage,kBytes,dispatch,input,&g);
     };
     corrupt=where==2;
-    const auto step=submit(guard,where==0?raceAfterFirstStripe:render);
+    const auto step=submit(guard,where==0 || where==4?raceAfterFirstStripe:render);
     corrupt=false;
     assert(step==Step::Blocked && !guard.ok() && !f.writers);
-    assert(f.aborts==unsigned(where==0 || where==2) && f.ends==1+unsigned(where==1));
+    assert(f.aborts==unsigned(where==0 || where==2 || where==4) && f.ends==1+unsigned(where==1));
+    if(where==4) assert(!guard.changed && !guard.unavailable &&
+                       guard.result==yoga::producer::Check::Retry);
     assert(f.rig.stores==writes && f.rig.mdp[first]==oldFront && f.rig.mdp[second]==oldFront);
     assert(!f.rig.mdp[flush] && buffers[0][0]==oldPixel);
     assert(d.done==1 && !d.transferred && !d.yogaRequest && !d.timer.armed && !d.drain.armed);
@@ -495,7 +497,7 @@ int main() {
     assert(shutdowns==1 && suspends==1 && wakes==1);
     normalSlots();
     for(auto input:{Input::Xr10,Input::Bgra})
-        for(unsigned where=0;where<4;++where) producerRace(input,where);
+        for(unsigned where=0;where<5;++where) producerRace(input,where);
     std::puts("PASS XR10/BGRA: producer changed during copy or sync, no flip until a fresh capture");
     loss();
     std::puts("PASS Hamoa XR10 rotation, latch-only retirement, PM, stale ticket, bounded GOP retry, grant loss");
