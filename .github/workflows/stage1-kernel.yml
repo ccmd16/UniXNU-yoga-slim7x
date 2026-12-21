@@ -425,7 +425,7 @@ jobs:
             ~/.cargo/git
             UniXNU/out/yoga-slim7x/macos-27.3-26C5035r/yoga_slim7x_macos/tree/build/native-metal-v2/target
             UniXNU/out/yoga-slim7x/macos-27.3-26C5035r/yoga_slim7x_macos/tree/build/mesa-tu-macos27
-          key: yoga-nativemetal-v2-macos27-${{ hashFiles('UniXNU-yoga-slim7x/tools/build-yoga-gpu-addon-ci.py') }}
+          key: yoga-nativemetal-v2-macos27-${{ hashFiles('UniXNU-yoga-slim7x/tools/build-yoga-gpu-addon-ci.py', 'UniXNU-yoga-slim7x/scripts/yoga_render_mode.py') }}
           restore-keys: |
             yoga-nativemetal-v2-macos27-
 

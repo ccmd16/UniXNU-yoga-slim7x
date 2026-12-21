@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: MIT
 """Summarize Yoga writer counters from read-yoga-boot-log.py stdout or a local snapshot.
 
-All totals come from the last complete heartbeat. Only the last adjacent interval
-can show *new* activity. The CB4 fault register contains a device IOVA.
+Current totals come from the last complete heartbeat. Rates use adjacent
+heartbeats within one writer segment. The CB4 fault register contains a device IOVA.
 No HID payload, free text, CPU pointers or pixels are emitted.
 """
 import argparse
@@ -40,14 +40,16 @@ GPU_BRINGUP = "NotStarted Map CX GMU CB0 SQE CP Submit Publish Published".split(
 GPU_METAL = "NotStarted Family Metaclass Allocate Attach RegisterRequested".split()
 METAL_MILESTONES = ("init_entered publish_marker_passed device_state_ready device_returned "
                     "apple4_reported imageblock_encoded partial_x partial_y parallel_slice "
-                    "parallel_partial_x parallel_partial_y blur_parallel_partial_y apple4_suppressed").split()
+                    "parallel_partial_x parallel_partial_y blur_parallel_partial_y apple4_suppressed "
+                    "air_disk_hit air_seed_hit air_cold_ok air_stored air_store_failed air_no_dir "
+                    "sampler_cubic_linear gmem_encoded sysmem_encoded").split()
 
 # YogaBootLog.cpp checkpoint. Unknown fields are deliberately discarded.
 SIZES = {
     **dict.fromkeys("tick yinput_ticks xr10_copies xr10_changed xr10_total_ticks xr10_map_ticks "
                     "xr10_flush_ticks xr10_over_budget".split(), (64,)),
     **dict.fromkeys("ykb_frames ytp_frames yinput_denial yinput_endpoint ykb_open fb_gen fb_faults "
-                    "fb_rejected fb_retired gpu_wait gpu_ready gpu_na xr10_unstable p0_bad".split(), (32,)),
+                    "fb_rejected fb_retired fb_valid fb_vsync fb_late gpu_wait gpu_ready gpu_na xr10_unstable p0_bad".split(), (32,)),
     **dict.fromkeys("ykb_state ykb_why ykb_init_rc ykb_cancel ykb_empty ykb_invalid ykb_filtered".split(), (16,)),
     "ykb_down": (32,), "ykb_up": (32,), "ykb_irq": (16,)*4, "ykb_hold": (16,)*4,
     "ykb_recheck": (16, 16, 16, 8, 8), "ykb_cancel_stage": (16,)*3, "ykb_tail": (16,),
@@ -55,13 +57,13 @@ SIZES = {
     "ykb_tlmm": (32, 32, 16, 16), "ykb_led": (16,)*4,
     "ykb_sync": (16,)*4, "ypoll_us": (24, 24, 16), "ytp_evt": (8, 8, 16, 16, 16),
     "fb_mdss": (8,)*4, "fb_flip": (32,)*5, "fb_dp3": (32,)*5,
-    "fb_cb4": (32, 32, 32, 32, 32, 64),
+    "fb_cb4": (32, 32, 32, 32, 32, 64), "fb_cb_us": (32,)*5,
     "fb_cb_readback": (32,)*4,
     "fb_timing": (32,)*13,
     "fb_intf5": (32,)*9, "fb_vig": (32,)*6, "fb_src": (32, 32), "fb_import": (32, 32), "fb_repeat": (32,),
     "fb_gate": (32,), "fb_clk": (32, 32), "xr10_retry": (32,)*3,
     "gpu_move": (32,)*3,
-    "fb_native": (64,)*6, "gpu_guard": (32,)*5,
+    "fb_native": (64,)*6, "gpu_guard": (32,)*5, "gpu_power": (32,)*4,
     "fb_pulse": (32,)*2, "fb_wash": (32,)*5,
     "gpu_sw": (32,)*3, "gpu_wake": (32,)*4, "gpu_us": (64, 32, 32),
     "gpu_reg": (32,)*7, "gpu_selftest": (32,)*3,
@@ -313,6 +315,9 @@ def display(row):
         result["cb4"] = cb
         if "fb_repeat" in row:
             cb["repeats"] = row["fb_repeat"]
+        if "fb_cb_us" in row:
+            cb["timing"] = named(row["fb_cb_us"], "samples submit_us observed_latch_us "
+                                                    "last_observed_latch_us fast_completions")
     if "fb_clk" in row:
         result["timer"] = named(row["fb_clk"], "configured_hz flags")
         flags = result["timer"]["flags"]
@@ -336,7 +341,7 @@ def display(row):
 
 
 def gpu(row):
-    if "gpu_reg" not in row and "gpu_addon" not in row:
+    if not any(k in row for k in ("gpu_reg", "gpu_addon", "gpu_power", "gpu_plugin")):
         return None
     reg = named(row.get("gpu_reg"), "bringup_stage bringup_status service_state accelerator_stage "
                                     "accelerator_status family_status accelerator_state")
@@ -368,6 +373,7 @@ def gpu(row):
             if not hardware["cp_error_irqs"] or hardware[key] == 0xffffffff:
                 hardware[key] = None
     return dict(registration=reg, addon=addon, plugin=plugin, hardware=hardware, fences=fences,
+                power=named(row.get("gpu_power"), "ack_gx_khz ack_peak_kBps cp_cycles_lo sample_us_lo"),
                 selftest=named(row.get("gpu_selftest"), "stage status fence"),
                 client=named(row.get("gpu_client"), "mounts refused wait_successes wait_errors"),
                 submissions=named(row.get("gpu_submit"), "accepted refused last_fence last_status window_server_accepted"),
@@ -375,15 +381,86 @@ def gpu(row):
                                                         "smmu_faults_cleared_for_recovery last_fsr last_fsynr0"))
 
 
+def u32_delta(x, y):
+    return (y - x) & 0xffffffff
+
+
+def cp_rate(a, b):
+    if not all("gpu_power" in r and "gpu_hw" in r for r in (a, b)):
+        return None
+    gx, bw, cycles, stamp = a["gpu_power"]
+    end_gx, end_bw, end_cycles, end_stamp = b["gpu_power"]
+    if not (gx and bw and stamp and end_stamp) or (gx, bw) != (end_gx, end_bw):
+        return None
+    if a.get("fb_gen") != b.get("fb_gen"):
+        return None
+    # The IRQ sampler stops after a restart. Do not span faults, missing
+    # interrupts or recovery even if an older cached sample is present.
+    if any(r["gpu_hw"][0] or any(r["gpu_hw"][5:]) for r in (a, b)):
+        return None
+    if b["gpu_hw"][1] <= a["gpu_hw"][1] or b["gpu_hw"][2] != a["gpu_hw"][2]:
+        return None
+    if a.get("gpu_fence", ())[5:] != b.get("gpu_fence", ())[5:]:
+        return None
+    if a.get("gpu_recovery") != b.get("gpu_recovery"):
+        return None
+    dt = u32_delta(stamp, end_stamp)
+    elapsed = b["us"] - a["us"]
+    # Writer stamps start at firstUs. CP uses mach_absolute_time with a
+    # different origin. Compare spans, allowing two 20 ms sampling periods
+    # plus one 60 Hz frame of skew, never more than 10% of the heartbeat.
+    if not dt or abs(dt - elapsed) > min(56667, elapsed // 10):
+        return None
+    # A cycle word may cross zero. Discard spans long enough for an
+    # unobservable full turn at the voted rate, with 5% clock tolerance.
+    limit = dt * gx * 105 // 100000
+    dc = u32_delta(cycles, end_cycles)
+    if limit >= 1 << 32 or not 0 < dc <= limit:
+        return None
+    return dict(cp_cycles=dc, sample_elapsed_us=dt, effective_cp_mhz=round(dc / dt, 3))
+
+
+def cb4_active(a, b, window):
+    if window.get("activity") != "cb4_zero_copy" or any(a["fb_cb4"][3:5]):
+        return None
+    if any("fb_mdss" in r and label(MDSS, r["fb_mdss"][0]) != "Native" for r in (a, b)):
+        return None
+    if a.get("fb_faults") != b.get("fb_faults") or a.get("fb_import", ())[:1] != b.get("fb_import", ())[:1]:
+        return None
+    elapsed = b["us"] - a["us"]
+    fresh = window["fb_cb4"]["cbFlips"]
+    validated = window.get("fb_valid")
+    # cbFlips already excludes same-slot repeats. They are separate swap
+    # requests and must neither inflate nor be subtracted from fresh flips.
+    result = dict(generation=b["fb_gen"], fresh_flips=fresh, repeats=window.get("fb_repeat"),
+                  fresh_flip_fps=round(fresh * 1e6 / elapsed, 3),
+                  ws_validated_hz=None if validated is None else round(validated * 1e6 / elapsed, 3))
+    if not all("fb_cb_us" in r for r in (a, b)):
+        return result
+    # The fourth word is the last wait, not a cumulative counter. Reject
+    # raced or reset timing snapshots independently of the latch count.
+    start, end = a["fb_cb_us"], b["fb_cb_us"]
+    count, submit, wait, fast = (u32_delta(start[i], end[i]) for i in (0, 1, 2, 4))
+    # A serialized present can start just before the interval. Allow
+    # two VIG wait budgets (50 ms each) for this boundary and sample skew.
+    if (count == fresh and fast <= count and end[3] <= wait and
+            submit + wait <= elapsed + 100000 < 1 << 32):
+        result.update(timed_latches=count, fast_completions=fast,
+                      mean_submit_us=round(submit / count, 2),
+                      mean_observed_latch_us=round(wait / count, 2),
+                      last_observed_latch_us=end[3])
+    return result
+
+
 def interval(a, b):
-    if a is None:
+    if a is None or b["us"] <= a["us"]:
         return None
     # Never subtract states, last values, DP3's resettable observation span,
     # or records across display generations. No interpolation across holes.
     window = dict(start_us=a["us"], end_us=b["us"])
     for key in ("ykb_frames", "ykb_down", "ykb_up", "yinput_ticks", "ytp_frames", "ykb_irq", "ykb_tlmm",
                 "fb_flip", "fb_cb4", "gpu_wait", "gpu_ready", "gpu_na", "gpu_guard", "xr10_copies", "xr10_changed",
-                "gpu_move", "xr10_retry", "ykb_cancel_stage", "fb_repeat"):
+                "gpu_move", "xr10_retry", "ykb_cancel_stage", "fb_repeat", "fb_valid", "fb_vsync", "fb_late"):
         if key not in a or key not in b:
             continue
         if key.startswith(("fb_", "gpu_", "xr10_")) and ("fb_gen" not in a or a["fb_gen"] != b.get("fb_gen")):
@@ -393,6 +470,14 @@ def interval(a, b):
         elif key in ("fb_cb4", "ykb_tlmm"):
             count = 3 if key == "fb_cb4" else 2
             delta = [y-x for x, y in zip(a[key][:count], b[key][:count])]
+            if key == "fb_cb4":
+                delta[1] = u32_delta(a[key][1], b[key][1])
+                if delta[1] >= 1 << 31:
+                    return None
+        elif key in ("fb_valid", "fb_vsync", "fb_late", "fb_repeat"):
+            delta = [u32_delta(a[key], b[key])]
+            if delta[0] >= 1 << 31:
+                return None
         elif key in ("fb_flip", "gpu_guard", "gpu_move", "xr10_retry", "ykb_cancel_stage"):
             delta = [y-x for x, y in zip(a[key], b[key])]
         else:
@@ -461,8 +546,14 @@ def interval(a, b):
             values = [b[field][i]-a[field][i] for i in indexes]
             if min(values) >= 0:
                 gpu_delta[field] = named(values, names)
+    power = cp_rate(a, b)
+    if power:
+        gpu_delta["gpu_power"] = power
     if gpu_delta:
         window["adreno"] = gpu_delta
+    active = cb4_active(a, b, window)
+    if active:
+        window["cb4_active"] = active
     if (window.get("ykb_up", 0) and keyboard(a)["balance"] is not None and
             keyboard(b)["balance"] == "balanced"):
         window["release_observed_balanced_at_end"] = True
@@ -474,8 +565,9 @@ def segment(rows):
         return None
     # The final heartbeat can be idle, after PM teardown or mid-submit.
     # Count comparable windows and retain the last complete GPU sample
-    # with its own timestamp. Never sum fence cursors or infer an FPS.
+    # with its own timestamp. Never infer presentation from fence cursors.
     paths = {}
+    active = []
     last_complete = None
     previous = None
     for row in rows:
@@ -483,6 +575,10 @@ def segment(rows):
         if delta and "activity" in delta:
             path = delta["activity"]
             paths[path] = paths.get(path, 0) + 1
+            if "cb4_active" in delta:
+                power = delta.get("adreno", {}).get("gpu_power", {})
+                active.append(dict(start_us=delta["start_us"], end_us=delta["end_us"],
+                                   effective_cp_mhz=power.get("effective_cp_mhz"), **delta["cb4_active"]))
         if all(key in row for key in ("gpu_reg", "gpu_submit", "gpu_fence", "gpu_recovery")):
             last_complete = row
         previous = row
@@ -491,7 +587,7 @@ def segment(rows):
         complete = dict(us=last_complete["us"], tick=last_complete.get("tick"),
                         adreno=gpu(last_complete))
     return dict(start_us=rows[0]["us"], end_us=rows[-1]["us"], heartbeats=len(rows),
-                activity_intervals=paths, last_complete_gpu=complete)
+                activity_intervals=paths, cb4_active_intervals=active, last_complete_gpu=complete)
 
 
 def summarize(payload):
@@ -503,7 +599,7 @@ def summarize(payload):
     counts = {key: row[key] for key in (
         "yinput_ticks ykb_cancel ykb_cancel_stage ykb_tail ykb_invalid ykb_empty ykb_filtered ykb_init_rc ykb_open "
         "ytp_frames ytp_evt gpu_wait gpu_ready gpu_na gpu_us gpu_sw gpu_guard gpu_wake "
-        "fb_faults fb_rejected fb_retired p0_bad fb_pulse fb_wash xr10_copies xr10_changed "
+        "fb_faults fb_rejected fb_retired fb_valid fb_vsync fb_late p0_bad fb_pulse fb_wash xr10_copies xr10_changed "
         "xr10_total_ticks xr10_map_ticks xr10_flush_ticks xr10_over_budget xr10_unstable"
     ).split() if key in row}
     return dict(us=row.get("us"), tick=row.get("tick"), boundary=boundary,
@@ -511,6 +607,8 @@ def summarize(payload):
                 counters=counts, interval=delta,
                 note="Null is unknown. Balanced totals do not prove all releases reached userspace. "
                      "DP3 measures timing, CB4 counts direct latches, XR10 counts GOP copies. "
+                     "WS validation includes repeats. Effective CP MHz includes idle and clock gating. "
+                     "HFI ACK reports a request. Neither value measures the PLL directly. "
                      "Adreno completion totals include kernel jobs. Metal initializer milestones are reported by userspace. "
                      "Fence counters do not establish Metal acceleration or application FPS.")
 

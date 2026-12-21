@@ -465,6 +465,9 @@ public:
         pending=none;
     }
     void discard() {pending=none;}
+    bool scanning(IOMemoryDescriptor *mem) const {
+        return active<none && pending==none && mem && slots[active].memory==mem && slots[active].prepared;
+    }
     bool close() {
         live=false;
         if(modified && !restore()) return false;

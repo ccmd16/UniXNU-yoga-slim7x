@@ -93,10 +93,15 @@ bool cb4Active() {return bootPanel.nativeCB();}
 bool cb4Pending() {return bootPanel.pendingCB();}
 bool cb4Firmware() {return bootPanel.firmwareCB();}
 Direct cb4Present(IOMemoryDescriptor *memory,OSObject *surface,uint64_t skip,bool wide,
-                  void *ctx,bool (*current)(void *)) {
-    const auto result=bootPanel.presentCB(memory,surface,skip,wide,ctx,current);
+                  void *ctx,bool (*current)(void *),uint64_t &token) {
+    const auto result=bootPanel.presentCB(memory,surface,skip,wide,ctx,current,&token);
     if(result==Direct::Visible) dp3::observe(yoga_scanout_generation);
     return result;
+}
+uint64_t cb4TakeLatch(uint64_t token,OSObject *surface,IOMemoryDescriptor *mem,bool wide) {
+    const auto stamp=bootPanel.takeLatch(token,surface,mem,wide);
+    if(stamp) dp3::observe(yoga_scanout_generation);
+    return stamp;
 }
 bool modeHeld() {return bootPanel.active() || bootPanel.parked();}
 void relinquishMode(IOService *owner) {bootPanel.stop(owner);}

@@ -95,8 +95,10 @@ yoga::dpu::Measurement sample(yoga::dpu::Owner const &owner) {
             if not ld:
                 raise SystemExit("ld64.lld required for --link")
             stub = work / "boot.cpp"
+            assert re.findall(r'"vsync=(\d+)"', (ROOT/'board.toml').read_text()) == ['90']
             stub.write_text('#include <pexpert/pexpert.h>\n'
-                            'extern "C" int PE_parse_boot_argn(const char *,void *,int){return 0;}\n')
+                            'extern "C" int PE_parse_boot_argn(const char *s,void *out,int n){'
+                            'if(n==4 && !s[5]){*static_cast<unsigned *>(out)=90;return 1;}return 0;}\n')
             weak_obj, boot_obj = work / "upstream.o", work / "boot.o"
             run(*darwin, weak, "-o", weak_obj)
             run(*darwin, stub, "-o", boot_obj)
@@ -131,15 +133,18 @@ struct NativeLegacyDisplay : IOMobileFramebufferLegacy {
 #include "../yoga-display/YogaMeasuredVsync.inc"
 ''' + attributes + '\n};\n' + callback + '''
 extern "C" bool checkAttributes(NativeLegacyDisplay *display,uint64_t *words) {
-    return display->NativeLegacyDisplay::getRefreshAttributes(words,true);
+    return display->NativeLegacyDisplay::getRefreshAttributes(words,false);
 }
 #ifdef YOGA_HOST_RATE
 int main(){
     NativeLegacyDisplay display;
     uint64_t words[4]{};
+    if(!checkAttributes(&display,words) || words[0]!=(1ull<<32)/90 ||
+       words[1]!=11111111 || words[2]!=words[0] || words[3]!=words[1]) return 1;
     yoga::dpu::hamoa::followPanelRate(&display,90103);
     return !checkAttributes(&display,words) || words[0]!=(1ull<<32)/90 ||
-           words[2]!=words[0] || display.vsyncInterval!=11111111 || display.vsyncHz!=90;
+           words[2]!=words[0] || words[1]!=display.vsyncInterval || words[3]!=words[1] ||
+           display.vsyncInterval!=11111111 || display.vsyncHz!=90;
 }
 #endif
 ''')

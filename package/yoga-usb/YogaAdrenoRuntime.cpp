@@ -36,6 +36,7 @@
 #include "NativeAdrenoTimer.h"
 #include "NativeAdrenoUserClient.h"
 
+#include "YogaAdreno.h"
 #include "YogaGpuBringup.h"
 #include "YogaGpuSample.h"
 
@@ -221,6 +222,8 @@ bool gAttempted = false;
 bool gLiveActive = false;
 bool gPublished = false;
 uint64_t gBringupProgress;
+uint64_t gAckPower;
+YogaAdreno::CpCycles gCpCycles{};
 uint32_t gMetalStage = 0;
 uint32_t gMetalRegistered = 0;
 int gMetalKext = -99;
@@ -356,6 +359,14 @@ void yogaGpuIrq(void *) {
     if (gGpuIrqEmpty > 100000u) gpuWr(A740_RBBM_INT_0_MASK, 0u);
     native_adreno_gpu_interrupt(status);
     thread_wakeup(event_t(&gGpuIrqCount));
+    // Sample after notifying waiters. Stop observing after any restart:
+    // the old counter epoch and selector ownership no longer apply.
+    if (status == (1u << 20) && __atomic_load_n(&gLiveActive, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&gRestartCount, __ATOMIC_ACQUIRE)) {
+        gCpCycles.capture(uint32_t(ringNow(nullptr)), [](uint32_t reg, uint32_t &val) {
+            return ringRead(nullptr, reg, &val) == 0;
+        });
+    }
 }
 
 int ringIdle(void *) {
@@ -845,7 +856,7 @@ void yogaGpuHwInit() {
     gpuWr(A740_UCHE_CACHE_WAYS, 1u << 23);
     gpuWr(A740_CP_AHB_CNTL, 1u);
     gpuWr(A740_RBBM_PERFCTR_CNTL, 1u);
-    gpuWr(0x08d0u /* CP_PERFCTR_CP_SEL(0) */, 0u /* PERF_CP_ALWAYS_COUNT */);
+    gpuWr(YogaAdreno::CpCycles::kSelect, 0u /* PERF_CP_ALWAYS_COUNT */);
     gpuWr(A740_RBBM_INTERFACE_HANG_INT_CNTL, (1u << 30) | 0x00cfffffu);
     gpuWr(A740_UCHE_CLIENT_PF, (1u << 7) | 1u);
     // Linux a6xx_gpu.c:1364 adreno_is_x185() bicubic weights table (TPL1_BICUBIC_WEIGHTS_TABLE 0..4).
@@ -887,7 +898,8 @@ void yogaGpuHwInit() {
 }
 
 IOReturn yogaGpuRestart(void *, NativeAdrenoRing *ring, uint32_t completed) {
-    __atomic_fetch_add(&gRestartCount, 1u, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&gRestartCount, 1u, __ATOMIC_RELEASE);
+    gCpCycles.clear();
     if (!ring) return kIOReturnBadArgument;
     if ((gpuRd(kGmuSptpracPwr) & 3u) == 0u) gpuWr(A740_CP_SQE_CNTL, 3u);
     IOReturn status = ring->busHalt(true, 1000000u);
@@ -1181,8 +1193,13 @@ extern "C" bool yoga_gpu_sample(yoga::GpuSample *out) {
     const uint64_t cp = __atomic_load_n(&gCpErrorStatus, __ATOMIC_RELAXED);
     out->hardware[3] = uint32_t(cp);
     out->hardware[4] = uint32_t(cp >> 32);
-    out->hardware[5] = __atomic_load_n(&gRestartCount, __ATOMIC_RELAXED);
+    out->hardware[5] = __atomic_load_n(&gRestartCount, __ATOMIC_ACQUIRE);
     out->hardware[6] = __atomic_load_n(&gResetPulses, __ATOMIC_RELAXED);
+    const uint64_t ack = __atomic_load_n(&gAckPower, __ATOMIC_ACQUIRE);
+    out->power[0] = uint32_t(ack);
+    out->power[1] = uint32_t(ack >> 32);
+    if (out->hardware[5]) out->power[2] = out->power[3] = 0;
+    else gCpCycles.sample(out->power[2], out->power[3]);
     if (active) yoga_adreno_sample(out);
     return true;
 }
@@ -1372,6 +1389,9 @@ extern "C" bool yoga_gpu_live_bringup(void) {
 
     cmdDbMap->release();
     cmdDbMap = nullptr;
+    __atomic_store_n(&gAckPower, uint64_t(rep4.ackBwKBps) << 32 | rep4.ackGxKHz, __ATOMIC_RELEASE);
+    IOLog("Yoga GPU HFI vote: gx_khz=%u bw_kBps=%u a7xx_bw=%u\n",
+          rep4.ackGxKHz, rep4.ackBwKBps, unsigned(rep4.a7xxBw));
 
     IOLog("Yoga GPU live GMU: phase=%s faults=%u ver=%x hfi=%x err=%d oob=%x pwr=%x gx_on=%u rbbm=%x\n",
           rep4.phase, rep4.faultCount, rep4.coreFwVer, rep4.hfiStepMask, rep4.hfiLastErr,

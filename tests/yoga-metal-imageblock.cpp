@@ -7,6 +7,7 @@
 #include <cstring>
 #include <initializer_list>
 #include "schema/include/native_metal/resource_contract.h"
+#include "pm4_a740/pm4_a740_cabi.h"
 
 constexpr uint32_t NM_AIR_CHIP_ADRENO_X185=0x43050c01;
 using nir_def=uint32_t;
@@ -79,6 +80,73 @@ static void testApple4(){
     assert(seen==(prior|denied|reported));
 }
 static bool ws=false;
+static void airResult(bool primary, bool fallback, bool success, bool haveKey, bool hasDir,
+                      int storeResult, const char *process="WindowServer", uint32_t cacheChipId=NM_ADRENO_X185_CHIP_ID) {
+    NMV2DeviceState state{77,cacheChipId}, *st=&state;
+    constexpr int NM_AIR_OK=0, NM_AIR_CACHE_STORED=2;
+    bool cacheHit=primary;
+#include "air-primary.inc"
+    cacheHit |= fallback;
+    const char *cacheDir=hasDir ? "cache" : nullptr;
+    int ast=success ? NM_AIR_OK : -1, cacheKey=0, compiled=0, stores=0;
+    auto nm_air_cache_store=[&](const char *,int *,int *){++stores;return storeResult;};
+    if (!cacheHit) {
+#include "air-store.inc"
+    }
+    assert(stores==int(!cacheHit && success && hasDir && haveKey));
+#define TARGET_OS_OSX 1
+#define getprogname() process
+#include "air-report.inc"
+#undef getprogname
+#undef TARGET_OS_OSX
+}
+static void testAir() {
+    unsigned want=seen;
+    airResult(true,false,true,true,true,2,"WindowServerHelper");
+    airResult(false,true,true,true,false,2,"backboardd");
+    airResult(false,false,true,true,true,2,"WindowServer",NM_ADRENO740_CHIP_ID);
+    airResult(false,false,false,true,true,2);
+    assert(seen==want);
+    for (unsigned repeat=0; repeat<3; ++repeat) {
+        airResult(true,false,true,true,true,2);
+        want|=1u<<13;assert(seen==want);
+        airResult(false,true,true,true,false,2);
+        want|=(1u<<14)|(1u<<18);assert(seen==want);
+        airResult(false,false,true,false,true,2);
+        want|=1u<<15;assert(seen==want);
+        airResult(false,false,true,true,true,0); // concurrent sandbox writer
+        assert(seen==want);
+        airResult(false,false,true,true,true,-2);
+        want|=1u<<17;assert(seen==want);
+        airResult(false,false,true,true,true,2);
+        want|=1u<<16;assert(seen==want);
+    }
+    puts("PASS X1-85 WindowServer AIR results 14-19, store errors and deduplication");
+}
+static void passReport(const NmPm4PassEmitStats &ps, const char *process="WindowServer",
+                       unsigned chip=NM_ADRENO_X185_CHIP_ID) {
+    struct State { struct {unsigned chip_id;} _devInfo; io_service_t _acceleratorPort; };
+    State state{{chip},77}, *self=&state;
+#define TARGET_OS_OSX 1
+#define getprogname() process
+#include "pass-report.inc"
+#undef getprogname
+#undef TARGET_OS_OSX
+}
+static void testPassReport() {
+    const unsigned prior=seen;
+    passReport({0,0,42}); // a high-tile routing decision alone proves nothing
+    passReport({1,1,0},"WindowServerHelper");
+    passReport({1,1,0},"backboardd");
+    passReport({1,1,0},nullptr);
+    passReport({1,1,0},"WindowServer",NM_ADRENO740_CHIP_ID);
+    assert(seen==prior);
+    passReport({0,1,0});
+    assert(seen==(prior|(1u<<21)));
+    for(unsigned i=1;i<4;++i) passReport({i,i+1,0});
+    assert(seen==(prior|(1u<<20)|(1u<<21)));
+    puts("PASS WindowServer PM4 encoded pass markers 21/22, ignores demotions and duplicate observations");
+}
 static bool nm_v2_is_window_server_proc(){return ws;}
 static void dispatch(unsigned llx,unsigned lly,bool rewritten,const char *name) {
     NMV2DeviceState state{77,NM_ADRENO_X185_CHIP_ID};
@@ -119,6 +187,8 @@ int main(){
     for(int i=0;i<3;++i) dispatch(16,6,true,"variable_blur_compute");
     assert(seen==4064);
     testApple4();
+    testAir();
+    testPassReport();
     puts("PASS Apple4 suppressed only for macOS X1-85 WindowServer, markers 5/13 deduplicated");
     printf("PASS X1-85 imageblock stride model: %u cases, %u full, %u old misses, 0 new. WS markers deduplicated\n",
            total,full,holes);

@@ -139,7 +139,7 @@ kernel_args = [
   "yoga-usb-ss0-probe=1",
   "yoga-hid-probe=1",
   "fb-half=2",
-  "vsync=60",
+  "vsync=90",
 ]
 # WindowServer 8-bit BGRA scanout fixup for macOS 27.3 26C5035r (matches sheng board.toml).
 text_fixups = ["dyld_shared_cache_arm64e.03,5de1134,08060037,1f2003d5"]

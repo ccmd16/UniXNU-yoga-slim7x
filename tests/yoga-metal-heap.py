@@ -78,10 +78,17 @@ def exercise_samplers(root, patched, upstream):
     (root/'map-sampler.inc').write_text(patched[mapping:end]+'\n')
     (root/'original-sampler.inc').write_text(sampler(upstream, '        sp.addr_s = nm_v2_map_sampler_addr(descriptor.'))
     (root/'yoga-sampler.inc').write_text(sampler(patched, '        const auto yogaS = descriptor.sAddressMode;'))
+    for name,text in [('original', upstream), ('yoga', patched)]:
+        start = '        // MTLSamplerMinMagFilter has Nearest'
+        (root/(name+'-filter.inc')).write_text(block(text, start, '        switch (descriptor.mipFilter)'))
+    (root/'air-filter.inc').write_text(block(upstream, '            sp.min_filter = is.min_filter',
+                                             '            sp.mip_filter = is.mip_filter'))
+    assert patched.index('if (nm_a740_pack_sampler_descriptor(&sp, s->_a740Descriptor)') < patched.index(
+        'if (yogaCubic) yoga_ws_once(yogaCubic->_acceleratorPort, 20u);')
     pm = source/'cpp/pm4-a740'
     app = root/'sampler'
     subprocess.run([*cxx, '-std=c++20', '-O2', '-I', str(root), '-I', str(pm/'include'),
-                    '-I', str(source/'schema/include'), '-I', str(pm/'third_party/mesa-registers/generated'),
+                    '-I', str(root/'schema/include'), '-I', str(pm/'third_party/mesa-registers/generated'),
                     Path(__file__).with_name('yoga-metal-sampler.cpp'), pm/'src/descriptors_a740.cpp',
                     pm/'src/ubwc_a740.cpp', '-o', app], check=True)
     subprocess.run([*runner, app], check=True)
@@ -108,6 +115,28 @@ def exercise_imageblock(root, patched, upstream):
             assert f'{axis}_axis.step_const_idx].src, wgs_{axis});' in text[end:]
     start = patched.index('static void yoga_plugin_progress(io_service_t, uint32_t);')
     (root/'progress.inc').write_text(patched[start:patched.index('static inline BOOL nm_v2_is_window_server_proc', start)])
+    # Exercise the generated AIR result paths without SDK dependencies. Preserve
+    # the source ordering of primary, fallback, cold compile and store events.
+    primary = patched.index('if (nm_air_cache_load(cacheDir,')
+    fallback = patched.index('if (!cacheHit && haveKey && seedPack)', primary)
+    start = patched.index('const bool yogaDiskHit = cacheHit;', primary, fallback)
+    (root/'air-primary.inc').write_text(patched[start:fallback])
+    start = patched.index('if (ast == NM_AIR_OK && haveKey && cacheDir)', fallback)
+    assert patched.count('nm_air_cache_store(cacheDir, &cacheKey, &compiled)') == 1
+    (root/'air-store.inc').write_text(patched[start:patched.index('                if (ast == NM_AIR_OK)', start)])
+    start = patched.index('if (TARGET_OS_OSX && cacheChipId == NM_ADRENO_X185_CHIP_ID)', start)
+    (root/'air-report.inc').write_text(patched[start:patched.index('#else', start)])
+    # Both commit paths invoke the existing periodic observer only on success.
+    assert len(re.findall(r'if \(crc == NM_V2_OK\) \{\s+logPassEmitPeriodic\(\);', patched)) == 2
+    periodic = patched.index('if (n == 16u || n == 64u || (n & 255u) == 0u)')
+    start = patched.index('nm_pm4_a740_get_pass_emit_stats(&ps);', periodic)
+    start = patched.index('if (TARGET_OS_OSX && self->_devInfo.chip_id', start)
+    (root/'pass-report.inc').write_text(patched[start:patched.index('const uint64_t poolH', start)])
+    emitter = (root/'cpp/pm4-a740/src/emitter.cpp').read_text()
+    finish = emitter.index('st = writer.finish(out);\n    if (st == NM_EMIT_OK) {\n        if (batch_gmem_emitted')
+    published = emitter[finish:emitter.index('    return st;', finish)]
+    for mode in ('gmem', 'sysmem'):
+        assert f'g_pm4_{mode}_emitted.fetch_add(batch_{mode}_emitted,' in published
     start = patched.index('if (_pipeline->_imageblockSampleBytes && nm_v2_is_window_server_proc())')
     assert patched.rindex('if (drc != NM_V2_OK)', 0, start) > patched.index('const int32_t drc = nm_v2_batch_commit_compute_bundle(')
     (root/'dispatch.inc').write_text(patched[start:patched.index('        if (needCsBindless)', start)])
@@ -124,6 +153,7 @@ def exercise_imageblock(root, patched, upstream):
     (root/'apple4.inc').write_text(current[start:-len(original[end:])] + '\n')
     app = root/'imageblock'
     subprocess.run([*cxx, '-std=c++20', '-O2', '-Wall', '-Wextra', '-Werror', '-I', str(root),
+                    '-I', str(root/'schema/include'), '-I', str(source/'cpp/pm4-a740/include'),
                     Path(__file__).with_name('yoga-metal-imageblock.cpp'), '-o', app], check=True)
     subprocess.run([*runner, app], check=True)
 

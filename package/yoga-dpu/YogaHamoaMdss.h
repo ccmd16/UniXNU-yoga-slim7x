@@ -21,7 +21,8 @@ enum class Direct : uint8_t { Gop, Visible, Retry, Blocked, Pending };
 bool cb4Active();
 bool cb4Pending();
 bool cb4Firmware();
-Direct cb4Present(IOMemoryDescriptor *,OSObject *,uint64_t,bool,void *,bool (*)(void *));
+Direct cb4Present(IOMemoryDescriptor *,OSObject *,uint64_t,bool,void *,bool (*)(void *),uint64_t &);
+uint64_t cb4TakeLatch(uint64_t,OSObject *,IOMemoryDescriptor *,bool);
 #endif
 void relinquishMode(IOService *);
 void logicalPower(IOService *,IOMemoryMap *,bool);

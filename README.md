@@ -15,12 +15,13 @@ Native **macOS 27.3 (`26C5035r`, arm64e, EL1 4 KiB XNU)** bring-up repository fo
 
 ## Current evidence
 
-[Run #141](docs/yoga-141-review.md) measured live INTF5 timing and adopted
-both firmware VIGs. CB4 register verification failed before the first map.
-The [display owner](docs/yoga-dpu-dp3.md) now checks effective translation
-fields and reports the first mismatch. The X1-85 WindowServer adapter
-selects the multipass backdrop path for a Search artifact comparison.
-Post-#141 changes — Hardware: NOT RUN.
+[Run #142](docs/yoga-142-review.md) confirmed 1,946 dual-VIG CB4 latches
+at a panel rate near 90 Hz with zero GOP copies. In one active interval
+the display received only 56.9 fresh frames per second. Search stripes
+remained visible with Apple4 suppressed. The next build publishes a fixed
+initial cadence, avoids duplicate imports after latch and records CB4 costs,
+HFI votes, CP cycle samples and WindowServer rendering paths.
+Post-#142 changes — Hardware: NOT RUN.
 
 [Yoga #130 review, upstream choices and offline reproduction](docs/yoga-130-review.md)
 covers the external-root desktop, lost keyboard releases, XR10 corruption and the remaining MDSS handoff.

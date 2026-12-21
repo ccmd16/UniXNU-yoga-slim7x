@@ -3,9 +3,16 @@
 // The simulated mappings live entirely in normal memory. No physical I/O.
 #define PORT_TEST 1
 #define YOGA_SCANOUT_TEST 1
+#define YOGA_IOSURFACE_PROVIDER 1
 #include "yoga-dpu-hamoa.cpp"
 #include "../yoga-display/YogaPanelSession.h"
 #include "../yoga-display/YogaProducerEpoch.h"
+static unsigned changed;
+extern "C" bool yoga_adreno_capture(const uint64_t *,uint32_t *s,uint64_t *gen) {
+    s[0]=s[1]=45; s[2]=changed==2?2:1; s[3]=0;
+    *gen=0x100000001ull+(changed==1);
+    return changed!=3;
+}
 class IOService {};
 class IOMemoryMap {};
 namespace yoga::dpu::hamoa {
@@ -13,6 +20,9 @@ unsigned shutdowns=0,suspends=0,wakes=0;
 bool cbReady=true,cbWaiting=false;
 bool cb4Firmware(){return cbReady;}
 bool cb4Pending(){return cbWaiting;}
+uint64_t cb4TakeLatch(uint64_t serial,void *surface,void *mem,bool wide) {
+    return serial==37 && surface && mem && wide && !cbWaiting?42:0;
+}
 bool cb4Active(){return true;}
 bool modeHeld(){return true;}
 void relinquishMode(IOService *d){assert(d);++shutdowns;}
@@ -38,7 +48,15 @@ bool render(uintptr_t input,uint64_t length,void (*stripe)(void *,unsigned),void
 struct Display:IOService {
     using OSObject=Display;
     using NativeLegacyDisplay=Display;
-    struct OriginalLegacySwapRequest {} a,b;
+    static constexpr unsigned kRequestSurfaces=0;
+    struct OriginalLegacySwapRequest {OSObject *surface;} a{this},b{this};
+    int memory{};
+    int *native_legacy_surface_descriptor(OSObject *s){return s==this?&memory:nullptr;}
+    void noteScanTaken(const OriginalLegacySwapRequest *r,int *m){assert(r==head && m==&memory);}
+    bool traceGpuComplete=true,fenceCaptured=true,yogaInvalid=false,yogaEpochHeld=true;
+    unsigned fenceTarget=42;
+    yoga::producer::Snapshot yogaCaptured{42,42,1,0,0x100000001ull};
+    yoga::producer::Surface yogaSurfaceKey{};
     const OriginalLegacySwapRequest *head=&a,*fenceFor=nullptr;
     bool primary=true, logicalPM=true, transferred=false, shadowValid=true;
     IOMemoryMap map;
@@ -87,6 +105,7 @@ struct Display:IOService {
     }
     void kickSwapQueue(){assert(!transferred && !yogaRequest);++retry;}
     void native_legacy_transfer_observed(int status,const OriginalLegacySwapRequest *,unsigned bytes) {
+        if(status==kIOReturnSuccess && bytes==yoga::dpu::hamoa::kBytes) return;
         assert(status==kIOReturnNotReady && !bytes);
         ++errors;
     }
@@ -512,6 +531,7 @@ int main() {
         d.gated=false;d.yogaFollowRate(90103);d.gated=true;
         for(auto bad:{0u,44999u,125001u}) d.yogaFollowRate(bad);
         assert(!d.updates && d.vsyncHz==60);
+        d.vsyncHz=90; // 83ED publishes a fixed rate before the first calibration.
         d.yogaFollowRate(90103);d.yogaFollowRate(90103);
         assert(d.updates==1 && d.refresh.armed && d.vsyncArmed && d.vsyncHz==90);
         assert(d.vsyncInterval==11111111 && !d.measuredPeriod && !d.vsyncPllAnchor);
@@ -523,6 +543,20 @@ int main() {
         d.publish=true;d.yogaFollowRate(90103);d.yogaFollowRate(90103);
         assert(d.updates==6 && !d.yogaRetryRefresh);
     }
+    {
+        Display d;
+        cbWaiting=true;
+        d.yogaWaitCB(d.head,true,37,true);
+        d.tick();assert(!d.done && !d.retry);
+        cbWaiting=false;
+        d.tick();assert(d.done==1 && d.format==9 && !d.retry && !d.fenceFor && !d.yogaCbSerial);
+    }
+    for(changed=1;changed<=4;++changed) {
+        Display d;
+        d.yogaWaitCB(d.head,true,changed==4?38:37,true);
+        d.tick();assert(d.retry==1 && !d.done && d.yogaCbRecheck && !d.yogaCbSerial);
+    }
+    changed=0;
     {
         Display d;
         cbWaiting=true;

@@ -25,10 +25,94 @@ with tempfile.TemporaryDirectory() as temp:
         shutil.copyfile(source/path, root/path)
     builder['patch_nativemetal_for_x185'](root)
     pm = root/'cpp/pm4-a740'
+    # Independently recreate the #142 emitter (24d15979 plus chip admission).
+    pristine = (source/'cpp/pm4-a740/src/emitter.cpp').read_text()
+    old_id = 'limits.chip_id == NM_ADRENO740_CHIP_ID'
+    assert pristine.count(old_id) == 10
+    baseline = root/'baseline.cpp'
+    baseline.write_text(pristine.replace(
+        old_id, f'({old_id} || limits.chip_id == NM_ADRENO_X185_CHIP_ID)'))
     src = (pm/'tests/pm4_a740_test.cpp').read_text()
     name = 'test_sysmem_fbfetch_single_layer_ubwc_array_pitch()'
     start = src.index('void '+name)
     case = src[start:src.index('\n}', start)+2]
+    # Reuse the real pipeline, payload layout, batch builder and C ABI. Feed
+    # the same render pass to the old and new emitters, with a separate
+    # explicit SYSMEM run as the word-for-word reference for positive cases.
+    route = (case[:case.index('    const uint32_t W =')] + '''
+    const bool msaa = kind == 5;
+    const bool fullscreen = kind == 6;
+    const uint32_t W = fullscreen ? 2944u : 128u, H = fullscreen ? 1840u : 128u;
+    const uint32_t samples = msaa ? 4u : 1u;
+    const uint32_t pitch = W * 4u * samples, linear_pitch = pitch * H;
+''' + case[case.index('    // 2. End to end:'):case.index('        auto batch = build_batch')])
+    route = route.replace(name, 'emit_route(uint32_t chip, unsigned kind, bool explicit_sysmem)')
+    route = route.replace('u.total_bo_bytes', 'linear_pitch').replace('u.pixel_pitch', 'pitch')
+    route = route.replace('NM_LAYOUT_UBWC_4', 'NM_LAYOUT_LINEAR')
+    route = route.replace('NM_RENDER_MODE_SYSMEM;', 'explicit_sysmem ? NM_RENDER_MODE_SYSMEM : NM_RENDER_MODE_GMEM;')
+    route = route.replace('        std::vector<uint8_t> pl;', '''
+        rp.sample_count = rp.colors[0].sample_count = pso.sample_count = samples;
+        if (msaa) rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+        if (kind == 0 || msaa) pso.fs_flags = 0;
+        if (kind == 4) {
+            rp.has_depth_stencil = 1;
+            rp.depth_stencil.width = W;
+            rp.depth_stencil.height = H;
+            rp.depth_stencil.pixel_format = NM_FMT_STENCIL8;
+            rp.depth_stencil.load_action = NM_LOAD_ACTION_CLEAR;
+            rp.depth_stencil.store_action = NM_STORE_ACTION_DONT_CARE;
+        }
+        std::vector<uint8_t> pl;''')
+    route = route.replace('        cmds.push_back(bp);', '''
+        if (kind == 2) bp.inline_args[2] = NM_BEGIN_PASS_FLAG_RASTER_ORDER_FEEDBACK;
+        cmds.push_back(bp);''')
+    route = route.replace('        cmds.push_back(dr);', '''
+        NmViewportScissorPayload vp{};
+        vp.width = W;
+        vp.height = H;
+        vp.zfar = 1.0f;
+        vp.scissor_x = 8;
+        vp.scissor_w = W - 16;
+        vp.scissor_h = H;
+        vp.viewport_count = 1;
+        NmCommandRecord sc{};
+        sc.opcode = NM_CMD_SET_VIEWPORT_SCISSOR;
+        sc.pass_id = 1;
+        sc.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        sc.payload_offset = push_b(&vp, sizeof(vp));
+        sc.payload_bytes = sizeof(vp);
+        cmds.push_back(sc);
+        if (pso.fs_flags) {
+            NmCommandRecord bar{};
+            bar.opcode = NM_CMD_BARRIER;
+            bar.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS | NM_CMD_FLAG_REQUIRES_CACHE_FLUSH |
+                        NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE;
+            bar.pass_id = 1;
+            bar.inline_args[0] = 1;
+            cmds.push_back(bar);
+        }
+        cmds.push_back(dr);''')
+    route += r'''
+        auto batch = build_batch(as_gen, cmds, ress, {}, {}, pl);
+        NmPm4EmitConfig cfg{65536,128,128,16,chip,0};
+        if (kind == 3) cfg.flags |= NM_PM4_EMIT_FLAG_PREFER_GMEM_1X;
+        NmPm4SegmentedResult res{};
+        NmPm4PassEmitStats before{}, after{};
+        nm_pm4_a740_get_pass_emit_stats(&before);
+        auto st = nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, &cfg, &res);
+        if (st != NM_EMIT_OK)
+            std::fprintf(stderr,"chip=%#x case=%u explicit=%d status=%d\n",chip,kind,explicit_sysmem,st);
+        assert(st == NM_EMIT_OK && res.segment_count == 1 && res.word_count > 0);
+        nm_pm4_a740_get_pass_emit_stats(&after);
+        assert(after.sysmem_emitted + after.gmem_emitted == before.sysmem_emitted + before.gmem_emitted + 1);
+        std::printf("%x %u %d %c ", chip, kind, explicit_sysmem,
+                    after.sysmem_emitted > before.sysmem_emitted ? 'S' : 'G');
+        for (unsigned i=0; i<res.word_count; ++i) std::printf("%08x",res.words[i]);
+        std::putchar('\n');
+        nm_pm4_a740_result_free(&res);
+    }
+}
+'''
     for anchor in ('cmds.push_back(dr);', 'as_gen, nullptr, &res', 'nm_pm4_a740_result_free(&res);'):
         if case.count(anchor) != 1:
             raise SystemExit(f'Unexpected NativeMetal PM4 fixture near {anchor}')
@@ -140,7 +224,7 @@ with tempfile.TemporaryDirectory() as temp:
     clip_fixture = src[at:src.index('        const uint32_t gras_sc_reg = ', at)]
     check = root/'check.cpp'
     check.write_text('#define main upstream_main\n#include "pm4_a740_test.cpp"\n'
-                     + '#undef main\n' + case + '\n' + linear
+                     + '#undef main\n' + case + '\n' + linear + '\n' + route
                      + '\nvoid check_composition() {\n' + composition + '\n}\n'
                      + 'static void check_clip(uint32_t chip) {\n' + clip_fixture + r'''
     nm::pm4::IbLimits lim{};
@@ -214,6 +298,16 @@ static void check_epilogue(uint32_t chip) {
     assert(actual==expected);
 }
 int main(int argc, char **argv) {
+    if (argc==2 && !std::strcmp(argv[1], "--routes")) {
+        for (auto chip : {NM_ADRENO_X185_CHIP_ID, NM_ADRENO740_CHIP_ID, NM_ADRENO750_CHIP_ID}) {
+            for (unsigned kind=0; kind<=6; ++kind) {
+                emit_route(chip,kind,false);
+                if (chip==NM_ADRENO_X185_CHIP_ID && (kind==0 || kind==1 || kind==6))
+                    emit_route(chip,kind,true);
+            }
+        }
+        return 0;
+    }
     check_composition();
     for (auto chip : {NM_ADRENO_X185_CHIP_ID, NM_ADRENO740_CHIP_ID, NM_ADRENO750_CHIP_ID}) {
         check_clip(chip);
@@ -235,10 +329,34 @@ int main(int argc, char **argv) {
         cxx += ['-fsanitize=address,undefined', '-fno-sanitize-recover=all']
     sources = [pm/path for path in builder['PM4_SOURCES']]
     subprocess.run([*cxx, '-DNDEBUG', '-Werror', '-c', *sources], cwd=root, check=True)
-    subprocess.run([*cxx, '-Icpp/pm4-a740/tests', check, *root.glob('*.o'), '-pthread',
-                    '-o', 'check'], cwd=root, check=True)
+    subprocess.run([*cxx, '-Icpp/pm4-a740/tests', '-c', check], cwd=root, check=True)
+    common = [obj for obj in root.glob('*.o') if obj.name != 'emitter.o']
+    subprocess.run([*cxx, '-DNDEBUG', '-Werror', '-c', baseline], cwd=root, check=True)
+    for emitter, exe in [('baseline.o', 'reference'), ('emitter.o', 'check')]:
+        subprocess.run([*cxx, emitter, *common, '-pthread', '-o', exe], cwd=root, check=True)
     env = {k:v for k,v in os.environ.items() if not k.startswith('NATIVE_METAL_')}
     run = ([os.environ['YOGA_QEMU']] if os.environ.get('YOGA_QEMU') else []) + [root/'check']
+
+    def routes(exe, controls):
+        data = subprocess.check_output([*run[:-1], root/exe, '--routes'], cwd=root,
+                                       env={**env, **controls}, text=True)
+        return {(chip, int(kind), int(explicit)): (mode, words)
+                for chip, kind, explicit, mode, words in (line.split() for line in data.splitlines())}
+
+    for controls in ({}, {'NATIVE_METAL_DISABLE_FAST_SYNC':'1'}, {'NATIVE_METAL_SPLIT_ALL_BARRIERS':'1'}):
+        old, new = routes('reference', controls), routes('check', controls)
+        assert len(old) == 24 and old.keys() == new.keys()
+        for key in old:
+            chip, kind, explicit = key
+            if chip == '43050c01' and not explicit:
+                assert old[key][0] == 'G', (key, controls, old[key][0])
+                if kind in (0, 1, 6):  # plain, framebuffer fetch, fullscreen fetch
+                    assert new[key][0] == 'S' and new[key] == old[chip, kind, 1], (key, controls)
+                    continue
+            # Raster order, explicit GMEM, memoryless stencil, 4x MSAA,
+            # all A740/A750 inputs, and already-SYSMEM X1-85 passes.
+            assert new[key] == old[key], (key, controls)
+    print('PASS: 9 X1-85 GMEM to SYSMEM routes match explicit PM4, 63 controls match #142 word for word')
     for controls in ({}, {'NATIVE_METAL_DISABLE_FAST_SYNC':'1'}):
         subprocess.run(run, cwd=root, env={**env, **controls}, check=True)
     # Experimental split is deliberately separate. The original upstream

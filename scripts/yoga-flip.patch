@@ -88,16 +88,21 @@
      }
      // The explicit offline system-client experiment publishes only the real
      // GOP mode. Unknown backend calls retain their stop-with-caller guards.
-@@ -1569,6 +1597,7 @@
+@@ -1569,9 +1597,10 @@
      bool getRefreshAttributes(uint64_t *words,bool fixed) override {
          if(!IOMobileFramebufferLegacy::getRefreshAttributes(words,fixed) || !words)return false;
 -        unsigned hz=native_legacy_refresh_hz();
 -        if(hz<=60 || hz>240)return true;
+-        unsigned locked=0;PE_parse_boot_argn("vsync-fixed",&locked,sizeof(locked));
 +        const auto calibrated=__atomic_load_n(&yogaMeasuredHz,__ATOMIC_ACQUIRE);
 +        const unsigned hz=calibrated?calibrated:native_legacy_refresh_hz();
 +        if((!calibrated && hz<=60) || hz>240)return true;
-         unsigned locked=0;PE_parse_boot_argn("vsync-fixed",&locked,sizeof(locked));
++        unsigned locked=1;PE_parse_boot_argn("vsync-fixed",&locked,sizeof(locked));
          const uint64_t interval=(1ull<<32)/hz;
+-        uint64_t machTime=0;nanoseconds_to_absolutetime(interval*1000000000ull>>32,&machTime);
++        uint64_t machTime=0;nanoseconds_to_absolutetime(1000000000ull/hz,&machTime);
+         words[0]=interval;words[1]=machTime;
+         if(fixed || locked==1){words[2]=interval;words[3]=machTime;}
 @@ -1597,6 +1626,7 @@
          unsigned enabled=0;PE_parse_boot_argn("offline-legacy-transfer",&enabled,sizeof(enabled));
          stat(1);

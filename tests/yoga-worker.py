@@ -51,6 +51,8 @@ static struct {
         s.intf5[8]=15;
         s.vig[0]=4;
         s.cbRepeats=UINT32_MAX;
+        s.cbUsValid=true;
+        for (auto &n:s.cbUs) n=UINT32_MAX;
         s.imports[0]=UINT32_MAX;
         s.imports[1]=5;
     }
@@ -94,6 +96,7 @@ extern "C" bool yoga_gpu_sample(yoga::GpuSample *out) {
     for (auto &n:out->fence) n=UINT32_MAX;
     for (auto &n:out->recovery) n=UINT32_MAX;
     for (auto &n:out->hardware) n=UINT32_MAX;
+    for (auto &n:out->power) n=UINT32_MAX;
     out->registration[2] = 2;
     out->publisherReady = out->publisherSample = true;
     return true;
@@ -177,6 +180,7 @@ extern "C" unsigned test_yoga_bootstrap_count() { return calls; }
                                     env={**os.environ, "YOGA_TEST_RETIRED": "1", "YOGA_TEST_GPU_SAMPLE": "1"})
     wide, overflow, recovered = [line for line in lines.splitlines() if line]
     assert 2046 < len(wide) <= 4096-2 and b"ykb_irq=4/65535/2/1" in wide and b"ykb_up=2 " in wide
+    assert b" fb_cb_us=4294967295/" in wide and b" gpu_power=4294967295/" in wide
     assert wide.endswith(b" usb_ss1_ped=16") and recovered.endswith(b" usb_ss1_ped=16")
     assert overflow.endswith(b" tick=61 record_omitted=1") and b"report=" not in overflow
     summarize = runpy.run_path(str(root / "tools/yoga-native-io-summary.py"))["summarize"]

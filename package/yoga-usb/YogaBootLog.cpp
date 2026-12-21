@@ -308,6 +308,7 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
         words(" fb_src=", display.source);
         words(" fb_import=", display.imports);
         literal(" fb_repeat="); decimal(display.cbRepeats);
+        if(display.cbUsValid) words(" fb_cb_us=",display.cbUs);
         if(display.nativeCostValid) {
             literal(" fb_native="); decimal(display.nativeCost[0]);
             for(unsigned i=1;i<6;++i) {literal("/"); decimal(display.nativeCost[i]);}
@@ -346,6 +347,7 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
             words(" gpu_client=", gpu.client);
         }
         words(" gpu_hw=", gpu.hardware);
+        words(" gpu_power=", gpu.power);
         if (gpu.publisherSample) {
             words(" gpu_submit=", gpu.submission);
             words(" gpu_fence=", gpu.fence);

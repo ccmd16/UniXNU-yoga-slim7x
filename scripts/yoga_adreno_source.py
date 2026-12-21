@@ -30,7 +30,7 @@ static uint32_t yogaWindowServerAccepted;
 
 '''),
         ('        const uint32_t value=type&0xffff,slot=native_adreno_metal_diag.marks_total&15;', '''
-        if (owningTask != kernel_task && value >= 0x5901u && value <= 0x590du) {
+        if (owningTask != kernel_task && value >= 0x5901u && value <= 0x5916u) {
             const uint32_t bit = 1u << (value - 0x5901u);
             char caller[20] = {};
             proc_selfname(caller, sizeof(caller));

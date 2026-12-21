@@ -4,6 +4,29 @@
 // Hamoa, not SM8550. Resource and interrupt numbers are from Linux
 // arch/arm64/boot/dts/qcom/hamoa.dtsi. SPI numbers omit the GIC offset.
 struct YogaAdreno {
+    // Linux a6xx_gpu.c samples A7xx CP slot 0 as CP cycles, separate from
+    // CP_ALWAYS_ON_COUNTER. Its rate includes clock gating and idle time.
+    struct CpCycles {
+        static constexpr uint32_t kSelect = 0x08d0u, kLow = 0x0300u;
+        uint64_t pair = 0;
+
+        // Only the fence IRQ samples hardware. No retry, write or wait.
+        template<class Read> void capture(uint32_t nowUs, Read read) {
+            const uint32_t last = uint32_t(__atomic_load_n(&pair, __ATOMIC_RELAXED) >> 32);
+            if (!nowUs || (last && nowUs - last < 20000u)) return;
+            uint32_t selector = 0, cycles = 0;
+            const bool ok = read(kSelect, selector) && !selector && read(kLow, cycles);
+            __atomic_store_n(&pair, ok ? (uint64_t(nowUs) << 32 | cycles) : 0u, __ATOMIC_RELEASE);
+        }
+
+        void clear() { __atomic_store_n(&pair, 0u, __ATOMIC_RELEASE); }
+        void sample(uint32_t &cycles, uint32_t &us) const {
+            const uint64_t v = __atomic_load_n(&pair, __ATOMIC_ACQUIRE);
+            cycles = uint32_t(v);
+            us = uint32_t(v >> 32);
+        }
+    };
+
     struct Property { const char *key; uint32_t value; };
 
     template<class Read> static const char *probe(Read read) {

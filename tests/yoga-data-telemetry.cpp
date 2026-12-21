@@ -344,6 +344,27 @@ static void dataRangeTests() {
 }
 
 static void gpuBringupTests() {
+    YogaAdreno::CpCycles counter{};
+    uint32_t cycles, us, reads = 0, selector = 0;
+    auto cpRead = [&](uint32_t reg, uint32_t &v) {
+        ++reads;
+        assert(reg == 0x08d0u || reg == 0x0300u);
+        v = reg == 0x08d0u ? selector : 0xffffffffu;
+        return true;
+    };
+    counter.capture(0xfffff000u, cpRead);
+    counter.capture(1u, cpRead); // rate limit across timer wrap
+    counter.sample(cycles, us);
+    assert(reads == 2u && cycles == 0xffffffffu && us == 0xfffff000u);
+    selector = 1;
+    counter.capture(20000u, cpRead);
+    counter.sample(cycles, us);
+    assert(reads == 3u && !cycles && !us);
+    selector = 0;
+    counter.capture(30000u, cpRead);
+    counter.capture(51000u, [](uint32_t reg, uint32_t &v) { v = 0; return reg != 0x0300u; });
+    counter.sample(cycles, us);
+    assert(!cycles && !us);
     auto allocAligned = [](size_t n) -> uint8_t * {
         void *p = nullptr;
         assert(posix_memalign(&p, 4096, n) == 0 && p);
@@ -412,7 +433,14 @@ static void gpuBringupTests() {
         }
     }
 
-    for (unsigned mode = 0; mode < 7u; ++mode) {
+    for (unsigned mode = 0; mode < 9u; ++mode) {
+        // SH0 and MC0 share a VCD. Missing width in mode 6 keeps the old table.
+        uint8_t *sh = cmdDb + dataBase + 256u + 4u * 16u;
+        put32(sh, 1000000u);
+        sh[4] = mode == 6u ? 0u : 8u;
+        put32(sh + 16, 1000000u);
+        sh[16 + 4] = 4;
+        sh[32 + 6] = 1;
         uint32_t ccClk[8] = {0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u,
                              0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u};
         uint32_t tcmRet = 0;
@@ -504,11 +532,25 @@ static void gpuBringupTests() {
                     auto *q0d = reinterpret_cast<uint32_t *>(hfiVa + 4096u);
                     auto *q1d = reinterpret_cast<uint32_t *>(hfiVa + 8192u);
                     const uint32_t hdr = q0d[*q0r];
+                    const auto *payload = q0d + *q0r + 1;
+                    const uint32_t id = hdr & 0xffu;
+                    if (id == 4u) assert(payload[7] == 300000u && payload[53] == 220000u);
+                    if (id == 3u && mode != 6u) {
+                        assert(payload[4] == 6u && !payload[31] && payload[32] == 0x40000000u);
+                        assert(payload[39] == YogaGpuBringup::bcmCmd(false, true, 1068, 1068));
+                        assert(payload[40] == YogaGpuBringup::bcmCmd(true, true, 2136, 2136));
+                        assert(payload[41] == 0x60000000u);
+                    } else if (id == 3u) {
+                        assert(payload[4] == 7u && payload[31] == 0x40000000u);
+                        assert(payload[39] == 0x60000000u + 134u && payload[40] == 0x60000000u + 535u);
+                        assert(payload[41] == 0x60000008u);
+                    }
+                    if (id == 30u) assert(payload[0] == 1u && payload[1] == 1u && payload[2] == 1u);
                     *q0r = *q0w;
                     const uint32_t w = *q1w;
                     q1d[w] = (3u << 8) | 126u;
-                    q1d[(w + 1u) % 1024u] = hdr;
-                    q1d[(w + 2u) % 1024u] = 0u;
+                    q1d[(w + 1u) % 1024u] = mode == 8u && id == 30u ? hdr ^ 1u : hdr;
+                    q1d[(w + 2u) % 1024u] = mode == 7u && id == 30u ? 1u : 0u;
                     *q1w = (w + 4u) % 1024u;
                     g2hInfo |= 1u;
                 }
@@ -555,6 +597,7 @@ static void gpuBringupTests() {
             assert(rep.clkReadyMask == 0xffu && rep.itcmWords == 2u && rep.dtcmWords == 1u && rep.icacheBytesLoaded == 8u);
             assert(rep.gmuReady && rep.hfiReady && rep.gxOn && rep.sqeFenceOk && rep.a2dOk);
             assert(rep.hfiStepMask == 0x1fu && rep.cmdDbFoundMask == 0xffu);
+            assert(rep.a7xxBw && rep.ackGxKHz == 300000u && rep.ackBwKBps == 2136719u);
             assert(rep.sqeFenceGot == 0xdeadbeefu && rep.a2dFenceGot == 0x11223344u && rep.a2dPx0 == 0xff2288eeu);
             assert(rep.smr5Rb == ((1u << 31) | 5u) && rep.smr0Rb == (1u << 31));
             assert(itcm0 == 0x11111111u && tcmRet == 1u && cm3Reset == 1u && sqeCntl == 0u);
@@ -570,7 +613,12 @@ static void gpuBringupTests() {
             assert(!strcmp(rep.phase, "smmu-cb1-fault") && rep.faultCount >= 1u && rep.faults[0].region == 2u && rep.faults[0].off == 0x0814u && rep.faults[0].isWrite == 1u && !rep.gmuReady && rep.cmdDbMagic == 0x0c0330dbu);
         } else if (mode == 5u) {
             assert(!strcmp(rep.phase, "cmddb-fault") && rep.faultCount >= 1u && rep.faults[0].region == 4u && rep.gmuReady && rep.hfiReady && !rep.gxOn && cm3Reset == 1u);
+        } else if (mode >= 7u) {
+            assert(!strcmp(rep.phase, "hfi-vote-fail") && rep.hfiStepMask == 15u);
+            assert(rep.hfiLastErr == (mode == 7u ? -4 : -2));
+            assert(!rep.ackGxKHz && !rep.ackBwKBps && !rep.gxOn && cm3Reset == 1u);
         } else {
+            assert(!rep.a7xxBw && rep.ackGxKHz == 300000u);
             assert(!strcmp(rep.phase, "smmu-cb0-fault") && rep.faultCount >= 1u && rep.faults[0].region == 2u && rep.faults[0].off == 0x0800u && rep.gxOn && sqeCntl == 0u && cm3Reset == 1u);
         }
     }

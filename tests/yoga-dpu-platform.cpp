@@ -163,6 +163,8 @@ struct Sample {
     uint32_t cbMaps,cbFlips,cbRestores,cbFsr,cbReason;
     uint64_t cbFar;
     uint32_t intf5[9],timing[13],vig[6],cbRepeats,imports[2],cbReadback[4];
+    uint32_t cbUs[5];
+    bool cbUsValid;
 };
 static bool fixedCbBits,wrongPaSize;
 unsigned enables,commits,leafCleans;
@@ -871,10 +873,17 @@ void counterHandoff() {
         assert(bootPanel.presentCB(&mem,&owner,1,true,nullptr,[](void *) {return true;})==Direct::Gop);
         bootPanel.sample(s);
         assert(s.imports[0]==1 && s.imports[1]==1 && !s.cbReason && !s.cbFsr);
-        assert(submit()==Direct::Pending);
+        uint64_t serial=0;
+        assert(bootPanel.presentCB(&mem,&owner,0,true,nullptr,[](void *) {return true;},&serial)==Direct::Pending);
+        assert(serial && !bootPanel.takeLatch(serial,&owner,&mem,true));
         rig.edge();
-        assert(!bootPanel.pendingCB() && submit()==Direct::Visible && submit()==Direct::Visible);
+        assert(!bootPanel.pendingCB());
+        assert(!bootPanel.takeLatch(0,&owner,&mem,true) && !bootPanel.takeLatch(serial+1,&owner,&mem,true));
+        assert(!bootPanel.takeLatch(serial,&owner,&mem,false) && !bootPanel.takeLatch(serial,&owner,nullptr,true));
+        assert(!bootPanel.takeLatch(serial,nullptr,&mem,true) && bootPanel.takeLatch(serial,&owner,&mem,true));
+        assert(!bootPanel.takeLatch(serial,&owner,&mem,true) && submit()==Direct::Visible);
         bootPanel.sample(s);
+        assert(s.cbUsValid && s.cbUs[0]==1 && s.cbUs[2]==s.cbUs[3] && s.cbUs[4]==1);
         assert(s.cbFlips==1 && s.cbMaps==1 && s.cbRepeats==1 && !s.cbRestores && !s.cbFsr);
         assert(s.vig[0]==4 && s.vig[4]==VigScanout::xr && rig.mdp[first]==rig.mdp[second]);
         bootPanel.stop();rig.edge();wakeTimer.fire();clean();freshBoot();

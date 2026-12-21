@@ -198,6 +198,13 @@ assert legacy["window_server"] == ["init_entered", "publish_marker_passed", "dev
 suppressed = summary(beat(60, gpu_base.replace("3/1/18", "4415/4111/18")))["adreno"]["plugin"]
 assert suppressed["milestones"] == legacy["window_server"] + ["apple4_suppressed"]
 assert suppressed["window_server"] == legacy["window_server"][:4] + ["apple4_suppressed"]
+# Marker IDs 0x590e..0x5916 are one-based in the Metal plugin.
+for marker, name in enumerate(("air_disk_hit", "air_seed_hit", "air_cold_ok", "air_stored",
+                               "air_store_failed", "air_no_dir", "sampler_cubic_linear",
+                               "gmem_encoded", "sysmem_encoded"), 14):
+    bit = 1 << (marker - 1)
+    plugin = summary(beat(60, f"gpu_plugin={bit | 1}/{bit}/2"))["adreno"]["plugin"]
+    assert plugin["milestones"] == ["init_entered", name] and plugin["window_server"] == [name]
 gpu_next = gpu_base.replace("3/1/18", "15/11/19").replace("15/3/556/2/9", "17/4/560/12/10")
 gpu_next = gpu_next.replace("3/556/555/554/14/1/2", "1/560/559/0/16/1/2")
 gpu_result = summary(beat(60, "fb_gen=2 " + gpu_base) +
@@ -233,6 +240,67 @@ busy = summary(beat(60, gpu_base) +
 assert busy["adreno"]["fences"] is None and "gpu_fence" not in busy["interval"]["adreno"]
 assert busy["segment"]["last_complete_gpu"]["tick"] == 60
 assert busy["segment"]["last_complete_gpu"]["adreno"]["fences"] is not None
+
+# Simultaneous CP cycle and timestamp wrap. Writer times have a different
+# origin, and the second fence IRQ need not align with the second heartbeat.
+cp0 = "gpu_hw=0/50/0/0/0/0/0 gpu_power=300000/2136719/4200000000/4294000000"
+cp1 = "gpu_hw=0/70/0/0/0/0/0 gpu_power=300000/2136719/301032704/1012704"
+cb0 = ("fb_gen=2 fb_mdss=18/0/0/0 fb_cb4=2/4294967294/0/0/0/0 fb_repeat=5 "
+       "fb_valid=4294967294 fb_vsync=99 fb_late=4 fb_faults=0 fb_import=0/0 xr10_copies=1 "
+       "fb_cb_us=4294967294/4294967290/4294967000/25000/4294967294")
+cb1 = ("fb_gen=2 fb_mdss=18/0/0/0 fb_cb4=2/98/0/0/0/0 fb_repeat=15 "
+       "fb_valid=108 fb_vsync=279 fb_late=7 fb_faults=0 fb_import=0/0 xr10_copies=1 "
+       "fb_cb_us=98/19994/799704/7000/88")
+start = beat(60, cb0 + " " + cp0)
+end = beat(61, cb1 + " " + cp1)
+sample = summary(start + end)
+assert sample["adreno"]["power"] == dict(ack_gx_khz=300000, ack_peak_kBps=2136719,
+                                          cp_cycles_lo=301032704, sample_us_lo=1012704)
+assert sample["interval"]["adreno"]["gpu_power"] == dict(
+    cp_cycles=396000000, sample_elapsed_us=1980000, effective_cp_mhz=200)
+assert sample["display"]["cb4"]["timing"]["last_observed_latch_us"] == 7000
+assert sample["counters"]["fb_valid"] == 108
+assert sample["interval"]["fb_vsync"] == 180 and sample["interval"]["fb_late"] == 3
+active = dict(generation=2, fresh_flips=100, repeats=10, fresh_flip_fps=50, ws_validated_hz=55,
+              timed_latches=100, fast_completions=90, mean_submit_us=200,
+              mean_observed_latch_us=8000, last_observed_latch_us=7000)
+assert sample["interval"]["cb4_active"] == active
+idle = beat(62, cb1.replace("repeat=15", "repeat=20"))
+history = summary(start + end + idle)
+assert history["segment"]["activity_intervals"] == {"cb4_zero_copy": 1, "cb4_repeat": 1}
+assert history["segment"]["cb4_active_intervals"] == [
+    dict(start_us=120000000, end_us=122000000, effective_cp_mhz=200, **active)]
+assert "cb4_active" not in history["interval"]
+assert not summary(start + b"[bytes omitted]\n" + end)["segment"]["cb4_active_intervals"]
+for old_text, replacement in (("copies=1", "copies=2"), ("gen=2", "gen=3"), ("2/98/0/", "2/98/1/"),
+                              ("2/98/0/0/0/", "2/98/0/0/22/"), ("faults=0", "faults=1"),
+                              ("import=0/0", "import=1/4"), ("mdss=18", "mdss=22")):
+    changed = summary(start + beat(61, cb1.replace(old_text, replacement)))
+    assert "cb4_active" not in (changed["interval"] or {}) and not changed["segment"]["cb4_active_intervals"]
+for old_text, replacement in (("98/19994", "97/19994"), ("7000/88", "7000/99"),
+                              ("7000/88", "900000/88"), ("19994", "40000000"),
+                              ("fb_cb_us=", "unknown=")):
+    partial = summary(start + beat(61, cb1.replace(old_text, replacement)))["interval"]["cb4_active"]
+    assert partial["fresh_flip_fps"] == 50 and "mean_submit_us" not in partial
+
+
+def cp_interval(first, second, stamp=122000000):
+    pair = summary(beat(60, first) + beat(61, second, stamp))
+    return (pair["interval"] or {}).get("adreno", {}).get("gpu_power")
+
+
+for original, replacement in (("1012704", "0"), ("1012704", "4294000000"), ("1012704", "70000"),
+                              ("300000", "390000"), ("2136719", "0"), ("301032704", "601032704"),
+                              ("0/70/0", "0/50/0"), ("0/70/0", "0/70/1"), ("0/70/0", "1/70/0"),
+                              ("70/0/0/0/0/0", "70/0/0/0/1/1"), ("gpu_hw=", "unknown=")):
+    assert cp_interval(cp0, cp1.replace(original, replacement)) is None
+assert cp_interval(cp0 + " fb_gen=1", cp1 + " fb_gen=2") is None
+assert cp_interval(cp0 + " gpu_fence=3/9/9/9/9/0/1", cp1 + " gpu_fence=3/10/10/10/10/0/2") is None
+assert cp_interval(cp0, cp1.replace("1012704", "14032704"), 135000000) is None  # ambiguous full turn
+for invalid in ("gpu_power=1/2/3", "gpu_power=1/2/3/4294967296", "fb_cb_us=1/2/3/4",
+                "fb_cb_us=1/2/3/4/4294967296", "fb_valid=4294967296"):
+    assert summary(beat(60, invalid))["tick"] is None
+
 for cut in (b"[bytes omitted]"+b"\n", beat(61, "gpu_hw=1/2"), beat(50, gpu_next)):
     assert summary(beat(60, gpu_base)+cut+beat(61,"fb_gen=2"))["segment"]["last_complete_gpu"] is None
 assert "timing" not in old["display"]

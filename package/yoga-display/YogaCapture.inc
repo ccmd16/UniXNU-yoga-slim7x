@@ -100,8 +100,9 @@ if((xr10 || slotBgra) && !frameTicket) {
         native_legacy_transfer_observed(kIOReturnNotReady,request,0);
         return;
     }
+    uint64_t serial=0;
     const auto result=eligible?yoga::dpu::hamoa::cb4Present(memory,surface,skip,xr10,&current,
-        [](void *ctx){return (*static_cast<decltype(current)*>(ctx))();}):Direct::Gop;
+        [](void *ctx){return (*static_cast<decltype(current)*>(ctx))();},serial):Direct::Gop;
     if(result==Direct::Visible) {
         shadowValid=false;
         noteScanTaken(request,memory);
@@ -111,7 +112,7 @@ if((xr10 || slotBgra) && !frameTicket) {
         finishTransfer(request,false,mach_absolute_time());
         return;
     }
-    if(result==Direct::Pending) {yogaWaitCB(request,true);return;}
+    if(result==Direct::Pending) {yogaWaitCB(request,true,serial,xr10);return;}
     if(result==Direct::Retry) {yogaRetryCapture();return;}
     if(result==Direct::Blocked) {
         shadowValid=false;

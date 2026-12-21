@@ -12,6 +12,8 @@ uint64_t yogaStarted=0, yogaTicket=0, yogaRequestId=0, yogaGopRetry=0;
 uint64_t yogaPrepareUs=0, yogaSubmittedUs=0, yogaMeasuredId=0;
 unsigned yogaEpoch=0, yogaPolls=0;
 bool yogaCbRecheck=false;
+uint64_t yogaCbSerial=0;
+bool yogaCbWide=false;
 bool yogaRestoring=false, yogaAbandoned=false, yogaPaused=false, yogaStopping=false;
 
 static void yogaDrainFired(OSObject *owner,IOTimerEventSource *) {
@@ -51,6 +53,7 @@ void yogaForget() {
     if(fenceTimer) fenceTimer->cancelTimeout();
     if(yogaDrainTimer) yogaDrainTimer->cancelTimeout();
     yogaRequest=nullptr;
+    yogaCbSerial=0;
     yogaTicket=yogaRequestId=0;
     transferred=false;
 }
@@ -181,13 +184,15 @@ void yogaAwait(const OriginalLegacySwapRequest *r,unsigned generation,PanelStep 
 
 // A CB4 flip has no copy-channel ticket. Keep the queue head and the
 // original GPU target until both VIGs latch. The board owns the DMA pins.
-void yogaWaitCB(const OriginalLegacySwapRequest *request,bool keepFence) {
+void yogaWaitCB(const OriginalLegacySwapRequest *request,bool keepFence,uint64_t serial=0,bool wide=false) {
     shadowValid=false;
     const auto id=traceId(request);
     if(!yogaRequest && !yogaPaused && !yogaStopping && primary && logicalPM && bootMapping &&
        request==pendingSwapRequest() && isValidated(request) && id && yogaReserveDrain() &&
        yogaDrainTimer->setTimeoutUS(500)==kIOReturnSuccess) {
         yogaTicket=0;
+        yogaCbSerial=serial;
+        yogaCbWide=wide;
         yogaRequest=request;
         yogaRequestId=id;
         yogaEpoch=yoga_scanout_generation();
@@ -217,6 +222,35 @@ bool yogaNeedFirmware(const OriginalLegacySwapRequest *request) {
     return true;
 }
 
+#if defined(YOGA_IOSURFACE_PROVIDER)
+// Both producer fences were satisfied before CTL. A latched slot retains
+// the IOSurface and its prepared descriptor continuously. Check the same
+// writer and reset epochs once here, without wiring and importing it again.
+bool yogaFinishCB() {
+    const auto *r=yogaRequest;
+    if(!yogaCbSerial || fenceFor!=r || !traceGpuComplete || !fenceCaptured ||
+       yogaInvalid || !yogaEpochHeld || yogaCaptured.issued!=fenceTarget ||
+       !yoga::producer::identified(yogaCaptured)) return false;
+    OSObject *surface=nullptr;
+    memcpy(&surface,reinterpret_cast<const unsigned char *>(r)+kRequestSurfaces,sizeof(surface));
+    auto *memory=surface?native_legacy_surface_descriptor(surface):nullptr;
+    yoga::producer::Snapshot sample{};
+    if(!memory || !yoga::producer::Surface::poll(&yogaSurfaceKey,sample) ||
+       yoga::producer::verify(yogaCaptured,sample,true)!=yoga::producer::Check::Stable) return false;
+    const auto stamp=yoga::dpu::hamoa::cb4TakeLatch(yogaCbSerial,surface,memory,yogaCbWide);
+    if(!stamp) return false;
+    fenceFor=nullptr;
+    yogaCbRecheck=false;
+    yogaForget();
+    noteScanTaken(r,memory);
+    transferred=true;
+    countFormat(yogaCbWide?9:8);
+    native_legacy_transfer_observed(kIOReturnSuccess,r,yoga::dpu::hamoa::kBytes);
+    finishTransfer(r,false,stamp);
+    return true;
+}
+#endif
+
 void yogaPanelTick() {
     if(!yogaRequest) return;
     const uint64_t now=nowUs();
@@ -226,6 +260,9 @@ void yogaPanelTick() {
             isValidated(yogaRequest) && yogaRequestId==traceId(yogaRequest);
         if(valid && now>=yogaStarted && now-yogaStarted<100000 && ++yogaPolls<200) {
             if(!yoga::dpu::hamoa::cb4Pending()) {
+#if defined(YOGA_IOSURFACE_PROVIDER)
+                if(yogaFinishCB()) return;
+#endif
                 // Recheck the descriptor even if the GPU was ready immediately.
                 yogaCbRecheck=fenceFor==yogaRequest;
                 yogaForget();

@@ -52,6 +52,8 @@ struct DisplaySample {
     uint32_t imports[2]; // recoverable CB4 stage refusals and last reason
     uint32_t source[2]; // last submitted fourcc and plane count, before any conversion
     uint32_t cbRepeats; // same visible slot and format without a new hardware flip
+    uint32_t cbUs[5]; // samples, submit sum, latch sum, last latch, single-pass completions
+    bool cbUsValid;
     unsigned mdssGate, retry[3]; // retained baseline, retained damage, leading stripe mismatch
     unsigned movement[3]; // writer, global alias epoch, unidentified prefix
     unsigned wakes[4]; // registered, armed, completion work-loop kicks, timer fallbacks

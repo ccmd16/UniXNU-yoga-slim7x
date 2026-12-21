@@ -167,6 +167,20 @@ class HamoaPanel final {
     uint32_t checkFrame{},repeats{},measuredRate{},timerRate{};
     uint64_t checkUs{};
     bool newLatch=false, pathLost=false;
+    // Nonzero serials name CTL commits, never an idle/busy observation.
+    // The display workloop serializes submission, both timers and teardown.
+    uint64_t commitSerial{},submittedUs{},prepareUs{},latchAbs{};
+    uint32_t costSeq{},cost[5]{};
+    void recordLatch(uint64_t stamp) {
+        if(stamp<submittedUs || submittedUs<prepareUs || stamp-prepareUs>UINT32_MAX) return;
+        const auto latency=uint32_t(stamp-submittedUs);
+        __atomic_add_fetch(&costSeq,1u,__ATOMIC_ACQ_REL);
+        __atomic_add_fetch(&cost[0],1u,__ATOMIC_RELAXED);
+        __atomic_add_fetch(&cost[1],uint32_t(submittedUs-prepareUs),__ATOMIC_RELAXED);
+        __atomic_add_fetch(&cost[2],latency,__ATOMIC_RELAXED);
+        __atomic_store_n(&cost[3],latency,__ATOMIC_RELAXED);
+        __atomic_add_fetch(&costSeq,1u,__ATOMIC_RELEASE);
+    }
     Intf5Counters counters{};
     // Published independently of the retained device mappings. Keep the
     // first actionable rejection through teardown and final log capture.
@@ -856,9 +870,14 @@ class HamoaPanel final {
         const bool restoring=returning;
         const auto result=restoring?returnGop():vig.poll(*this);
         if(result==Result::Visible && !restoring) {
+            const auto stamp=mach_absolute_time();
             // The stream may have been rerouted after submission. Check at
             // retirement, not on every 500 us poll of a pending CTL flush.
             if(!smmu.translationOwned()) return Result::Fault;
+            uint64_t ns=0;
+            absolutetime_to_nanoseconds(stamp,&ns);
+            recordLatch(ns/1000);
+            latchAbs=stamp;
             acceptSurface();
             newLatch=true;
             publishVig(4);
@@ -975,6 +994,10 @@ public:
         s.cbFsr=__atomic_load_n(&fault,__ATOMIC_ACQUIRE);
         s.cbFar=__atomic_load_n(&badAddress,__ATOMIC_ACQUIRE);
         s.cbRepeats=__atomic_load_n(&repeats,__ATOMIC_ACQUIRE);
+        const auto version=__atomic_load_n(&costSeq,__ATOMIC_ACQUIRE);
+        for(unsigned i=0;i<5;++i) s.cbUs[i]=__atomic_load_n(&cost[i],__ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        s.cbUsValid=!(version&1u) && version==__atomic_load_n(&costSeq,__ATOMIC_RELAXED);
         s.imports[0]=__atomic_load_n(&importDeclines,__ATOMIC_ACQUIRE);
         s.imports[1]=__atomic_load_n(&lastDecline,__ATOMIC_RELAXED);
         for(unsigned i=0;i<9;++i) s.intf5[i]=__atomic_load_n(&intfReport[i],__ATOMIC_ACQUIRE);
@@ -1033,9 +1056,21 @@ public:
         refuse(Resource::NoDomain);
         return !smmu.held();
     }
+    // Only after pendingCB() has checked the live path on this same gate.
+    // A completion may have been observed by the slower maintenance timer.
+    uint64_t takeLatch(uint64_t token,OSObject *surface,IOMemoryDescriptor *mem,bool wide) {
+        if(!token || token!=commitSerial || !nativeCB() || !newLatch || !latchAbs ||
+           returning || vig.pending.mask || !surface || scanSurface!=surface ||
+           vig.xrActive!=wide || !smmu.scanning(mem)) return 0;
+        newLatch=false;
+        __atomic_add_fetch(&cost[4],1u,__ATOMIC_RELAXED);
+        return latchAbs;
+    }
     Direct presentCB(IOMemoryDescriptor *mem,OSObject *surface,uint64_t skip,bool wide,
-                     void *ctx,bool (*current)(void *)) {
+                     void *ctx,bool (*current)(void *),uint64_t *token=nullptr) {
+        if(token) *token=0;
         if(!nativeCB() || !surface || !current) return Direct::Blocked;
+        const auto begin=us();
         uint32_t addr=0;
         const auto progress=clocked() && firmwareCurrent(console)?progressCB():Result::Fault;
         if(progress==Result::Pending) return Direct::Pending;
@@ -1049,6 +1084,12 @@ public:
                 return nativeCB() && current(ctx);
             });
             if(result==Result::Pending && vig.pending.mask) {
+                newLatch=false;
+                latchAbs=0;
+                prepareUs=begin;
+                submittedUs=vig.started;
+                if(!++commitSerial) ++commitSerial;
+                if(token) *token=commitSerial;
                 publishVig(3);
                 return Direct::Pending;
             }

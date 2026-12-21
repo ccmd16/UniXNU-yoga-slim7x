@@ -72,6 +72,8 @@ struct YogaGpuBringupReport {
     uint32_t gxVote0 = 0, gxVote1 = 0, cxVote0 = 0, cxVote1 = 0;
     uint32_t hfiStepMask = 0;
     int32_t hfiLastErr = 0;
+    uint32_t ackGxKHz = 0, ackBwKBps = 0;
+    bool a7xxBw = false;
     uint32_t oobG2h = 0, gxPwrStatus = 0xffffffffu, rbbmStatus = 0;
 
     uint32_t sqeFenceGot = 0, sqeRptr = 0, sqeWptr = 0, sqeRbbm = 0, sqeInt = 0, sqeHwf = 0;
@@ -88,6 +90,8 @@ struct YogaGpuBringupReport {
 };
 
 struct YogaGpuBringup {
+    // X1E80100 LOW_SVS_D1. Firmware acknowledgment is not a clock measurement.
+    static constexpr uint32_t kGxKHz = 300000u, kBwKBps = 2136719u;
     static constexpr uint32_t kClkOffsets[8] = {
         0x9004u,  // gpu_cc_cxo_aon_clk
         0x911cu,  // gpu_cc_ahb_clk
@@ -362,17 +366,25 @@ struct YogaGpuBringup {
         return v;
     }
 
-    static uint32_t bcmVote(const CmdDbEntry &bcm, uint32_t bwKbps, uint32_t busWidth,
-                            bool fixed, uint32_t perfMode) {
-        if (!bwKbps) return bcmCmd(true, false, 0, 0);
-        if (fixed) return bcmCmd(true, true, 0, perfMode);
-        uint32_t unit = le32(bcm.aux);
-        if (!unit) unit = 1000u;
-        const uint64_t num = uint64_t(bwKbps) * 1000ULL;
-        const uint64_t den = uint64_t(unit) * uint64_t(busWidth);
-        uint32_t vote = uint32_t((num + den - 1ULL) / den);
-        if (vote > 0x3fffu) vote = 0x3fffu;
-        return bcmCmd(true, true, 0, vote);
+    static uint32_t bcmWidth(const CmdDbEntry &bcm) {
+        return uint32_t(bcm.aux[4]) | (uint32_t(bcm.aux[5]) << 8);
+    }
+
+    // Linux v6.18 a6xx_gmu_rpmh_bw_votes_init and a6xx_catalog (0x43050c01).
+    // A7xx uses both vote fields. Preserve the old table as a unit if this
+    // firmware does not supply the width, unit and clock-domain metadata.
+    static uint32_t bcmVote(const CmdDbEntry &bcm, uint32_t busWidth, bool commit, bool a7xx) {
+        const uint32_t unit = le32(bcm.aux);
+        uint64_t vote;
+        if (a7xx) {
+            vote = (uint64_t(kBwKBps) * bcmWidth(bcm) / busWidth) * 1000u / unit;
+            if (!vote) vote = 1u;
+        } else {
+            const uint64_t den = uint64_t(unit ? unit : 1000u) * busWidth;
+            vote = (uint64_t(kBwKBps) * 1000u + den - 1u) / den;
+        }
+        const uint32_t peak = vote > 0x3fffu ? 0x3fffu : uint32_t(vote);
+        return bcmCmd(commit, true, a7xx ? peak : 0u, peak);
     }
 
     template <typename ReadCc, typename WriteCc, typename ReadGpu, typename WriteGpu,
@@ -813,7 +825,8 @@ struct YogaGpuBringup {
                     const uint32_t adv = rdw ? ((rdw + 3u) & ~3u) : 4u;
                     storeHfi32(q1Hdr + 40u, (rr + adv) % qSize);
                     if (rid == 100u) return -3;
-                    if (((w1 >> 20) & 0xfffu) == hfiSeq) return w2 == 0u ? 0 : -4;
+                    if (rdw >= 3u && (w1 & 0xffu) == msgId && ((w1 >> 20) & 0xfffu) == hfiSeq)
+                        return w2 == 0u ? 0 : -4;
                 }
             }
             return -5;
@@ -827,7 +840,7 @@ struct YogaGpuBringup {
         perf[4] = 0u;
         perf[5] = rep.gxVote1;
         perf[6] = 0xffffffffu;
-        perf[7] = 300000u;
+        perf[7] = kGxKHz;
         perf[50] = rep.cxVote0;
         perf[51] = 0u;
         perf[52] = rep.cxVote1;
@@ -844,19 +857,24 @@ struct YogaGpuBringup {
         bw[1] = 1u;
         bw[2] = 3u;
         bw[3] = 1u;
-        bw[4] = 7u;
+        rep.a7xxBw = sh0.len >= 8u && mc0.len >= 8u && acv.len >= 8u &&
+                     bcmWidth(sh0) && bcmWidth(mc0) && le32(sh0.aux) && le32(mc0.aux);
+        // Commit at the end of each VCD group. HFI waits only for commits.
+        const bool commitSh = !rep.a7xxBw || sh0.aux[6] != mc0.aux[6];
+        const bool commitMc = !rep.a7xxBw || mc0.aux[6] != acv.aux[6];
+        bw[4] = (commitSh ? 1u : 0u) | (commitMc ? 2u : 0u) | 4u;
         bw[5] = cn0.addr;
         bw[11] = bcmCmd(true, false, 0, 0);
         bw[17] = bcmCmd(true, true, 0, 1);
         bw[23] = sh0.addr;
         bw[24] = mc0.addr;
         bw[25] = acv.addr;
-        bw[31] = bcmCmd(true, false, 0, 0);
-        bw[32] = bcmCmd(true, false, 0, 0);
+        bw[31] = bcmCmd(commitSh, false, 0, 0);
+        bw[32] = bcmCmd(commitMc, false, 0, 0);
         bw[33] = bcmCmd(true, false, 0, 0);
-        bw[39] = bcmVote(sh0, 2136719u, 16u, false, 0);
-        bw[40] = bcmVote(mc0, 2136719u, 4u, false, 0);
-        bw[41] = bcmVote(acv, 2136719u, 0u, true, 1u << 3);
+        bw[39] = bcmVote(sh0, 16u, commitSh, rep.a7xxBw);
+        bw[40] = bcmVote(mc0, 4u, commitMc, rep.a7xxBw);
+        bw[41] = bcmCmd(true, true, 0, !rep.a7xxBw || kBwKBps >= 16500000u ? 1u << 3 : 0u);
         if ((rep.hfiLastErr = hfiSend(3u, bw, 159u)) != 0) {
             rep.phase = "hfi-bw-fail";
             quiesceCb1AndGmu();
@@ -886,6 +904,8 @@ struct YogaGpuBringup {
             return;
         }
         rep.hfiStepMask |= 1u << 4;
+        rep.ackGxKHz = perf[7];
+        rep.ackBwKBps = kBwKBps;
 
         // OOB GPU_SET -> GX ON
         writeGpu(kGmuH2gIntrSet, 1u << 30);

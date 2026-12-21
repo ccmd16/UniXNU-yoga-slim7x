@@ -8,7 +8,7 @@ void yogaFollowRate(uint32_t milliHz) {
     if(!yoga::dpu::panel::supported(milliHz) || !primary || !bootMapping ||
        !vsyncTimer || yogaStopping || yogaPaused || !getWorkLoop() || !getWorkLoop()->inGate()) return;
     const unsigned hz=(milliHz+500u)/1000u;
-    if(vsyncHz==hz && !yogaRetryRefresh) return;
+    if(vsyncHz==hz && __atomic_load_n(&yogaMeasuredHz,__ATOMIC_ACQUIRE)==hz && !yogaRetryRefresh) return;
     uint64_t interval=0;
     nanoseconds_to_absolutetime(1000000000ull/hz,&interval);
     if(!interval) return;

@@ -12,6 +12,9 @@
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
+#if defined(_WIN32)
+#include <malloc.h>
+#endif
 #include <cstring>
 
 static unsigned queries,changeAt,unknownAt,resetAt;
@@ -35,9 +38,10 @@ static unsigned submissions=0,restores=0;
 static bool cb4Active() {return true;}
 static bool cb4Firmware() {++restores;return true;}
 static Direct cb4Present(void *mem,void *surface,uint64_t skip,bool wide,
-                         void *ctx,bool (*current)(void *)) {
+                         void *ctx,bool (*current)(void *),uint64_t &serial) {
     assert(mem && surface && !skip && wide);
     ++submissions;
+    serial=42;
     return current(ctx)?outcome:Direct::Retry;
 }
 }
@@ -120,15 +124,24 @@ struct Display {
     }
     void *IOMallocAligned(size_t n,size_t align) {
         if(failAllocation) return nullptr;
+#if defined(_WIN32)
+        void *p=_aligned_malloc(n,align);
+        assert(p);
+#else
         void *p=nullptr;
         assert(!posix_memalign(&p,align,n));
+#endif
         ++allocations;
         return p;
     }
     void IOFreeAligned(void *p,size_t n) {
         assert(p==shadow && n==shadowBytes);
         ++frees;
+#if defined(_WIN32)
+        _aligned_free(p);
+#else
         std::free(p);
+#endif
     }
     void OSSafeReleaseNULL(uint32_t *&source) {
         assert(source==plane);
@@ -250,7 +263,9 @@ struct DirectDisplay:Display {
     unsigned waits=0,taken=0,gop=0;
     bool yogaCbRecheck=false;
     bool yogaReserveDrain() {return true;}
-    void yogaWaitCB(const int *r,bool keep) {assert(r==request && keep);++waits;}
+    void yogaWaitCB(const int *r,bool keep,uint64_t serial=0,bool wide=false) {
+        assert(r==request && keep && serial==42 && wide);++waits;
+    }
     void noteScanTaken(const int *r,Backing *mem) {assert(r==request && mem==&backing);++taken;}
     void OSSafeReleaseNULL(uint32_t *&p) {assert(!p);}
     void submit() {

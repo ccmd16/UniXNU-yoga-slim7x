@@ -135,7 +135,40 @@ static inline bool yoga_has_mobile_dpu_layout(IOSurfaceRef surface) {
 
 
 def patch_yoga_sampler(objc: Path) -> None:
-    """Metal clampToZero must ignore an unused, non-default borderColor."""
+    """Match AIR's linear fallback for cubic and honor clampToZero."""
+    # The packer exposes nearest and linear. Do not enable a hardware cubic
+    # mode without a weights table, or let linear turn into aniso in the packer.
+    anchor = '''    sp.lod_max_clamp = 1000.0f;
+    if (descriptor) {'''
+    replace_once(objc, anchor, '''    sp.lod_max_clamp = 1000.0f;
+    NMV2DeviceState *yogaCubic = nullptr;
+    if (descriptor) {''')
+    replace_once(objc, '''        if ((NSUInteger)descriptor.minFilter == 2u || (NSUInteger)descriptor.magFilter == 2u) {
+            NM_V2_NOTE_UNSUPPORTED("cubic filtering approximated by nearest");
+        }
+        sp.min_filter = (descriptor.minFilter == MTLSamplerMinMagFilterLinear)
+            ? NM_A740_FILTER_LINEAR : NM_A740_FILTER_NEAREST;
+        sp.mag_filter = (descriptor.magFilter == MTLSamplerMinMagFilterLinear)
+            ? NM_A740_FILTER_LINEAR : NM_A740_FILTER_NEAREST;''', '''        const auto yogaMin = (NSUInteger)descriptor.minFilter;
+        const auto yogaMag = (NSUInteger)descriptor.magFilter;
+        if (yogaMin == 2u || yogaMag == 2u) {
+            if (TARGET_OS_OSX && descriptor.maxAnisotropy <= 1u) {
+                NMV2DeviceState *st = nm_v2_state(self);
+                const char *prog = getprogname();
+                if (st && nm_v2_state_chip_id(st) == NM_ADRENO_X185_CHIP_ID &&
+                    prog && strcmp(prog, "WindowServer") == 0) yogaCubic = st;
+            }
+            NM_V2_NOTE_UNSUPPORTED(yogaCubic ? "cubic filtering approximated by linear" :
+                                               "cubic filtering approximated by nearest");
+        }
+        sp.min_filter = (yogaMin == MTLSamplerMinMagFilterLinear || (yogaCubic && yogaMin == 2u))
+            ? NM_A740_FILTER_LINEAR : NM_A740_FILTER_NEAREST;
+        sp.mag_filter = (yogaMag == MTLSamplerMinMagFilterLinear || (yogaCubic && yogaMag == 2u))
+            ? NM_A740_FILTER_LINEAR : NM_A740_FILTER_NEAREST;''')
+    anchor = '''    s->_params = sp;
+    s->_hasParams = YES;'''
+    replace_once(objc, anchor, '''    if (yogaCubic) yoga_ws_once(yogaCubic->_acceleratorPort, 20u);
+''' + anchor)
     replace_once(objc, '''        sp.addr_s = nm_v2_map_sampler_addr(descriptor.sAddressMode);
         sp.addr_t = nm_v2_map_sampler_addr(descriptor.tAddressMode);
         sp.addr_r = nm_v2_map_sampler_addr(descriptor.rAddressMode);''', '''
@@ -266,8 +299,46 @@ static void yoga_ws_once(io_service_t port, uint32_t milestone) {
 ''' + anchor)
 
 
+def patch_yoga_air_progress(objc: Path) -> None:
+    """Observe verified AIR cache results after lookup and outside the compiler lock."""
+    anchor = '        if (!cacheHit && haveKey && seedPack) {'
+    replace_once(objc, anchor, '''        const bool yogaDiskHit = cacheHit;
+        uint32_t yogaStoreMarker = 0u;
+''' + anchor)
+    replace_once(objc, '                    (void)nm_air_cache_store(cacheDir, &cacheKey, &compiled);',
+                 '''                    const auto result = nm_air_cache_store(cacheDir, &cacheKey, &compiled);
+                    // HIT on store means a competing temp-file writer, not a validated load.
+                    if (result == NM_AIR_CACHE_STORED) yogaStoreMarker = 17u;
+                    else if (result < 0) yogaStoreMarker = 18u;''')
+    anchor = '''#else
+        const char *cacheOnlyEnv = getenv("NATIVE_METAL_AIR_CACHE_ONLY");'''
+    replace_once(objc, anchor, '''        if (TARGET_OS_OSX && cacheChipId == NM_ADRENO_X185_CHIP_ID) {
+            const char *prog = getprogname();
+            if (prog && strcmp(prog, "WindowServer") == 0) {
+                const auto port = st->_acceleratorPort;
+                if (!cacheDir) yoga_ws_once(port, 19u);
+                if (cacheHit) yoga_ws_once(port, yogaDiskHit ? 14u : 15u);
+                else if (ast == NM_AIR_OK) yoga_ws_once(port, 16u);
+                if (yogaStoreMarker) yoga_ws_once(port, yogaStoreMarker);
+            }
+        }
+''' + anchor)
+
+
 def patch_yoga_plugin_progress(objc: Path) -> None:
     """Record what ran in the actual NativeMetal accelerator initializer."""
+    # Reuse periodic snapshots after successful commits. These counts only
+    # advance on writer.finish() success. fb.sysmem_demoted is speculative.
+    anchor = '''            nm_pm4_a740_get_pass_emit_stats(&ps);
+            nm_pm4_a740_get_fb_guard_stats(&fb);'''
+    replace_once(objc, anchor, anchor + '''
+            if (TARGET_OS_OSX && self->_devInfo.chip_id == NM_ADRENO_X185_CHIP_ID) {
+                const char *prog = getprogname();
+                if (prog && strcmp(prog, "WindowServer") == 0) {
+                    if (ps.gmem_emitted) yoga_ws_once(self->_acceleratorPort, 21u);
+                    if (ps.sysmem_emitted) yoga_ws_once(self->_acceleratorPort, 22u);
+                }
+            }''')
     header = '@implementation NativeAdrenoMetalDevice\n\n'
     method = '- (instancetype)initWithAcceleratorPort:(io_service_t)port {'
     helper = '''static void yoga_plugin_progress(io_service_t port, uint32_t milestone) {
@@ -538,12 +609,15 @@ def patch_nativemetal_for_x185(nm: Path) -> None:
             raise SystemExit(f'Expected 10 chip_id checks in {emitter_path}, found {em_count}')
         emitter_path.write_text(em_text.replace(em_old, em_new))
         print(f'Patched {em_count} A740_GEN2 chip_id checks in emitter.cpp', flush=True)
+    import runpy
+    runpy.run_path(str(Path(__file__).resolve().parents[1] / 'scripts/yoga_render_mode.py'))['patch_emitter'](emitter_path)
     patch_yoga_presentation(nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm')
     patch_yoga_planes(nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm')
     patch_yoga_handoff(nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm')
     patch_yoga_plugin_progress(nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm')
     patch_yoga_sampler(nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm')
     patch_yoga_imageblock(nm)
+    patch_yoga_air_progress(nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm')
     # Keep extended XR disabled: our BGR10A2 compatibility target is UNORM.
     # Select the A8 view only on the second plane of a verified b3a8 surface.
     replace_once(
@@ -867,6 +941,9 @@ def main():
         'heap_color_policy': 'upstream-gpu-ordered-alias-init',
         'imageblock': 'x185-active-lane-stride-yib2',
         'windowserver_apple4': 'disabled-on-macos-x185',
+        'windowserver_cubic': 'x185-dynamic-linear-fallback-aniso1',
+        'windowserver_air_markers': [14, 15, 16, 17, 18, 19],
+        'windowserver_pass_markers': {'gmem_encoded': 21, 'sysmem_encoded': 22},
         'presentation': 'yoga-gop-linear-no-ca-hooks',
         'mesa_compiler_commit': pins['mesa']['commit'],
         'chip_id': '0x43050c01',
