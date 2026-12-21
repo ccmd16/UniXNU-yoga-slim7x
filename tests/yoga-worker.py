@@ -69,28 +69,10 @@ extern "C" {
 }
 using display_test::yoga_xr10_copy_observed;
 """)
-    test = work / "test"
-    log = work / "snapshot.bin"
-    compile_host = [os.environ.get("CXX", "c++"), "-std=c++17", "-Wall", "-Werror",
-                    "-I", str(work), "-I", str(usb), str(root / "tests/yoga-worker.cpp")]
-    subprocess.run([*compile_host, "-o", str(test)], check=True)
-    subprocess.run([str(test), "--pending"], timeout=15, check=True)
-    bot = work / "bot"
-    sources = [usb / "usb_msc.c", usb / "xhci.c"]
-    if platform.machine().lower() not in ("arm64", "aarch64"):
-        # No hardware is present. Mask only the two ARM instruction strings.
-        for src in sources:
-            text = src.read_text().replace('"yield"', '""').replace('"dsb sy"', '""')
-            (work / src.name).write_text(text)
-        sources = [work / src.name for src in sources]
-    subprocess.run([os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Werror", "-I", str(usb),
-                    root / "tests/yoga-worker-bot.c", *sources, "-o", bot], check=True)
-    subprocess.run([bot], timeout=15, check=True)
-    print("PASS: BOT timeouts preserve pending TRBs, DMA, tags and cache hits across log and journal attempts")
-    # Use a different translation unit, like the real native archive: actual
-    # ld64 has to replace both weak definitions with their strong variants.
-    override = work / "kbd-override.cpp"
-    override.write_text("""
+    # Both Mach-O executables must resolve the writer's GPU imports.
+    # Link the same provider in both, with sampling enabled only on request.
+    gpu = work / "gpu-override.cpp"
+    gpu.write_text("""
 #include <stdint.h>
 #include <stdlib.h>
 #include "YogaGpuSample.h"
@@ -113,6 +95,31 @@ extern "C" bool yoga_gpu_sample(yoga::GpuSample *out) {
     out->publisherReady = out->publisherSample = true;
     return true;
 }
+""")
+    test = work / "test"
+    log = work / "snapshot.bin"
+    compile_host = [os.environ.get("CXX", "c++"), "-std=c++17", "-Wall", "-Werror",
+                    "-I", str(work), "-I", str(usb), str(root / "tests/yoga-worker.cpp"), str(gpu)]
+    subprocess.run([*compile_host, "-o", str(test)], check=True)
+    subprocess.run([str(test), "--pending"], timeout=15, check=True)
+    bot = work / "bot"
+    sources = [usb / "usb_msc.c", usb / "xhci.c"]
+    if platform.machine().lower() not in ("arm64", "aarch64"):
+        # No hardware is present. Mask only the two ARM instruction strings.
+        for src in sources:
+            text = src.read_text().replace('"yield"', '""').replace('"dsb sy"', '""')
+            (work / src.name).write_text(text)
+        sources = [work / src.name for src in sources]
+    subprocess.run([os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Werror", "-I", str(usb),
+                    root / "tests/yoga-worker-bot.c", *sources, "-o", bot], check=True)
+    subprocess.run([bot], timeout=15, check=True)
+    print("PASS: BOT timeouts preserve pending TRBs, DMA, tags and cache hits across log and journal attempts")
+    # Keep keyboard overrides separate so only the second binary replaces
+    # the worker's weak keyboard and input hooks.
+    override = work / "kbd-override.cpp"
+    override.write_text("""
+#include <stdint.h>
+#include <stdlib.h>
 static unsigned calls;
 extern "C" uint64_t yoga_kbd_snapshot() { if(getenv("YOGA_TEST_ATTACH")) return 0x105u; return (3ull << 32) | (getenv("YOGA_TEST_RETIRED") ? (33u | (21u << 16)) : 32u); }
 extern "C" uint64_t yoga_input_pair_snapshot() {
@@ -248,6 +255,8 @@ extern "C" unsigned test_yoga_bootstrap_count() { return calls; }
     assert b" ykb_state=33 ykb_frames=3 ytp_frames=17 yinput_endpoint=2 ykb_why=21 yinput_denial=13" in history
     assert b" ytp_ptp=4095/1/3/4/5/0 ytp_sw=3 " in history
     assert b" data_shape=123456/291123/1432100 " in history
+    no_sample = os.environ.copy()
+    no_sample.pop("YOGA_TEST_GPU_SAMPLE", None)
     for mode, expected in enumerate((None, b"hid=map_failed", b"hid=read_failed hid_esr=101",
                                      b"hid_fifo_disable=5 hid_check=fifo_disabled hid_reg=100 hid_raw=5",
                                      b"hid_fifo_disable=0 hid_check=idle",
@@ -261,10 +270,12 @@ extern "C" unsigned test_yoga_bootstrap_count() { return calls; }
                                      b"hid_lab=line_low hid_irqmask=0 hid_scl=5255192 hid_ios=1",
                                      b"hid_lab=read_fault hid_lab_reg=1556 hid_esr=101",
                                      None, b"hid_lab=base_gate")):
-        output = subprocess.check_output([str(test), str(log), str(mode)], timeout=15)
+        output = subprocess.check_output([str(test), str(log), str(mode)], timeout=15, env=no_sample)
         assert b"Yoga sampler: report=46 complete" in output
         _, _, text = read_log(log.read_bytes())
         early = next(row for row in text.splitlines() if b"Yoga writer: tick=5 " in row)
+        assert b" gpu_addon=5/" in early
+        assert b" gpu_reg=" not in text and b" gpu_submit=" not in text
         assert b" ykb_state=" not in text and b" ykb_frames=" not in text
         assert b" ykb_tlmm=" not in text
         assert b" data_shape=" not in text
