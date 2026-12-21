@@ -399,6 +399,10 @@ int main(int argc, char **argv) {
     mockNowUs=savedUs;
     storage.buffer = dma;
     logBlocks = kFileBlocks;
+    // This fixture skips yoga_bootlog_start(). Give the long-running writer
+    // the same zeroed tail before publishing ready, even for synthetic media.
+    captureTail = static_cast<uint8_t *>(IOMallocZero(kLogBytes - kEarlyBytes));
+    assert(captureTail);
     ready = true;
     static uint8_t stage[kChunkBytes];
     transfer = stage;
@@ -460,4 +464,6 @@ int main(int argc, char **argv) {
     FILE *out = fopen(argv[1], "wb");
     assert(out && fwrite(media, 1, sizeof(media), out) == sizeof(media));
     assert(fclose(out) == 0);
+    assert(!earlyDropped);
+    IOFree(captureTail, kLogBytes - kEarlyBytes);
 }

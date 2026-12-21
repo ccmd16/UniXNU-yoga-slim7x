@@ -8,6 +8,7 @@ using namespace yoga::dcvs;
 Limits limits;
 uint32_t maxOpp, sequence;
 uint32_t telemetry[7];
+uint32_t thermal[6];
 
 Limits readLimits() {
     uint32_t word = 0;
@@ -100,28 +101,48 @@ void run(void *, wait_result_t) {
     Governor governor;
     ThermalHistory history;
     governor.state = __atomic_load_n(&telemetry[0], __ATOMIC_ACQUIRE);
-    auto *tm = mapRange(0x0c274000u, 4096, kIOMapInhibitCache, kIOMapReadOnly);
-    if (tm && ready() && !gpuFault() &&
+    auto *tm = mapRange(tmBase, 4096, kIOMapInhibitCache, kIOMapReadOnly);
+    auto *srot = mapRange(srotBase, 4096, kIOMapInhibitCache, kIOMapReadOnly);
+    if (tm && srot && ready() && !gpuFault() &&
         startCounter(readWord, [](uint32_t dw, uint32_t value) {
             return !yoga_halting() && !ringWrite(nullptr, dw, value);
         })) {
         auto *base = reinterpret_cast<const volatile uint32_t *>(tm->getVirtualAddress());
+        auto *control = reinterpret_cast<const volatile uint32_t *>(srot->getVirtualAddress());
+        auto readSensor = [&](uint32_t addr, uint32_t &value) {
+            if (addr != srotBase + 4 && (addr - tmBase >= 4096u || (addr & 3u))) return false;
+            auto *reg = addr == srotBase + 4 ? control + 1 : base + (addr - tmBase)/4;
+            uint64_t esr = 0;
+            if (yoga_safe_mmio_rd32(reg, &value, &esr) && value != UINT32_MAX) return true;
+            IOLog("Yoga GPU TSENS unavailable addr=%x esr=%llx\n", addr,
+                  static_cast<unsigned long long>(esr));
+            return false;
+        };
         governor.state |= Worker;
         while (!yoga_halting()) {
             uint32_t ticks = 0;
             const bool valid = ready() && busyCounter(readWord, ticks);
             const uint64_t now = ringNow(nullptr);
-            const uint32_t dc = temperature([&](uint32_t off, uint32_t &value) {
-                uint64_t esr = 0;
-                return yoga_safe_mmio_rd32(base + off/4, &value, &esr);
-            }, history, now);
+            // Do not repeatedly fault on a protected page while trying to
+            // recover a missing floor ACK. A clear VALID bit is recoverable.
+            const uint32_t dc = (history.flags & ReadError) ? 0 :
+                temperature(readSensor, [](unsigned us) { IODelay(us); }, history, now);
+            if (history.flags & ReadError) governor.state |= Frozen | Unavailable;
+            const uint32_t sample[] = {history.flags, history.mask, history.peak,
+                                       history.ageMs, history.accepted, history.rejected};
+            for (unsigned i = 0; i < 6; ++i)
+                __atomic_store_n(&thermal[i], sample[i], __ATOMIC_RELAXED);
             governor.step(now, valid, ticks, dc);
             if ((governor.state & Frozen) && !(governor.state & Uncertain)) break;
             IOSleep(governor.failures >= 3 ? 250 : 10);
         }
         governor.state &= ~Worker;
-    } else governor.state |= Unavailable;
+    } else {
+        governor.state |= Unavailable;
+        if (!tm || !srot) __atomic_store_n(&thermal[0], uint32_t(ReadError), __ATOMIC_RELEASE);
+    }
     governor.publish(0, 0, 0, 1);
+    if (srot) srot->release();
     if (tm) tm->release();
     thread_terminate(current_thread());
 }

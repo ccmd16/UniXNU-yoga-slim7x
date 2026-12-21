@@ -36,7 +36,9 @@ extern "C" __attribute__((weak,noinline)) uint64_t yoga_key_arm_snapshot() { ret
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_data_health() { return UINT64_MAX; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_data_shape() { return UINT64_MAX; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_battery_status() { return 0; }
+extern "C" __attribute__((weak,noinline)) void yoga_battery_raw(uint32_t *) {}
 extern "C" __attribute__((weak,noinline)) void yoga_ss0_sample(uint32_t *) {}
+extern "C" __attribute__((weak,noinline)) void yoga_ss0_detail(uint32_t *, uint32_t *) {}
 extern "C" __attribute__((weak,noinline)) uint32_t yoga_isc_errors() { return UINT32_MAX; }
 extern "C" __attribute__((weak,noinline)) uint32_t yoga_input_first_denial() { return 0; }
 extern "C" void yoga_display_sample(yoga::DisplaySample *) __attribute__((weak));
@@ -355,6 +357,7 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
         words(" gpu_hw=", gpu.hardware);
         words(" gpu_power=", gpu.power);
         words(" gpu_dcvs=",gpu.dcvs);
+        words(" gpu_tm=",gpu.tm);
         if (gpu.publisherSample) {
             words(" gpu_submit=", gpu.submission);
             words(" gpu_fence=", gpu.fence);
@@ -506,9 +509,15 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
     const uint32_t batt[]={uint32_t(battery)&255u,uint32_t(battery>>8)&255u,
         uint32_t(battery>>16)&3u,uint32_t(battery>>24)&255u,uint32_t(battery>>32)};
     words(" batt=",batt);
-    uint32_t mouse[8]{};
+    uint32_t raw[16]{};
+    yoga_battery_raw(raw);
+    words(" braw=",raw);
+    uint32_t mouse[8]{}, dma[8]{}, hub[8]{};
     yoga_ss0_sample(mouse);
+    yoga_ss0_detail(dma,hub);
     words(" ss0_mouse=",mouse);
+    words(" ss0_dma=",dma);
+    words(" ss0_hub=",hub);
     uint64_t census = 0;
     const uint64_t masks=yogaMediaCensus();
     const uint64_t failuresByMedia=yogaMediaFailures();

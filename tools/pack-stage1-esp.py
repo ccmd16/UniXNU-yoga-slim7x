@@ -256,6 +256,7 @@ def native_driver_receipt(linked):
                      "_yoga_mdss_reserved_slots", "_native_legacy_display_late_probe",
                      "_yoga_halting","_yoga_halt_event","_yoga_backlight_properties",
                      "_yoga_battery_start","_yoga_battery_status","_yoga_ss0_start","_yoga_ss0_sample",
+                     "_yoga_battery_raw","_yoga_ss0_detail",
                      "_yoga_mouse_open","_yoga_mouse_emit","_yoga_mouse_close"}
     if (linked.get("paired_dispatch_verified") is not True or
             linked.get("gpio67_imports") != sorted(irq) or

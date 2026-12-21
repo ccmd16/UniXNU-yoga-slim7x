@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Host-only regression. Pass a pristine NativeMetal checkout at NATIVEMETAL_PIN."""
 from pathlib import Path
+import hashlib
 import os
 import runpy
 import shutil
@@ -336,10 +337,15 @@ int main(int argc, char **argv) {
     fixture = Path(__file__).with_name('yoga-metal-blit.cpp').resolve()
     blit = [*cxx, '-O0', '-Icpp/pm4-a740/tests', '-pthread', fixture]
     subprocess.run([*blit, *[p for p in root.glob('*.o') if p.name != 'check.o'],
-                    '-o', 'blit144'], cwd=root, check=True)
+                    '-o', 'blit145'], cwd=root, check=True)
     old_pm = source/'cpp/pm4-a740'
-    old_sources = [pm/p if p == 'src/emitter.cpp' else old_pm/p for p in builder['PM4_SOURCES']]
-    subprocess.run([blit[0], '-I'+str(old_pm/'include'), '-DYOGA_BASELINE', *blit[1:],
+    # Freeze the shared emitter to the output of bd6880e8, so an unrelated
+    # emitter change cannot silently alter both sides of the comparison.
+    emitter = pm/'src/emitter.cpp'
+    assert hashlib.sha256(emitter.read_text().encode()).hexdigest() == (
+        '6efc5d97b15f55f0a1b2667a69a8414d033787baa54f4f4c92bacd0d540cd831')
+    old_sources = [emitter if p == 'src/emitter.cpp' else old_pm/p for p in builder['PM4_SOURCES']]
+    subprocess.run([blit[0], '-I'+str(old_pm/'include'), *blit[1:],
                     *old_sources, '-o', 'blit143'], cwd=root, check=True)
     subprocess.run([*cxx, '-DNDEBUG', '-Werror', '-c', baseline], cwd=root, check=True)
     for emitter, exe in [('baseline.o', 'reference'), ('emitter.o', 'check')]:
@@ -350,25 +356,21 @@ int main(int argc, char **argv) {
     def blits(exe, controls):
         data = subprocess.check_output([*run[:-1], root/exe], cwd=root,
                                        env={**env, **controls}, text=True)
+        assert len(data.splitlines()) == 12
         return {key: (target, ordered, stream)
                 for key, target, ordered, stream in (line.split() for line in data.splitlines())}
 
     for controls in ({}, {'NATIVE_METAL_DISABLE_FAST_SYNC':'1'}, {'NATIVE_METAL_SPLIT_ALL_BARRIERS':'1'},
                      {'NATIVE_METAL_DISABLE_FAST_SUBMIT_END':'1'}):
-        before, after = blits('blit143', controls), blits('blit144', controls)
+        before, after = blits('blit143', controls), blits('blit145', controls)
         assert len(before) == 12 and before.keys() == after.keys()
         targets = {k for k, (target, _, _) in before.items() if target == '1'}
-        assert len(targets) == 5
-        for k in before:
-            assert before[k][2] == after[k][2], (k, controls)
-            if k in targets:
-                assert after[k][:2] == ('1', '1'), (k, controls)
-            else:
-                assert before[k] == after[k]
-        missing = sorted(k for k in targets if before[k][1] == '0')
+        assert targets == {'43050c01-' + label for label in ('read', 'write', 'split', 'final', 'prior')}
+        for key in before:
+            assert before[key] == after[key], (key, controls)
         if not controls:
-            assert '43050c01-read' in missing and '43050c01-write' in missing, missing
-        print('PASS blit', controls or 'default', '5 ordered, 7 identical controls; #143 missing:', missing)
+            assert all(before[key][1] == '0' for key in targets)
+        print('PASS blit', controls or 'default', '5 targets and 7 controls match #143 including all IB tails')
 
     def routes(exe, controls):
         data = subprocess.check_output([*run[:-1], root/exe, '--routes'], cwd=root,

@@ -136,7 +136,7 @@ struct BootInput {
 // Choose an alternate-zero HID boot interface without guessing endpoints or
 // treating a hub or a signed-in device as a keyboard. This only consumes the
 // configuration descriptor returned by normal USB control enumeration.
-inline bool usbBootInput(const uint8_t *config, size_t n, BootInput &out) {
+inline bool usbBootInput(const uint8_t *config, size_t n, BootInput &out, uint8_t wanted=0) {
     if (!config || n < 9 || config[0] != 9 || config[1] != 2 ||
         little16(config+2) != n || !config[4] || !config[5]) return false;
     bool candidate = false, hasHid = false, found = false;
@@ -149,7 +149,7 @@ inline bool usbBootInput(const uint8_t *config, size_t n, BootInput &out) {
         if (d[1] == 4) {
             if (d[0] != 9) return false;
             number=d[2]; protocol=d[7]; hasHid=false;
-            candidate=d[3]==0 && d[4]!=0 && d[5]==3 && d[6]==1 &&
+            candidate=(!wanted || protocol==wanted) && d[3]==0 && d[4]!=0 && d[5]==3 && d[6]==1 &&
                       (protocol==BootInput::Keyboard || protocol==BootInput::Mouse);
         } else if (d[1] == 0x21 && candidate) {
             // USB HID descriptor: at least one full subordinate descriptor and

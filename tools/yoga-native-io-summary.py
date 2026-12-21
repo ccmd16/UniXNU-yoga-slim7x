@@ -38,6 +38,7 @@ INTF5 = "NotStarted Probe Write Verify Calibrate Ready NoProgress AccessFailed W
 VIG = "NotStarted Takeover Taken Submit Latch Restore LayoutError AccessFailed Timeout".split()
 GPU_BRINGUP = "NotStarted Map CX GMU CB0 SQE CP Submit Publish Published".split()
 GPU_METAL = "NotStarted Family Metaclass Allocate Attach RegisterRequested".split()
+BATTERY_REJECT = "Accepted InfoSize Unit Full StatusSize State Capacity Power".split()
 METAL_MILESTONES = ("init_entered publish_marker_passed device_state_ready device_returned "
                     "apple4_reported imageblock_encoded partial_x partial_y parallel_slice "
                     "parallel_partial_x parallel_partial_y blur_parallel_partial_y apple4_suppressed "
@@ -64,9 +65,10 @@ SIZES = {
     "fb_gate": (32,), "fb_clk": (32, 32), "xr10_retry": (32,)*3,
     "gpu_move": (32,)*3,
     "fb_native": (64,)*6, "gpu_guard": (32,)*5, "gpu_power": (32,)*4,
-    "fb_irq": (32,)*8, "fb_bl": (32,)*5, "gpu_dcvs": (32,)*7,
+    "fb_irq": (32,)*8, "fb_bl": (32,)*5, "gpu_dcvs": (32,)*7, "gpu_tm": (32,)*6,
     "fb_pace": (32,)*5,
     "ss0_mouse": (32,)*8, "batt": (8,8,2,8,32),
+    "ss0_dma": (32,)*8, "ss0_hub": (32,)*8, "braw": (32,)*16,
     "fb_pulse": (32,)*2, "fb_wash": (32,)*5,
     "gpu_sw": (32,)*3, "gpu_wake": (32,)*4, "gpu_us": (64, 32, 32),
     "gpu_reg": (32,)*7, "gpu_selftest": (32,)*3,
@@ -348,7 +350,7 @@ def display(row):
 
 
 def gpu(row):
-    if not any(k in row for k in ("gpu_reg", "gpu_addon", "gpu_power", "gpu_plugin")):
+    if not any(k in row for k in ("gpu_reg", "gpu_addon", "gpu_power", "gpu_plugin", "gpu_dcvs", "gpu_tm")):
         return None
     reg = named(row.get("gpu_reg"), "bringup_stage bringup_status service_state accelerator_stage "
                                     "accelerator_status family_status accelerator_state")
@@ -379,7 +381,18 @@ def gpu(row):
         for key in ("cp_interrupt_status", "cp_hw_fault"):
             if not hardware["cp_error_irqs"] or hardware[key] == 0xffffffff:
                 hardware[key] = None
-    return dict(registration=reg, addon=addon, plugin=plugin, hardware=hardware, fences=fences,
+    tm = named(row.get("gpu_tm"), "flags valid_mask peak_dC age_ms accepted rejected")
+    if tm:
+        flags = tm["flags"]
+        tm["status"] = [name for bit, name in enumerate(
+            ("TRDY0", "ReadError", "InvalidChannel", "OutOfRange", "StaleScan", "Retried", "Disabled", "TRDY3"))
+            if flags & (1 << bit)]
+        if flags & 64:
+            tm.update(controller_enabled=bool(flags & 256), controller_reset=bool(flags & 512),
+                      enabled_mask=((flags >> 16) & 255) << 5)
+        if tm["age_ms"] == 0xffffffff:
+            tm["age_ms"] = None
+    return dict(registration=reg, addon=addon, plugin=plugin, hardware=hardware, fences=fences, tm=tm,
                 dcvs=named(row.get("gpu_dcvs"),"flags busy_pct peak_dC cap_khz peak_ack_khz changes failures"),
                 power=named(row.get("gpu_power"), "ack_gx_khz ack_peak_kBps cp_cycles_lo sample_us_lo"),
                 selftest=named(row.get("gpu_selftest"), "stage status fence"),
@@ -581,6 +594,21 @@ def battery(row):
     if result and (result["stage"]!=8 or result["percent"]>100 or not result["publications"]):
         result["percent"]=None
         result["power_flags"]=None
+    if "braw" in row:
+        raw = named(row["braw"], "reject rejectedCount infoBytes unit design full designMv cycles "
+                                 "statusBytes state capacity rate mv powerState source deciK")
+        # Empty or contended telemetry is all zero. It cannot prove acceptance.
+        raw["reject_name"] = label(BATTERY_REJECT, raw["reject"]) if any(row["braw"]) else None
+        result = dict(result or {}, raw=raw)
+    return result
+
+
+def mouse(row):
+    result = named(row.get("ss0_mouse"), "stage port speed error attaches packets published disconnects")
+    if "ss0_dma" in row or "ss0_hub" in row:
+        result = dict(result or {},
+                      dma=named(row.get("ss0_dma"), "mode reason bank slot smr fsr offset actual"),
+                      hub=named(row.get("ss0_hub"), "hubs ports scans resets route tt_slot tt_port flags"))
     return result
 
 
@@ -599,7 +627,7 @@ def segment(rows):
         if row.get("fb_mdss",(0,))[0]==18 and "fb_irq" in row:
             last_running=dict(tick=row.get("tick"),us=row["us"],display=display(row),
                 keyboard=keyboard(row),battery=battery(row),adreno=gpu(row),
-                ss0_mouse=row.get("ss0_mouse"))
+                mouse=mouse(row),ss0_mouse=row.get("ss0_mouse"))
         delta = interval(previous, row)
         if delta and "activity" in delta:
             path = delta["activity"]
@@ -628,13 +656,13 @@ def shutdown(payload):
             pending.clear()
             done.clear()
             marks.clear()
-        match=re.fullmatch(rb"Yoga halt: at=(\d{1,20}) op=(\w+) target=(\w{0,48}) id=(\d{1,20}) begin=(\d{1,20}) us=(\d{1,20})",line)
+        match=re.fullmatch(rb"Yoga halt: at=(\d{1,20}) op=([\w-]+) target=(\w{0,48}) id=(\d{1,20}) begin=(\d{1,20}) us=(\d{1,20})",line)
         if not match:
             continue
         at,op,target,identity,begin,us=match.groups()
         event=dict(at=int(at),op=op.decode(),target=target.decode(),id=int(identity),us=int(us))
         key=(op,target,identity)
-        if op in (b'requested',b'platform',b'timeout'):
+        if op in (b'requested',b'platform',b'timeout',b'psci',b'psci-return'):
             marks.append(event)
         elif int(begin):
             if pending.pop((*key,int(begin)),None):
@@ -660,7 +688,7 @@ def summarize(payload):
     return dict(us=row.get("us"), tick=row.get("tick"), boundary=boundary,
                 shutdown=shutdown(payload),
                 battery=battery(row),
-                mouse=named(row.get("ss0_mouse"),"stage port speed error attaches packets published disconnects"),
+                mouse=mouse(row),
                 segment=segment(rows), mdss_log=early, keyboard=keyboard(row), display=display(row), adreno=gpu(row),
                 counters=counts, interval=delta,
                 note="Null is unknown. Balanced totals do not prove all releases reached userspace. "

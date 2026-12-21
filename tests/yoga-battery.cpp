@@ -139,6 +139,8 @@ static void exchange() {
     const auto &s=l.sample;
     assert(s.percent==50 && s.ma==-1000 && s.cycles==24 && s.deciK==3000);
     assert(!s.external && !s.charging && s.remainingMah==4500 && s.maxMah==9000);
+    const uint32_t raw[]={0,0,728,0,77200,69480,7720,24,28,1,34740,8000,8000,2,0,3000};
+    assert(sizeof(raw)==sizeof(l.raw) && !std::memcmp(&l.raw,raw,sizeof(raw)));
     assert(report(Published,Good,1,s)==(1ULL<<32|50u<<8|8));
     assert(report(Stopped,Timeout,1,s)==(1ULL<<32|11u<<24|9));
     bus.consume();
@@ -159,6 +161,7 @@ static void malformed() {
     uint32_t bad[]={32778,1,9};
     bus.post(Link::Data,5,1,bad,sizeof(bad));
     assert(l.step(bus)==Packet && !l.completed);
+    assert(l.raw.reject==InfoSize && l.raw.rejected==1 && !l.raw.info.full);
     l=openChannel();
     bus.post(Link::Continue,5,1,bad,sizeof(bad));
     assert(l.step(bus)==Packet);
@@ -169,20 +172,79 @@ static void malformed() {
     const auto before=bus.writes;
     bus.at(Fake::desc+4)^=8;
     assert(l.step(bus)==Owned && bus.writes==before);
+}
+
+static void measurements() {
     uint32_t p[]={1,10000,8500,0,7720,0,0,0};
-    Info i{}; Sample s{};
-    assert(decodeInfo(p,724,i)==Good);
-    p[2]=0; assert(decodeInfo(p,724,i)==Measurement);
+    Info i{}; Sample s{}; Raw raw{};
+    assert(decodeInfo(p,724,i,raw)==Accepted);
+    p[2]=0; assert(decodeInfo(p,724,i,raw)==Full && !raw.info.full);
+    p[0]=2; assert(decodeInfo(p,724,i,raw)==Unit);
     uint32_t st[]={2,1700,1200,7400,1,2,2940};
-    assert(decodeStatus(st,28,i,s)==Good && s.percent==20 && s.external && s.charging && s.ma==1200);
+    assert(decodeStatus(st,28,i,s,raw)==Accepted && s.percent==20 && s.external && s.charging && s.ma==1200);
+    assert(report(Published,Good,1,s)==(1ULL<<32|3u<<16|20u<<8|8));
     st[1]=0; st[2]=UINT32_MAX;
-    assert(decodeStatus(st,28,i,s)==Good && !s.percent && !s.currentKnown);
-    st[1]=UINT32_MAX; assert(decodeStatus(st,28,i,s)==Measurement);
-    st[1]=1800; st[0]=3; assert(decodeStatus(st,28,i,s)==Measurement);
-    assert(decodeStatus(st,24,i,s)==Packet);
+    assert(decodeStatus(st,28,i,s,raw)==Accepted && !s.percent && !s.currentKnown);
+    st[1]=UINT32_MAX; assert(decodeStatus(st,28,i,s,raw)==Capacity);
+    st[1]=1800; st[0]=3; assert(decodeStatus(st,28,i,s,raw)==State);
+    assert(decodeStatus(st,24,i,s,raw)==StatusSize);
+
+    p[0]=1; p[1]=UINT32_MAX; p[2]=8500; p[4]=0;
+    assert(decodeInfo(p,728,i,raw)==Accepted);
+    st[0]=0; st[1]=8500; st[4]=UINT32_MAX; st[5]=2;
+    assert(decodeStatus(st,28,i,s,raw)==Accepted && s.full && !s.charging && s.external);
+    assert(s.maxMah==8500 && s.remainingMah==8500 && !s.designMah);
+    st[1]=8499;
+    assert(decodeStatus(st,28,i,s,raw)==Accepted && !s.full && s.percent==100);
+    st[5]=UINT32_MAX;
+    assert(decodeStatus(st,28,i,s,raw)==Power);
+    st[4]=2; st[0]=5; st[2]=500;
+    assert(decodeStatus(st,28,i,s,raw)==Accepted && !s.external && s.critical && s.ma==-500);
+    p[0]=0;
+    assert(decodeInfo(p,724,i,raw)==Accepted);
+    st[1]=4250; st[3]=UINT32_MAX;
+    assert(decodeStatus(st,28,i,s,raw)==Accepted && s.percent==50 && !s.mv);
+    assert(!s.currentKnown && !s.maxMah && !s.designMah && !s.remainingMah);
+    st[0]=2; st[2]=7400; st[3]=7400; st[4]=4; st[5]=0;
+    assert(decodeStatus(st,28,i,s,raw)==Accepted && s.charging && s.external && s.ma==1000);
+}
+
+static void recovery() {
+    auto l=openChannel();
+    uint32_t info[184]={32778,1,9,0,77000,0,1,0,0,0,27};
+    info[3+17]=0xdeadbeef; // first model word must never reach diagnostics
+    auto sendInfo=[&]() {
+        bus.post(Link::Reuse,5,17);
+        bus.post(Link::Data,5,1,info,sizeof(info));
+        return l.step(bus);
+    };
+    auto retry=[&]() {
+        bus.consume();
+        for (int n=0;n<50;++n) assert(l.step(bus)==Good);
+        bus.expectRequest(infoOp);
+    };
+    assert(sendInfo()==Good && l.raw.reject==Full && !l.completed && !l.expected);
+    const uint32_t raw[]={Full,1,724,0,77000,0,0,27,0,0,0,0,0,0,0,0};
+    assert(!std::memcmp(&l.raw,raw,sizeof(raw)));
+    retry();
+    info[5]=70000;
+    assert(sendInfo()==Good && l.expected==statusOp);
+    bus.consume();
+    uint32_t status[]={32778,1,1,1,35000,8000,8000,2,0,3000};
+    bus.post(Link::Reuse,5,17);
+    bus.post(Link::Data,5,1,status,sizeof(status));
+    assert(l.step(bus)==Good && l.completed==1 && !l.failures && l.raw.rejected==1);
+    assert(l.sample.percent==50 && l.sample.ma==-1000 && !l.sample.maxMah);
+    info[5]=UINT32_MAX;
+    for (int n=1;n<=3;++n) {
+        retry();
+        assert(sendInfo()==(n==3 ? Measurement : Good));
+        assert(l.completed==1 && l.raw.reject==Full && !l.raw.statusBytes && !l.raw.capacity);
+    }
+    assert(l.raw.rejected==4);
 }
 
 int main() {
-    gates(); exchange(); malformed();
-    std::puts("Yoga battery: SMEM ownership, GLINK framing, battmgr measurements and expiry passed");
+    gates(); exchange(); malformed(); measurements(); recovery();
+    std::puts("Yoga battery: SMEM ownership, GLINK framing, measurements, redaction, retry and expiry passed");
 }

@@ -15,12 +15,12 @@ Native **macOS 27.3 (`26C5035r`, arm64e, EL1 4 KiB XNU)** bring-up repository fo
 
 ## Current evidence
 
-[Run #143](docs/yoga-143-review.md) confirmed 3,779 dual-VIG CB4 latches
-and zero GOP copies, with real GPIO67 IRQs and precision touchpad input.
-The GPU requested 300 MHz and shutdown timed out. The next build adds
-load-based GPU votes, INTF5 IRQs, blit completion barriers, shutdown timing,
-an independent SS0 boot mouse, manual backlight and battery reporting.
-Post-#143 changes — Hardware: NOT RUN.
+[Run #144](docs/yoga-144-review.md) recorded 4,159 CB4 latches, hardware
+VSync and zero GOP copies. Icons regressed, GPU thermal data was absent,
+SS0 and battery admission failed and the platform restart timed out.
+The next build removes the blit tail, checks TSENS channel validity and
+adds SS0 dock routing, PMIC diagnostics and board PSCI dispatch.
+Post-#144 changes — Hardware: NOT RUN.
 
 [Yoga #130 review, upstream choices and offline reproduction](docs/yoga-130-review.md)
 covers the external-root desktop, lost keyboard releases, XR10 corruption and the remaining MDSS handoff.

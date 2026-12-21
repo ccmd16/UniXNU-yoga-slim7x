@@ -18,6 +18,7 @@ PRODUCERS = {"_yoga_adreno_capture", "_yoga_adreno_retirement", "_yoga_gpu_live_
 ENTRIES = IRQ | {
     "_yoga_halting","_yoga_halt_event","_yoga_backlight_properties",
     "_yoga_battery_start","_yoga_battery_status","_yoga_ss0_start","_yoga_ss0_sample",
+    "_yoga_battery_raw","_yoga_ss0_detail",
     "_yoga_mouse_open","_yoga_mouse_emit","_yoga_mouse_close",
     "_yoga_cdc_start", "_yoga_live_status", "_qdwc3_poll", "_qdwc3_write",
     "_yoga_mdss_reserved_slots", "_yoga_mdss_status", "_native_legacy_display_late_probe",
@@ -135,6 +136,8 @@ def self_test():
              (1,"native_driver_entries",sorted(ENTRIES-{"_yoga_mouse_emit"})),
              (1,"native_driver_entries",sorted(ENTRIES-{"_yoga_ss0_start"})),
              (1,"native_driver_entries",sorted(ENTRIES-{"_yoga_battery_status"})),
+             (1,"native_driver_entries",sorted(ENTRIES-{"_yoga_battery_raw"})),
+             (1,"native_driver_entries",sorted(ENTRIES-{"_yoga_ss0_detail"})),
              (1,"native_driver_entries",sorted(ENTRIES-{"_yoga_backlight_properties"})),
              (1,"native_driver_entries",sorted(ENTRIES-{"_qdwc3_poll"})),
              (1,"producer_entries",sorted(PRODUCERS)[:-1]), (1,"producer_entries",sorted(PRODUCERS)[1:]),

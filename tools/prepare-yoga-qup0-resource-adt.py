@@ -49,7 +49,8 @@ SS0_VIEWS = ((0x0a600000, 0x8000), (0x0a60c000, 0x1000), (0x139000, 0x1000))
 def mouse_properties():
     return [("name",SS0_NAME), ("compatible",b"lenovo,83ed-ss0-mouse\0"),
             ("device_type",SS0_NAME), ("ss0-windows",pairs(SS0_VIEWS)),
-            ("ss0-sid",pack("<I",0x1420))]
+            ("ss0-sid",pack("<I",0x1420)),
+            ("ss0-dma",pack("<4I",0x15000000,0x1420,0x40000000,256*1024))]
 
 def pairs(windows):
     return b"".join(pack("<2Q", *w) for w in windows)
@@ -172,7 +173,7 @@ def plan(data, *, relative_pointer=False, mdss=False, native_irq=False):
     for existing_nub in entries(root):
         p=existing_nub.props
         if mouse:
-            need("ss0-windows" not in p and "ss0-sid" not in p and
+            need("ss0-windows" not in p and "ss0-sid" not in p and "ss0-dma" not in p and
                  p["name"].data != SS0_NAME, "duplicate SS0 provider")
             if "reg" in p and len(p["reg"].data)%16==0:
                 for i in range(0,len(p["reg"].data),16):

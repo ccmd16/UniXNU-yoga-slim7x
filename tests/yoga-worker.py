@@ -101,6 +101,7 @@ extern "C" bool yoga_gpu_sample(yoga::GpuSample *out) {
     for (auto &n:out->hardware) n=UINT32_MAX;
     for (auto &n:out->power) n=UINT32_MAX;
     for (auto &n:out->dcvs) n=UINT32_MAX;
+    for (auto &n:out->tm) n=UINT32_MAX;
     out->registration[2] = 2;
     out->publisherReady = out->publisherSample = true;
     return true;
@@ -131,6 +132,21 @@ extern "C" bool yoga_gpu_sample(yoga::GpuSample *out) {
 #include <stdint.h>
 #include <stdlib.h>
 static unsigned calls;
+extern "C" uint64_t yoga_battery_status() {
+    return getenv("YOGA_TEST_GPU_SAMPLE") ? UINT64_MAX : 0;
+}
+extern "C" void yoga_ss0_sample(uint32_t *mouse) {
+    if (getenv("YOGA_TEST_GPU_SAMPLE"))
+        for (unsigned i=0; i<8; ++i) mouse[i]=UINT32_MAX;
+}
+extern "C" void yoga_battery_raw(uint32_t *out) {
+    if (!getenv("YOGA_TEST_GPU_SAMPLE")) return;
+    for (unsigned i=0; i<16; ++i) out[i]=UINT32_MAX;
+}
+extern "C" void yoga_ss0_detail(uint32_t *dma,uint32_t *hub) {
+    if (!getenv("YOGA_TEST_GPU_SAMPLE")) return;
+    for (unsigned i=0; i<8; ++i) dma[i]=hub[i]=UINT32_MAX;
+}
 extern "C" uint64_t yoga_kbd_snapshot() { if(getenv("YOGA_TEST_ATTACH")) return 0x105u; return (3ull << 32) | (getenv("YOGA_TEST_RETIRED") ? (33u | (21u << 16)) : 32u); }
 extern "C" uint64_t yoga_input_pair_snapshot() {
     if(getenv("YOGA_TEST_ATTACH")) return 2ull << 32;
@@ -191,6 +207,9 @@ extern "C" unsigned test_yoga_bootstrap_count() { return calls; }
     assert summarize(wide+b"\n")["keyboard"]["up"] == 2
     decoded = summarize(wide+b"\n")
     assert decoded["adreno"]["dcvs"]["changes"] == 2**32-1
+    assert decoded["adreno"]["tm"]["rejected"] == 2**32-1
+    assert decoded["battery"]["raw"]["deciK"] == 2**32-1
+    assert decoded["mouse"]["dma"]["actual"] == decoded["mouse"]["hub"]["flags"] == 2**32-1
     assert decoded["display"]["vblank"]["irqs"] == 2**32-1
     assert decoded["display"]["backlight"]["maximum"] == 2**32-1
     halt = summarize(wide+b"\n"+subprocess.check_output([str(with_keyboard),"--halt"]))["shutdown"]
@@ -270,8 +289,12 @@ extern "C" unsigned test_yoga_bootstrap_count() { return calls; }
     assert b" ykb_why=" not in failed_payload
     stopped = work / "kbd-retired.bin"
     subprocess.run([str(with_keyboard), str(stopped), "0"], timeout=15, check=True,
-                   capture_output=True, env={**os.environ, "YOGA_TEST_RETIRED": "1"})
+                   capture_output=True, env={**os.environ, "YOGA_TEST_RETIRED": "1", "YOGA_TEST_GPU_SAMPLE": "1"})
     _, _, history = read_log(stopped.read_bytes())
+    assert len(history) > 256 * 1024 and b"record_omitted=" not in history
+    tail = summarize(history)
+    assert tail["tick"] == 240 and tail["mouse"]["hub"]["flags"] == 2**32-1
+    assert tail["adreno"]["tm"]["accepted"] == tail["battery"]["raw"]["cycles"] == 2**32-1
     assert b" ytp_frames=" not in strong and b" yinput_denial=" not in strong
     assert b" ykb_state=33 ykb_frames=3 ytp_frames=17 yinput_endpoint=2 ykb_why=21 yinput_denial=13" in history
     assert b" ytp_ptp=4095/1/3/4/5/0 ytp_sw=3 " in history

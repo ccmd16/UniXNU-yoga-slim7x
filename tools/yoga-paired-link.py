@@ -188,6 +188,7 @@ def verify(data, record, audit, plan):
                           "_yoga_safe_mmio_wr32","_native_legacy_display_late_probe",
                           "_yoga_halting","_yoga_halt_event","_yoga_backlight_properties",
                           "_yoga_battery_start","_yoga_battery_status","_yoga_ss0_start","_yoga_ss0_sample",
+                          "_yoga_battery_raw","_yoga_ss0_detail",
                           "_yoga_mouse_open","_yoga_mouse_emit","_yoga_mouse_close"}
     producers={"_yoga_adreno_capture","_yoga_adreno_retirement","_yoga_gpu_live_is_active"}
     compiled=link["macho_names"](data,mach["select"](data,kernel),production|producers,strong=True)

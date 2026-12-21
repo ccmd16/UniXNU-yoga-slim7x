@@ -1200,6 +1200,8 @@ extern "C" bool yoga_gpu_sample(yoga::GpuSample *out) {
     out->hardware[6] = __atomic_load_n(&gResetPulses, __ATOMIC_RELAXED);
     for (unsigned i = 0; i < 7; ++i)
         out->dcvs[i] = __atomic_load_n(&gpuPower::telemetry[i], __ATOMIC_ACQUIRE);
+    for (unsigned i = 0; i < 6; ++i)
+        out->tm[i] = __atomic_load_n(&gpuPower::thermal[i], __ATOMIC_ACQUIRE);
     const uint64_t ack = __atomic_load_n(&gAckPower, __ATOMIC_ACQUIRE);
     out->power[0] = uint32_t(ack);
     out->power[1] = uint32_t(ack >> 32);

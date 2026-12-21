@@ -162,6 +162,18 @@ def check_patches(root):
     patch = builder['patch_nativemetal_for_x185']
     patch(root)
     patched = (root/objc).read_text()
+    assert 'yoga_pm4_blit_published' not in patched and 'yoga_ws_once(self->_acceleratorPort, 23u)' not in patched
+    # A reused #144 tree may still have the plugin marker after the writer
+    # was restored. It must neither require the old symbol nor emit event 23.
+    include = '#include "YogaMetalOrder.h"'
+    marker = '                    if (ps.sysmem_emitted) yoga_ws_once(self->_acceleratorPort, 22u);'
+    assert patched.count(include) == patched.count(marker) == 1
+    (root/objc).write_text(patched.replace(include, include + '\nextern "C" bool yoga_pm4_blit_published(void);')
+                           .replace(marker, marker + '\n                    if (yoga_pm4_blit_published()) yoga_ws_once(self->_acceleratorPort, 23u);'))
+    patch(root)
+    assert (root/objc).read_text() == patched
+    for rel in ('cpp/pm4-a740/src/ib_writer.cpp', 'cpp/pm4-a740/include/pm4_a740/ib_writer.hpp'):
+        assert (root/rel).read_bytes() == (source/rel).read_bytes()
     compiler = (root/'cpp/air-to-nir/src/ir3_pipeline.cpp').read_bytes()
     cabi = root/'cpp/air-to-nir/src/air_to_nir_cabi.cpp'
     revision = cabi.read_bytes()

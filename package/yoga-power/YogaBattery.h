@@ -23,8 +23,17 @@ struct Info { uint32_t unit, design, full, designMv, cycles; };
 struct Sample {
     uint32_t percent, mv, cycles, remainingMah, maxMah, designMah, deciK;
     int32_t ma;
-    bool external, charging, critical, currentKnown;
+    bool external, charging, critical, currentKnown, full;
 };
+
+// braw contains only named measurements, never INFO strings, IDs or padding.
+enum Reject : uint32_t { Accepted, InfoSize, Unit, Full, StatusSize, State, Capacity, Power };
+struct Raw {
+    uint32_t reject, rejected, infoBytes;
+    Info info;
+    uint32_t statusBytes, state, capacity, rate, mv, powerState, source, deciK;
+};
+static_assert(sizeof(Raw)==16*sizeof(uint32_t), "braw format");
 
 inline uint64_t report(Stage stage, Error error, uint32_t count, const Sample &sample) {
     uint64_t word = stage | uint64_t(error) << 24 | uint64_t(count) << 32;
@@ -34,34 +43,47 @@ inline uint64_t report(Stage stage, Error error, uint32_t count, const Sample &s
     return word;
 }
 
-// Keep unknown readings out of the registry. BAT_INFO can have a trailing
-// firmware word. Never export the identifiers in the remaining 692 bytes.
-inline Error decodeInfo(const uint32_t *p, uint32_t bytes, Info &out) {
-    if (bytes != 724 && bytes != 728) return Packet;
+// X1E80100 uses the SC8280XP reply layouts (Linux v6.19 qcom_battmgr.c).
+// A last full capacity is needed for SOC. Design data is not a denominator
+// and can be absent, including for packs reporting energy in mWh.
+inline Reject decodeInfo(const uint32_t *p, uint32_t bytes, Info &out, Raw &raw) {
+    raw.infoBytes=bytes;
+    if (bytes != 724 && bytes != 728) return InfoSize;
     const Info i{p[0], p[1], p[2], p[4], p[7]};
-    if (i.unit > 1 || !i.design || !i.full || i.design > 200000 || i.full > 200000 ||
-        i.designMv < 3000 || i.designMv > 25000) return Measurement;
+    raw.info=i;
+    if (i.unit > 1) return Unit;
+    if (!i.full || i.full > 200000) return Full;
     out = i;
-    return Good;
+    return Accepted;
 }
-inline Error decodeStatus(const uint32_t *p, uint32_t bytes, const Info &i, Sample &out) {
-    if (bytes != 28 || !i.full || !i.designMv) return Packet;
-    const uint32_t flags=p[0], capacity=p[1], rate=p[2], mv=p[3];
+inline bool voltageValid(uint32_t mv) { return mv>=3000 && mv<=25000; }
+inline Reject decodeStatus(const uint32_t *p, uint32_t bytes, const Info &i, Sample &out, Raw &raw) {
+    raw.statusBytes=bytes;
+    if (bytes != 28) return StatusSize;
+    raw.state=p[0]; raw.capacity=p[1]; raw.rate=p[2]; raw.mv=p[3];
+    raw.powerState=p[4]; raw.source=p[5]; raw.deciK=p[6];
+    const uint32_t flags=p[0], capacity=p[1], rate=p[2], mv=voltageValid(p[3]) ? p[3] : 0;
     const bool discharging = flags & 1, charging = flags & 2;
-    const bool external = (p[4] & 1) || p[5];
-    if (capacity > i.full || mv < 3000 || mv > 25000 || flags > 7 || p[4] == UINT32_MAX ||
-        p[5] > 3 || (charging && (!external || discharging))) return Measurement;
-    const auto mah = [&i](uint32_t raw) {
-        return i.unit ? raw : uint32_t(uint64_t(raw)*1000/i.designMv);
+    if (flags>7 || (charging && discharging)) return State;
+    if (!i.full || capacity > i.full) return Capacity;
+    // charging_source enumerates AC/USB/wireless. Unknown is not proof of
+    // external power. BAT_STATUS can report online independently of source.
+    const bool sourceKnown=p[5]<=3, powerKnown=p[4]!=UINT32_MAX;
+    if (!sourceKnown && !powerKnown && !charging) return Power;
+    const bool external=charging || (powerKnown && (p[4]&1)) || (sourceKnown && p[5]);
+    const auto mah = [&i](uint32_t value) {
+        if (i.unit) return value;
+        return voltageValid(i.designMv) ? uint32_t(uint64_t(value)*1000/i.designMv) : 0u;
     };
-    const bool known = rate != UINT32_MAX && rate <= 500000 &&
+    const bool known = (i.unit || mv) && rate <= 500000 &&
                        (charging || discharging || rate == 0);
     int32_t ma = known ? int32_t(i.unit ? rate : uint64_t(rate)*1000/mv) : 0;
     if (discharging) ma = -ma;
     const uint32_t percent = uint32_t((uint64_t(capacity)*100+i.full/2)/i.full);
-    out = {percent,mv,i.cycles,mah(capacity),mah(i.full),mah(i.design),p[6],ma,
-           external,charging,bool(flags&4),known};
-    return Good;
+    out = {percent,mv,i.cycles,mah(capacity),mah(i.full),i.design<=200000 ? mah(i.design) : 0u,
+           p[6],ma,external,charging,bool(flags&4),known,
+           external && !charging && !discharging && capacity==i.full};
+    return Accepted;
 }
 
 // The active 83ED profile uses an 8 GiB high window and explicitly lists

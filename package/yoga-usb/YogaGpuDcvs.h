@@ -43,35 +43,93 @@ struct Limits {
     }
 };
 
-// A frozen TM controller can leave VALID asserted. Require at least one
-// change across the eight readings every two seconds, even during idle.
+// Linux v6.18 x1e80100.dtsi: TSENS3, GPUSS0..7 = hardware channels 5..12.
+// Only read the two pages. Calibration, enable and trips belong to firmware.
+constexpr uint32_t tmBase = 0x0c274000u, srotBase = 0x0c225000u;
+constexpr uint32_t gpuChannels = 0x1fe0u;
+enum ThermalFlags : uint32_t {
+    Trdy0 = 1, ReadError = 2, InvalidChannel = 4, OutOfRange = 8,
+    StaleScan = 16, Retried = 32, Disabled = 64, Trdy3 = 128
+};
+
 struct ThermalHistory {
     uint16_t previous[8]{};
     uint64_t changed = 0;
+    uint32_t flags = 0, mask = 0, peak = 0, ageMs = 0, accepted = 0, rejected = 0;
 
-    bool fresh(const uint16_t (&scan)[8], uint64_t now) {
-        for (unsigned i = 0; i < 8; ++i) {
-            if (previous[i] != scan[i]) changed = now;
-            previous[i] = scan[i];
+    uint32_t finish(const uint16_t (&scan)[8], uint64_t now) {
+        // A frozen TM can leave VALID asserted. Only a complete, healthy
+        // scan can renew the two-second window. A retry alone never does.
+        const bool complete = mask == gpuChannels && !(flags & (ReadError | Disabled));
+        if (complete) {
+            for (unsigned i = 0; i < 8; ++i) {
+                if (previous[i] != scan[i]) changed = now;
+                previous[i] = scan[i];
+            }
         }
-        return changed && now - changed < 2000000;
+        const uint64_t age = changed ? (now - changed) / 1000 : UINT32_MAX;
+        ageMs = age > UINT32_MAX ? UINT32_MAX : uint32_t(age);
+        if (complete && ageMs >= 2000) flags |= StaleScan;
+        if (!complete || (flags & StaleScan)) {
+            ++rejected;
+            return 0;
+        }
+        ++accepted;
+        return peak;
     }
 };
 
-template<class Read> uint32_t temperature(Read read, ThermalHistory &history, uint64_t now) {
-    uint16_t scan[8];
-    uint32_t value = 0, peak = 0;
-    if (!read(0xe4u, value) || value == UINT32_MAX || !(value & 1u)) return 0;
-    // TM3 GPUSS 0..7. Reject partial scans and implausible values. A missing
-    // hot channel must not increase our budget. Zero is reserved for invalid.
-    for (unsigned i = 5; i <= 12; ++i) {
-        if (!read(0xa0u + 4*i, value) || !(value & (1u << 21))) return 0;
-        const uint32_t dc = value & 0xfffu;
-        if (!dc || dc > 1400) return 0;
-        scan[i-5] = uint16_t(dc);
-        if (dc > peak) peak = dc;
+template<class Read, class Delay>
+uint32_t temperature(Read read, Delay delay, ThermalHistory &history, uint64_t now) {
+    uint16_t scan[8]{};
+    uint32_t value = 0;
+    history.flags = history.mask = history.peak = 0;
+    if (!read(srotBase + 4, value) || value == UINT32_MAX) {
+        history.flags = ReadError;
+        return history.finish(scan, now);
     }
-    return history.fresh(scan, now) ? peak : 0;
+    // Linux tsens-v2.c: SROT_CTRL[0] enable, [1] reset, [18:3] channel enables.
+    // On failure preserve just bits 1:0 and 15:8 in flags[9:8] and [23:16].
+    constexpr uint32_t ctrlMask = (gpuChannels << 3) | 3u;
+    if ((value & ctrlMask) != ((gpuChannels << 3) | 1u))
+        history.flags |= Disabled | ((value & ctrlMask) << 8);
+    // TRDY bit 0 isn't a sample-valid flag on v2. Record it and bit 3
+    // (first round on some downstream parts) for comparison with #144.
+    if (!read(tmBase + 0xe4u, value) || value == UINT32_MAX) {
+        history.flags |= ReadError;
+        return history.finish(scan, now);
+    }
+    if (value & 1u) history.flags |= Trdy0;
+    if (value & 8u) history.flags |= Trdy3;
+    // Linux get_temp_tsens_valid(): VALID drops for six AHB cycles.
+    // Retry twice at 1 us instead of blocking the 10 ms voter for 20 ms.
+    for (unsigned i = 5; i <= 12; ++i) {
+        unsigned attempt = 0;
+        for (;;) {
+            if (!read(tmBase + 0xa0u + 4*i, value) || value == UINT32_MAX) {
+                history.flags |= ReadError;
+                return history.finish(scan, now);
+            }
+            if ((value & (1u << 21)) || attempt == 2) break;
+            ++attempt;
+            delay(1);
+        }
+        if (!(value & (1u << 21))) {
+            history.flags |= InvalidChannel;
+            continue;
+        }
+        // Signed 12-bit dC. Reject zero, negatives and >140 C.
+        const uint32_t dc = value & 0xfffu;
+        if (!dc || dc > 1400) {
+            history.flags |= OutOfRange;
+            continue;
+        }
+        history.mask |= 1u << i;
+        scan[i-5] = uint16_t(dc);
+        if (dc > history.peak) history.peak = dc;
+        if (attempt) history.flags |= Retried;
+    }
+    return history.finish(scan, now);
 }
 
 // GMU power counter 0, source GPU busy at 19.2 MHz. Keep other selectors
@@ -129,7 +187,8 @@ struct Policy {
             asleep = true;
             return 1;
         }
-        if (pct) {
+        // A short burst can be real activity even if its integer % is 0.
+        if (delta) {
             if (asleep) wakeUs = now;
             asleep = false;
             activeUs = now;

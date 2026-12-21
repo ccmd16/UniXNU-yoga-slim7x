@@ -53,6 +53,7 @@ def main():
     display = bus.child(b"yoga-mdss").props
     mouse = bus.child(b"y-ss0-mouse").props
     assert mouse["ss0-sid"].data == struct.pack("<I",0x1420)
+    assert mouse["ss0-dma"].data == struct.pack("<4I",0x15000000,0x1420,0x40000000,256*1024)
     assert mouse["ss0-windows"].data == struct.pack("<6Q",0xa600000,32768,0xa60c000,4096,0x139000,4096)
     for blob, expected in ((initial, []), (basic, []), (paired, [b"yoga-mdss\0"])):
         owners = [n.props["name"].data for n in overlay["entries"](parser(blob))

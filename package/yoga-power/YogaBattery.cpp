@@ -6,8 +6,10 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/pwr_mgt/IOPMPowerSource.h>
 #include <kern/thread.h>
+#include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSSymbol.h>
 
 extern "C" bool yoga_safe_mmio_rd32(const volatile uint32_t *,uint32_t *,uint64_t *);
@@ -20,29 +22,57 @@ public:
     bool publish(const yoga_batt::Sample &s) {
         setBatteryInstalled(true);
         setExternalConnected(s.external);
+        // An attached but idle supply does not establish charge capability.
+        if (!s.external || s.charging) setExternalChargeCapable(s.charging);
+        else clearReading(externalChargeCapableKey);
         setIsCharging(s.charging);
         setAtCriticalLevel(s.critical);
         setMaxCapacity(100);
         setCurrentCapacity(s.percent);
-        setVoltage(s.mv);
+        if (s.mv) setVoltage(s.mv);
+        else clearReading(voltageKey);
         setTimeRemaining(65535); // no time estimate queried
         if (s.currentKnown) setAmperage(s.ma);
         else clearReading(amperageKey);
         if (s.cycles!=UINT32_MAX) setCycleCount(s.cycles);
         else clearReading(cycleCountKey);
-        if (!setProperty("AppleRawCurrentCapacity",s.remainingMah,32) ||
-            !setProperty("AppleRawMaxCapacity",s.maxMah,32) ||
-            !setProperty("DesignCapacity",s.designMah,32)) return false;
-        if (s.deciK>2000 && s.deciK<4000) {
-            if (!setProperty("Temperature",s.deciK*10,32)) return false;
-        } else removeProperty("Temperature");
-        if (!properties->getObject(currentCapacityKey) || currentCapacity()!=s.percent ||
-            maxCapacity()!=100 || voltage()!=s.mv || !batteryInstalled() ||
+        if (!number("AppleRawCurrentCapacity",s.remainingMah,s.maxMah!=0) ||
+            !number("AppleRawMaxCapacity",s.maxMah,s.maxMah!=0) ||
+            !number("DesignCapacity",s.designMah,s.designMah!=0) ||
+            !number("Temperature",s.deciK*10,s.deciK>2000 && s.deciK<4000) ||
+            !setProperty("FullyCharged",s.full ? kOSBooleanTrue : kOSBooleanFalse)) return false;
+        if (currentCapacity()!=s.percent || maxCapacity()!=100 || !batteryInstalled() ||
             externalConnected()!=s.external || isCharging()!=s.charging) return false;
         updateStatus();
-        return !settingsChangedSinceUpdate;
+        // updateStatus clears its dirty flag even if an IORegistry write
+        // failed. Confirm what clients can actually read before reporting.
+        return !settingsChangedSinceUpdate && visible(batteryInstalledKey) &&
+               visible(currentCapacityKey) && visible(maxCapacityKey) &&
+               visible(externalConnectedKey) && visible(chargingKey);
     }
 private:
+    bool visible(const OSSymbol *key) {
+        auto *expected=properties->getObject(key);
+        auto *actual=copyProperty(key);
+        const bool ok=actual && expected && actual->isEqualTo(expected);
+        if (actual) actual->release();
+        return ok;
+    }
+    bool number(const char *name, uint32_t value, bool valid) {
+        auto *key=OSSymbol::withCString(name);
+        if (!key) return false;
+        bool ok=true;
+        if (valid) {
+            auto *n=OSNumber::withNumber(value,32);
+            if (n) {
+                setPSProperty(key,n);
+                ok=properties->getObject(key)==n;
+                n->release();
+            } else ok=false;
+        } else clearReading(key);
+        key->release();
+        return ok;
+    }
     void clearReading(const OSSymbol *key) {
         if (key && properties->getObject(key)) {
             properties->removeObject(key);
@@ -56,6 +86,7 @@ OSDefineMetaClassAndStructors(YogaBattery, IOPMPowerSource)
 namespace {
 using namespace yoga_batt;
 uint64_t statusWord;
+uint32_t rawSequence, rawWords[16];
 bool started;
 int registration;
 
@@ -113,6 +144,15 @@ void record(Stage stage, Error error, uint32_t count, const Sample &sample) {
     __atomic_store_n(&statusWord,report(stage,error,count,sample),__ATOMIC_RELEASE);
 }
 
+// One writer. Readers may run during shutdown and must never wait for it.
+void recordRaw(const Raw &raw) {
+    uint32_t words[16];
+    __builtin_memcpy(words,&raw,sizeof(words));
+    __atomic_add_fetch(&rawSequence,1u,__ATOMIC_ACQ_REL);
+    for (unsigned i=0; i<16; ++i) __atomic_store_n(rawWords+i,words[i],__ATOMIC_RELAXED);
+    __atomic_add_fetch(&rawSequence,1u,__ATOMIC_RELEASE);
+}
+
 Error run(Bus &bus, YogaBattery *&source, uint32_t &published) {
     for (unsigned n=0; n<100 && !__atomic_load_n(&registration,__ATOMIC_ACQUIRE) &&
          !yoga_halting(); ++n) IOSleep(100);
@@ -129,7 +169,10 @@ Error run(Bus &bus, YogaBattery *&source, uint32_t &published) {
     if (!bus.ipcc) return Mapping;
     record(AwaitVersion,Good,0,{});
     while (!yoga_halting()) {
-        if ((err=link.step(bus))) return err;
+        const auto replies=link.replies;
+        err=link.step(bus);
+        if (replies!=link.replies) recordRaw(link.raw);
+        if (err) return err;
         if (link.completed!=published) {
             if (!source) {
                 record(Decoded,Good,0,{});
@@ -148,6 +191,8 @@ Error run(Bus &bus, YogaBattery *&source, uint32_t &published) {
             if (!published) source->registerService();
             ++published;
             record(Published,Good,published,link.sample);
+        } else if (link.failures) {
+            record(AwaitInfo,Measurement,published,{});
         } else if (!published && link.ready) {
             record(link.expected==statusOp ? AwaitStatus : link.expected==infoOp ? AwaitInfo :
                    Opening,Good,0,{});
@@ -182,6 +227,16 @@ extern "C" void yoga_battery_registered(bool ok) {
 }
 extern "C" uint64_t yoga_battery_status(void) {
     return __atomic_load_n(&statusWord,__ATOMIC_ACQUIRE);
+}
+extern "C" void yoga_battery_raw(uint32_t *out) {
+    for (unsigned attempt=0; attempt<3; ++attempt) {
+        const auto seq=__atomic_load_n(&rawSequence,__ATOMIC_ACQUIRE);
+        if (seq&1) continue;
+        for (unsigned i=0; i<16; ++i) out[i]=__atomic_load_n(rawWords+i,__ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&rawSequence,__ATOMIC_RELAXED)==seq) return;
+    }
+    __builtin_memset(out,0,sizeof(rawWords));
 }
 extern "C" void yoga_battery_start(void) {
     if (yoga_halting() || __atomic_exchange_n(&started,true,__ATOMIC_ACQ_REL)) return;

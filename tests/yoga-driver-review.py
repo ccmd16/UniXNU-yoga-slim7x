@@ -58,6 +58,7 @@ def main():
                 [*PY, "tests/yoga-xr10-upstream-fence.py", gop],
                 [*PY, "tests/yoga-worker.py"],
                 [*PY, "tests/yoga-ss0-host.py"],
+                [*PY, "tests/yoga-halt-psci.py"],
                 ["env", "SANITIZE=1", *PY, "tests/yoga-present-race.py", metal, gop],
                 [*PY, "tests/yoga-present-race.py", metal, gop, "--qemu"],
                 [*PY, "tests/yoga-present-90hz.py"],

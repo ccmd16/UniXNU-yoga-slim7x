@@ -276,6 +276,34 @@ assert timed["adreno"]["plugin"]["window_server"]==["blit_published"]
 halted = summary(beat(60,cb0+" fb_irq=2/555/0/500/1/22000/301/0 batt=8/80/1/0/12") +
                  beat(61,"fb_mdss=21/0/0/0 batt=9/0/0/15/12"))
 assert halted["battery"]["percent"] is None and halted["segment"]["last_running"]["battery"]["percent"]==80
+assert halted["adreno"] is None and "raw" not in halted["battery"]
+details = ("gpu_tm=128/8160/512/47/220/2 ss0_mouse=5/1/1/0/1/50/49/0 "
+           "ss0_dma=2/3/4/5/6/7/8/9 ss0_hub=1/2/3/4/5/6/7/8 "
+           "batt=9/0/0/13/0 braw=6/3/728/1/100/90/14400/201/28/1/96/2/14500/0/0/3000")
+diag = summary(beat(60, cb0+" fb_irq=2/555/0/500/1/22000/301/0 "+details) +
+               beat(61, "fb_mdss=21/0/0/0 "+details.replace("128/8160/512/47","16/8160/512/2000")
+                     .replace("6/3/728","7/4/728").replace("4/5/6/7/8","4/5/6/7/10")))
+running = diag["segment"]["last_running"]
+assert running["adreno"]["tm"]["status"] == ["TRDY3"]
+assert diag["adreno"]["tm"]["status"] == ["StaleScan"] and diag["adreno"]["tm"]["age_ms"] == 2000
+assert running["battery"]["percent"] is None and running["battery"]["raw"]["reject_name"] == "Capacity"
+assert running["battery"]["raw"]["rejectedCount"] == 3 and diag["battery"]["raw"]["reject_name"] == "Power"
+assert running["mouse"]["dma"]["offset"] == 8 and diag["mouse"]["dma"]["offset"] == 10
+assert running["mouse"]["hub"]["flags"] == 8 and diag["mouse"]["hub"]["flags"] == 10
+assert running["mouse"]["published"] == running["ss0_mouse"][6] == 49
+tm = summary(beat(60, f"gpu_tm={64 | 256 | (254<<16)}/8160/512/4294967295/0/1"))["adreno"]["tm"]
+assert tm["controller_enabled"] and not tm["controller_reset"] and tm["enabled_mask"] == 8128
+assert tm["age_ms"] is None and tm["status"] == ["Disabled"]
+assert summary(beat(60, "braw=" + "/".join(["0"] * 16)))["battery"]["raw"]["reject_name"] is None
+for name, width in (("gpu_tm", 6), ("ss0_dma", 8), ("ss0_hub", 8), ("braw", 16)):
+    for bad in (["0"] * (width-1), ["0"] * (width+1), ["0"] * (width-1) + ["4294967296"]):
+        assert summary(beat(60, name+"="+"/".join(bad)))["boundary"] == "ambiguous_or_truncated"
+transition = summary(b"Yoga halt: at=100 op=driver target=Display id=8 begin=0 us=0\n"
+                     b"Yoga halt: at=123 op=psci target=SYSTEM_OFF id=0 begin=0 us=0\n"
+                     b"Yoga halt: at=124 op=psci-return target=SYSTEM_OFF id=4294967295 begin=0 us=0\n")["shutdown"]
+assert [m["op"] for m in transition["marks"]] == ["psci", "psci-return"]
+assert transition["marks"][1]["id"] == 4294967295 and not transition["timeout"]
+assert [e["op"] for e in transition["outstanding"]] == ["driver"] and not transition["completed"]
 idle = beat(62, cb1.replace("repeat=15", "repeat=20"))
 history = summary(start + end + idle)
 assert history["segment"]["activity_intervals"] == {"cb4_zero_copy": 1, "cb4_repeat": 1}

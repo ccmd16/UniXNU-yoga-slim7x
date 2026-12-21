@@ -121,6 +121,7 @@ for pointer in (False,True):
         start=host.start
         assert host.props["ss0-windows"].data==pack("<6Q",0xa600000,0x8000,0xa60c000,4096,0x139000,4096)
         assert host.props["ss0-sid"].data==pack("<I",0x1420)
+        assert host.props["ss0-dma"].data==pack("<4I",0x15000000,0x1420,0x40000000,256*1024)
         assert not {"reg","interrupts","ranges"}.intersection(host.props)
     assert joined[:rows.start+4]+pack("<I",len(rows.children)-1-int(pointer))+joined[rows.start+8:start]+joined[display.end:]==(ptr_adt if pointer else isolated)
     rejected(joined)

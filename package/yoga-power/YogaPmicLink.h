@@ -17,6 +17,8 @@ struct Link {
     bool ready, opened, acknowledged, offered, requested, inflight, reuse;
     Info info;
     Sample sample;
+    Raw raw;
+    uint32_t replies, failures;
 
     enum Command : uint32_t {
         Version=0, VersionAck=1, Open=2, Close=3, OpenAck=4, Intent=5, Done=6,
@@ -66,18 +68,32 @@ struct Link {
         const auto *p=rxPrefix;
         if (length<12) return Packet;
         if (p[0]!=batteryOwner || p[1]!=1 || !expected || p[2]!=expected) return Good;
-        Error err;
+        Reject reason;
+        ++replies;
         if (expected==infoOp) {
-            err=decodeInfo(p+3,length-12,info);
+            const auto rejected=raw.rejected;
+            raw={};
+            raw.rejected=rejected;
+            reason=decodeInfo(p+3,length-12,info,raw);
             nextQuery=statusOp;
         } else {
-            err=decodeStatus(p+3,length-12,info,sample);
+            reason=decodeStatus(p+3,length-12,info,sample,raw);
             nextQuery=0;
-            if (!err) ++completed;
+            if (!reason) {
+                ++completed;
+                failures=0;
+            }
         }
         expected=0;
         deadline=ticks+100;
-        return err;
+        raw.reject=reason;
+        if (!reason) return Good;
+        ++raw.rejected;
+        if (reason==InfoSize || reason==StatusSize) return Packet;
+        // A transient gauge reading must not poison the next pair. Consume
+        // the frame and retry INFO at the normal cadence. Bound stale data.
+        nextQuery=0;
+        return ++failures>=3 ? Measurement : Good;
     }
 
     template<class Bus>

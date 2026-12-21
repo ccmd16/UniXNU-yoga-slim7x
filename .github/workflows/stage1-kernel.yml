@@ -155,6 +155,7 @@ jobs:
           done
           python3 -B tests/yoga-present-90hz.py
           python3 -B tests/yoga-ss0-host.py
+          python3 -B tests/yoga-halt-psci.py
           clang -std=c11 -Wall -Wextra -Werror tools/qca-bt/clock_plan.c tools/qca-bt/test_clock_plan.c -o "$RUNNER_TEMP/bt-clock"
           "$RUNNER_TEMP/bt-clock"
       - name: Check Yoga XR10 scanout conversion

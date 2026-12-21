@@ -28,6 +28,13 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+uint32_t yoga_ss0_usb2(struct xhci *);
+/* Start with a zeroed device. A nonzero slot (even after failure) owns the
+ * arena until disable succeeds or the controller has verifiably stopped. */
+int yoga_ss0_address(struct xhci *,struct xhci_device *,uint32_t,uint32_t,uint32_t);
+/* think is the two-bit wHubCharacteristics value, multi is the active TT mode. */
+int yoga_ss0_hub(struct xhci *,struct xhci_device *,uint32_t,uint32_t,uint32_t);
+int yoga_ss0_disable(struct xhci *,struct xhci_device *);
 int yoga_ss0_interrupt(struct xhci *,struct xhci_device *,uint32_t,uint32_t,uint32_t,uint32_t);
 int yoga_ss0_packet0(struct xhci *,struct xhci_device *,uint32_t);
 #ifdef __cplusplus

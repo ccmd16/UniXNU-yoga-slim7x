@@ -1,15 +1,41 @@
 --- a/iokit/Kernel/IOPlatformExpert.cpp
 +++ b/iokit/Kernel/IOPlatformExpert.cpp
-@@ -868,6 +868,8 @@
+@@ -868,6 +868,34 @@
  	}
  }
 
 +extern "C" uint64_t yoga_halt_event(const char *, const char *, uint64_t, uint64_t);
 +
++#if defined(__arm64__)
++// Yoga 83ED advertises PSCI over SMC. Neither successful call returns.
++static int
++yoga_psci_transition(unsigned int type)
++{
++	const bool reset = type == kPERestartCPU;
++	const char *target = reset ? "SYSTEM_RESET" : "SYSTEM_OFF";
++	yoga_halt_event("psci", target, type, 0);
++
++	register uint64_t x0 __asm__("x0") = reset ? 0x84000009ULL : 0x84000008ULL;
++	register uint64_t x1 __asm__("x1") = 0;
++	register uint64_t x2 __asm__("x2") = 0;
++	register uint64_t x3 __asm__("x3") = 0;
++	__asm__ volatile ("dsb sy\n\tsmc #0"
++	    : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
++	    :
++	    : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12",
++	      "x13", "x14", "x15", "x16", "x17", "cc", "memory");
++
++	// Log W0 even on a spurious zero return. Never substitute a reset for off.
++	const int32_t status = (int32_t)x0;
++	yoga_halt_event("psci-return", target, (uint32_t)status, 0);
++	return status ? status : -1;
++}
++#endif
++
  /* IOShutdownNotificationsTimedOut
   * - Called from a timer installed by PEHaltRestart
   */
-@@ -881,6 +883,7 @@
+@@ -881,6 +909,7 @@
  {
  #if !defined(__x86_64__)
  	/* 30 seconds has elapsed - panic */
@@ -17,7 +43,7 @@
  	panic("Halt/Restart Timed Out");
 
  #else /* !defined(__x86_64__) */
-@@ -1013,6 +1016,7 @@
+@@ -1013,6 +1042,7 @@
  			goto skip_to_haltRestart;
  		}
 
@@ -25,7 +51,7 @@
  		pmRootDomain = IOService::getPMRootDomain();
  		/* Notify IOKit PM clients of shutdown/restart
  		 *  Clients subscribe to this message with a call to
-@@ -1053,7 +1057,9 @@
+@@ -1053,7 +1083,9 @@
  			thread_call_enter1_delayed( shutdown_hang, (thread_call_param_t)(uintptr_t)timeout, deadline );
  		}
 
@@ -35,14 +61,24 @@
  		/* This notification should have few clients who all do
  		 *  their work synchronously.
  		 *
-@@ -1108,6 +1114,9 @@
+@@ -1108,6 +1140,18 @@
  	if (gIOPlatform) {
  		// note that this will not necessarily halt or restart the system...
  		// Implementors of this function will check the type and take action accordingly
-+		if (type == kPEHaltCPU || type == kPERestartCPU || type == kPEUPSDelayHaltCPU) {
++		const bool yogaTransition = type == kPEHaltCPU || type == kPERestartCPU || type == kPEUPSDelayHaltCPU;
++		if (yogaTransition) {
 +			yoga_halt_event("platform", "haltRestart", type, 0);
 +		}
- 		return gIOPlatform->haltRestart(type);
+-		return gIOPlatform->haltRestart(type);
++		const int result = gIOPlatform->haltRestart(type);
++#if defined(__arm64__)
++		// ArmDTPlatform inherits the -1 stub when no PE callback is installed.
++		// Keep real handlers, panic fallbacks and the shutdown timer intact.
++		if (yogaTransition && !panic_begin_called && !PE_halt_restart && result == -1) {
++			return yoga_psci_transition(type == kPEUPSDelayHaltCPU ? kPEHaltCPU : type);
++		}
++#endif
++		return result;
  	} else {
  		return -1;
 --- a/iokit/Kernel/IOPMrootDomain.cpp

@@ -1,13 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Test the pinned emitter, including a cropped, padded readback. No GPU access.
-// Reference ordering: sqlsec/Snapdragon-Hackintosh 03937b39, LICENSE.sqlsec.
+// Report every IB and its tail, including the continuation after a split.
 #define main original_main
 #include "pm4_a740_test.cpp"
 #undef main
-
-#ifndef YOGA_BASELINE
-extern "C" bool yoga_pm4_blit_published(void);
-#endif
 
 namespace {
 using namespace nm::pm4;
@@ -46,17 +42,17 @@ void inspect(const char *label, uint32_t chip, const SegmentedBatch &b, bool tar
     }
     if (target) {
         assert(last && (s.flags & NM_IB_SEG_CONTAINS_BLIT) && (s.flags & NM_IB_SEG_HAS_POST_BARRIER));
-#ifndef YOGA_BASELINE
-        assert(ordered);
-#endif
     }
-#ifndef YOGA_BASELINE
-    // Controls run before the first real X1-85 copy.
-    assert(yoga_pm4_blit_published() == target);
-#endif
     std::printf("%x-%s %d %d ", chip, label, target, ordered);
-    const size_t len = target ? (tail ? tail : last) : b.words.size();
-    for (size_t i = 0; i < len; ++i) std::printf("%08x", b.words[i]);
+    for (const auto &seg : b.segments) {
+        assert(size_t(seg.word_offset) + seg.word_count <= b.words.size());
+        std::printf("%u:%u:%u:%u:%u:%u:%u:%u,", seg.ib_index, seg.word_offset, seg.word_count,
+                    seg.bo_ref_start, seg.bo_ref_count, seg.reloc_start, seg.reloc_count, seg.flags);
+    }
+    std::putchar('/');
+    for (auto word : b.words) std::printf("%08x", word);
+    std::putchar('/');
+    for (auto word : b.ib2_words) std::printf("%08x", word);
     std::putchar('\n');
 }
 
