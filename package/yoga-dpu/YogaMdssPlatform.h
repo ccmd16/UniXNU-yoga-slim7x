@@ -164,15 +164,19 @@ class HamoaPanel final {
     OSObject *scanSurface{}, *candidate{};
     using Result=VigScanout::Result;
     bool direct{},adopting{},checking{},returning{};
-    uint32_t checkFrame{},repeats{};
+    uint32_t checkFrame{},repeats{},measuredRate{};
     uint64_t checkUs{};
-    bool newLatch=false;
+    bool newLatch=false, pathLost=false;
     Intf5Counters counters{};
     // Published independently of the retained device mappings. Keep the
     // first actionable rejection through teardown and final log capture.
-    uint32_t intfReport[9]{},vigReport[6]{};
+    uint32_t intfReport[9]{},timingReport[13]{},vigReport[6]{};
     void publishIntf(Intf5Counters::Phase phase,uint32_t mhz=0) {
         const auto &c=counters;
+        const auto &t=c.mode;
+        const uint32_t raw[]={c.te,t.hs,t.period,t.start,t.end,t.linkTotal,t.linkStart,t.active,
+                              c.route,c.pipes,c.valid,c.issue,t.status};
+        for(unsigned i=0;i<13;++i) __atomic_store_n(&timingReport[i],raw[i],__ATOMIC_RELAXED);
         const uint32_t words[]={phase,c.enBefore,c.enAfter,c.l0,c.l1,c.f0,c.f1,mhz,c.actions};
         for(unsigned i=1;i<9;++i) __atomic_store_n(&intfReport[i],words[i],__ATOMIC_RELAXED);
         __atomic_store_n(&intfReport[0],words[0],__ATOMIC_RELEASE);
@@ -196,7 +200,7 @@ class HamoaPanel final {
     }
     Result returnGop() {
         if(!vig.valid) return Result::Visible;
-        if(!clocked() || !validGop(console,firmware)) return Result::Fault;
+        if(!clocked() || !validGop(console,firmware) || !currentCBPath()) return Result::Fault;
         const bool moved=vig.dirty || vig.front!=vig.boot;
         const auto result=vig.restore(*this);
         if(moved) publishVig(result==Result::Visible?5u:3u);
@@ -428,16 +432,56 @@ class HamoaPanel final {
         return Resource::Native;
     }
     friend struct Intf5Counters;
-    Status checkIntf5Route() {
-        panel::Timing t{};
-        uint32_t version=0,active=0;
-        if(!rd(0x3900c,t.period) || !rd(0x3901c,t.start) || !rd(0x39024,t.end) ||
-           !BootMode::word(ahb,0,version) || !BootMode::word(link,0x1c,t.linkTotal) ||
-           !BootMode::word(link,0x20,t.linkStart) || !BootMode::word(link,0x28,active))
+    Status readBootTiming(bool compare) {
+        auto &c=counters;
+        const auto previous=c.mode;
+        auto &t=c.mode;
+        c.valid=0;
+        c.issue=Intf5Counters::InvalidAccess;
+        if(!rd(0x39000,c.te) || !rd(0x39008,t.hs) || !rd(0x3900c,t.period))
             return Status::ReadFailed;
-        if(version!=0x10040001u || active!=((1840u<<16)|2944u) || !t.matches(2880) ||
-           !validGop(console,firmware)) return Status::Fingerprint;
+        c.valid=1;
+        if(!rd(0x3926c,t.status)) return Status::ReadFailed;
+        c.valid|=8;
+        if(!(t.status&1u)) {c.issue=Intf5Counters::EngineOff;return Status::Fingerprint;}
+        if(!t.running()) {c.issue=Intf5Counters::Period;return Status::Fingerprint;}
+        if(!rd(0x3901c,t.start) || !rd(0x39024,t.end) ||
+           !BootMode::word(link,0x1c,t.linkTotal) || !BootMode::word(link,0x20,t.linkStart) ||
+           !BootMode::word(link,0x28,t.active)) return Status::ReadFailed;
+        c.valid|=2;
+        if(!t.panelActive() || (!vig.valid && !validGop(console,firmware))) {
+            c.issue=Intf5Counters::Geometry;
+            return Status::Fingerprint;
+        }
+        if(compare && !previous.same(t)) {
+            c.issue=Intf5Counters::Changed;
+            return Status::Unstable;
+        }
+        c.issue=Intf5Counters::Good;
         return Status::Ready;
+    }
+    Status checkIntf5Route() {
+        auto &c=counters;
+        if(!rd(VigScanout::intfActive,c.route) || !rd(VigScanout::fetchActive,c.pipes)) {
+            c.issue=Intf5Counters::InvalidAccess;
+            return Status::ReadFailed;
+        }
+        c.valid|=4;
+        if(!VigScanout::validRoute(c.route)) {c.issue=Intf5Counters::Route;return Status::CountersOff;}
+        if(!VigScanout::validFetch(c.pipes)) {c.issue=Intf5Counters::Fetch;return Status::CountersOff;}
+        return Status::Ready;
+    }
+    bool currentCBPath() {
+        // Recheck after any yielding surface preparation, before acknowledging
+        // a flush and before restoring the boot layout. Once ownership is
+        // uncertain never adopt the new register values as our own.
+        if(pathLost) return false;
+        auto status=readBootTiming(true);
+        if(status==Status::Ready) status=checkIntf5Route();
+        if(status==Status::Ready) return true;
+        pathLost=true;
+        publishIntf(status==Status::ReadFailed?Intf5Counters::Access:Intf5Counters::WrongMode,measuredRate);
+        return false;
     }
     bool writableMdp() {
         if(!mdp || stopping() || revoked() || !firmwareCurrent(console) || !clocked()) return false;
@@ -447,10 +491,10 @@ class HamoaPanel final {
         }
         return mdp && !stopping() && !revoked() && owns();
     }
-    void counterFailure(Status reason) {
+    void counterFailure(Status reason,uint32_t mhz=0) {
         publishIntf(reason==Status::CountersOff ? Intf5Counters::Stalled :
                     reason==Status::ReadFailed ? Intf5Counters::Access :
-                    reason==Status::RateMismatch ? Intf5Counters::WrongRate : Intf5Counters::WrongMode);
+                    reason==Status::RateMismatch ? Intf5Counters::WrongRate : Intf5Counters::WrongMode,mhz);
         timingIssue(reason);
         refuse(Resource::NoCounter);
     }
@@ -486,6 +530,13 @@ class HamoaPanel final {
         if(start==Status::Unstable && !stopping() && !revoked())
             start=dp3::sampleTiming(grant.epoch,baseline);
         if(start!=Status::Ready) {counterFailure(start);return;}
+        if(grant.directObserver && !counters.mode.same(baseline.timing)) {
+            counters.mode=baseline.timing;
+            counters.issue=Intf5Counters::Changed;
+            counterFailure(Status::Unstable);return;
+        }
+        counters.mode=baseline.timing;
+        counters.valid|=10;
         counters.f0=baseline.frame;
         counters.l0=baseline.line;
         publishIntf(Intf5Counters::Measure);
@@ -537,11 +588,34 @@ class HamoaPanel final {
         ahb=BootMode::map(BootMode::blocks+2);
         link=BootMode::map(BootMode::blocks+4);
         if(!mdp || !ahb || !link || serial>UINT64_MAX-3) {refuse(Resource::WrongDisplay);return;}
-        grant={console,++serial,BootTiming,522540000,{},{},false,cb4};
+        grant={console,++serial,BootTiming,0,{},{},false,cb4};
         prepareTiming();
     }
     void startCB() {
         if(!clocked() || !validGop(console,firmware)) {refuse(Resource::WrongDisplay);return;}
+        // Wait out firmware's last update before interpreting CTL routing.
+        if(adopting) {
+            const auto idle=vig.idle(*this);
+            if(idle!=Result::Ready) {
+                publishVig(1);
+                if(idle==Result::Pending && ++attempt<=64 && timer->setTimeoutMS(1)==kIOReturnSuccess) return;
+                vigFault();refuse(Resource::NotBootPlanes);return;
+            }
+        }
+        // Revalidate the measured mode after every asynchronous wait,
+        // including the three identity scans, before exposing a new IOVA.
+        const auto current=readBootTiming(true);
+        if(current!=Status::Ready) {
+            pathLost=vig.valid;
+            counterFailure(current,measuredRate);return;
+        }
+        const auto route=checkIntf5Route();
+        if(route!=Status::Ready) {
+            pathLost=vig.valid;
+            publishIntf(route==Status::ReadFailed?Intf5Counters::Access:Intf5Counters::WrongMode,measuredRate);
+            refuse(Resource::NotBootPlanes);return;
+        }
+        publishIntf(Intf5Counters::Measured,measuredRate);
         if(adopting) {
             const auto result=vig.adopt(*this,console);
             publishVig(result==Result::Ready?2u:1u);
@@ -551,9 +625,7 @@ class HamoaPanel final {
             if(!smmu.open(nub,display,console) || !smmu.poll() || revoked()) {
                 refuse(Resource::NoDomain);return;
             }
-            if(!rd(VigScanout::frame,checkFrame)) {
-                timingIssue(Status::ReadFailed);refuse(Resource::NoCounter);return;
-            }
+            if(!rd(VigScanout::frame,checkFrame)) {counterFailure(Status::ReadFailed);return;}
             checkUs=us();
             checking=true;
             if(timer->setTimeoutMS(52)!=kIOReturnSuccess) refuse(Resource::NoTimer);
@@ -563,10 +635,10 @@ class HamoaPanel final {
         // blocking the workloop. Do not expose a new IOVA until verified.
         uint32_t frame=0;
         if(!smmu.poll()) {refuse(Resource::NoDomain);return;}
-        if(!rd(VigScanout::frame,frame)) {timingIssue(Status::ReadFailed);refuse(Resource::NoCounter);return;}
+        if(!rd(VigScanout::frame,frame)) {counterFailure(Status::ReadFailed);return;}
         const auto now=us();
         if(now<checkUs || frame-checkFrame<3 || frame-checkFrame>2+(now-checkUs)/16000) {
-            timingIssue(Status::RateMismatch);refuse(Resource::NoCounter);return;
+            counterFailure(Status::RateMismatch,measuredRate);return;
         }
         if(timer->setTimeoutMS(16)!=kIOReturnSuccess) {refuse(Resource::NoTimer);return;}
         attempt=0;
@@ -585,11 +657,17 @@ class HamoaPanel final {
         counters.l1=last.line;
         if(last.frame!=baseline.frame) counters.actions|=Intf5Counters::FrameMoved;
         if(last.line!=baseline.line) counters.actions|=Intf5Counters::LineMoved;
+        if(!baseline.timing.same(last.timing)) {
+            counters.mode=last.timing;
+            counters.issue=Intf5Counters::Changed;
+            counterFailure(Status::Unstable);return;
+        }
         if(last.hz!=baseline.hz) {counterFailure(Status::RateMismatch);return;}
         if(last.ns<=baseline.ns) {counterFailure(Status::Clock);return;}
         const auto rate=panel::measure(last.hz,last.frame-baseline.frame,last.ns-baseline.ns);
-        if(rate.status!=Status::Ready) {counterFailure(rate.status);return;}
-        publishIntf(Intf5Counters::Measured,rate.milliHz);
+        if(rate.status!=Status::Ready) {counterFailure(rate.status,rate.milliHz);return;}
+        measuredRate=rate.milliHz;
+        publishIntf(Intf5Counters::Measured,measuredRate);
         baseline={};
         if(grant.directObserver) {
             if(last.hz!=60 || !clocked() || !firmwareCurrent(console) || !validGop(console,firmware)) {
@@ -617,7 +695,7 @@ class HamoaPanel final {
         }
         report(route==Resource::Native?Resource::NotBootPlanes:route);
         if(!releaseDma()) {refuse(Resource::Quarantined);return;}
-        grant={console,++serial,BootTiming,522540000,{},{}};
+        grant={console,++serial,BootTiming,0,{},{}};
         if(mdp && bind(false)) {report(Resource::Timing);return;}
         refuse(Resource::NoCounter);
     }
@@ -751,6 +829,7 @@ class HamoaPanel final {
         // poll() below checks the CB for an in-flight native flip. Other
         // paths still require a healthy domain before a new observation.
         if((returning || !vig.pending.mask) && !smmu.poll()) return Result::Fault;
+        if(!returning && !vig.pending.mask && !currentCBPath()) return Result::Fault;
         if(!returning && !vig.pending.mask) {
             if(!vig.waits) return Result::Ready;
             const auto result=vig.idle(*this);
@@ -825,6 +904,8 @@ class HamoaPanel final {
         attempt=0;
         clockRetry=0;
         counters={};
+        measuredRate=0;
+        pathLost=false;
         publishIntf(Intf5Counters::None);
         newLatch=false;
         for(auto &v:vigReport) __atomic_store_n(&v,0u,__ATOMIC_RELAXED);
@@ -877,6 +958,7 @@ public:
         s.imports[0]=__atomic_load_n(&importDeclines,__ATOMIC_ACQUIRE);
         s.imports[1]=__atomic_load_n(&lastDecline,__ATOMIC_RELAXED);
         for(unsigned i=0;i<9;++i) s.intf5[i]=__atomic_load_n(&intfReport[i],__ATOMIC_ACQUIRE);
+        for(unsigned i=0;i<13;++i) s.timing[i]=__atomic_load_n(&timingReport[i],__ATOMIC_RELAXED);
         for(unsigned i=0;i<6;++i) s.vig[i]=__atomic_load_n(&vigReport[i],__ATOMIC_ACQUIRE);
         s.cbReason=__atomic_load_n(&cause,__ATOMIC_ACQUIRE);
     }
@@ -904,7 +986,7 @@ public:
         absolutetime_to_nanoseconds(mach_absolute_time(),&ns);
         return ns/1000;
     }
-    bool healthy() {return !revoked() && smmu.poll();}
+    bool healthy() {return !revoked() && smmu.poll() && currentCBPath();}
     bool nativeCB() const {return direct && loop && loop->inGate() && !stopping() && !revoked();}
     bool pendingCB() {
         if(!nativeCB()) return stopping() && smmu.held() && !revoked();

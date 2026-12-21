@@ -82,6 +82,8 @@ struct Rig {
         assert(bindGop(2944,1840,11776,32,0));
         m.options &= ~flags.readOnly;
         mdp[(kDpuIntf5Off+kIntfTeEn)/4] = 1;
+        mdp[(kDpuIntf5Off+0x26c)/4] = 1;
+        mdp[(kDpuCtl0Off+0xf4)/4] = 32;
         mdp[(kDpuIntf5Off+kIntfHsyncCtl)/4] = kExpectedHsyncCtl;
         mdp[(kDpuIntf5Off+kIntfVsyncPwF0)/4] = kExpectedVpw;
         mdp[(kDpuIntf5Off+0xa8)/4] = 3;
@@ -220,7 +222,7 @@ void malformed() {
     r.l.va = r.mdp + 0x400/4; assert(!r.open());
     r.l.va = va;
     for (auto pos : {0x4000u,0x6008u,0x6014u,0x4024u,0x6030u,0x4034u,0x6038u,
-                     0x150fcu,0x15018u,0x390a8u}) {
+                     0x150f4u,0x150fcu,0x15018u,0x390a8u,0x3926cu}) {
         r.mdp[pos/4] ^= 1;
         assert(!r.open());
         r.mdp[pos/4] ^= 1;

@@ -20,21 +20,17 @@ missing, disabled and invalid values. The hook executes no hardware callbacks.
 The existing direct path at line 722 requires a separate platform mapping and
 state contract. This adapter supplies neither and leaves that path disabled.
 
-The tests use [sqlsec's same-model X1EDpuTiming.h](https://github.com/sqlsec/Snapdragon-Hackintosh/blob/b7eb8dd7dd46efda09a0c7af4ad4fec116ba17b6/tools/stage1-kc/native-display/X1EDpuTiming.h)
-as an external BSD-2-Clause-Patent reference. The board derives the five
-timing words from the [two EDID modes](yoga-dpu-preflight.md) and checks
-the observed period and vertical blanking in both engines. The tests compare
-each mode with `x1eReadTiming5` and `x1eComputeMilliHz`. The callbacks cover
-INTF5 timing enable, configuration, programmable fetch, sync, period,
-display start/end, frame and line, and eDP version, active, total and start.
-[XnuDisplay::initDpuVsync](https://github.com/sqlsec/Snapdragon-Hackintosh/blob/b7eb8dd7dd46efda09a0c7af4ad4fec116ba17b6/tools/stage1-kc/native-display/X1EGopDisplay.cpp#L7524)
-searches interfaces and may enable counters. The Yoga adapter confines
-observations to INTF5. If both line and frame counters are not already
-enabled at offset `+0xa8`, it returns `CountersOff`. There are no write,
-IRQ, sleep or mode switch callbacks. The upstream MDSS interrupt path at
-line 9521 needs a separate controller mapping and interrupt ownership.
+The [same-model implementation](https://github.com/sqlsec/Snapdragon-Hackintosh/blob/f3b09b6423285ada8f43e8861f366564e156e82c/tools/stage1-kc/native-display/X1EGopDisplay.cpp#L7552-L7590)
+infers the running period from hardware. The two EDID timings are useful
+as test inputs. They do not constrain firmware blanking. The read port
+brackets two samples of status, HS, VS, display start/end and DP3 total,
+start and active size. On [DPU 9.2](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_intf.c#L326-L343)
+the effective enable is INTF_STATUS bit 0. The board logs the separate
+TIMING_ENGINE_EN word in fb_timing. If the counters stall the owner can
+enable them asynchronously under the live grant. A successful readback
+alone cannot qualify a frame. See [the #139 analysis](yoga-139-review.md).
 
-## Contract for the next board integration
+## Timing owner contract
 
 1. Before attaching the primary display, its platform owner must establish
    the active LEN8AC2 path and validate power, clocks, pixel clock, GOP
@@ -44,7 +40,7 @@ line 9521 needs a separate controller mapping and interrupt ownership.
    A successful acquire pins the windows until exactly one release.
 2. Call `sampleForStart` twice on the serialized owner workloop, 1–2 seconds
    apart during other startup work. It does no waiting. Within one sample
-   the same frame must bracket both five-word reads in at most 1 ms. Across
+   the same frame must bracket both eight-word reads in at most 1 ms. Across
    samples the generation and mode must agree. Frequency tolerance is
    1,200 mHz for integer frame quantization and read skew. The owner must
    bump the generation on a mode, power or mapping change. Independent
@@ -59,7 +55,7 @@ line 9521 needs a separate controller mapping and interrupt ownership.
    provider pointers or lease handles.
 4. Before testing the board, compile and link the real Darwin target
    with its pinned XNU headers and verify which hook won symbol resolution.
-   A future read-only run should log status, frame delta, elapsed ns,
+   Capture status, frame delta, elapsed time,
    measured mHz and software timer rate together. A consistent rate confirms
    cadence only. Hardware vblank, panel latch, GPU completion, XR10 colour
    and alpha ownership and frame retirement still need separate evidence.

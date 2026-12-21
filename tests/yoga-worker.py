@@ -43,6 +43,7 @@ static struct {
         s.cbReason=22;
         s.cbFar=0x100002000ull;
         for (auto &n:s.intf5) n=UINT32_MAX;
+        for (auto &n:s.timing) n=UINT32_MAX;
         for (auto &n:s.vig) n=UINT32_MAX;
         s.intf5[0]=5;
         s.intf5[8]=15;
@@ -180,6 +181,8 @@ extern "C" unsigned test_yoga_bootstrap_count() { return calls; }
     assert summarize(wide+b"\n")["keyboard"]["up"] == 2
     decoded = summarize(wide+b"\n")
     assert decoded["display"]["intf5"]["frame_advanced"] and decoded["display"]["intf5"]["phase_name"] == "Ready"
+    assert decoded["display"]["timing"]["hs"] == 2**32-1
+    assert decoded["display"]["timing"]["vs"] == 2**32-1
     assert decoded["display"]["vig"]["stage_name"] == "Latch" and decoded["display"]["cb4"]["repeats"] == 2**32-1
     assert decoded["adreno"]["registration"]["service_registered"]
     assert decoded["adreno"]["recovery"]["last_fsynr0"] == 2**32-1

@@ -162,7 +162,7 @@ unsigned intfFlushes;
 struct Sample {
     uint32_t cbMaps,cbFlips,cbRestores,cbFsr,cbReason;
     uint64_t cbFar;
-    uint32_t intf5[9],vig[6],cbRepeats,imports[2];
+    uint32_t intf5[9],timing[13],vig[6],cbRepeats,imports[2];
 };
 unsigned enables,commits,leafCleans;
 alignas(4096) static uint64_t tableMemory[82*512];
@@ -788,12 +788,30 @@ void counterHandoff() {
     smmu[0][10]=0x5522;
     const auto reads=mmuReads;
     Sample s{};
+    // Unrelated firmware blanking, pulse widths, link revision and reserved
+    // CTL bits. None of these cases is an assertion about the #139 values.
+    auto *intf=rig.mdp+kDpuIntf5Off/4;
+    auto *dp=rig.edp+kEdpLinkOff/4;
+    constexpr uint32_t periods[][2]={{1600,3100},{3088,2048},{1550,1944}};
     // EN may read zero throughout a running scan. Verify each edge and
     // the full calibration interval independently before exposing a slot.
     for(unsigned mode=0;mode<3;++mode) {
         const auto initial=enables;
         rig.mdp[counter]=0;
+        const auto h=periods[mode][0],lines=periods[mode][1];
+        intf[0]=mode==0?0:0x101; // programmed TE can read zero on a live engine
+        intf[0x26c/4]=0x201;
+        intf[8/4]=(h<<16)|24u;
+        intf[12/4]=h*lines;
+        intf[0x14/4]=h*5;
+        intf[0x1c/4]=(lines-1845)*h+56;
+        intf[0x24/4]=h*(lines-5)-13;
+        rig.edp[kEdpHwVerOff/4]=0x10050007;
+        dp[0x1c/4]=(lines<<16)|(mode==1?h:h*2);
+        dp[0x20/4]=((lines-1850)<<16)|75;
+        rig.mdp[lineCount]=lines-3;
         rig.mdp[intfActive]=32;
+        rig.mdp[0x150fc/4]=0x80030000u;
         rejectCounter=true;
         adopt();wakeTimer.fire();
         assert(wakeTimer.armed==1 && !wired && !boundEpoch());
@@ -823,6 +841,10 @@ void counterHandoff() {
         bootPanel.sample(s);
         assert(s.intf5[0]==5 && !s.intf5[1] && !s.intf5[2] && s.intf5[7]==59804);
         assert((s.intf5[8]&7u)==(mode==0?4u:mode==1?5u:7u));
+        assert(s.timing[0]==intf[0] && s.timing[12]==0x201 && s.timing[1]==((h<<16)|24u) && s.timing[2]==h*lines);
+        assert(s.timing[3]==intf[0x1c/4] && s.timing[4]==intf[0x24/4]);
+        assert(s.timing[5]==dp[0x1c/4] && s.timing[6]==dp[0x20/4] && s.timing[7]==kExpectedDpActiveHv);
+        assert(s.timing[8]==32 && s.timing[9]==0x80030000u && s.timing[10]==15 && !s.timing[11]);
         assert(!rig.mdp[counter] && !(bootPanel.clockStatus()&BootMode::CounterEnabled));
         dp3::observe(generation);
         rig.time+=1020000000;
@@ -848,14 +870,58 @@ void counterHandoff() {
         bootPanel.stop();rig.edge();wakeTimer.fire();clean();freshBoot();
         assert(owner.refs==1 && mem.refs==1);
     }
+    rig.mode(kTiming60);
+    intf[0]=1;intf[8/4]=kExpectedHsyncCtl;intf[0x14/4]=kExpectedVpw;
+    rig.edp[kEdpHwVerOff/4]=kExpectedEdpHwVer;
+    rig.mdp[lineCount]=0;rig.mdp[0x150fc/4]=0x30000u;
     assert(mmuReads>reads);
     const auto checked=mmuReads;
+    // Publish raw TE/HS/VS on the very first rejection. No clock, route
+    // or frame can substitute for an active INTF and a full raster.
+    const auto written=enables;
+    for(unsigned invalid=0;invalid<6;++invalid) {
+        intf[0]=1;
+        intf[0x26c/4]=invalid==0?0:1; // TE still set after engine stopped
+        intf[8/4]=invalid==1?0:invalid==4?((1u<<16)|16u):kExpectedHsyncCtl;
+        intf[12/4]=invalid==2?0:invalid==5?kTiming90.intfVsyncPer:kTiming60.intfVsyncPer;
+        dp[0x28/4]=invalid==3?kExpectedDpActiveHv-1:kExpectedDpActiveHv;
+        adopt();wakeTimer.fire();clean();bootPanel.sample(s);
+        assert(s.intf5[0]==8 && !s.intf5[8] && !s.cbMaps && !s.cbFlips);
+        assert(s.timing[12]==intf[0x26c/4]);
+        assert(s.timing[0]==intf[0] && s.timing[1]==intf[8/4] && s.timing[2]==intf[12/4]);
+        assert(s.timing[11]==(invalid==0?1u:(invalid==3 || invalid==5)?3u:2u));
+        assert(enables==written && mmuReads==checked && !wired);
+        freshBoot();
+    }
+    dp[0x28/4]=kExpectedDpActiveHv;
+    intf[8/4]=kExpectedHsyncCtl;
+    // A firmware mode resembling the old 90 Hz table still has to prove
+    // 60 Hz by elapsed time. Do not change the panel to make it pass.
+    rig.mdp[counter]=3;rig.mode(kTiming90);
+    for(unsigned i=0;i<4;++i) {
+        adopt();wakeTimer.fire();wakeTimer.fire();++rig.mdp[frame];wakeTimer.fire();
+        assert(wakeTimer.armed==1020);
+        rig.time+=1020000000;rig.mdp[frame]+=(i==0?92:61);
+        if(i==1) ++intf[8/4]; // a stable replacement within a later sample
+        if(i==2) rig.mdp[intfActive]=1;
+        if(i==3) rig.mdp[0x150fc/4]|=1;
+        wakeTimer.fire();clean();bootPanel.sample(s);
+        if(i==0) assert(s.intf5[0]==9 && s.intf5[7]>89000);
+        else assert(s.timing[11]==3+i && s.intf5[0]==8);
+        assert(!s.cbMaps && !s.cbFlips && !wired && mmuReads==checked);
+        intf[8/4]=kExpectedHsyncCtl;
+        rig.mdp[intfActive]=32;
+        rig.mdp[0x150fc/4]=0x30000u;
+        freshBoot();
+    }
+    rig.mode(kTiming60);rig.mdp[counter]=0;
+    puts("PASS live timing: variable HS/VS/porches, >2880 lines, 60 Hz CB4 latch, raw early rejection, changed mode and wrong rate");
     // No CTL writes to an unowned interface, no synthetic liveness from a line alone.
     rig.mdp[intfActive]=1;
     adopt();wakeTimer.fire();++rig.mdp[lineCount];probeTimers();clean();
     assert(cause()==Resource::NoCounter && intfFlushes==1 && mmuReads==checked);
     bootPanel.sample(s);
-    assert(s.intf5[0]==6 && (s.intf5[8]&9u)==9);
+    assert(s.intf5[0]==6 && (s.intf5[8]&9u)==8 && s.timing[11]==Intf5Counters::Route);
     rig.mdp[intfActive]=32;
     adopt();wakeTimer.fire();probeTimers();clean();
     assert(cause()==Resource::NoCounter && intfFlushes==2 && mmuReads==checked);
@@ -880,7 +946,8 @@ void counterHandoff() {
     bootPanel.sample(s);
     assert(s.intf5[0]==7 && mmuReads==checked);
     rejectCounter=false;
-    rig.mdp[intfActive]=rig.mdp[intfFlush]=0;
+    rig.mdp[intfActive]=32;
+    rig.mdp[intfFlush]=0;
     rig.mdp[counter]=3;
     cbGranted=false;freshBoot();
     leafCleans=0;
@@ -894,8 +961,19 @@ void directScanout() {
     rig.mdp[flush]=1;
     rig.mdp[0x39004/4]=1u<<31;
     rig.mdp[0x39170/4]=1512*2878+1;
-    adopt();warm();
+    rig.mdp[intfActive]=1; // stale routing until the firmware transaction drains
+    const auto enabled=enables;
+    adopt();wakeTimer.fire();wakeTimer.fire();
+    assert(!rig.mdp[counter] && enables==enabled && !wired && wakeTimer.armed==1);
+    rig.mdp[intfActive]=32;rig.mdp[flush]=0;
+    wakeTimer.fire();wakeTimer.fire();
+    assert(enables==enabled+1 && wakeTimer.armed==20);
+    ++rig.mdp[frame];wakeTimer.fire();
+    assert(wakeTimer.armed==1020);
+    rig.mdp[flush]=1;rig.mdp[intfActive]=1;
+    rig.time+=1020000000;rig.mdp[frame]+=61;wakeTimer.fire();
     assert(phase()==Resource::WaitingPower && wakeTimer.armed==1 && !wired);
+    rig.mdp[intfActive]=32;
     rig.edge();
     wakeTimer.fire();
     assert(wired==1 && smmu[2][0]==0x61 && !bootPanel.nativeCB() && wakeTimer.armed==52);
@@ -965,15 +1043,47 @@ void directScanout() {
     wakeTimer.fire(); // time alone cannot validate three scan periods
     assert(cause()==Resource::NoCounter && !smmu[2][0]);
     freshBoot();
+    // Read-only scanout never reprograms the firmware prefetch pointer.
     rig.mdp[0x39170/4]=1512*2880+1;
-    adopt();wakeTimer.fire();wakeTimer.fire();++rig.mdp[frame];wakeTimer.fire();clean();
-    assert(cause()==Resource::NoCounter && !wired);
+    activate();
+    assert(wired==1 && wakeTimer.armed==52);
+    bootPanel.stop();clean();freshBoot();
     rig.mdp[0x39004/4]=rig.mdp[0x39170/4]=0;
     cbGranted=false;
     disp[9]=1;
     puts("PASS MDSS: real CB4 and dual VIG integration, pending/active, producer, timer and PM rollback");
 }
-int main() {
+// Each late loss case ends in deliberate quarantine. Run these cases in
+// separate processes so no test has to release pages with a pending fetch.
+void lostDirectPath(bool afterLatch) {
+    cbGranted=true;
+    smmu[0][10]=0x5522;
+    activate();
+    for(unsigned i=0;i<3;++i) rig.edge();
+    wakeTimer.fire();
+    assert(bootPanel.nativeCB());
+    static IOMemoryDescriptor mem;
+    static OSObject owner;
+    mem.producer=true;
+    assert(bootPanel.presentCB(&mem,&owner,0,true,nullptr,[](void *) {return true;})==Direct::Pending);
+    const auto writes=commits;
+    rig.edge();
+    if(afterLatch) {
+        assert(!bootPanel.pendingCB());
+        ++rig.mdp[(kDpuIntf5Off+kIntfDispVStartF0)/4];
+        assert(!bootPanel.firmwareCB());
+    } else {
+        rig.mdp[intfActive]=1;
+        wakeTimer.fire();
+    }
+    Sample s{};
+    bootPanel.sample(s);
+    assert(phase()==Resource::Quarantined && !wakeTimer.armed && wired==2 && owner.refs==2);
+    assert(commits==writes && !s.cbRestores && s.cbFlips==unsigned(afterLatch));
+    assert(s.timing[11]==(afterLatch?Intf5Counters::Changed:Intf5Counters::Route));
+    puts("PASS CB4 late route/mode loss: no foreign store, unconfirmed retirement or DMA unpin");
+}
+int main(int argc,char **argv) {
     consoleMapping.pa=boot;consoleMapping.len=kBytes;consoleMapping.va=uintptr_t(framebuffer);
     consoleMapping.opts=kIOMapWriteCombineCache;
     rig.mdp[first]=rig.mdp[second]=boot;
@@ -1003,6 +1113,11 @@ int main() {
     fallback(Resource::NoDomain);
     assert((bootPanel.status()>>16)==DmaWindow::NotIdentity);
     smmu[2][0]=0;
+    if(argc>1) {
+        assert(argc==2 && (!strcmp(argv[1],"--route-loss") || !strcmp(argv[1],"--mode-loss")));
+        lostDirectPath(!strcmp(argv[1],"--mode-loss"));
+        return 0;
+    }
     counterHandoff();
     directScanout();
     settledBoot();

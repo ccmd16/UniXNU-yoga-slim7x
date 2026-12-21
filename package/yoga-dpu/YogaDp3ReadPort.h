@@ -16,9 +16,8 @@ struct Word {
 inline bool decode(Window window, uint32_t off, Word &word) {
     if (window == Window::Mdp) {
         switch (off) {
-        case 0x39000: case 0x39004: case 0x39008: case 0x3900c: case 0x39014:
+        case 0x3926c: case 0x39008: case 0x3900c:
         case 0x3901c: case 0x39024: case 0x390a8: case 0x390ac: case 0x390b0:
-        case 0x39170:
             word = {Region::Mdp0, off};
             return true;
         default: return false;
@@ -47,7 +46,7 @@ struct Lease {
     uint32_t width, height, stride, pixelHz;
     uint32_t intf, controller;
     bool len8ac2, linkActive, clocksHeld, powerHeld;
-    bool countersMoving=false;
+    bool countersMoving=false, firmware60=false;
 };
 struct Service {
     void *ctx;
@@ -80,14 +79,14 @@ class ReadPort final {
         // exactly once even when the pinned descriptor was malformed.
         if (l.displayId != port.displayId || !l.token || !l.generation ||
             l.controller != 3 || l.intf != 5 || !l.powerHeld ||
-            l.mdpBytes < 0x39174 || l.mdpBytes > 0x8f000 ||
+            l.mdpBytes < panel::kMdpSpan || l.mdpBytes > 0x8f000 ||
             l.ahbBytes < 4 || l.ahbBytes > 0x200 ||
             l.linkBytes < 0x2c || l.linkBytes > 0xc00 ||
             (l.mdpBytes | l.ahbBytes | l.linkBytes) % 4u) return true;
         // The eDP length is an upper limit in the sampler's logical namespace.
         // No contiguous eDP memory object is created. decode rejects all holes.
-        *g = {l.generation, 0x39174, 0x42c, l.width, l.height, l.stride, l.pixelHz,
-              l.intf, l.len8ac2, l.linkActive, l.clocksHeld, l.countersMoving};
+        *g = {l.generation, panel::kMdpSpan, panel::kEdpSpan, l.width, l.height, l.stride, l.pixelHz,
+              l.intf, l.len8ac2, l.linkActive, l.clocksHeld, l.countersMoving, l.firmware60};
         return true;
     }
     static bool read(void *opaque, uint64_t epoch, Window window, uint32_t off, uint32_t *out) {

@@ -26,8 +26,8 @@ int main() {
 #else
 using namespace yoga::dpu;
 struct Fixture {
-    Grant g{5, 0x39174, 0x42c, 2944, 1840, 11776, 522540000, 5, true, true, true};
-    bool active{}, deny{}, revoke{}, mode90{true}, torn{}, boundary{}, wrongLink{}, off{};
+    Grant g{5, 0x39270, 0x42c, 2944, 1840, 11776, 522540000, 5, true, true, true};
+    bool active{}, deny{}, revoke{}, mode90{true}, torn{}, boundary{}, wrongLink{}, off{}, lostStatus{};
     unsigned reads{}, acquires{}, releases{}, failAt{}, frame{100}, line{58}, duration{5000};
     uint64_t ns{0};
     bool end{};
@@ -66,6 +66,7 @@ struct Fixture {
         if (w == Window::Mdp) {
             switch (off) {
                 case 0x39000: *v = 1; break;
+                case 0x3926c: *v = s.lostStatus && s.reads > 10 ? UINT32_MAX : 1; break;
                 case 0x39004: case 0x39170: *v = 0; break;
                 case 0x39008: *v = (1512u << 16) | 16u; break;
                 case 0x3900c: *v = total * 1512; break;
@@ -195,6 +196,10 @@ int main() {
         assert(f.releases == 1 && f.reads == n);
     }
     f = {};
+    f.lostStatus = true;
+    f.sample(Status::ReadFailed);
+    assert(f.reads==13);
+    f.lostStatus = false;
     f.wrongLink = true;
     f.sample(Status::Fingerprint);
     f.wrongLink = false;

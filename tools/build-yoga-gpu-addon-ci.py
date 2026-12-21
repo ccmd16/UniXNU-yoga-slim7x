@@ -134,6 +134,32 @@ static inline bool yoga_has_mobile_dpu_layout(IOSurfaceRef surface) {
                  '        if (geomUbwcScanoutEligible && nm_v2_dpu_ubwc_scanout_mode() != 0 &&\n')
 
 
+def patch_yoga_sampler(objc: Path) -> None:
+    """Metal clampToZero must ignore an unused, non-default borderColor."""
+    replace_once(objc, '''        sp.addr_s = nm_v2_map_sampler_addr(descriptor.sAddressMode);
+        sp.addr_t = nm_v2_map_sampler_addr(descriptor.tAddressMode);
+        sp.addr_r = nm_v2_map_sampler_addr(descriptor.rAddressMode);''', '''
+        const auto yogaS = descriptor.sAddressMode;
+        const auto yogaT = descriptor.tAddressMode;
+        const auto yogaR = descriptor.rAddressMode;
+        sp.addr_s = nm_v2_map_sampler_addr(yogaS);
+        sp.addr_t = nm_v2_map_sampler_addr(yogaT);
+        sp.addr_r = nm_v2_map_sampler_addr(yogaR);''')
+    replace_once(objc, '        sp.border_color = nm_v2_map_sampler_border(descriptor.borderColor);', '''
+        // A7xx has one fast border color shared by S/T/R. Preserve it
+        // whenever an axis explicitly uses clampToBorderColor, including
+        // mixed-axis descriptors. Missing alpha is supplied by the view.
+        const bool yogaZero = yogaS == MTLSamplerAddressModeClampToZero ||
+                              yogaT == MTLSamplerAddressModeClampToZero ||
+                              yogaR == MTLSamplerAddressModeClampToZero;
+        const bool yogaBorder = yogaS == MTLSamplerAddressModeClampToBorderColor ||
+                                yogaT == MTLSamplerAddressModeClampToBorderColor ||
+                                yogaR == MTLSamplerAddressModeClampToBorderColor;
+        sp.border_color = yogaZero && !yogaBorder
+            ? static_cast<uint32_t>(NM_A740_BORDER_TRANSPARENT_BLACK)
+            : nm_v2_map_sampler_border(descriptor.borderColor);''')
+
+
 def patch_yoga_plugin_progress(objc: Path) -> None:
     """Record what ran in the actual NativeMetal accelerator initializer."""
     header = '@implementation NativeAdrenoMetalDevice\n\n'
@@ -410,6 +436,7 @@ def patch_nativemetal_for_x185(nm: Path) -> None:
     patch_yoga_planes(nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm')
     patch_yoga_handoff(nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm')
     patch_yoga_plugin_progress(nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm')
+    patch_yoga_sampler(nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm')
     # Keep extended XR disabled: our BGR10A2 compatibility target is UNORM.
     # Select the A8 view only on the second plane of a verified b3a8 surface.
     replace_once(

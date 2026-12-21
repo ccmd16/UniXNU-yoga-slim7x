@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Board timing for the LEN8AC2 panel. Register layout cross-checked with
-// sqlsec/Snapdragon-Hackintosh b7eb8dd7, X1EDpuTiming.h and X1EGopDisplay.cpp.
+// sqlsec/Snapdragon-Hackintosh f3b09b64, X1EDpuTiming.h and X1EGopDisplay.cpp.
 // No address discovery, MMIO mapping, write or interrupt operation is supplied.
 #pragma once
 #include <stdint.h>
@@ -16,6 +16,7 @@ struct Grant {
     uint32_t intf;
     bool len8ac2, linkActive, clocksHeld;
     bool countersMoving=false; // direct hardware observation by this epoch's board owner
+    bool firmware60=false; // inherited target, never evidence of a measured rate
 };
 struct Owner {
     void *ctx;
@@ -34,16 +35,62 @@ struct Measurement {
     uint32_t milliHz, frames;
     uint64_t elapsedNs;
 };
+namespace panel {
+// Compare the two live samples to each other. The firmware owns all porch,
+// pulse, fetch and clock programming. No EDID mode table is used here.
+struct Timing {
+    // DPU v5+ reports effective enable in INTF_STATUS, independent of
+    // the programmed value at TIMING_ENGINE_EN (Linux dpu_hw_intf_get_status).
+    uint32_t status, hs, period, start, end, linkTotal, linkStart, active;
+    uint32_t hPeriod() const { return hs >> 16; }
+    uint32_t lines() const {
+        const auto h = hPeriod();
+        // A fractional final line still occupies a counter value.
+        return h ? period / h + (period % h != 0) : 0;
+    }
+    bool running() const {
+        return (status & 1u) && status != UINT32_MAX && hs != UINT32_MAX &&
+               (hs & 65535u) < hPeriod() && period != UINT32_MAX &&
+               lines() >= 1840 && lines() <= UINT16_MAX;
+    }
+    bool panelActive() const {
+        return running() && active == ((1840u << 16) | 2944u) &&
+               linkTotal != UINT32_MAX && (linkTotal & 65535u) >= 2944 &&
+               (linkTotal >> 16) >= 1840 &&
+               ((linkTotal >> 16) == lines() || (linkTotal >> 16) == period / hPeriod()) &&
+               start != UINT32_MAX &&
+               end != UINT32_MAX && linkStart != UINT32_MAX;
+    }
+    bool same(const Timing &t) const {
+        return !((status ^ t.status) & 1u) && hs == t.hs && period == t.period &&
+               start == t.start && end == t.end && linkTotal == t.linkTotal &&
+               linkStart == t.linkStart && active == t.active;
+    }
+    // A separate, clock-supplying owner may also observe a 90 Hz mode.
+    // Firmware scanout accepts only measured 60 Hz, regardless of blanking.
+    uint32_t target(const Grant &g) const {
+        if (g.firmware60) return 60;
+        const uint64_t pixels = uint64_t(linkTotal >> 16) * (linkTotal & 65535u);
+        if (!pixels) return 0;
+        const auto hz = (g.pixelHz + pixels / 2) / pixels;
+        return hz == 60 || hz == 90 ? uint32_t(hz) : 0;
+    }
+};
+} // namespace panel
+
 // A bracketed observation only. It cannot prove a flip completed.
 struct Beam {
     uint64_t generation, ns;
     uint32_t frame, line, totalLines, firstActive, hz;
+    panel::Timing timing;
     bool blank() const { return totalLines && line < firstActive; }
 };
 
 namespace panel {
 constexpr uint32_t kStarted = 1u << 31, kBound = 1u << 30;
 constexpr uint64_t kSecond = 1000000000ull;
+constexpr uint32_t kMdpSpan = 0x3926c + sizeof(uint32_t); // through INTF_STATUS
+constexpr uint32_t kEdpSpan = 0x428 + sizeof(uint32_t);   // through ACTIVE_HOR_VER
 // Kext builds need a single external owner. Inline variables are private
 // to each translation unit with -fapple-kext.
 #if defined(KERNEL) || defined(YOGA_DISPLAY_LINK)
@@ -57,26 +104,9 @@ inline Beam first;
 inline bool valid(const Grant &g) {
     return g.generation && g.len8ac2 && g.linkActive && g.clocksHeld &&
            g.intf == 5 && g.width == 2944 && g.height == 1840 &&
-           g.stride == 11776 && g.pixelHz == 522540000 &&
-           g.mdpBytes >= 0x39174 && g.edpBytes >= 0x42c;
+           g.stride == 11776 && (g.firmware60 || g.pixelHz) &&
+           g.mdpBytes >= kMdpSpan && g.edpBytes >= kEdpSpan;
 }
-
-struct Timing {
-    uint32_t period, start, end, linkTotal, linkStart;
-
-    bool matches(uint32_t total) const {
-        // Dual-pipe half-line clock. The two EDID timings differ only in
-        // vertical blanking (1040 vs 80). Cross-check both engines.
-        const uint32_t blank = total - 1840;
-        return period == 1512 * total && start == 1512 * blank + 40 &&
-            end == period - 1 && linkTotal == ((total << 16) | 3024u) &&
-            linkStart == (((blank - 8) << 16) | 72u);
-    }
-    bool same(const Timing &t) const {
-        return period == t.period && start == t.start && end == t.end &&
-               linkTotal == t.linkTotal && linkStart == t.linkStart;
-    }
-};
 
 struct Reader {
     const Owner &owner;
@@ -86,7 +116,10 @@ struct Reader {
     uint32_t read(Window window, uint32_t offset) {
         uint32_t value = 0;
         if (failed) return 0;
-        if (!owner.read32(owner.ctx, generation, window, offset, &value)) {
+        // FRAME_COUNT can legitimately wrap through all ones. Reject a
+        // disconnected bus even if only the second STATUS read fails.
+        if (!owner.read32(owner.ctx, generation, window, offset, &value) ||
+            (value == UINT32_MAX && !(window == Window::Mdp && offset == 0x390ac))) {
             failed = true;
             return 0;
         }
@@ -95,7 +128,8 @@ struct Reader {
     uint32_t intf(uint32_t reg) { return read(Window::Mdp, 0x39000 + reg); }
     uint32_t edp(uint32_t reg) { return read(Window::Edp, reg); }
     Timing timing() {
-        return {intf(0x0c), intf(0x1c), intf(0x24), edp(0x41c), edp(0x420)};
+        return {intf(0x26c), intf(8), intf(0x0c), intf(0x1c), intf(0x24),
+                edp(0x41c), edp(0x420), edp(0x428)};
     }
 };
 
@@ -106,18 +140,12 @@ inline Status capture(const Owner &owner, const Grant &g, Beam &out) {
     // EN is a programming register. A successful observation of live counters
     // can supersede its low bits, never an inaccessible MMIO window.
     const auto enable = r.intf(0xa8);
-    if (r.failed || enable == UINT32_MAX) return Status::ReadFailed;
+    if (r.failed) return Status::ReadFailed;
     if ((enable & 3u) != 3u && !g.countersMoving) return Status::CountersOff;
     const auto frame = r.intf(0xac);
-    // Do not apply the donor's mode-switch precondition to an inherited
-    // video mode. Linux can leave programmable fetch enabled in blanking.
-    const auto engine = r.intf(0), config = r.intf(4), fetch = r.intf(0x170);
-    const bool active = (engine & 1u) && config != UINT32_MAX && fetch != UINT32_MAX &&
-        r.intf(8) == ((1512u << 16) | 16u) &&
-        r.intf(0x14) == 1512 * 8 && r.edp(0) == 0x10040001u &&
-        r.edp(0x428) == ((1840u << 16) | 2944u);
+    // Verify access to the DP3 AHB window without pinning a revision.
+    (void)r.edp(0);
     if (r.failed) return Status::ReadFailed;
-    if (!active) return Status::Fingerprint;
     const auto timing = r.timing();
     const auto line = r.intf(0xb0);
     const auto again = r.timing();
@@ -126,13 +154,16 @@ inline Status capture(const Owner &owner, const Grant &g, Beam &out) {
     const auto end = owner.nowNs(owner.ctx);
     if (end < start || end - start > 1000000ull) return Status::Clock;
     if (frame != endFrame || !timing.same(again)) return Status::Unstable;
-    const unsigned hz = timing.matches(2880) ? 60u : timing.matches(1920) ? 90u : 0u;
-    if (!hz || ((config & (1u << 31)) && (!fetch || fetch > timing.period)))
-        return Status::Fingerprint;
-    const auto total = timing.period / 1512u;
+    if (!timing.panelActive()) return Status::Fingerprint;
+    const auto hz = timing.target(g);
+    if (!hz) return Status::RateMismatch;
+    const auto total = timing.lines();
     if (line >= total) return Status::Unstable;
+    // A wrapped or undocumented active start cannot attest vblank. Frame
+    // progress and DMA ownership are verified independently of this hint.
+    const auto firstLine = timing.start / timing.hPeriod();
     out = {g.generation, start + (end - start) / 2, frame, line, total,
-           timing.start / 1512u, hz};
+           firstLine <= total - g.height ? firstLine : 0u, hz, timing};
     return Status::Ready;
 }
 
@@ -203,7 +234,8 @@ inline Measurement sampleForStart(const Owner &owner) {
     Beam current{};
     const auto status = readBeam(owner, current);
     if (status != Status::Ready) return discard(status);
-    if (!first.generation || first.generation != current.generation || first.hz != current.hz) {
+    if (!first.generation || first.generation != current.generation || first.hz != current.hz ||
+        !first.timing.same(current.timing)) {
         first = current;
         return {Status::First, 0, 0, 0};
     }

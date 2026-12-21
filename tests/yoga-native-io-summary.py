@@ -214,7 +214,26 @@ assert busy["segment"]["last_complete_gpu"]["tick"] == 60
 assert busy["segment"]["last_complete_gpu"]["adreno"]["fences"] is not None
 for cut in (b"[bytes omitted]"+b"\n", beat(61, "gpu_hw=1/2"), beat(50, gpu_next)):
     assert summary(beat(60, gpu_base)+cut+beat(61,"fb_gen=2"))["segment"]["last_complete_gpu"] is None
-for torn in ("gpu_hw=1/2/3", "gpu_fence=1/2/3/4/5/6/4294967296", "fb_intf5=1/2/3/4/5/6/7/8"):
+assert "timing" not in old["display"]
+for te, hs, vs, valid, issue, expected in (
+        (1, 1600 << 16 | 22, 1600 * 2250, 7, 0, "None"),
+        (0, 0, 0, 1, 1, "EngineOff"),
+        (3, 0, 1, 1, 2, "Period"),
+        (1, 1600 << 16, 3600001, 3, 3, "Geometry"),
+        (0, 0, 0, 0, 7, "Access")):
+    status = int(issue != 1)
+    if valid:
+        valid |= 8
+    raw = f"fb_timing={te}/{hs}/{vs}/0/0/0/0/0/32/196608/{valid}/{issue}/{status}"
+    decoded = summary(beat(60, raw))["display"]["timing"]
+    assert (decoded["te"], decoded["hs"], decoded["vs"]) == (te, hs, vs)
+    assert decoded["issue_name"] == expected
+    assert decoded["engine_on"] is (bool(status) if valid else None)
+    if hs:
+        assert decoded["h_period"] == 1600 and decoded["v_lines"] == (2251 if issue else 2250)
+    else:
+        assert "v_lines" not in decoded
+for torn in ("fb_timing=1/2/3", "gpu_hw=1/2/3", "gpu_fence=1/2/3/4/5/6/4294967296", "fb_intf5=1/2/3/4/5/6/7/8"):
     assert summary(beat(61, torn))["tick"] is None
 
 # Exercise both CLI inputs and the reader's real CRC and prior-slot selection.

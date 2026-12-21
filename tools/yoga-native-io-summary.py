@@ -54,6 +54,7 @@ SIZES = {
     "ykb_sync": (16,)*4, "ypoll_us": (24, 24, 16), "ytp_evt": (8, 8, 16, 16, 16),
     "fb_mdss": (8,)*4, "fb_flip": (32,)*5, "fb_dp3": (32,)*5,
     "fb_cb4": (32, 32, 32, 32, 32, 64),
+    "fb_timing": (32,)*13,
     "fb_intf5": (32,)*9, "fb_vig": (32,)*6, "fb_src": (32, 32), "fb_import": (32, 32), "fb_repeat": (32,),
     "fb_gate": (32,), "fb_clk": (32, 32), "xr10_retry": (32,)*3,
     "gpu_move": (32,)*3,
@@ -272,6 +273,14 @@ def display(row):
         for bit, key in enumerate(("write_attempted", "ctl_flush_requested", "frame_advanced", "line_advanced")):
             intf[key] = bool(intf["flags"] & (1 << bit))
         result["intf5"] = intf
+    if "fb_timing" in row:
+        t = named(row["fb_timing"], "te hs vs start end link_total link_start active ctl_intf ctl_fetch valid issue status")
+        t["engine_on"] = bool(t["status"] & 1) if t["valid"] & 8 else None
+        t["issue_name"] = label("None EngineOff Period Geometry Changed Route Fetch Access".split(), t["issue"])
+        horizontal = t["hs"] >> 16
+        if t["valid"] & 1 and horizontal and t["hs"] != 0xffffffff and t["vs"] != 0xffffffff:
+            t.update(h_period=horizontal, v_lines=(t["vs"] + horizontal - 1) // horizontal)
+        result["timing"] = t
     if "fb_import" in row:
         count, code = row["fb_import"]
         names = "None BadRange InFlight NoSlot Prepare Segment".split()

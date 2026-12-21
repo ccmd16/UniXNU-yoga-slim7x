@@ -15,12 +15,12 @@ Native **macOS 27.3 (`26C5035r`, arm64e, EL1 4 KiB XNU)** bring-up repository fo
 
 ## Current evidence
 
-[Run #137](docs/yoga-137-review.md) recorded 3,967 TLMM interrupts with
-zero keyboard fallbacks. The display stayed on GOP after INTF5 returned
-CountersOff. The [DP3 owner](docs/yoga-dpu-dp3.md) now checks frame
-progress at the inherited 60 Hz before enabling CB4 and dual VIG scanout.
-[Input and graphics notes](docs/yoga-native-drivers.md) cover the paired build.
-Post-#137 changes — Hardware: NOT RUN.
+[Run #139](docs/yoga-139-review.md) recorded 23,262 TLMM interrupts,
+1,240 accepted WindowServer submissions and no confirmed CB4 latch.
+The [DP3 owner](docs/yoga-dpu-dp3.md) now checks live INTF5 status, measures
+the inherited 60 Hz cadence and validates both firmware VIG spans. The
+NativeMetal adapter corrects an isolated clamp-to-zero descriptor error.
+Post-#139 changes — Hardware: NOT RUN.
 
 [Yoga #130 review, upstream choices and offline reproduction](docs/yoga-130-review.md)
 covers the external-root desktop, lost keyboard releases, XR10 corruption and the remaining MDSS handoff.

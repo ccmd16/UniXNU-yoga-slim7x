@@ -46,7 +46,7 @@ board provider keeps that path and prevents all display MMIO.
 
 | Existing sampler input | Trusted service resource | Relative byte positions |
 | --- | --- | --- |
-| MDP | MDP resource 0 | INTF5 + 00, 04, 08, 0c, 14, 1c, 24, a8, ac, b0, 170 hex |
+| MDP | MDP resource 0 | INTF5 + 08, 0c, 1c, 24, a8, ac, b0, 26c hex |
 | eDP 0 | DP3 AHB resource 0 | 0 |
 | eDP 41c, 420, 428 hex | DP3 LINK resource 2 | 1c, 20, 28 hex |
 
@@ -72,8 +72,11 @@ The eDP profile records Vsync status for diagnostics. Running DP3 link,
 interface and pixel clocks may rely on shared votes. During CB4 operation
 the DP3 observer shares the owner's MDP mapping through a restricted read
 interface and has no queue ticket. An asynchronous 1020 ms observation
-requires advancing frame counters at the rate indicated by both timing
-engines. A frozen counter prevents the driver from even opening the DMA
+requires an advancing frame counter within 1.2 Hz of 60 Hz. The vertical
+total must agree with DP3, allowing a fractional final line. The MDP
+clock count per line may differ from the DP3 link width. The owner logs
+TIMING_ENGINE_EN independently of the live INTF_STATUS bit. The paired
+owner checks CTL0 routing before counter writes, import, latch and restore. A frozen counter prevents the driver from even opening the DMA
 domain. A valid clock sample permits examination of the existing dual VIG
 configuration.
 
@@ -88,7 +91,10 @@ eleven leaf pages for the 2944 × 1840 plane, with L2 and TLB synchronization.
 An active hit rechecks format, producer and scanout state.
 
 [YogaVigScanout](../package/yoga-dpu/YogaVigScanout.h) snapshots both VIGs
-and preserves the firmware split. The b3a8 UNORM path leaves PCC untouched.
+and preserves the firmware split, including unequal widths and combined
+byte displacement and X crop. Source and output sizes must match. The
+two spans must cover the entire row exactly. Additional X1E DMA or VIG
+fetchers prevent handoff. The b3a8 UNORM path leaves PCC untouched.
 Only explicit XR-range conversion snapshots PCC. The workloop timer checks
 a frame edge after the last CTL store, flush completion and the
 two addresses before retirement. An uncertain fetch keeps the memory wired.
@@ -174,10 +180,10 @@ Hamoa's DT describes static topology. It cannot create these live grants.
    the physical backing and the producer-fence and cache-clean completion
    in its program pin. No page-table entries are changed by this backend.
 
-## Submit and retirement
+## Private-buffer submit and retirement
 
 * The Hamoa path keeps the existing 2944 × 1840 split and 11776-byte pitch.
-  It verifies timing, fetch selection, both cropped halves, unchanged
+  It verifies timing, fetch selection, both cropped spans, unchanged
   stride, linear format, unpack pattern, operation mode and old addresses.
   It only writes [VIG0 and VIG1 source addresses](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_sspp.c#L18-L30)
   then orders the two writes before [CTL0 pipe flush](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_ctl.c#L176-L186).
@@ -228,7 +234,7 @@ python3 -B tests/yoga-dpu-dp3.py "$SQLSEC_NATIVE_DISPLAY"
 ```
 
 Clang ASan/UBSan and static AArch64 Linux QEMU user mode passed. The tests
-cover 15 exact words, all byte offsets in both logical views below 0x90000,
+cover 12 exact words, all byte offsets in both logical views below 0x90000,
 18 invalid grants with zero reads, all 21 read-failure positions, pin refusal,
 revocation, release count, minimum-size windows and generation changes. The
 freestanding arm64e object had zero unresolved imports. Test fixtures use

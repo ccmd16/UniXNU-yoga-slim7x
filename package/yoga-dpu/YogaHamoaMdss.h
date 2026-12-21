@@ -4,6 +4,7 @@
 // address translation, power voting, interrupt enables or mode changes here.
 #pragma once
 #include "YogaDp3Monitor.h"
+#include "YogaVigScanout.h"
 
 #if defined(YOGA_DISPLAY_LINK)
 class IOMemoryDescriptor;
@@ -102,10 +103,11 @@ class Provider final {
     Platform owner{};
     uint64_t registration{}, nextToken{}, deadline{};
     uint32_t guard{}, active{}, pending{}, postFrame{}, hz{};
+    panel::Timing mode{};
     bool lost{};
 
     static bool valid(const Binding &b) {
-        if (!b.display || !b.epoch || b.pixelHz != 522540000) return false;
+        if (!b.display || !b.epoch || (!b.pixelHz && !(b.held & FirmwareMode))) return false;
         if (b.directObserver && b.held!=BootTiming) return false;
         if (b.countersMoving && !(b.held & FirmwareMode)) return false;
         if (b.held != TimingOnly && b.held != BootTiming && !canPresent(b.held)) return false;
@@ -183,7 +185,8 @@ class Provider final {
                 auto &p = *static_cast<Provider *>(ctx);
                 if (id != p.board.display || p.enter(Use::Observe,0) != Enter::Held) return false;
                 *out = {id,p.nextToken,p.board.epoch,kMdpBytes,kAhbBytes,kLinkBytes,
-                        2944,1840,kPitch,p.board.pixelHz,5,3,true,true,true,true,p.board.countersMoving};
+                        2944,1840,kPitch,p.board.pixelHz,5,3,true,true,true,true,p.board.countersMoving,
+                        bool(p.board.held & FirmwareMode)};
                 return true;
             },
             readTiming, now,
@@ -202,7 +205,8 @@ class Provider final {
                 dp3::Word w{};
                 return dp3::decode(win,off,w) && readTiming(ctx,p.nextToken,epoch,w,out);
             },now,nullptr};
-        const Grant g{board.epoch,0x39174,0x42c,2944,1840,kPitch,board.pixelHz,5,true,true,true,board.countersMoving};
+        const Grant g{board.epoch,panel::kMdpSpan,panel::kEdpSpan,2944,1840,kPitch,board.pixelHz,5,true,true,true,board.countersMoving,
+                      bool(board.held & FirmwareMode)};
         return panel::capture(o,g,b);
     }
     bool read(uint32_t off,uint32_t &out) const {
@@ -219,15 +223,38 @@ class Provider final {
         uint32_t value;
         return read(off,value) && value == expected;
     }
-    bool pipe(uint32_t off,uint32_t x,uint32_t address) const {
-        constexpr uint32_t half = (1840u << 16) | 1472u;
-        // No scaling, overlays, color conversion, UBWC or alternate layouts.
-        return is(off,half) && is(off+8,x) && is(off+0xc,half) &&
-            is(off+kAddress,address) && is(off+0x24,kPitch) &&
-            is(off+0x30,0x000237ff) && is(off+0x34,0x03020001) && is(off+0x38,0x80000000);
-    }
-    bool planes(uint32_t address) const {
-        return is(kFetch,0x30000) && pipe(kLeft,0,address) && pipe(kRight,1472,address);
+    // The legacy queue writes the same base to both pipes. Permit any
+    // contiguous split with that contract. CB4 also supports distinct
+    // byte displacements via VigScanout::adopt().
+    struct LinearPipe {
+        uint32_t size, stride, format, operation;
+    } inherited[2]{};
+    uint32_t fetchMask{};
+    bool planes(uint32_t address) {
+        uint32_t mask=0,start=0,route=0;
+        if(!read(VigScanout::intfActive,route) || !VigScanout::validRoute(route)) return false;
+        if(!read(kFetch,mask) || !VigScanout::validFetch(mask)) return false;
+        if(registration && mask!=fetchMask) return false;
+        for(unsigned i=0;i<2;++i) {
+            const auto off=i?kRight:kLeft;
+            LinearPipe p{};
+            uint32_t unpack=0;
+            if(!read(off,p.size) || !is(off+8,start) || !is(off+0xc,p.size) ||
+               !is(off+kAddress,address) || !read(off+0x24,p.stride) ||
+               !read(off+0x30,p.format) || !read(off+0x34,unpack) ||
+               !read(off+0x38,p.operation)) return false;
+            const unsigned span=p.size&65535u;
+            if((p.size>>16)!=VigScanout::height || !span || span>VigScanout::width-start ||
+               (p.stride&65535u)!=kPitch || !VigScanout::validUnpack(p.format,unpack) ||
+               !VigScanout::validOperation(p.operation)) return false;
+            auto &saved=inherited[i];
+            if(!registration) saved=p;
+            else if(saved.size!=p.size || saved.stride!=p.stride || saved.format!=p.format ||
+                    saved.operation!=p.operation) return false;
+            start+=span;
+        }
+        if(!registration) fetchMask=mask;
+        return start==VigScanout::width;
     }
     static void barrier() {
 #if defined(__aarch64__)
@@ -260,7 +287,7 @@ class Provider final {
         Beam b{};
         const auto status = beam(b);
         uint32_t before = 0;
-        const bool observed = status == Status::Ready && b.hz == hz &&
+        const bool observed = status == Status::Ready && b.hz == hz && mode.same(b.timing) &&
             is(kCtlFlush,0) && planes(active) && read(kFrame,before);
         if (!observed || before != b.frame || !current()) {
             const bool valid = leave();
@@ -348,6 +375,7 @@ public:
                 break;
             }
             hz = probe.hz;
+            mode = probe.timing;
             accepted = leave() && accepted;
         }
         if (accepted) registration = dp3::attach(service(),b.display);
@@ -404,7 +432,7 @@ public:
             const uint64_t delta = b.frame - postFrame; // modulo 2^32
             // One tick of phase uncertainty, up to 1 ms bracket skew.
             // Reject implausible jumps or an edge under a frozen clock.
-            ok = status == Status::Ready && b.hz == hz && (!delta || elapsed) &&
+            ok = status == Status::Ready && b.hz == hz && mode.same(b.timing) && (!delta || elapsed) &&
                  delta * panel::kSecond <= panel::kSecond + (elapsed + 1000000ull) * hz &&
                  read(kCtlFlush,flush) && !(flush & ~kPipes);
             if (ok && !flush && b.frame != postFrame) {

@@ -91,7 +91,7 @@ struct Backend {
         case Region::Mdp0:
             ++b.mdp;
             switch (w.byte) {
-                case 0x39000: *out = 1; break;
+                case 0x3926c: *out = 1; break;
                 case 0x39004: case 0x39170: *out = 0; break;
                 case 0x39008: *out = kExpectedHsyncCtl; break;
                 case 0x3900c: *out = mode.intfVsyncPer; break;
@@ -248,7 +248,7 @@ int main() {
             }
         }
     }
-    assert(mdp == 11 && ahb == 1 && link == 3);
+    assert(mdp == 8 && ahb == 1 && link == 3);
     assert(!decode(static_cast<Window>(77), 0, w));
     assert(!decode(Window::Mdp, UINT32_MAX, w));
     assert(!decode(Window::Edp, UINT32_MAX, w));
@@ -273,7 +273,7 @@ int main() {
         case 2: l.generation = 0; break;
         case 3: l.controller = 0; break;
         case 4: l.intf = 6; break;
-        case 5: l.mdpBytes = 0x39170; break;
+        case 5: l.mdpBytes = 0x3926c; break;
         case 6: l.ahbBytes = 0; break;
         case 7: l.linkBytes = 0x28; break;
         case 8: l.ahbBytes = 0x400; break;
@@ -301,11 +301,11 @@ int main() {
     b.revokeOnUnpin = true;
     assert(inspect(b.service(), 15, out) == Status::Revoked && !out.generation);
     b = {};
-    b.lease.mdpBytes = 0x39174;
+    b.lease.mdpBytes = 0x39270;
     b.lease.ahbBytes = 4;
     b.lease.linkBytes = 0x2c;
     assert(inspect(b.service(), 15, out) == Status::Ready && out.generation == 8);
-    assert(b.mdp == 15 && b.ahb == 1 && b.link == 5 && !b.active);
+    assert(b.mdp == 14 && b.ahb == 1 && b.link == 6 && !b.active);
     assert(prepare(b.service(), 15).status == Status::First);
     b.time += 1000000000;
     b.frame += 60;
@@ -318,7 +318,7 @@ int main() {
     assert(prepare(b.service(), 15).status == Status::Ready);
     assert(b.pins == b.releases && !b.active && rateForStart(90) == 60);
     assert(prepare(b.service(), 15).status == Status::AlreadyStarted);
-    puts("PASS 11+1+3 whitelisted words, 18 invalid grants, 21 read faults, release and epoch checks");
+    puts("PASS 8+1+3 whitelisted words, 18 invalid grants, 21 read faults, release and epoch checks");
     testMonitor();
     testConcurrentRevoke();
 }

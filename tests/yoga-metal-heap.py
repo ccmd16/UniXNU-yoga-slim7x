@@ -64,6 +64,29 @@ extern "C" const char *getprogname();
     subprocess.run([*runner, root/'planes'], check=True)
 
 
+def exercise_samplers(root, patched, upstream):
+    # Compile the two real descriptor blocks against the pinned A7xx packer.
+    def block(text, start, end):
+        begin = text.index(start)
+        return text[begin:text.index(end, begin)]
+    def sampler(text, start):
+        return block(text, start, '        if (descriptor.compareFunction') + block(
+            text, '        sp.unnormalized_coords = descriptor.normalizedCoordinates',
+            '        sp.lod_min_clamp = descriptor.lodMinClamp')
+    mapping = patched.index('static inline uint32_t nm_v2_map_sampler_addr(')
+    end = patched.index('\n}', patched.index('static inline uint32_t nm_v2_map_sampler_border(', mapping)) + 2
+    (root/'map-sampler.inc').write_text(patched[mapping:end]+'\n')
+    (root/'original-sampler.inc').write_text(sampler(upstream, '        sp.addr_s = nm_v2_map_sampler_addr(descriptor.'))
+    (root/'yoga-sampler.inc').write_text(sampler(patched, '        const auto yogaS = descriptor.sAddressMode;'))
+    pm = source/'cpp/pm4-a740'
+    app = root/'sampler'
+    subprocess.run([*cxx, '-std=c++20', '-O2', '-I', str(root), '-I', str(pm/'include'),
+                    '-I', str(source/'schema/include'), '-I', str(pm/'third_party/mesa-registers/generated'),
+                    Path(__file__).with_name('yoga-metal-sampler.cpp'), pm/'src/descriptors_a740.cpp',
+                    pm/'src/ubwc_a740.cpp', '-o', app], check=True)
+    subprocess.run([*runner, app], check=True)
+
+
 def check_patches(root):
     patch = builder['patch_nativemetal_for_x185']
     patch(root)
@@ -108,6 +131,7 @@ int main() {
     assert 'NMV2DeviceState *commitSt = cb->_deviceState ?: nm_v2_state(_device);' in patched
     assert 'isWs && !sWsInlineCommit && hasExtIosWrite && !wsAsyncOk' in patched
     exercise_planes(root, patched, (source/objc).read_text())
+    exercise_samplers(root, patched, (source/objc).read_text())
     # Sizing, placement and GPU-ordered alias init must stay on the same upstream
     # implementation. In particular, no return to a blanket heap UBWC override.
     for rel in ('rust/metal-plan/src/batch_builder.rs', 'rust/metal-plan/src/resource.rs',

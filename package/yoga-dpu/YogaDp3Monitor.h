@@ -14,6 +14,7 @@ struct Snapshot {
 namespace monitor {
 struct History {
     Snapshot report;
+    panel::Timing timing;
     uint64_t ownerGeneration, previousNs, startNs;
     uint32_t displayGeneration, hz, previousFrame, previousLine, startFrame;
 
@@ -23,11 +24,13 @@ struct History {
     }
     void accept(const Beam &b, uint32_t generation) {
         if (report.samples && (displayGeneration != generation ||
-            ownerGeneration != b.generation || hz != b.hz)) discard(Status::Revoked);
+            ownerGeneration != b.generation || hz != b.hz || !timing.same(b.timing)))
+            discard(Status::Revoked);
         if (!report.samples) {
             ownerGeneration = b.generation;
             displayGeneration = generation;
             hz = b.hz;
+            timing = b.timing;
             startNs = previousNs = b.ns;
             startFrame = previousFrame = b.frame;
             previousLine = b.line;

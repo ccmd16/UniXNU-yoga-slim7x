@@ -70,9 +70,12 @@ with tempfile.TemporaryDirectory(prefix="yoga-dp3-") as temp:
     consumer.write_text(consumer_source())
     for path in (src, hamoa, platform):
         run(*test, path, consumer, "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-o", app)
-        run(app)
+        scenarios = [(), ("--route-loss",), ("--mode-loss",)] if path == platform else [()]
+        for args in scenarios:
+            run(app, *args)
         run(*test, path, consumer, "--target=aarch64-linux-gnu", "-static", "-o", app)
-        run("qemu-aarch64", app)
+        for args in scenarios:
+            run("qemu-aarch64", app, *args)
     # Both halves use the same channel. Exercise template instantiation,
     # PAC and linker coalescing independently of the fake IOService workloop.
     attach = build / "attach.cpp"

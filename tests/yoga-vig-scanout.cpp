@@ -175,6 +175,7 @@ static void inherited(){
     assert(s.adopt(b,gop)==Result::Ready);
     const auto initial=b.words;
     assert(s.present(b,slot[0],true,ready,true)==Result::Fault && !s.dirty);
+    assert(s.issue.stage==6 && s.issue.offset==pcc[0] && !s.issue.expected && s.issue.actual==1);
     assert(b.finish(s,s.present(b,slot[0],true,ready))==Result::Visible);
     b.resetTrace();
     b.words[ctl]=2;
@@ -203,6 +204,135 @@ static void splitAndEdge(){
     assert(bad.adopt(other,gop)==Result::Fault && bad.issue.stage==6);
     assert(bad.issue.offset==vig[1]+0x14 && bad.issue.expected==gop && bad.issue.actual==gop+4);
     puts("PASS VIG: equivalent split address, first mismatch, late frame edge during CTL submission");
+}
+
+static void dynamicLayout(){
+    // Different source splits are equivalent only when each row covers
+    // the entire console once, without overlap or a gap.
+    for(uint32_t split:{1344u,1472u,1600u}) for(uint32_t x:{0u,128u,split}) {
+        Bus b; VigScanout s{};
+        const auto delta=(split-x)*4;
+        b.words[0x150fc]|=0x80400000u; // outside the X1E fetch table
+        for(unsigned h=0;h<2;++h) {
+            const auto v=vig[h];
+            b.words[v]=b.words[v+12]=(1840u<<16)|(h?2944-split:split);
+            b.words[v+8]=h?x:0;
+            b.words[v+0x14]=h?gop+delta:gop;
+            b.words[v+0x24]|=(0x56a0u+h)<<16;
+            b.words[v+0x30]=(fmt8|(1u<<18))^(h<<8);
+            b.words[v+0x38]=h?0x80050002u:0x30004u;
+            b.words[v+0x44]=0x40000000u+h;
+            b.words[v+0x48]=0x100087u+h;
+        }
+        const auto initial=b.words;
+        assert(s.adopt(b,gop)==Result::Ready && b.writes.empty());
+        assert(b.finish(s,s.present(b,slot[0],false,ready))==Result::Visible);
+        b.trace(false,false);
+        assert(b.words.at(vig[1]+0x14)==slot[0]+delta);
+        b.resetTrace();
+        assert(b.finish(s,s.present(b,slot[3],true,ready))==Result::Visible);
+        b.trace(true,false);
+        for(unsigned h=0;h<2;++h) assert(b.words.at(vig[h]+0x30)==fmt10);
+        assert(b.words.at(vig[1]+0x14)==slot[3]+delta);
+        const auto end=b.words.at(vig[1]+0x14)+(1839*2944+x+2944-split)*4;
+        assert(end==slot[3]+2944*1840*4);
+        b.resetTrace();
+        assert(s.present(b,slot[3],true,ready)==Result::Visible && b.writes.empty());
+        assert(b.finish(s,s.restore(b))==Result::Visible);
+        for(const auto &item:initial) if(item.first!=frame) assert(b.words.at(item.first)==item.second);
+    }
+    puts("PASS VIG: inherited X1E flags, asymmetric crop + address splits, final byte and exact GOP restore");
+}
+
+static void adjacentRefusals(){
+    auto deny=[](uint32_t off,uint32_t value,uint32_t expected){
+        Bus b; VigScanout s{};
+        b.words.at(off)=value;
+        assert(s.adopt(b,gop)==Result::Fault && !s.valid && !s.dirty && b.writes.empty());
+        assert(s.issue.stage==6 && s.issue.offset==off && s.issue.actual==value &&
+               s.issue.expected==expected);
+    };
+    // All actual VIG and DMA bits, including loss of either owned pipe.
+    for(unsigned i:{0u,1u,2u,3u,4u,5u,16u,17u,18u,19u})
+        deny(0x150fc,0x30000u^(1u<<i),0x30000u);
+    for(auto v:vig) {
+        for(unsigned i=0;i<32;++i) {
+            if(i!=8 && i!=18) deny(v+0x30,fmt8^(1u<<i),fmt8);
+            deny(v+0x34,0x03020001u^(1u<<i),0x03020001u);
+            if(i!=1 && i!=2 && i!=16 && i!=17 && i!=18 && i!=31)
+                deny(v+0x38,0x80000000u|(1u<<i),0);
+        }
+        for(unsigned i=0;i<16;++i) deny(v+0x24,11776u^(1u<<i),11776);
+        deny(v+12,half+1,half);
+        deny(v+8,1u<<16,v==vig[0]?0:1472);
+        deny(v,1840u<<16,half);
+        deny(v,half-(1u<<16),half);
+    }
+    deny(vig[0],(1840u<<16)|2944,half);
+    deny(vig[1],half-1,half);
+    deny(vig[1],half+1,half);
+    deny(vig[1]+8,1473,1472);
+    for(uint32_t gap:{0u,4u,8u}) {
+        Bus b; VigScanout s{};
+        b.words[vig[1]+8]=128;
+        const auto want=gop+(1472-128)*4;
+        b.words[vig[1]+0x14]=want-4+gap;
+        if(gap==4) assert(s.adopt(b,gop)==Result::Ready);
+        else {
+            assert(s.adopt(b,gop)==Result::Fault && s.issue.offset==vig[1]+0x14);
+            assert(s.issue.expected==want && s.issue.actual==want-4+gap);
+        }
+        assert(b.writes.empty());
+    }
+    puts("PASS VIG: all X1E fetchers, format, unpack, operation, pitch, scale, row gap and overlap refusals");
+}
+
+static void ownerChanges(){
+    // Even the initially accepted tuning and non-pipe bits must remain
+    // unchanged until retirement. Do not restore over a different owner.
+    for(unsigned stage=0;stage<3;++stage)
+        for(auto off:{0x150fcu,0x4000u,0x6008u,0x600cu,0x4014u,0x6014u,0x6024u,
+                      0x4030u,0x6034u,0x4038u,0x6044u,0x4048u}) {
+            Bus b; VigScanout s{};
+            assert(s.adopt(b,gop)==Result::Ready);
+            assert(b.finish(s,s.present(b,slot[0],true,ready))==Result::Visible);
+            b.resetTrace();
+            if(stage==2) {
+                b.failWrite=2; // first address store succeeded, second failed
+                assert(s.present(b,slot[1],true,ready)==Result::Fault && s.dirty);
+                b.resetTrace();
+            }
+            const auto before=b.words.at(off);
+            b.words.at(off)^=(off==0x150fc || off==0x6024)?0x80000000u:
+                             off==0x4038?0x10000u:1u;
+            if(stage<2)
+                assert(s.present(b,slot[stage],true,ready)==Result::Fault);
+            assert(s.restore(b)==Result::Fault && b.writes.empty() && s.front==slot[0]);
+            if(stage<2) {
+                assert(s.issue.stage==6 && s.issue.offset==off && s.issue.expected==before &&
+                       s.issue.actual==b.words.at(off));
+            } else assert(s.issue.stage==7 && s.issue.offset==vig[1]+0x14);
+            b.words.at(off)=before;
+            assert(b.finish(s,s.restore(b))==Result::Visible && !s.dirty && s.front==gop);
+        }
+    // A valid GOP address or XR format can still be foreign when neither
+    // was part of the interrupted address-only transaction.
+    for(auto off:{vig[0]+0x14,vig[0]+0x30}) {
+        Bus b; VigScanout s{};
+        assert(s.adopt(b,gop)==Result::Ready);
+        assert(b.finish(s,s.present(b,slot[0],false,ready))==Result::Visible);
+        b.resetTrace();
+        b.failWrite=2;
+        assert(s.present(b,slot[1],false,ready)==Result::Fault && s.dirty);
+        b.resetTrace();
+        const auto old=b.words.at(off);
+        b.words.at(off)=off==vig[0]+0x14?gop:fmt10;
+        assert(s.restore(b)==Result::Fault && b.writes.empty());
+        b.words.at(off)=old;
+        assert(b.finish(s,s.restore(b))==Result::Visible);
+        b.trace(false,false); // no redundant format writes
+    }
+    puts("PASS VIG: foreign owner blocks repeat, flip and partial-store rollback without new writes");
 }
 
 static void flips(){
@@ -289,6 +419,9 @@ int main(){
     preflight();
     inherited();
     splitAndEdge();
+    dynamicLayout();
+    adjacentRefusals();
+    ownerChanges();
     flips();
     faults();
     puts("PASS Yoga VIG: async dual-pipe latch, active repeat, transient CTL, PCC, stale fence, FSR, timeout and GOP rollback");

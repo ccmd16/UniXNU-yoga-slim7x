@@ -45,6 +45,7 @@ struct DisplaySample {
     unsigned capture[5]; // exact/global attempts, changed prefix or writer, unavailable, other retry
     unsigned cbMaps, cbFlips, cbRestores, cbFsr, cbReason;
     uint64_t cbFar;
+    uint32_t timing[13]; // TE, HS, VS, start/end, DP3 total/start/active, CTL interface/fetch, validity, issue, INTF_STATUS
     uint32_t intf5[9]; // phase, initial/final enable, two lines, two frames, measured mHz, actions
     uint32_t vig[6]; // stage, first mismatch offset/expected/actual, format, CTL flush
     uint32_t imports[2]; // recoverable CB4 stage refusals and last reason
