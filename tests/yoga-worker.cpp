@@ -350,6 +350,7 @@ int main(int argc, char **argv) {
     yoga_xr10_copy_observed(320000, 0, 5, 13, 5419008, true);
     yoga_xr10_copy_observed(320001, 8, 5, 13, 0, false);
     yoga_xr10_copy_observed(192, 4, 5, 13, 5419008, false);
+    display_test::yoga_source_observed(0x62336138,2);
     display_test::yoga_colour_observed(0,0,1,0,false);
     display_test::yoga_colour_observed(32,4096,12288,4,true);
     display_test::validated = 4;

@@ -3,6 +3,8 @@
 
 #include <stdint.h>
 
+extern "C" void yoga_source_observed(uint32_t format,uint32_t planes);
+
 namespace yoga {
 
 // Attribute a rise at the instant the shadow is sampled. Disagreement
@@ -43,6 +45,11 @@ struct DisplaySample {
     unsigned capture[5]; // exact/global attempts, changed prefix or writer, unavailable, other retry
     unsigned cbMaps, cbFlips, cbRestores, cbFsr, cbReason;
     uint64_t cbFar;
+    uint32_t intf5[9]; // phase, initial/final enable, two lines, two frames, measured mHz, actions
+    uint32_t vig[6]; // stage, first mismatch offset/expected/actual, format, CTL flush
+    uint32_t imports[2]; // recoverable CB4 stage refusals and last reason
+    uint32_t source[2]; // last submitted fourcc and plane count, before any conversion
+    uint32_t cbRepeats; // same visible slot and format without a new hardware flip
     unsigned mdssGate, retry[3]; // retained baseline, retained damage, leading stripe mismatch
     unsigned movement[3]; // writer, global alias epoch, unidentified prefix
     unsigned wakes[4]; // registered, armed, completion work-loop kicks, timer fallbacks

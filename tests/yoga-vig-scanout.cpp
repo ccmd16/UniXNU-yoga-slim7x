@@ -22,7 +22,7 @@ struct Bus {
     std::vector<uint32_t> writes;
     unsigned barriers{}, failBarrier{}, failWrite{}, checks{}, failCheck{}, ticks{};
     uint32_t mask{}, stuck{}, badRead{}, corrupt{}, failLayout{};
-    bool lost{}, clockStopped{};
+    bool lost{}, clockStopped{}, crossDuringStore{};
     Bus() {
         words[ctl]=0;
         words[frame]=0xffffffffu;
@@ -67,6 +67,7 @@ struct Bus {
             assert(barriers==1 && (value==3 || value==(3|colour)));
             mask=value;
         } else assert(barriers==0);
+        if(crossDuringStore && off==vig[1]+0x14) ++words[frame];
         writes.push_back(off);
         words[off]=value;
         return true;
@@ -136,9 +137,15 @@ static void preflight(){
         assert(s.adopt(b,gop)==Result::Fault && b.writes.empty() && !s.valid);
     }
     Bus b; VigScanout s{};
-    b.badRead=pcc[1]+48;
-    assert(s.adopt(b,gop)==Result::Fault);
-    b.badRead=0;
+    {
+        Bus plain; VigScanout linear{};
+        plain.badRead=pcc[1]+48;
+        assert(linear.adopt(plain,gop)==Result::Ready);
+        assert(plain.finish(linear,linear.present(plain,slot[0],true,ready))==Result::Visible);
+        plain.resetTrace();plain.badRead=pcc[1]+48;
+        assert(linear.present(plain,slot[1],true,ready,true)==Result::Fault);
+        assert(linear.issue.stage==7 && linear.issue.offset==pcc[1]+48 && plain.writes.empty());
+    }
     b.words[ctl]=2;
     assert(s.adopt(b,gop)==Result::Pending && !s.valid && b.writes.empty());
     b.words[ctl]=0;
@@ -175,6 +182,27 @@ static void inherited(){
     b.words[ctl]=0;
     assert(b.finish(s,s.restore(b))==Result::Visible);
     for(const auto &item:initial) if(item.first!=frame) assert(b.words.at(item.first)==item.second);
+}
+
+static void splitAndEdge(){
+    Bus b; VigScanout s{};
+    b.words[vig[1]+8]=0;
+    b.words[vig[1]+0x14]=gop+1472*4;
+    assert(s.adopt(b,gop)==Result::Ready);
+    b.crossDuringStore=true;
+    assert(s.present(b,slot[1],true,ready)==Result::Pending);
+    assert(b.words[vig[1]+0x14]==slot[1]+1472*4);
+    b.words[ctl]=0;
+    assert(s.poll(b)==Result::Pending && s.front==gop);
+    ++b.words[frame];
+    assert(s.poll(b)==Result::Visible);
+    b.resetTrace();b.crossDuringStore=false;
+    assert(b.finish(s,s.restore(b))==Result::Visible && b.words[vig[1]+0x14]==gop+1472*4);
+    Bus other; VigScanout bad{};
+    other.words[vig[1]+0x14]+=4;
+    assert(bad.adopt(other,gop)==Result::Fault && bad.issue.stage==6);
+    assert(bad.issue.offset==vig[1]+0x14 && bad.issue.expected==gop && bad.issue.actual==gop+4);
+    puts("PASS VIG: equivalent split address, first mismatch, late frame edge during CTL submission");
 }
 
 static void flips(){
@@ -260,6 +288,7 @@ static void faults(){
 int main(){
     preflight();
     inherited();
+    splitAndEdge();
     flips();
     faults();
     puts("PASS Yoga VIG: async dual-pipe latch, active repeat, transient CTL, PCC, stale fence, FSR, timeout and GOP rollback");

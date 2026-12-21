@@ -40,7 +40,7 @@ unsigned lastPower = UINT32_MAX;
 unsigned scanoutGeneration, stripedCopies, unstableCopies;
 unsigned fenceStats[17], planeBad;
 uint64_t planeBase,planeOffset,planePitch,planeElement;
-uint64_t xr10FirstUs, xr10Copies, xr10Ticks, xr10StoredBytes;
+uint64_t xr10FirstUs, sourceLayout, xr10Copies, xr10Ticks, xr10StoredBytes;
 uint64_t xr10TotalTicks, xr10Changed, xr10Slow, xr10MapTicks, xr10FlushTicks;
 uint64_t xr10PathSlow, xr10SparedBytes, xr10RawCopies;
 unsigned gopWcRequested;
@@ -88,12 +88,15 @@ bool unbindPanel(uint64_t epoch) {return session.disconnect(epoch);}
 } // namespace yoga::scanout
 
 namespace yoga::dpu::hamoa {
+extern "C" unsigned yoga_scanout_generation();
 bool cb4Active() {return bootPanel.nativeCB();}
 bool cb4Pending() {return bootPanel.pendingCB();}
 bool cb4Firmware() {return bootPanel.firmwareCB();}
 Direct cb4Present(IOMemoryDescriptor *memory,OSObject *surface,uint64_t skip,bool wide,
                   void *ctx,bool (*current)(void *)) {
-    return bootPanel.presentCB(memory,surface,skip,wide,ctx,current);
+    const auto result=bootPanel.presentCB(memory,surface,skip,wide,ctx,current);
+    if(result==Direct::Visible) dp3::observe(yoga_scanout_generation);
+    return result;
 }
 bool modeHeld() {return bootPanel.active() || bootPanel.parked();}
 void relinquishMode(IOService *owner) {bootPanel.stop(owner);}
@@ -374,6 +377,9 @@ void yoga_xr10_presented(unsigned waitUs,uint64_t validatedUs,int band,const uin
     if(flags&yoga::Xr10Wash::Both) count(washBoth);
     if(flags&yoga::Xr10Wash::Return) count(washReturns);
 }
+void yoga_source_observed(uint32_t format,uint32_t planes) {
+    __atomic_store_n(&sourceLayout,(uint64_t(planes)<<32)|format,__ATOMIC_RELEASE);
+}
 void yoga_colour_observed(uint64_t base,uint64_t offset,uint64_t pitch,uint64_t element,bool ok) {
     __atomic_store_n(&planeBase,base,__ATOMIC_RELAXED);
     __atomic_store_n(&planeOffset,offset,__ATOMIC_RELAXED);
@@ -417,6 +423,9 @@ void yoga_display_sample(yoga::DisplaySample *out)
     for(unsigned i=0;i<3;++i) out->movement[i]=sample(fenceStats[14+i]);
     out->mdssGate=mdssGate();
     yoga::dpu::hamoa::bootPanel.sample(*out);
+    const auto layout=__atomic_load_n(&sourceLayout,__ATOMIC_ACQUIRE);
+    out->source[0]=uint32_t(layout);
+    out->source[1]=uint32_t(layout>>32);
     out->planeBad=sample(planeBad);
     out->gopWcRequested=sample(gopWcRequested);
     out->largeCopies=__atomic_load_n(&largeCopies,__ATOMIC_ACQUIRE);

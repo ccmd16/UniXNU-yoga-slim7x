@@ -117,10 +117,11 @@
              directToBoot();
              noteScanTaken(request,&scanBlank);
              if(!native_legacy_fill_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
-@@ -1668,10 +1709,19 @@
+@@ -1668,10 +1709,20 @@
          noteSurface(surface,memory);
          const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);
          const bool half=nativeHalf(format,planes);
++        yoga_source_observed(format,planes);
 +        const auto frameTicket=PanelQueue::ticket();
 +        bool slotBgra=false;
 +#if defined(YOGA_IOSURFACE_PROVIDER)
@@ -139,7 +140,7 @@
              const bool globalFence=&native_adreno_fences || &native_adreno_fences_detail;
              const bool first=fenceFor!=request;
              const auto decision=yoga::xr10GopFence(globalFence || &native_adreno_surface_fence,
-@@ -1688,6 +1738,7 @@
+@@ -1688,6 +1739,7 @@
              }
              if(decision==yoga::Xr10FenceDecision::Ready)yoga_xr10_fence(2);
          }
@@ -147,7 +148,7 @@
          if(half) {
              // Every 32nd half-float frame: the centre pixel's four raw components and the sample count, for the boot log. They tell
              // whether a compositor writes linear or encoded values (a mid grey is 0.214 linear and 0.5 encoded).
-@@ -1742,10 +1793,13 @@
+@@ -1742,10 +1794,13 @@
              native_legacy_direct[7]=native_legacy_direct[7]+1;
          }
          if(snapshotPin.deferFallbackKickIfActive())return;
@@ -162,7 +163,7 @@
              // The GPU writes the scanout memory behind the CPU's back: the differential copy's picture of it is stale from now on.
              native_legacy_swap_stage(1);countFormat(half?7:6);
              obsPath(half?3:2);
-@@ -1763,18 +1817,18 @@
+@@ -1763,18 +1818,18 @@
          // Surfaces may be write-combined (iPadOS 27 display surfaces are): reading them uncached costs seconds per frame. Read through
          // a cacheable view, after cleaning and invalidating it so lines from the previous frame are not reused.
          const uint64_t mapStart=xr10?yogaXrTicks():0;
@@ -184,7 +185,7 @@
          const uintptr_t baseVA=mapVA+skip;
          uint64_t flushBytes=mappedBytes;
          if(xr10) {
-@@ -1790,6 +1844,32 @@
+@@ -1790,6 +1845,32 @@
              [](uintptr_t a,unsigned n) {flush_dcache64((addr64_t)a,n,false);}))
              flush_dcache64((addr64_t)mapVA,(unsigned)flushBytes,false);
          const uint64_t flushEnd=xr10?yogaXrTicks():0;
@@ -217,7 +218,7 @@
          if(xr10) {
  #include "../yoga-display/YogaXr10Transfer.inc"
              return;
-@@ -1919,6 +1999,7 @@
+@@ -1919,6 +2000,7 @@
      // request (finishGpuSwap), a request the family cancelled is no longer its queue's head, so nothing completes twice and the next
      // frame is not held behind the cancelled one. The family only logs the result; the slot used to be a guard that panicked.
      bool cancelSwapsAfterTimeout() override {

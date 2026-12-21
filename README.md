@@ -15,13 +15,12 @@ Native **macOS 27.3 (`26C5035r`, arm64e, EL1 4 KiB XNU)** bring-up repository fo
 
 ## Current evidence
 
-[Native input, Hamoa display and Adreno retirement](docs/yoga-native-drivers.md)
-tracks the hardware control from #135 and the current offline checks.
-The paired profile routes GPIO67 through the TLMM summary (INTID 240).
-Its [DP3 owner](docs/yoga-dpu-dp3.md) keeps the 60 Hz firmware mode and
-scans IOSurface planes through SMMU CB4 and both VIGs. The paired workflow
-builds the RAM profile by default and can run link checks separately.
-Hardware: NOT RUN.
+[Run #137](docs/yoga-137-review.md) recorded 3,967 TLMM interrupts with
+zero keyboard fallbacks. The display stayed on GOP after INTF5 returned
+CountersOff. The [DP3 owner](docs/yoga-dpu-dp3.md) now checks frame
+progress at the inherited 60 Hz before enabling CB4 and dual VIG scanout.
+[Input and graphics notes](docs/yoga-native-drivers.md) cover the paired build.
+Post-#137 changes — Hardware: NOT RUN.
 
 [Yoga #130 review, upstream choices and offline reproduction](docs/yoga-130-review.md)
 covers the external-root desktop, lost keyboard releases, XR10 corruption and the remaining MDSS handoff.

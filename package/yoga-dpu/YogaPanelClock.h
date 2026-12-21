@@ -15,6 +15,7 @@ struct Grant {
     uint32_t width, height, stride, pixelHz;
     uint32_t intf;
     bool len8ac2, linkActive, clocksHeld;
+    bool countersMoving=false; // direct hardware observation by this epoch's board owner
 };
 struct Owner {
     void *ctx;
@@ -102,11 +103,17 @@ inline Status capture(const Owner &owner, const Grant &g, Beam &out) {
     if (!valid(g)) return Status::BadGrant;
     Reader r{owner, g.generation, false};
     const auto start = owner.nowNs(owner.ctx);
-    // FRAME_LINE_COUNT_EN must already be enabled. Do not enable it here.
-    if ((r.intf(0xa8) & 3u) != 3u) return r.failed ? Status::ReadFailed : Status::CountersOff;
+    // EN is a programming register. A successful observation of live counters
+    // can supersede its low bits, never an inaccessible MMIO window.
+    const auto enable = r.intf(0xa8);
+    if (r.failed || enable == UINT32_MAX) return Status::ReadFailed;
+    if ((enable & 3u) != 3u && !g.countersMoving) return Status::CountersOff;
     const auto frame = r.intf(0xac);
-    const bool active = (r.intf(0) & 1u) && !(r.intf(4) & (1u << 31)) &&
-        r.intf(0x170) == 0 && r.intf(8) == ((1512u << 16) | 16u) &&
+    // Do not apply the donor's mode-switch precondition to an inherited
+    // video mode. Linux can leave programmable fetch enabled in blanking.
+    const auto engine = r.intf(0), config = r.intf(4), fetch = r.intf(0x170);
+    const bool active = (engine & 1u) && config != UINT32_MAX && fetch != UINT32_MAX &&
+        r.intf(8) == ((1512u << 16) | 16u) &&
         r.intf(0x14) == 1512 * 8 && r.edp(0) == 0x10040001u &&
         r.edp(0x428) == ((1840u << 16) | 2944u);
     if (r.failed) return Status::ReadFailed;
@@ -120,7 +127,8 @@ inline Status capture(const Owner &owner, const Grant &g, Beam &out) {
     if (end < start || end - start > 1000000ull) return Status::Clock;
     if (frame != endFrame || !timing.same(again)) return Status::Unstable;
     const unsigned hz = timing.matches(2880) ? 60u : timing.matches(1920) ? 90u : 0u;
-    if (!hz) return Status::Fingerprint;
+    if (!hz || ((config & (1u << 31)) && (!fetch || fetch > timing.period)))
+        return Status::Fingerprint;
     const auto total = timing.period / 1512u;
     if (line >= total) return Status::Unstable;
     out = {g.generation, start + (end - start) / 2, frame, line, total,

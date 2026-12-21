@@ -53,6 +53,8 @@ struct Binding {
     uint64_t display, epoch;
     uint32_t held, pixelHz;
     Surface boot, slot[3]; // display-domain IOVAs, not CPU addresses
+    bool countersMoving=false;
+    bool directObserver=false; // timing only, shared with the board's CB4 presenter
 };
 
 // pin must hold the display session, route, resources and power steady
@@ -104,6 +106,8 @@ class Provider final {
 
     static bool valid(const Binding &b) {
         if (!b.display || !b.epoch || b.pixelHz != 522540000) return false;
+        if (b.directObserver && b.held!=BootTiming) return false;
+        if (b.countersMoving && !(b.held & FirmwareMode)) return false;
         if (b.held != TimingOnly && b.held != BootTiming && !canPresent(b.held)) return false;
         const Surface planes[] = {b.boot,b.slot[0],b.slot[1],b.slot[2]};
         for (unsigned i = 0; i < 4; ++i) {
@@ -179,7 +183,7 @@ class Provider final {
                 auto &p = *static_cast<Provider *>(ctx);
                 if (id != p.board.display || p.enter(Use::Observe,0) != Enter::Held) return false;
                 *out = {id,p.nextToken,p.board.epoch,kMdpBytes,kAhbBytes,kLinkBytes,
-                        2944,1840,kPitch,p.board.pixelHz,5,3,true,true,true,true};
+                        2944,1840,kPitch,p.board.pixelHz,5,3,true,true,true,true,p.board.countersMoving};
                 return true;
             },
             readTiming, now,
@@ -198,7 +202,7 @@ class Provider final {
                 dp3::Word w{};
                 return dp3::decode(win,off,w) && readTiming(ctx,p.nextToken,epoch,w,out);
             },now,nullptr};
-        const Grant g{board.epoch,0x39174,0x42c,2944,1840,kPitch,board.pixelHz,5,true,true,true};
+        const Grant g{board.epoch,0x39174,0x42c,2944,1840,kPitch,board.pixelHz,5,true,true,true,board.countersMoving};
         return panel::capture(o,g,b);
     }
     bool read(uint32_t off,uint32_t &out) const {
@@ -319,7 +323,7 @@ public:
         bool accepted = false;
         if (enter(Use::Inspect,b.boot.iova) == Enter::Held) {
             const bool flip = canPresent(b.held);
-            if (current()) view.mdp = check(mdp,kernelTask,options,kMdp,kMdpBytes,flip);
+            if (current()) view.mdp = check(mdp,kernelTask,options,kMdp,kMdpBytes,flip || b.directObserver);
             if (view.mdp && current()) view.ahb = check(ahb,kernelTask,options,kAhb,kAhbBytes,false);
             if (view.ahb && current()) view.link = check(link,kernelTask,options,kLink,kLinkBytes,false);
             Beam probe{};

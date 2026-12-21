@@ -36,10 +36,11 @@ board provider keeps that path and prevents all display MMIO.
   assigns INTF5 to DP controller 3 and distinguishes VSYNC bit 23 from
   underrun bit 22. Parent MDSS SPI 83 (INTID 115), MDSS child indices and
   individual DPU status bits represent different resources. None is claimed.
-* [Same-model sqlsec source](https://github.com/sqlsec/Snapdragon-Hackintosh/blob/b7eb8dd7dd46efda09a0c7af4ad4fec116ba17b6/tools/stage1-kc/native-display/X1EGopDisplay.cpp#L7524)
-  scans timing engines and can turn counters on. The Yoga owner checks
-  the live INTF5 engine and writes 3 to FRAME_LINE_COUNT_EN if either
-  counter is disabled. The timing sampler checks readback before use.
+* [Same-model sqlsec source](https://github.com/sqlsec/Snapdragon-Hackintosh/blob/f3b09b6423285ada8f43e8861f366564e156e82c/tools/stage1-kc/native-display/X1EGopDisplay.cpp#L7552-L7589)
+  checks counter motion. [YogaIntf5Counters](../package/yoga-dpu/YogaIntf5Counters.h)
+  observes the active engine, writes 3 to FRAME_LINE_COUNT_EN on a stall
+  with missing enable bits and samples again on the workloop timer. A
+  non-echoing enable register requires independent frame progress.
 
 ## Three separate views
 
@@ -68,8 +69,9 @@ The kernel issues no new PHY, RPMh, MMCX or interconnect votes. The assumption
 that the firmware keeps these resources stable still needs physical testing.
 
 The eDP profile records Vsync status for diagnostics. Running DP3 link,
-interface and pixel clocks may rely on shared votes. Once INTF5 counters
-are enabled, `BootTiming` samples through a read-only MDP mapping. An asynchronous 1020 ms observation
+interface and pixel clocks may rely on shared votes. During CB4 operation
+the DP3 observer shares the owner's MDP mapping through a restricted read
+interface and has no queue ticket. An asynchronous 1020 ms observation
 requires advancing frame counters at the rate indicated by both timing
 engines. A frozen counter prevents the driver from even opening the DMA
 domain. A valid clock sample permits examination of the existing dual VIG
@@ -86,7 +88,9 @@ eleven leaf pages for the 2944 × 1840 plane, with L2 and TLB synchronization.
 An active hit rechecks format, producer and scanout state.
 
 [YogaVigScanout](../package/yoga-dpu/YogaVigScanout.h) snapshots both VIGs
-and PCC banks. The workloop timer checks frame progress, CTL flush and the
+and preserves the firmware split. The b3a8 UNORM path leaves PCC untouched.
+Only explicit XR-range conversion snapshots PCC. The workloop timer checks
+a frame edge after the last CTL store, flush completion and the
 two addresses before retirement. An uncertain fetch keeps the memory wired.
 Use `fb_cb4` to count hardware latches, as described in the
 [log guide](yoga-native-drivers.md).

@@ -37,6 +37,7 @@
 #include "NativeAdrenoUserClient.h"
 
 #include "YogaGpuBringup.h"
+#include "YogaGpuSample.h"
 
 extern "C" {
 extern kmod_info_t g_kernel_kmod_info;
@@ -219,11 +220,17 @@ uint64_t readParEl1(const volatile void *va) {
 bool gAttempted = false;
 bool gLiveActive = false;
 bool gPublished = false;
+uint64_t gBringupProgress;
 uint32_t gMetalStage = 0;
 uint32_t gMetalRegistered = 0;
 int gMetalKext = -99;
 IOReturn gMetalStatus = kIOReturnNotReady;
+IOService *gMetalAccelerator;
+constexpr uint64_t kSelfTestPending = uint64_t(uint32_t(kIOReturnNotReady)) << 32;
+uint64_t gSelfTestProgress = kSelfTestPending;
+uint32_t gSelfTestFence;
 uint32_t gRestartCount = 0;
+uint32_t gResetPulses;
 bool gZapLoaded = false;
 NativeAdrenoMemory gZapMetadata;
 
@@ -326,6 +333,8 @@ volatile bool gGpuIrqAttached = false;
 volatile uint32_t gGpuIrqCount = 0;
 volatile uint32_t gGpuIrqSeen = 0;
 volatile uint32_t gGpuIrqEmpty = 0;
+uint32_t gCpErrorIrqs;
+uint64_t gCpErrorStatus;
 uint32_t gGpuIrqAttachSt = 0xdead;
 uint32_t gGpuIrqReadback = 0;
 uint64_t gGpuIrqRouter = ~0ull;
@@ -334,7 +343,15 @@ void yogaGpuIrq(void *) {
     const uint32_t status = gpuRd(A740_RBBM_INT_0_STATUS);
     if (status) gpuWr(A740_RBBM_INT_CLEAR_CMD, status);
     gGpuIrqSeen = gGpuIrqSeen | status;
-    gGpuIrqCount = gGpuIrqCount + 1u;
+    __atomic_fetch_add(&gGpuIrqCount, 1u, __ATOMIC_RELAXED);
+    // The pinned A7XX decoder identifies bit 9 as CP_HW_ERROR. Preserve
+    // the hardware words before hangcheck can issue a reset.
+    if (status != UINT32_MAX && (status & (1u << 9))) {
+        const uint32_t cp = gpuRd(A740_CP_INTERRUPT_STATUS);
+        const uint32_t hw = gpuRd(A740_CP_HW_FAULT);
+        __atomic_store_n(&gCpErrorStatus, uint64_t(hw) << 32 | cp, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&gCpErrorIrqs, 1u, __ATOMIC_RELEASE);
+    }
     gGpuIrqEmpty = status ? 0u : (gGpuIrqEmpty + 1u);
     if (gGpuIrqEmpty > 100000u) gpuWr(A740_RBBM_INT_0_MASK, 0u);
     native_adreno_gpu_interrupt(status);
@@ -870,7 +887,7 @@ void yogaGpuHwInit() {
 }
 
 IOReturn yogaGpuRestart(void *, NativeAdrenoRing *ring, uint32_t completed) {
-    ++gRestartCount;
+    __atomic_fetch_add(&gRestartCount, 1u, __ATOMIC_RELAXED);
     if (!ring) return kIOReturnBadArgument;
     if ((gpuRd(kGmuSptpracPwr) & 3u) == 0u) gpuWr(A740_CP_SQE_CNTL, 3u);
     IOReturn status = ring->busHalt(true, 1000000u);
@@ -880,6 +897,7 @@ IOReturn yogaGpuRestart(void *, NativeAdrenoRing *ring, uint32_t completed) {
     IODelay(100);
     gpuWr(A740_RBBM_SW_RESET_CMD, 0u);
     (void)gpuRd(A740_RBBM_SW_RESET_CMD);
+    __atomic_fetch_add(&gResetPulses, 1u, __ATOMIC_RELAXED);
     IODelay(1);
 
     yogaGpuHwInit();
@@ -930,6 +948,8 @@ void runPublishedSelfTest(IOService *svc) {
     // Open with NativeAdrenoPluginOpenType ('AG' = 0x4147), matching NativeAdrenoPublish.cpp.
     IOReturn st = svc->newUserClient(kernel_task, nullptr, 0x4147u, nullptr, &uc);
     if (st || !uc) {
+        __atomic_store_n(&gSelfTestProgress,
+            uint64_t(uint32_t(st ? st : kIOReturnNotOpen)) << 32 | 12u, __ATOMIC_RELEASE);
         IOLog("Yoga GPU selftest: newUserClient failed=0x%x\n", unsigned(st));
         return;
     }
@@ -1060,6 +1080,8 @@ void runPublishedSelfTest(IOService *svc) {
     }
     uc->clientClose();
     uc->release();
+    __atomic_store_n(&gSelfTestFence, fence, __ATOMIC_RELAXED);
+    __atomic_store_n(&gSelfTestProgress, uint64_t(uint32_t(st)) << 32 | uint32_t(stage), __ATOMIC_RELEASE);
 
     IOLog("Yoga GPU selftest: st=0x%x stage=%d chip=%x ias=%u oas=%u fence=%u got=%x/%x/%x tbl=%u fsr=%x bo_par=%llx\n",
           unsigned(st), stage, info.chip_id, params.input_bits, params.output_bits,
@@ -1068,18 +1090,18 @@ void runPublishedSelfTest(IOService *svc) {
 }
 
 void publishMetalAccelerator() {
-    gMetalStage = 1u;
+    __atomic_store_n(&gMetalStage, 1u, __ATOMIC_RELAXED);
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-    gMetalKext = OSKextLoadKextWithIdentifier("com.apple.iokit.IOGraphicsFamily");
+    __atomic_store_n(&gMetalKext, OSKextLoadKextWithIdentifier("com.apple.iokit.IOGraphicsFamily"), __ATOMIC_RELAXED);
     if (gMetalKext) {
-        gMetalStatus = gMetalKext;
+        __atomic_store_n(&gMetalStatus, gMetalKext, __ATOMIC_RELAXED);
         return;
     }
     const OSSymbol *name = OSSymbol::withCString("IOAccelerator");
 #else
-    gMetalKext = OSKextLoadKextWithIdentifier("com.apple.iokit.IOGPUFamily");
+    __atomic_store_n(&gMetalKext, OSKextLoadKextWithIdentifier("com.apple.iokit.IOGPUFamily"), __ATOMIC_RELAXED);
     if (gMetalKext) {
-        gMetalStatus = gMetalKext;
+        __atomic_store_n(&gMetalStatus, gMetalKext, __ATOMIC_RELAXED);
         return;
     }
     const OSSymbol *name = OSSymbol::withCString("IOAcceleratorES");
@@ -1087,52 +1109,83 @@ void publishMetalAccelerator() {
     const OSMetaClass *parent = name ? OSMetaClass::getMetaClassWithName(name) : nullptr;
     OSSafeReleaseNULL(name);
     if (!parent || parent->getClassSize() != 136u) {
-        gMetalStatus = kIOReturnNotFound;
+        __atomic_store_n(&gMetalStatus, kIOReturnNotFound, __ATOMIC_RELAXED);
         return;
     }
-    gMetalStage = 2u;
+    __atomic_store_n(&gMetalStage, 2u, __ATOMIC_RELAXED);
     void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
     if (!handle) {
-        gMetalStatus = kIOReturnNoResources;
+        __atomic_store_n(&gMetalStatus, kIOReturnNoResources, __ATOMIC_RELAXED);
         return;
     }
     native_adreno_accelerator_static_init();
-    gMetalStatus = OSMetaClass::postModLoad(handle);
+    __atomic_store_n(&gMetalStatus, OSMetaClass::postModLoad(handle), __ATOMIC_RELAXED);
     if (gMetalStatus) return;
     if (native_adreno_accelerator_instance_size() != 136u) {
-        gMetalStatus = kIOReturnInvalid;
+        __atomic_store_n(&gMetalStatus, kIOReturnInvalid, __ATOMIC_RELAXED);
         return;
     }
-    gMetalStage = 3u;
+    __atomic_store_n(&gMetalStage, 3u, __ATOMIC_RELAXED);
     IOService *accelerator = native_adreno_accelerator_allocate();
     if (!accelerator) {
-        gMetalStatus = kIOReturnNoMemory;
+        __atomic_store_n(&gMetalStatus, kIOReturnNoMemory, __ATOMIC_RELAXED);
         return;
     }
     if (!accelerator->init()) {
         accelerator->release();
-        gMetalStatus = kIOReturnError;
+        __atomic_store_n(&gMetalStatus, kIOReturnError, __ATOMIC_RELAXED);
         return;
     }
     accelerator->setProperty("MetalPluginName", "NativeAdrenoMetal");
     accelerator->setProperty("NativeSandboxGrantProcess", "*");
     accelerator->setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice");
     accelerator->setProperty("IOGLBundleName", "AppleMetalOpenGLRenderer");
-    gMetalStage = 4u;
+    __atomic_store_n(&gMetalStage, 4u, __ATOMIC_RELAXED);
     IOService *attachParent = native_adreno_published_service();
     if (!attachParent) attachParent = IOService::getPlatform();
     if (!accelerator->attach(attachParent)) {
         accelerator->release();
-        gMetalStatus = kIOReturnNotAttached;
+        __atomic_store_n(&gMetalStatus, kIOReturnNotAttached, __ATOMIC_RELAXED);
         return;
     }
     accelerator->registerService();
+    // The board retains this IOService throughout the life of the GPU.
+    __atomic_store_n(&gMetalAccelerator, accelerator, __ATOMIC_RELEASE);
     gMetalRegistered = 1u;
-    gMetalStage = 5u;
-    gMetalStatus = kIOReturnSuccess;
+    __atomic_store_n(&gMetalStage, 5u, __ATOMIC_RELAXED);
+    __atomic_store_n(&gMetalStatus, kIOReturnSuccess, __ATOMIC_RELAXED);
 }
 
 }  // namespace
+
+extern "C" bool yoga_gpu_sample(yoga::GpuSample *out) {
+    const uint64_t progress = __atomic_load_n(&gBringupProgress, __ATOMIC_ACQUIRE);
+    if (!progress) return false;
+    const bool active = __atomic_load_n(&gLiveActive, __ATOMIC_ACQUIRE);
+    IOService *gpu = active ? native_adreno_published_service() : nullptr;
+    IOService *accelerator = __atomic_load_n(&gMetalAccelerator, __ATOMIC_ACQUIRE);
+    out->registration[0] = uint32_t(progress);
+    out->registration[1] = uint32_t(progress >> 32);
+    out->registration[2] = gpu ? gpu->getState() : 0;
+    out->registration[3] = __atomic_load_n(&gMetalStage, __ATOMIC_RELAXED);
+    out->registration[4] = uint32_t(__atomic_load_n(&gMetalStatus, __ATOMIC_RELAXED));
+    out->registration[5] = uint32_t(__atomic_load_n(&gMetalKext, __ATOMIC_RELAXED));
+    out->registration[6] = accelerator ? accelerator->getState() : 0;
+    const uint64_t selftest = __atomic_load_n(&gSelfTestProgress, __ATOMIC_ACQUIRE);
+    out->selftest[0] = uint32_t(selftest);
+    out->selftest[1] = uint32_t(selftest >> 32);
+    out->selftest[2] = selftest == kSelfTestPending ? 0 : __atomic_load_n(&gSelfTestFence, __ATOMIC_RELAXED);
+    out->hardware[0] = __atomic_load_n(&gGpuIrqAttachSt, __ATOMIC_RELAXED);
+    out->hardware[1] = __atomic_load_n(&gGpuIrqCount, __ATOMIC_RELAXED);
+    out->hardware[2] = __atomic_load_n(&gCpErrorIrqs, __ATOMIC_ACQUIRE);
+    const uint64_t cp = __atomic_load_n(&gCpErrorStatus, __ATOMIC_RELAXED);
+    out->hardware[3] = uint32_t(cp);
+    out->hardware[4] = uint32_t(cp >> 32);
+    out->hardware[5] = __atomic_load_n(&gRestartCount, __ATOMIC_RELAXED);
+    out->hardware[6] = __atomic_load_n(&gResetPulses, __ATOMIC_RELAXED);
+    if (active) yoga_adreno_sample(out);
+    return true;
+}
 
 extern "C" bool yoga_gpu_live_is_active(void) {
     return __atomic_load_n(&gLiveActive, __ATOMIC_ACQUIRE);
@@ -1144,16 +1197,19 @@ extern "C" void yoga_gpu_live_status_report(void) {
     const uint32_t opened = native_adreno_publish_stats(&closed);
     const auto &d = native_adreno_metal_diag;
     IOLog("Yoga GPU live: pub=%u metal=%u/%x reg=%u kext=%x fences=%u:%u/%u open=%u/%u/%u name=%u(%.16s) marks=%u start=%.16s rbbm=%x fsr=%x rst=%u\n",
-          unsigned(gPublished), gMetalStage, unsigned(gMetalStatus), gMetalRegistered, unsigned(gMetalKext),
+          unsigned(gPublished), __atomic_load_n(&gMetalStage, __ATOMIC_RELAXED),
+          unsigned(__atomic_load_n(&gMetalStatus, __ATOMIC_RELAXED)), gMetalRegistered,
+          unsigned(__atomic_load_n(&gMetalKext, __ATOMIC_RELAXED)),
           unsigned(haveFences), submitted, retired,
           d.opens, opened, closed, d.name_reads, d.name_reader[0] ? d.name_reader : "-",
           d.marks_total, d.starter[0][0] ? d.starter[0] : "-",
-          gpuRd(A740_RBBM_STATUS), cb0Fsr(), gRestartCount);
+          gpuRd(A740_RBBM_STATUS), cb0Fsr(), __atomic_load_n(&gRestartCount, __ATOMIC_RELAXED));
     if (d.report[0] || d.report2[0]) {
         IOLog("Yoga Metal diag: r1='%.63s' r2='%.63s'\n", d.report, d.report2);
     }
     IOLog("Yoga GPU irq: st=%x rb=%x cnt=%u seen=%x rbbm_int=%x\n",
-          gGpuIrqAttachSt, gGpuIrqReadback, gGpuIrqCount, gGpuIrqSeen, gpuRd(A740_RBBM_INT_0_STATUS));
+          __atomic_load_n(&gGpuIrqAttachSt, __ATOMIC_RELAXED), gGpuIrqReadback,
+          __atomic_load_n(&gGpuIrqCount, __ATOMIC_RELAXED), gGpuIrqSeen, gpuRd(A740_RBBM_INT_0_STATUS));
     char mbuf[220];
     mbuf[0] = '\0';
     int mpos = 0;
@@ -1197,9 +1253,15 @@ extern "C" void yoga_gpu_live_status_report(void) {
     }
 }
 
+static bool bringupProgress(uint32_t stage, IOReturn status = kIOReturnNotReady) {
+    __atomic_store_n(&gBringupProgress, uint64_t(uint32_t(status)) << 32 | stage, __ATOMIC_RELEASE);
+    return status == kIOReturnSuccess;
+}
+
 extern "C" bool yoga_gpu_live_bringup(void) {
     if (gAttempted) return gLiveActive;
     gAttempted = true;
+    bringupProgress(1);
 
     native_adreno_vm_now_us = vmNowUs;
 
@@ -1218,7 +1280,7 @@ extern "C" bool yoga_gpu_live_bringup(void) {
               unsigned(gCcMap != nullptr), unsigned(gSmmuMap != nullptr),
               unsigned(gGpuMap != nullptr), unsigned(cmdDbMap != nullptr));
         if (cmdDbMap) cmdDbMap->release();
-        return false;
+        return bringupProgress(1, kIOReturnNoResources);
     }
 
     gCc = reinterpret_cast<volatile uint32_t *>(gCcMap->getVirtualAddress());
@@ -1232,6 +1294,7 @@ extern "C" bool yoga_gpu_live_bringup(void) {
           static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(gGpu)),
           static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(cmdDb)));
 
+    bringupProgress(2);
     // Step 1: Turn on CX GDSCR and keep it ON while GMU/GX stay live.
     const uint32_t cxBefore = gCc[0x9108u / 4u];
     const uint32_t hwBefore = gCc[0x953cu / 4u];
@@ -1250,9 +1313,10 @@ extern "C" bool yoga_gpu_live_bringup(void) {
         gCc[0x9108u / 4u] = cxBefore;
         __asm__ volatile("dsb sy" ::: "memory");
         cmdDbMap->release();
-        return false;
+        return bringupProgress(2, kIOReturnTimeout);
     }
 
+    bringupProgress(3);
     // Step 2: Proven X1E GPUCC 8 clocks + SMMU CB1 + GMU CM3 + cmd-db + HFI + OOB GPU_SET -> GX ON (live).
     YogaGpuDmaArena arena = {};
     arena.cb1TablesVa = gCb1Pt.va;
@@ -1316,9 +1380,10 @@ extern "C" bool yoga_gpu_live_bringup(void) {
     if (!rep4.gxOn || rep4.faultCount != 0u) {
         gCc[0x9108u / 4u] = cxBefore;
         __asm__ volatile("dsb sy" ::: "memory");
-        return false;
+        return bringupProgress(3, kIOReturnIOError);
     }
 
+    bringupProgress(4);
     // Step 3: Upstream Adreno740 SMMU CB0 context (bank 0, ASID 2, SIDs 0 & 1) + 11 kernel BOs.
     // Default gpu-owned-coherent=1 on X1-85 (only effective after yogaCoherenceProbe proves IO coherence).
     unsigned wantOwnedCoherent = 1u;
@@ -1337,13 +1402,13 @@ extern "C" bool yoga_gpu_live_bringup(void) {
           unsigned(ctxSt), gCtxReport.step, gCtxReport.program_status, gCtxReport.program_enabled,
           gCtxReport.route_status, gCtxReport.routes_verified, gCtxReport.spans,
           gCtxReport.id1, gCtxReport.id2);
-    if (ctxSt) return false;
+    if (ctxSt) return bringupProgress(4, ctxSt);
 
     gpuSetActlr();
     const IOReturn bufSt = NativeAdrenoGpuContextBuffers(gGpuBuffers);
     if (bufSt) {
         IOLog("Yoga GPU live: context buffers failed=0x%x\n", unsigned(bufSt));
-        return false;
+        return bringupProgress(4, bufSt);
     }
     for (unsigned i = 0; i < GpuBufferCount; ++i) {
         IOMemoryDescriptor *m = IOMemoryDescriptor::withPhysicalAddress(
@@ -1355,7 +1420,7 @@ extern "C" bool yoga_gpu_live_bringup(void) {
         }
         if (!gGpuMaps[i]) {
             IOLog("Yoga GPU live: map kernel BO %u failed\n", i);
-            return false;
+            return bringupProgress(4, kIOReturnNoMemory);
         }
         gGpuCpu[i] = reinterpret_cast<volatile uint8_t *>(gGpuMaps[i]->getVirtualAddress());
     }
@@ -1363,17 +1428,19 @@ extern "C" bool yoga_gpu_live_bringup(void) {
           static_cast<unsigned long long>(gGpuBuffers[3].physical),
           static_cast<unsigned long long>(readParEl1(gGpuCpu[3])));
 
+    bringupProgress(5);
     // Step 4: Load gen70500_sqe.fw (skip 4-byte header dword) into GpuSqeIova (0x100000).
     if (sqeFwLen < 8u || sqeFwLen - 4u > gGpuBuffers[0].bytes) {
         IOLog("Yoga GPU live: SQE firmware size mismatch (%u > %llu)\n",
               sqeFwLen, static_cast<unsigned long long>(gGpuBuffers[0].bytes));
-        return false;
+        return bringupProgress(5, kIOReturnBadArgument);
     }
     for (uint32_t i = 4u; i < sqeFwLen; ++i) {
         gGpuCpu[0][i - 4u] = sqeFw[i];
     }
     __asm__ volatile("dsb sy" ::: "memory");
 
+    bringupProgress(6);
     // Step 5: A7xx / X1-85 hw_init + NativeAdrenoRing + pwrup_reglist + CP_ME_INIT + scratch proof.
     yogaGpuHwInit();
 
@@ -1387,7 +1454,7 @@ extern "C" bool yoga_gpu_live_bringup(void) {
         const_cast<uint8_t *>(gGpuCpu[2]), gGpuBuffers[2].bytes, gGpuBuffers[2].iova);
     if (ringSt) {
         IOLog("Yoga GPU live: ring attach failed=0x%x\n", unsigned(ringSt));
-        return false;
+        return bringupProgress(6, ringSt);
     }
     gRing.setTimeline(false);
     gpuWr64(A740_CP_BV_RB_RPTR_ADDR, gGpuBuffers[2].iova + 8u);
@@ -1402,7 +1469,7 @@ extern "C" bool yoga_gpu_live_bringup(void) {
     if (pwSt || pwrupWritten > gGpuBuffers[3].bytes) {
         IOLog("Yoga GPU live: pwrup list failed=0x%x written=%lu\n",
               unsigned(pwSt), static_cast<unsigned long>(pwrupWritten));
-        return false;
+        return bringupProgress(6, pwSt ? pwSt : kIOReturnBadArgument);
     }
     auto *pwrupDst = reinterpret_cast<volatile uint32_t *>(gGpuCpu[3]);
     const size_t pwrupWords = (pwrupWritten + 3u) / 4u;
@@ -1421,7 +1488,7 @@ extern "C" bool yoga_gpu_live_bringup(void) {
         IOLog("Yoga GPU live: CP init failed st=0x%x wait=%u obs=%u rbbm=%x hwf=%x fsr=%x\n",
               unsigned(cpSt), unsigned(cpWait), obs, gpuRd(A740_RBBM_STATUS),
               gpuRd(A740_CP_HW_FAULT), cb0Fsr());
-        return false;
+        return bringupProgress(6, cpSt ? cpSt : kIOReturnTimeout);
     }
 
     // Proof 1: CP_MEM_WRITE 0x5e9a740 into GpuScratchIova.
@@ -1429,7 +1496,7 @@ extern "C" bool yoga_gpu_live_bringup(void) {
     scratch[0] = 0u;
     __asm__ volatile("dsb sy" ::: "memory");
     uint32_t words[4] = {};
-    if (AdrenoPM4Type7(0x3du, 3u, &words[0]) != AdrenoPM4Success) return false;
+    if (AdrenoPM4Type7(0x3du, 3u, &words[0]) != AdrenoPM4Success) return bringupProgress(6, kIOReturnInternalError);
     words[1] = static_cast<uint32_t>(gGpuBuffers[4].iova & 0xffffffffu);
     words[2] = static_cast<uint32_t>(gGpuBuffers[4].iova >> 32);
     words[3] = 0x5e9a740u;
@@ -1442,26 +1509,28 @@ extern "C" bool yoga_gpu_live_bringup(void) {
           static_cast<unsigned long>(pwrupWritten), gotScratch, unsigned(wrSt),
           unsigned(wrWait), gpuRd(A740_RBBM_STATUS), cb0Fsr());
     if (wrSt || wrWait != NativeAdrenoRingFenceComplete || gotScratch != 0x5e9a740u) {
-        return false;
+        return bringupProgress(6, wrSt ? wrSt : kIOReturnIOError);
     }
 
+    bringupProgress(7);
     // Step 6: Load Lenovo 83ED ZAP shader (PAS 13 + CP_SET_SECURE_MODE 0), attach IRQ,
     // prove IO-coherence, open CP SMMU aperture, verify 19.2 MHz counter, attach Submit & publish!
     yogaZapAndSecure();
     (void)gIrq.attach(&rio);
     (void)gIrq.programMask(nullptr);
     // Attach X1E GPU SPI 300 (INTID 332, IRQ_TYPE_LEVEL_HIGH) for IRQ-driven fence retirement.
-    gGpuIrqAttachSt = static_cast<uint32_t>(
+    const uint32_t irqStatus = uint32_t(
         armcpu_spi_attach(332u, false, yogaGpuIrq, nullptr, &gGpuIrqReadback, &gGpuIrqRouter));
+    __atomic_store_n(&gGpuIrqAttachSt, irqStatus, __ATOMIC_RELAXED);
     gGpuIrqAttached = (gGpuIrqAttachSt == 0u);
     {
-        const uint32_t irqBefore = gGpuIrqCount;
+        const uint32_t irqBefore = __atomic_load_n(&gGpuIrqCount, __ATOMIC_RELAXED);
         uint32_t nop = 0u;
         const bool nopOk = (AdrenoPM4Type7(0x10u, 0u, &nop) == AdrenoPM4Success) && cpFence(&nop, 1u);
         IODelay(1000);
         IOLog("Yoga GPU irq init: st=%x rb=%x rtr=%llx cnt=%u->%u nop=%u seen=%x\n",
-              gGpuIrqAttachSt, gGpuIrqReadback, static_cast<unsigned long long>(gGpuIrqRouter),
-              irqBefore, gGpuIrqCount, unsigned(nopOk), gGpuIrqSeen);
+              irqStatus, gGpuIrqReadback, static_cast<unsigned long long>(gGpuIrqRouter),
+              irqBefore, __atomic_load_n(&gGpuIrqCount, __ATOMIC_RELAXED), unsigned(nopOk), gGpuIrqSeen);
     }
 
     NativeAdrenoVm *vm = NativeAdrenoGpuContextVm();
@@ -1493,13 +1562,14 @@ extern "C" bool yoga_gpu_live_bringup(void) {
     const IOReturn subSt = vm ? gSubmit.attach(vm, &gRing) : kIOReturnNotReady;
     if (subSt) {
         IOLog("Yoga GPU live: submit attach failed=0x%x\n", unsigned(subSt));
-        return false;
+        return bringupProgress(7, subSt);
     }
 
     native_adreno_set_restart(yogaGpuRestart, nullptr);
 
     const unsigned ias = NativeAdrenoGpuContextInputBits();
     gYogaDeviceInfo.va_size = ias > 32u ? (1ull << ias) - GpuClientVaStart : 0ull;
+    bringupProgress(8);
     const IOReturn pubSt = native_adreno_publish(
         vm, &gSubmit, &gRing, &clock, timerSt ? nullptr : &gTimer,
         &gYogaDeviceInfo, ias, 40u);
@@ -1508,7 +1578,8 @@ extern "C" bool yoga_gpu_live_bringup(void) {
           unsigned(pubSt), ias, gSubmit.tableMode(), timerSrc, unsigned(timerSt),
           static_cast<unsigned long long>(t1), static_cast<unsigned long long>(t2),
           unsigned(NativeAdrenoUserClient::ownedCoherent()));
-    if (!gPublished) return false;
+    if (!gPublished) return bringupProgress(8, pubSt);
+    bringupProgress(9, kIOReturnSuccess);
 
     __atomic_store_n(&gLiveActive, true, __ATOMIC_RELEASE);
 

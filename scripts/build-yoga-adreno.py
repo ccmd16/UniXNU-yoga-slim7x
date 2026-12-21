@@ -68,6 +68,7 @@ sources += [(out if name in staged else driver) / name for name in ADRENO_CPP]
 sources += [DEVICE / 'package/yoga-usb/YogaAdrenoRuntime.cpp']
 
 trace_hash = hashlib.sha256()
+trace_hash.update(adapter['SAMPLE'].read_bytes())
 for path in sorted((ROOT / 'drivers/Adreno740').glob('Native*')):
     if path.is_file():
         trace_hash.update(path.name.encode())
@@ -80,7 +81,7 @@ trace_id = trace_hash.hexdigest()[:16]
     'retirement_sources': {
         **adapter['PINS'],
         **{p.name: hashlib.sha256(p.read_text().encode()).hexdigest()
-           for p in (adapter['BRIDGE'], adapter['ISSUED'])},
+           for p in (adapter['BRIDGE'], adapter['ISSUED'], adapter['SAMPLE'])},
         **{'staged/' + k: hashlib.sha256(v.encode()).hexdigest() for k, v in staged.items()},
     },
     'target': TRIPLE,
@@ -145,6 +146,8 @@ required = (
     '_native_adreno_publish',
     '_yoga_adreno_retirement',
     '_yoga_adreno_capture',
+    '_yoga_adreno_sample',
+    '_yoga_gpu_sample',
     '_yoga_gpu_live_bringup',
     '_yoga_gpu_live_status_report',
     '_yoga_gpu_live_is_active',

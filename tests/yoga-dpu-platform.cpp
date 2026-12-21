@@ -155,6 +155,15 @@ unsigned denyNth, faultReads, faultAt;
 unsigned crossedFrame,crossedAgain,frameReads,gdscDrop,gdscReads;
 constexpr unsigned counter=(kDpuIntf5Off+0xa8)/4;
 bool rejectCounter,cbGranted;
+constexpr unsigned lineCount=(kDpuIntf5Off+kIntfLineCnt)/4;
+constexpr unsigned intfFlush=(kDpuCtl0Off+0x110)/4;
+constexpr unsigned intfActive=(kDpuCtl0Off+0xf4)/4;
+unsigned intfFlushes;
+struct Sample {
+    uint32_t cbMaps,cbFlips,cbRestores,cbFsr,cbReason;
+    uint64_t cbFar;
+    uint32_t intf5[9],vig[6],cbRepeats,imports[2];
+};
 unsigned enables,commits,leafCleans;
 alignas(4096) static uint64_t tableMemory[82*512];
 static bool yoga_cb4_test_clean(const void *p,unsigned n) {
@@ -165,6 +174,13 @@ static bool yoga_cb4_test_clean(const void *p,unsigned n) {
 }
 extern "C" bool yoga_safe_mmio_wr32(volatile uint32_t *p,uint32_t value,uint64_t *esr) {
     assert(board.isOpen(&fb) && powerRoot.level && priority.fn);
+    if(p==rig.mdp+intfFlush || (p==rig.mdp+flush && value==(1u<<31))) {
+        assert(cbGranted && !rig.mdp[flush] && rig.mdp[intfActive]==32);
+        if(p==rig.mdp+intfFlush) assert(value==32);
+        else {assert(rig.mdp[intfFlush]==32);++intfFlushes;}
+        *p=value;
+        return true;
+    }
     if(p==rig.mdp+counter) {
         assert(value==3 && (*p&3)!=3);
         ++enables;
@@ -401,8 +417,21 @@ void clean() {
            wakeTimer.refs==1 && !iommu.maps && iommu.refs==1 && !iommu.holder);
 }
 void adopt() {bootPanel.start(&fb,boot,&consoleMapping);}
+void probeTimers() {
+    for(unsigned i=0;i<65 && (wakeTimer.armed==1 || wakeTimer.armed==20);++i) {
+        rig.time+=uint64_t(wakeTimer.armed)*1000000;
+        wakeTimer.fire();
+    }
+}
 void warm(bool live=true) {
     wakeTimer.fire();
+    if(cbGranted) {
+        wakeTimer.fire();
+        if(wakeTimer.armed==1) wakeTimer.fire();
+        assert(wakeTimer.armed==20);
+        ++rig.mdp[frame];
+    }
+    probeTimers();
     assert(wakeTimer.armed==1020 && !Queue::attached() && !wired);
     rig.time+=1020000000;
     if(live) rig.mdp[frame]+=61;
@@ -620,13 +649,13 @@ void clockChecks() {
     adopt();wakeTimer.fire();
     assert(wakeTimer.armed==1020 && (bootPanel.clockStatus()&BootMode::VsyncRead) && faultReads==1);
     bootPanel.stop();clean();readFault=nullptr;
-    rig.mdp[counter]=0;rejectCounter=true;adopt();wakeTimer.fire();clean();
+    rig.mdp[counter]=0;rejectCounter=true;adopt();wakeTimer.fire();probeTimers();clean();
     assert(!rig.mdp[counter] && enables==1 && mmuReads==before && cause()==Resource::NoCounter);
     assert(((bootPanel.clockStatus()>>20)&31u)==1+unsigned(Status::CountersOff));
     rejectCounter=false;
     for(auto start:{0u,1u,2u}) {
         rig.mdp[counter]=start;
-        adopt();wakeTimer.fire();
+        adopt();wakeTimer.fire();probeTimers();
         assert(rig.mdp[counter]==3 && wakeTimer.armed==1020 && (bootPanel.clockStatus()&BootMode::CounterEnabled));
         bootPanel.stop();clean();
     }
@@ -754,12 +783,117 @@ void lostGate() {
     readFault=nullptr;
     printf("PASS MDSS: all %u acquisition gate failures, DP3, CTL and both VIG read faults stop I/O\n",checks);
 }
+void counterHandoff() {
+    cbGranted=true;
+    smmu[0][10]=0x5522;
+    const auto reads=mmuReads;
+    Sample s{};
+    // EN may read zero throughout a running scan. Verify each edge and
+    // the full calibration interval independently before exposing a slot.
+    for(unsigned mode=0;mode<3;++mode) {
+        const auto initial=enables;
+        rig.mdp[counter]=0;
+        rig.mdp[intfActive]=32;
+        rejectCounter=true;
+        adopt();wakeTimer.fire();
+        assert(wakeTimer.armed==1 && !wired && !boundEpoch());
+        if(mode==0) ++rig.mdp[lineCount]; // running before any write
+        wakeTimer.fire();
+        assert(enables==initial+(mode!=0));
+        if(mode==1) ++rig.mdp[lineCount]; // live after write, no EN echo
+        if(mode==2) {
+            assert(wakeTimer.armed==1);
+            wakeTimer.fire();
+            assert(wakeTimer.armed==20);
+            wakeTimer.fire();
+            assert(rig.mdp[flush]==(1u<<31) && intfFlushes==1);
+            rig.mdp[flush]=0;
+        }
+        rig.time+=20000000;
+        ++rig.mdp[frame]; // includes UINT32_MAX -> zero
+        wakeTimer.fire();
+        assert(wakeTimer.armed==1020 && boundEpoch() && !wired);
+        rig.time+=1020000000;
+        rig.mdp[frame]+=61;
+        wakeTimer.fire();
+        assert(wired==1 && wakeTimer.armed==52);
+        for(unsigned k=0;k<3;++k) rig.edge();
+        wakeTimer.fire();
+        assert(bootPanel.nativeCB() && phase()==Resource::Native);
+        bootPanel.sample(s);
+        assert(s.intf5[0]==5 && !s.intf5[1] && !s.intf5[2] && s.intf5[7]==59804);
+        assert((s.intf5[8]&7u)==(mode==0?4u:mode==1?5u:7u));
+        assert(!rig.mdp[counter] && !(bootPanel.clockStatus()&BootMode::CounterEnabled));
+        dp3::observe(generation);
+        rig.time+=1020000000;
+        rig.mdp[frame]+=61;
+        dp3::observe(generation);
+        assert(dp3::snapshot(generation()).milliHz==59804);
+        OSObject owner;
+        IOMemoryDescriptor mem;
+        mem.producer=true;
+        mem.index=0;
+        auto submit=[&]() {
+            return bootPanel.presentCB(&mem,&owner,0,true,nullptr,[](void *) {return true;});
+        };
+        assert(bootPanel.presentCB(&mem,&owner,1,true,nullptr,[](void *) {return true;})==Direct::Gop);
+        bootPanel.sample(s);
+        assert(s.imports[0]==1 && s.imports[1]==1 && !s.cbReason && !s.cbFsr);
+        assert(submit()==Direct::Pending);
+        rig.edge();
+        assert(!bootPanel.pendingCB() && submit()==Direct::Visible && submit()==Direct::Visible);
+        bootPanel.sample(s);
+        assert(s.cbFlips==1 && s.cbMaps==1 && s.cbRepeats==1 && !s.cbRestores && !s.cbFsr);
+        assert(s.vig[0]==4 && s.vig[4]==VigScanout::xr && rig.mdp[first]==rig.mdp[second]);
+        bootPanel.stop();rig.edge();wakeTimer.fire();clean();freshBoot();
+        assert(owner.refs==1 && mem.refs==1);
+    }
+    assert(mmuReads>reads);
+    const auto checked=mmuReads;
+    // No CTL writes to an unowned interface, no synthetic liveness from a line alone.
+    rig.mdp[intfActive]=1;
+    adopt();wakeTimer.fire();++rig.mdp[lineCount];probeTimers();clean();
+    assert(cause()==Resource::NoCounter && intfFlushes==1 && mmuReads==checked);
+    bootPanel.sample(s);
+    assert(s.intf5[0]==6 && (s.intf5[8]&9u)==9);
+    rig.mdp[intfActive]=32;
+    adopt();wakeTimer.fire();probeTimers();clean();
+    assert(cause()==Resource::NoCounter && intfFlushes==2 && mmuReads==checked);
+    rig.mdp[flush]=0;
+    // EN high with frozen frame count must not authorize CB4. No INTF
+    // flush on a mismatched eDP link, even when CTL0 is idle.
+    rig.mdp[counter]=3;
+    const unsigned active=(kEdpLinkOff+kEdpLinkActiveHvOff)/4;
+    rig.edp[active]^=1;
+    adopt();wakeTimer.fire();probeTimers();clean();
+    bootPanel.sample(s);
+    assert(s.intf5[0]==8 && mmuReads==checked && intfFlushes==2);
+    rig.edp[active]^=1;
+    rig.mdp[counter]=0;
+    // PM and MMIO failures during enable cannot leave a callback or write DMA.
+    adopt();wakeTimer.fire();wakeTimer.fire();logical(false);
+    assert(bootPanel.parked() && !wakeTimer.armed && mmuReads==checked);
+    bootPanel.stop();clean();
+    adopt();wakeTimer.fire();
+    readFault=rig.mdp+lineCount;
+    wakeTimer.fire();readFault=nullptr;clean();
+    bootPanel.sample(s);
+    assert(s.intf5[0]==7 && mmuReads==checked);
+    rejectCounter=false;
+    rig.mdp[intfActive]=rig.mdp[intfFlush]=0;
+    rig.mdp[counter]=3;
+    cbGranted=false;freshBoot();
+    leafCleans=0;
+    puts("PASS INTF5: non-echoing EN, actual frame/line motion, isolated CTL latch, freeze, PM and MMIO loss");
+}
 void directScanout() {
     cbGranted=true;
     smmu[0][10]=0x5522;
     disp[9]=0x80000000;
     rig.mdp[counter]=0;
     rig.mdp[flush]=1;
+    rig.mdp[0x39004/4]=1u<<31;
+    rig.mdp[0x39170/4]=1512*2878+1;
     adopt();warm();
     assert(phase()==Resource::WaitingPower && wakeTimer.armed==1 && !wired);
     rig.edge();
@@ -769,7 +903,7 @@ void directScanout() {
     wakeTimer.fire();
     assert(bootPanel.nativeCB() && phase()==Resource::Native && !Queue::attached());
     assert((bootPanel.clockStatus()&BootMode::CounterEnabled) && (bootPanel.clockStatus()&BootMode::VsyncOff));
-    struct Sample {uint32_t cbMaps,cbFlips,cbRestores,cbFsr,cbReason;uint64_t cbFar;} s{};
+    Sample s{};
     OSObject surfaces[2];
     IOMemoryDescriptor frames[2];
     for(unsigned i=0;i<2;++i) {frames[i].producer=true;frames[i].index=i;}
@@ -789,6 +923,11 @@ void directScanout() {
     for(unsigned i=0;i<8;++i) assert(submit(0)==Direct::Visible);
     bootPanel.sample(s);
     assert(s.cbMaps==1 && s.cbFlips==1 && !s.cbRestores && !s.cbReason && !s.cbFsr);
+    assert(s.cbRepeats==8 && s.vig[0]==4 && s.vig[4]==VigScanout::xr);
+    assert(s.intf5[0]==5 && s.intf5[1]==0 && s.intf5[2]==3 && s.intf5[7]==59804);
+    assert(boundEpoch() && !Queue::ticket());
+    dp3::observe(generation);
+    assert(dp3::snapshot(generation()).status==unsigned(Status::First));
     assert(commits==before+1 && leafCleans==1 && surfaces[0].refs==2);
     rig.mdp[flush]=1;
     assert(submit(1)==Direct::Pending && bootPanel.pendingCB() && commits==before+1);
@@ -826,6 +965,10 @@ void directScanout() {
     wakeTimer.fire(); // time alone cannot validate three scan periods
     assert(cause()==Resource::NoCounter && !smmu[2][0]);
     freshBoot();
+    rig.mdp[0x39170/4]=1512*2880+1;
+    adopt();wakeTimer.fire();wakeTimer.fire();++rig.mdp[frame];wakeTimer.fire();clean();
+    assert(cause()==Resource::NoCounter && !wired);
+    rig.mdp[0x39004/4]=rig.mdp[0x39170/4]=0;
     cbGranted=false;
     disp[9]=1;
     puts("PASS MDSS: real CB4 and dual VIG integration, pending/active, producer, timer and PM rollback");
@@ -860,6 +1003,7 @@ int main() {
     fallback(Resource::NoDomain);
     assert((bootPanel.status()>>16)==DmaWindow::NotIdentity);
     smmu[2][0]=0;
+    counterHandoff();
     directScanout();
     settledBoot();
     nativeAdmissionEdge();

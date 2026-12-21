@@ -53,6 +53,23 @@ def predicates(metal, gop, tmp):
     spi = m[m.index("- (BOOL)commitAndWaitUntilSubmitted {"):]
     spi = spi[:spi.index("\n}")]
     assert "while (!_submitDone)" in spi and "waitUntilScheduled" not in spi
+    # Reproduce route selection from the pinned frontend. The adjacent
+    # writer can be present even on a queue that does not use its receipt.
+    compositor = one(m, r"static inline BOOL nm_v2_is_compositor_name\([^{}]+\{[^{}]+\}")
+    dispatch_mode = one(m, r"static BOOL nm_v2_use_realtime_executors\(void\) \{.*?\n\}")
+    dispatch_mode = dispatch_mode.replace("(void)", "(const char *program, const char *preference)")
+    dispatch_mode = dispatch_mode.replace('getenv("NM_V2_REALTIME_EXECUTORS")', "preference")
+    dispatch_mode = dispatch_mode.replace("getprogname()", "program")
+    one(m, r"_useRealtimeExecutors = nm_v2_use_realtime_executors\(\);")
+    one(m, r"if \(st && st->_useRealtimeExecutors\) \{\s+q->_rtSubmitExecutor[^;]+;"
+           r"\s+q->_rtCallbackExecutor = [^;]+;")
+    queue_gate = one(m, r"cbQ && cbQ == _queue->_callbackQueue &&\s+!_queue->_rtCallbackExecutor")
+    (tmp / "callback.inc").write_text(compositor + "\n" + dispatch_mode + "\n"
+        + "bool eligibleCallbackQueue(const char *program, const char *preference, unsigned cbQ) {\n"
+        + "    struct Queue { unsigned _callbackQueue; bool _rtCallbackExecutor; };\n"
+        + "    const Queue state{1, nm_v2_use_realtime_executors(program, preference)};\n"
+        + "    const auto *_queue = &state;\n"
+        + "    return " + queue_gate + ";\n}\n", encoding="utf-8")
     one(m, r"\[self _markSubmitDoneWithQueue:cbQ\];\s*"
            r"\[self _runScheduledDrainerOnQueue:cbQ afterFence:yogaCallbackFence\];")
     one(m, r"void \(\^runBlock\)\(void\) = \^\{\s*// Only the built-in[^{}]+"

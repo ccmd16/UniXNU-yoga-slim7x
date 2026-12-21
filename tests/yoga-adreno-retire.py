@@ -36,6 +36,8 @@ def fixture(driver, staged, original):
     hw = staged[staged.index('extern "C" bool native_adreno_fences_detail('):
                 staged.index('extern "C" bool native_adreno_fences(')]
     bridge = staged[staged.index('#line 1 "YogaAdrenoRetirement.inc"'):]
+    variables = staged[staged.index('#include "YogaGpuSample.h"'):
+                       staged.index("/* The plugin's telemetry table")]
     hooks = r'''
 using thread_call_t = unsigned *;
 static unsigned queued;
@@ -50,6 +52,7 @@ static struct {
     bool retire_in_flight;
     uint32_t fault_epoch;
 } g{};
+static uint32_t native_adreno_recovery[8], native_adreno_recovery_fault[5];
 static bool IOLockTryLock(IOLock *p) {
     if (p->held) return false;
     IOLockLock(p);
@@ -59,7 +62,7 @@ static void thread_call_enter(thread_call_t call) {
     CHECK(!gate.held && call==&queued);
     ++*call;
 }
-''' + hw + bridge + r'''
+''' + variables + hw + bridge + r'''
 #line 1 "yoga-adreno-retire-hooks"
 static void connectDisplay(Path &p) {
     queued=0;
@@ -82,6 +85,33 @@ static void snapshot(uint32_t submitted, uint32_t retired) {
     CHECK(!yoga_adreno_capture(unknown,words,nullptr));
     CHECK(kicks==queued);
 }
+static void writerSample() {
+    yogaPluginMilestones=15; yogaWindowServerMilestones=7; yogaPluginNameReads=3;
+    yogaMounts=5; yogaMountRefusals=4; yogaWaits=6; yogaWaitErrors=1;
+    yogaAccepted=12; yogaRejected=3; yogaLastFence=0xdead; yogaLastSubmitStatus=0x123;
+    yogaWindowServerAccepted=9;
+    native_adreno_recovery[0]=4; native_adreno_recovery[4]=77;
+    native_adreno_recovery_fault[0]=2; native_adreno_recovery_fault[1]=0x80000002;
+    native_adreno_recovery_fault[4]=25;
+    yoga::GpuSample ready{};
+    yoga_adreno_sample(&ready);
+    CHECK(ready.publisherReady && ready.publisherSample && !gate.held);
+    CHECK(ready.plugin[0]==15 && ready.plugin[1]==7 && ready.plugin[2]==3);
+    CHECK(ready.client[0]==5 && ready.client[1]==4 && ready.client[2]==6 && ready.client[3]==1);
+    CHECK(ready.submission[0]==12 && ready.submission[1]==3 &&
+          ready.submission[2]==0xdead && ready.submission[3]==0x123 && ready.submission[4]==9);
+    CHECK(ready.fence[0]==3 && ready.fence[1]==1 && ready.fence[2]==1 &&
+          ready.fence[3]==1 && ready.fence[4]==1);
+    CHECK(ready.recovery[0]==4 && ready.recovery[4]==77 && ready.recovery[5]==2 &&
+          ready.recovery[6]==0x80000002 && ready.recovery[7]==25);
+    IOLockLock(&gate);
+    yoga::GpuSample busy{};
+    yoga_adreno_sample(&busy);
+    CHECK(busy.publisherReady && !busy.publisherSample && gate.held && busy.client[0]==5);
+    IOLockUnlock(&gate);
+    CHECK(!queued);
+    std::puts("PASS Yoga durable GPU sample, completion, faults and lock contention");
+}
 static void unavailable() {
     uint32_t s=4,r=3,e=2,f=1;
     CHECK(!yoga_adreno_retirement(&s,&r,&e,&f));
@@ -102,7 +132,7 @@ static void unavailable() {
 ''')
     text = text.replace("int main()", hooks + '\n#line 137 "test_submit.cpp"\nint main()')
     text = once(text, "CHECK(p.submit.outstanding()==0 && p.submit.stats().completed==1);",
-                "connectDisplay(p); snapshot(1,1);")
+                "connectDisplay(p); snapshot(1,1); writerSample();")
     text = once(text, "CHECK(p.submit.wait(3,&ringclock,1000)==kIOReturnSuccess);\n        native_adreno_audit_mode=0;", r'''
         connectDisplay(p);
         // Restart at either side of the modular boundary. This exercises
@@ -277,7 +307,8 @@ def main():
             source = once(source, "int main()\n{", "    std::setvbuf(stdout,nullptr,_IONBF,0);")
             target.write_text(source, encoding="utf-8")
             subprocess.run([*cxx, "-std=c++20", *flags, "-I", work, "-I", suites, "-I", driver,
-                            "-I", smmu, "-I", pm4, target, suites / "HostKernelHooks.cpp",
+                            "-I", smmu, "-I", pm4, "-I", ROOT / "package/yoga-usb",
+                            target, suites / "HostKernelHooks.cpp",
                             *(driver / f"NativeAdreno{unit}.cpp" for unit in units),
                             driver / submit.name if original else submit, *objects, "-o", binary],
                            check=True)

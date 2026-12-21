@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "YogaUsbTransport.h"
+#include "YogaGpuSample.h"
 #include "YogaXr10Scanout.h"
 #include "../yoga-cdc/YogaCdcQuery.h"
 #include "usb_msc.h"
@@ -37,6 +38,16 @@ extern "C" __attribute__((weak,noinline)) uint64_t yoga_data_shape() { return UI
 extern "C" __attribute__((weak,noinline)) uint32_t yoga_isc_errors() { return UINT32_MAX; }
 extern "C" __attribute__((weak,noinline)) uint32_t yoga_input_first_denial() { return 0; }
 extern "C" void yoga_display_sample(yoga::DisplaySample *) __attribute__((weak));
+extern "C" bool yoga_gpu_sample(yoga::GpuSample *) __attribute__((weak));
+extern "C" {
+extern volatile int native_gpu_addon_stage __attribute__((weak));
+extern volatile int native_gpu_addon_status __attribute__((weak));
+extern volatile int native_gpu_addon_files __attribute__((weak));
+extern volatile int native_gpu_addon_failed __attribute__((weak));
+extern volatile int native_gpu_addon_error __attribute__((weak));
+extern volatile int native_gpu_bundle_protected __attribute__((weak));
+extern volatile int native_gpu_bundle_protect_error __attribute__((weak));
+}
 // Display work loop, lock-free. The owner samples are numbers only.
 extern "C" unsigned yoga_wash_input_state() {
     const uint64_t owner = yoga_kbd_snapshot();
@@ -202,6 +213,15 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
         do { digits[n++] = '0' + v % 10; v /= 10; } while (v);
         while (n && used + 1 < sizeof(line)) line[used++] = digits[--n];
     };
+    auto words = [&](const char *field, const auto &values) {
+        literal(field);
+        bool first = true;
+        for (uint32_t value : values) {
+            if (!first) literal("/");
+            decimal(value);
+            first = false;
+        }
+    };
     const uint64_t state = __atomic_load_n(&progress, __ATOMIC_ACQUIRE);
     const uint64_t now = xhci_now_us();
     const uint64_t origin = __atomic_load_n(&firstUs, __ATOMIC_RELAXED);
@@ -281,6 +301,11 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
         literal(" fb_cb4="); decimal(display.cbMaps); literal("/"); decimal(display.cbFlips);
         literal("/"); decimal(display.cbRestores); literal("/"); decimal(display.cbFsr);
         literal("/"); decimal(display.cbReason); literal("/"); decimal(display.cbFar);
+        words(" fb_intf5=", display.intf5);
+        words(" fb_vig=", display.vig);
+        words(" fb_src=", display.source);
+        words(" fb_import=", display.imports);
+        literal(" fb_repeat="); decimal(display.cbRepeats);
         if(display.nativeCostValid) {
             literal(" fb_native="); decimal(display.nativeCost[0]);
             for(unsigned i=1;i<6;++i) {literal("/"); decimal(display.nativeCost[i]);}
@@ -309,6 +334,33 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
         for(unsigned i=1;i<5;++i) {literal("/"); decimal(display.capture[i]);}
         literal(" gpu_wake="); decimal(display.wakes[0]);
         for(unsigned i=1;i<4;++i) {literal("/"); decimal(display.wakes[i]);}
+    }
+    yoga::GpuSample gpu{};
+    if (yoga_gpu_sample && yoga_gpu_sample(&gpu)) {
+        words(" gpu_reg=", gpu.registration);
+        words(" gpu_selftest=", gpu.selftest);
+        if (gpu.publisherReady) {
+            words(" gpu_plugin=", gpu.plugin);
+            words(" gpu_client=", gpu.client);
+        }
+        words(" gpu_hw=", gpu.hardware);
+        if (gpu.publisherSample) {
+            words(" gpu_submit=", gpu.submission);
+            words(" gpu_fence=", gpu.fence);
+            words(" gpu_recovery=", gpu.recovery);
+        }
+    }
+    if (&native_gpu_addon_stage && &native_gpu_addon_status && &native_gpu_addon_files &&
+        &native_gpu_addon_failed && &native_gpu_addon_error && &native_gpu_bundle_protected &&
+        &native_gpu_bundle_protect_error) {
+        // macOS startup's discovery and protection results for the payload.
+        // The Info.plist lookup can succeed before any Metal process opens it.
+        const uint32_t addon[] = {
+            uint32_t(native_gpu_addon_stage), uint32_t(native_gpu_addon_status),
+            uint32_t(native_gpu_addon_files), uint32_t(native_gpu_addon_failed), uint32_t(native_gpu_addon_error),
+            uint32_t(native_gpu_bundle_protected), uint32_t(native_gpu_bundle_protect_error),
+        };
+        words(" gpu_addon=", addon);
     }
     if (const YogaHidProbe *hid = yogaHidResult()) {
         if (hid->status == YogaHidProbe::Ready) {

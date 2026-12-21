@@ -25,6 +25,7 @@ alignas(4096) static uint32_t regs[3][1024];
 static uint32_t *const cb=regs[2];
 static unsigned writes,tlbis,maps,cleans,cleaned,held,failWrite,failClean,failedComplete,loseRoute;
 static bool grant,hang,failRead;
+static void (*duringPrepare)();
 static constexpr unsigned offsets[]={0,0x20,0x24,0x10,0x30,0x38};
 static constexpr uint32_t initial[]={0x40,0xdeadbeef,0x12,0x14001,0x1234,0xff};
 static unsigned messageCount;
@@ -91,6 +92,7 @@ struct IOMemoryDescriptor {
     unsigned refs=1,pins=0;
     int prepare(unsigned direction){
         assert(direction==(table?kIODirectionInOut:kIODirectionOut));
+        if(!table && duringPrepare) duringPrepare();
         ++pins;++held;return 0;
     }
     int complete(unsigned direction) {
@@ -154,6 +156,7 @@ static void reset() {
     assert(!held && !maps && !display.held());
     grant=true;
     hang=failRead=false;
+    duringPrepare=nullptr;
     writes=tlbis=cleaned=cleans=failWrite=failClean=failedComplete=loseRoute=messageCount=0;
     memset(regs,0,sizeof(regs));
     memset(tables,0xff,sizeof(tables));
@@ -185,8 +188,9 @@ static void conditions() {
     reset();regs[0][9]|=1u<<31;refused();
     reset();regs[1][4]=2u<<16;refused();
     reset();regs[1][0x810/4]=0;refused();
-    reset();regs[0][10]=0xf0;refused();
-    reset();regs[0][10]=0x00;refused(); // 32-bit PA cannot address TTBR
+    reset();regs[0][10]&=~(1u<<12);refused(); // no AArch64 4 KiB granule
+    reset();regs[0][10]=0x55f2;refused();
+    reset();regs[0][10]=0x5502;refused(); // 32-bit PA cannot address TTBR
     reset();cb[0]|=1;refused();
     reset();cb[0x58/4]=2;refused();
     reset();failClean=1;refused();
@@ -263,12 +267,13 @@ static void failures() {
     for(uint64_t pa:{0ull,0x40000000ull,0x880000001ull,0x10000000000ull,0xe4800000ull}) {
         frame.pa=pa;
         assert(!display.stage(&frame,0,bytes,address) && !frame.pins && !address);
-        assert(display.ready() && !display.maps() && !tables[1024]);
+        assert(display.ready() && !display.maps() && !tables[1024] && display.importReason()==5);
     }
     frame.pa=0x880400000ull;
     assert(!display.stage(&frame,1,bytes-1,address));
+    assert(!display.stage(&frame,0,bytes-1,address) && !frame.pins && !tables[1024]);
     assert(!display.stage(&frame,4096,bytes,address));
-    assert(!display.stage(&frame,0,0,address));
+    assert(!display.stage(&frame,0,0,address) && display.importReason()==1);
     failClean=cleans+1;
     assert(!display.stage(&frame,0,bytes,address) && frame.pins);
     assert(display.close());restored();
@@ -281,6 +286,20 @@ static void failures() {
     assert(display.stage(&frame,0,bytes,address));
     failedComplete=1;
     assert(!display.close() && frame.pins && display.held());
+    assert(display.close());restored();
+    reset();assert(open());
+    duringPrepare=[] {regs[0][0x804/4]=0x80001c00;};
+    const auto beforeRouteChange=writes;
+    assert(!display.stage(&frame,0,bytes,address) && !frame.pins && !tables[1024]);
+    assert(!display.close() && writes==beforeRouteChange && display.held());
+    regs[0][0x804/4]=0x80021c00;
+    assert(display.close());restored();
+    reset();assert(open());
+    duringPrepare=[] {cb[8]^=4096;};
+    const auto beforeContextChange=writes;
+    assert(!display.stage(&frame,0,bytes,address) && !frame.pins && !tables[1024]);
+    assert(!display.close() && writes==beforeContextChange && display.held());
+    cb[8]^=4096;
     assert(display.close());restored();
     reset();assert(open());
     regs[0][0xc04/4]=5;

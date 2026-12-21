@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Append Yoga's display retirement query only to a private Adreno740 build."""
+"""Stage Yoga's retirement query and observability in a private Adreno740 build."""
 
 from hashlib import sha256
 from pathlib import Path
@@ -13,6 +13,67 @@ PINS = {
 }
 BRIDGE = Path(__file__).resolve().parents[1] / "package/yoga-usb/YogaAdrenoRetirement.inc"
 ISSUED = Path(__file__).resolve().parents[1] / "package/yoga-usb/YogaAdrenoIssued.inc"
+SAMPLE = BRIDGE.with_name("YogaGpuSample.h")
+
+
+def telemetry(publisher):
+    # Keep the XNU ABI and the existing open and dispatch decisions. Count
+    # results at their source so the board's kernel self-test is excluded.
+    for anchor, extra in (
+        ('/* The plugin\'s telemetry table', '''#include "YogaGpuSample.h"
+
+static uint32_t yogaPluginMilestones, yogaWindowServerMilestones, yogaPluginNameReads;
+static uint32_t yogaMounts, yogaMountRefusals, yogaWaits, yogaWaitErrors;
+// Protected by the publisher lock, alongside the device fence cursors.
+static uint32_t yogaAccepted, yogaRejected, yogaLastFence, yogaLastSubmitStatus;
+static uint32_t yogaWindowServerAccepted;
+
+'''),
+        ('        const uint32_t value=type&0xffff,slot=native_adreno_metal_diag.marks_total&15;', '''
+        if (owningTask != kernel_task && value >= 0x5901u && value <= 0x5904u) {
+            const uint32_t bit = 1u << (value - 0x5901u);
+            char caller[20] = {};
+            proc_selfname(caller, sizeof(caller));
+            __atomic_fetch_or(&yogaPluginMilestones, bit, __ATOMIC_RELAXED);
+            if (isRenderServer(caller, sizeof(caller)))
+                __atomic_fetch_or(&yogaWindowServerMilestones, bit, __ATOMIC_RELAXED);
+            return kIOReturnUnsupported;
+        }
+'''),
+        ('        if(record) {record->refused=record->refused+1;record->last_refusal=uint32_t(refusal);}', '''
+        if (!kernel) __atomic_fetch_add(&yogaMountRefusals, 1u, __ATOMIC_RELAXED);
+'''),
+        ('    native_adreno_metal_diag.opens=native_adreno_metal_diag.opens+1;', '''
+    if (!kernel) __atomic_fetch_add(&yogaMounts, 1u, __ATOMIC_RELAXED);
+'''),
+        ('        native_adreno_metal_diag.name_reads=native_adreno_metal_diag.name_reads+1;', '''
+        __atomic_fetch_add(&yogaPluginNameReads, 1u, __ATOMIC_RELAXED);
+'''),
+        ('        if(method==NativeAdrenoMethodSubmit || method==NativeAdrenoMethodSubmitManifest || method==NativeAdrenoMethodWaitFence)', '''        if (is_submit && !connection->kernel_) {
+            yogaLastSubmitStatus = uint32_t(status);
+            if (status) {
+                ++yogaRejected;
+            } else {
+                ++yogaAccepted;
+                if (isRenderServer(connection->name_, sizeof(connection->name_)))
+                    ++yogaWindowServerAccepted;
+                NativeAdrenoAbiSubmitReply result{};
+                if (output && output_size == sizeof(result)) {
+                    memcpy(&result, output, sizeof(result));
+                    yogaLastFence = uint32_t(result.fence);
+                }
+            }
+        }
+'''),
+        ('    native_adreno_metal_diag.last_status=uint32_t(status);\n    return status;', '''    if (method == NativeAdrenoMethodWaitFence && !connection->kernel_)
+        __atomic_fetch_add(status ? &yogaWaitErrors : &yogaWaits, 1u, __ATOMIC_RELAXED);
+'''),
+    ):
+        if publisher.count(anchor) != 1:
+            raise ValueError("Review changed Adreno740 telemetry site: " + anchor)
+        before = anchor.startswith(("/*", "        if(method", "    native_adreno_metal_diag.last_status"))
+        publisher = publisher.replace(anchor, extra + anchor if before else anchor + extra)
+    return publisher
 
 
 def materialize(driver):
@@ -41,6 +102,6 @@ def materialize(driver):
             raise ValueError("Review changed Adreno740 issue counter: " + old)
         submit = submit.replace(old, new)
     return {
-        "NativeAdrenoPublish.cpp": publisher + '\n#line 1 "YogaAdrenoRetirement.inc"\n' + bridge,
+        "NativeAdrenoPublish.cpp": telemetry(publisher) + '\n#line 1 "YogaAdrenoRetirement.inc"\n' + bridge,
         "NativeAdrenoSubmit.cpp": submit,
     }

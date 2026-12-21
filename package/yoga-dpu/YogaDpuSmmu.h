@@ -83,8 +83,13 @@ class DpuSmmu final {
     static constexpr unsigned count=sizeof(fields)/sizeof(fields[0]);
     static constexpr unsigned ptBytes=cb4::tableCount*cb4::pageBytes;
     static constexpr unsigned mapBytes=cb4::pagesPerSlot*sizeof(uint64_t);
+    static_assert(kBytes%cb4::pageBytes==0 && kBytes<=cb4::slotBytes);
     DmaWindow io{};
     uint32_t saved[count]{}, installed[count]{}, error{}, fault{}, mapped{};
+    // Surface-local refusals are recoverable and distinct from a CB fault.
+    enum Import : uint32_t { Eligible, BadRange, InFlight, NoSlot, Prepare, Segment };
+    uint32_t importStatus{};
+    bool decline(Import why) {importStatus=why;return false;}
     uint64_t faultAddress{}, paLimit{}, console{};
     IOBufferMemoryDescriptor *table{};
     uint64_t *pt{};
@@ -168,7 +173,7 @@ class DpuSmmu final {
     bool status() {
         uint32_t word=0;
         if(!rd(0x58,word)) return false;
-        if(!(word&faultMask)) return true; // e.g. FSR.UUT bit 10 alone
+        if(!(word&faultMask)) return true; // FSR.FORMAT alone carries no fault
         if(!fault) {
             uint32_t hi=0,lo=0;
             fault=word;
@@ -217,6 +222,7 @@ class DpuSmmu final {
     bool program() {
         uint32_t id2=0;
         if(!io.reg(0,0x28,id2)) return fail(Access);
+        if(!(id2&(1u<<12))) return fail(BadContext); // IDR2.PTFS_4K
         const unsigned oas=(id2>>4)&15u;
         constexpr unsigned bits[]={32,36,40,42,44,48};
         if(oas>=sizeof(bits)/sizeof(bits[0])) return fail(BadOas);
@@ -246,6 +252,12 @@ class DpuSmmu final {
         if(!sameRoute()) return false;
         uint32_t ctl=0,fs=0;
         if(!rd(0,ctl) || (ctl!=enabled && ctl!=io.config.ctl)) return fail(BadContext);
+        // An enabled CB with different translation registers is no longer
+        // ours. A disabled CB can be an interrupted install or restore.
+        if(ctl==enabled) {
+            for(unsigned i=0;i<count;++i)
+                if(!eq(fields[i],installed[i])) return false;
+        }
         if(!rd(0x58,fs)) return false;
         if(fs&faultMask) (void)status();
         if(!wr(0,io.config.ctl)) return false;
@@ -271,7 +283,7 @@ class DpuSmmu final {
         incoming.memory=mem;
         incoming.base=offset;
         incoming.bytes=length;
-        if(mem->prepare(kIODirectionOut)!=kIOReturnSuccess) return false;
+        if(mem->prepare(kIODirectionOut)!=kIOReturnSuccess) return decline(Prepare);
         incoming.prepared=true;
         // Core XNU physical segments only; never use an Adreno IOVA.
         auto *scratch=pt+ptBytes/sizeof(*pt);
@@ -282,7 +294,7 @@ class DpuSmmu final {
                 span=available;
                 if(pa<console+kBytes && (pa>=console || span>console-pa)) return 0;
                 return pa;
-            });
+            }) || decline(Segment);
     }
     bool replace(unsigned index) {
         auto *dest=entries(index);
@@ -325,6 +337,7 @@ public:
     bool ready() const {return live && !error;}
     bool held() const {return io.provider!=nullptr;}
     uint32_t maps() const {return mapped;}
+    uint32_t importReason() const {return importStatus;}
     uint32_t reason() const {return error;}
     uint32_t fsr() const {return fault;}
     uint64_t far() const {return faultAddress;}
@@ -361,8 +374,11 @@ public:
     }
     bool stage(IOMemoryDescriptor *mem,uint64_t offset,uint64_t length,uint32_t &iova) {
         iova=0;
-        if(!mem || pending!=none || length>kBytes || !cb4::validRange(mem->getLength(),offset,length) ||
-           !poll() || !sameRoute()) return false;
+        importStatus=Eligible;
+        if(pending!=none) return decline(InFlight);
+        if(!mem || length>kBytes || !cb4::validRange(mem->getLength(),offset,length))
+            return decline(BadRange);
+        if(!poll() || !sameRoute()) return false;
         unsigned index=none;
         for(unsigned i=0;i<none;++i) {
             auto &s=slots[i];
@@ -379,8 +395,14 @@ public:
                 if(j!=active && j!=previous && (index==none || !slots[j].memory)) index=j;
                 if(index!=none && !slots[index].memory) break;
             }
-            if(index==none) return false;
+            if(index==none) return decline(NoSlot);
             if(!load(mem,offset,length)) {
+                (void)releaseIncoming();
+                return false;
+            }
+            // prepare() may block. Recheck the lease and live context before
+            // publishing any leaf or breaking a cached slot's table links.
+            if(!poll() || !sameRoute()) {
                 (void)releaseIncoming();
                 return false;
             }

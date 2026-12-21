@@ -134,6 +134,48 @@ static inline bool yoga_has_mobile_dpu_layout(IOSurfaceRef surface) {
                  '        if (geomUbwcScanoutEligible && nm_v2_dpu_ubwc_scanout_mode() != 0 &&\n')
 
 
+def patch_yoga_plugin_progress(objc: Path) -> None:
+    """Record what ran in the actual NativeMetal accelerator initializer."""
+    header = '@implementation NativeAdrenoMetalDevice\n\n'
+    method = '- (instancetype)initWithAcceleratorPort:(io_service_t)port {'
+    helper = '''static void yoga_plugin_progress(io_service_t port, uint32_t milestone) {
+#if TARGET_OS_OSX && !defined(NM_V2_HOST_TEST)
+    if (!port) return;
+    io_connect_t connection = 0;
+    // Adreno consumes this diagnostic in newUserClient. No connection is
+    // expected, and neither the result nor the diagnostics gate Metal.
+    (void)IOServiceOpen(port, mach_task_self(), 0x41475900u | milestone, &connection);
+    if (connection) (void)IOServiceClose(connection);
+#else
+    (void)port;
+    (void)milestone;
+#endif
+}
+
+'''
+    # Each other initWithAcceleratorPort implementation remains untouched.
+    text = objc.read_text()
+    begin = text.index(header + method)
+    end = text.index('\n@end', begin)
+    original = text[begin:end]
+    patched = helper + original
+    for anchor, replacement in (
+        (method, method + '\n    yoga_plugin_progress(port, 1u);'),
+        ('    NMV2DeviceState *state = [[NMV2DeviceState alloc] initWithAcceleratorPort:port];',
+         '    yoga_plugin_progress(port, 2u);\n'
+         '    NMV2DeviceState *state = [[NMV2DeviceState alloc] initWithAcceleratorPort:port];'),
+        ('    Class cls = nm_v2_metal_device_class();',
+         '    yoga_plugin_progress(port, 3u);\n    Class cls = nm_v2_metal_device_class();'),
+        ('    return (NativeAdrenoMetalDevice *)deviceObj;',
+         '    yoga_plugin_progress(port, 4u);\n    return (NativeAdrenoMetalDevice *)deviceObj;'),
+    ):
+        if patched.count(anchor) != 1:
+            raise SystemExit('Unexpected NativeMetal accelerator initializer near ' + anchor)
+        patched = patched.replace(anchor, replacement, 1)
+    if '    yoga_plugin_progress(port, 1u);' not in original:
+        replace_once(objc, original, patched)
+
+
 def patch_yoga_handoff(objc: Path) -> None:
     """Order direct producers before WindowServer/CA can hand off the surface."""
     # Adjacent callback logic adapted from sqlsec/Snapdragon-Hackintosh
@@ -367,6 +409,7 @@ def patch_nativemetal_for_x185(nm: Path) -> None:
     patch_yoga_presentation(nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm')
     patch_yoga_planes(nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm')
     patch_yoga_handoff(nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm')
+    patch_yoga_plugin_progress(nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm')
     # Keep extended XR disabled: our BGR10A2 compatibility target is UNORM.
     # Select the A8 view only on the second plane of a verified b3a8 surface.
     replace_once(

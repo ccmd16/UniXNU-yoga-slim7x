@@ -42,6 +42,14 @@ static struct {
         s.cbFsr=0x80000002u;
         s.cbReason=22;
         s.cbFar=0x100002000ull;
+        for (auto &n:s.intf5) n=UINT32_MAX;
+        for (auto &n:s.vig) n=UINT32_MAX;
+        s.intf5[0]=5;
+        s.intf5[8]=15;
+        s.vig[0]=4;
+        s.cbRepeats=UINT32_MAX;
+        s.imports[0]=UINT32_MAX;
+        s.imports[1]=5;
     }
 } bootPanel;
 }
@@ -85,6 +93,26 @@ using display_test::yoga_xr10_copy_observed;
     override.write_text("""
 #include <stdint.h>
 #include <stdlib.h>
+#include "YogaGpuSample.h"
+extern "C" {
+volatile int native_gpu_addon_stage=5, native_gpu_addon_status=0, native_gpu_addon_files=2147483647;
+volatile int native_gpu_addon_failed=2147483647, native_gpu_addon_error=-1;
+volatile int native_gpu_bundle_protected=2147483647, native_gpu_bundle_protect_error=-1;
+}
+extern "C" bool yoga_gpu_sample(yoga::GpuSample *out) {
+    if (!getenv("YOGA_TEST_GPU_SAMPLE")) return false;
+    for (auto &n:out->registration) n=UINT32_MAX;
+    for (auto &n:out->selftest) n=UINT32_MAX;
+    for (auto &n:out->plugin) n=UINT32_MAX;
+    for (auto &n:out->client) n=UINT32_MAX;
+    for (auto &n:out->submission) n=UINT32_MAX;
+    for (auto &n:out->fence) n=UINT32_MAX;
+    for (auto &n:out->recovery) n=UINT32_MAX;
+    for (auto &n:out->hardware) n=UINT32_MAX;
+    out->registration[2] = 2;
+    out->publisherReady = out->publisherSample = true;
+    return true;
+}
 static unsigned calls;
 extern "C" uint64_t yoga_kbd_snapshot() { if(getenv("YOGA_TEST_ATTACH")) return 0x105u; return (3ull << 32) | (getenv("YOGA_TEST_RETIRED") ? (33u | (21u << 16)) : 32u); }
 extern "C" uint64_t yoga_input_pair_snapshot() {
@@ -136,13 +164,19 @@ extern "C" unsigned test_yoga_bootstrap_count() { return calls; }
     subprocess.run([*compile_host, "-DVERIFY_STRONG_YOGA_KBD_HOOKS", str(override),
                     "-o", str(with_keyboard)], check=True)
     lines = subprocess.check_output([str(with_keyboard), "--budget"], timeout=15,
-                                    env={**os.environ, "YOGA_TEST_RETIRED": "1"})
+                                    env={**os.environ, "YOGA_TEST_RETIRED": "1", "YOGA_TEST_GPU_SAMPLE": "1"})
     wide, overflow, recovered = [line for line in lines.splitlines() if line]
     assert len(wide) > 2046 and b"ykb_irq=4/65535/2/1" in wide and b"ykb_up=2 " in wide
     assert wide.endswith(b" usb_ss1_ped=16") and recovered.endswith(b" usb_ss1_ped=16")
     assert overflow.endswith(b" tick=61 record_omitted=1") and b"report=" not in overflow
     summarize = runpy.run_path(str(root / "tools/yoga-native-io-summary.py"))["summarize"]
     assert summarize(wide+b"\n")["keyboard"]["up"] == 2
+    decoded = summarize(wide+b"\n")
+    assert decoded["display"]["intf5"]["frame_advanced"] and decoded["display"]["intf5"]["phase_name"] == "Ready"
+    assert decoded["display"]["vig"]["stage_name"] == "Latch" and decoded["display"]["cb4"]["repeats"] == 2**32-1
+    assert decoded["adreno"]["registration"]["service_registered"]
+    assert decoded["adreno"]["recovery"]["last_fsynr0"] == 2**32-1
+    assert decoded["adreno"]["addon"]["stage"] == 5 and decoded["adreno"]["addon"]["protect_error"] == -1
     assert summarize(wide+b"\n"+overflow+b"\n")["keyboard"]["up"] is None
     assert summarize(lines)["display"]["mdss"]["names"]["dma"] == "NotIdentity"
     print(f"PASS: {len(wide)+2}-byte heartbeat with complete tail, reentry, overflow and recovery")
@@ -187,6 +221,8 @@ extern "C" unsigned test_yoga_bootstrap_count() { return calls; }
     assert b" ykb_tlmm=69000/72000/3/4 " in strong
     assert b" ykb_arm=1/0/8/5/2 " in strong
     parsed = summarize(strong)
+    assert parsed["display"]["imports"]["reason_name"] == "Segment"
+    assert parsed["display"]["source"] == dict(format=0x62336138, planes=2, fourcc="b3a8")
     assert parsed["display"]["cb4"]["cbFar"] == 0x100002000
     assert parsed["display"]["cb4"]["reason_name"] == "Fault"
     assert parsed["keyboard"]["tlmm"]["irqs"] == 69000

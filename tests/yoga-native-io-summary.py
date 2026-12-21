@@ -146,6 +146,13 @@ assert summary(mapped)["display"]["cb4"]["status"] == "mapped_only"
 new = summary(mapped + latched)
 assert new["display"]["cb4"]["status"] == "zero_copy_observed"
 assert new["interval"]["activity"] == "cb4_zero_copy"
+repeat = latched.replace(b"fb_gen=2", b"fb_gen=2 fb_repeat=2")
+again = direct(62, "2/64/0/0/0/0", "65537/7/0/0", "1/65535/4/0").replace(
+    b"fb_gen=2", b"fb_gen=2 fb_repeat=7 fb_import=3/4")
+history = summary(mapped + repeat + again)
+assert history["segment"]["activity_intervals"] == {"cb4_zero_copy": 1, "cb4_repeat": 1}
+assert history["display"]["imports"]["reason_name"] == "Prepare"
+assert history["interval"]["fb_cb4"]["cbFlips"] == 0
 assert new["interval"]["fb_cb4"] == dict(cbMaps=0, cbFlips=64, cbRestores=0)
 assert new["interval"]["ykb_tlmm"] == dict(irqs=2, spurious=3)
 assert new["keyboard"]["tlmm"]["consecutive_misses"] == 0
@@ -172,6 +179,43 @@ assert summary(beat(5, "fb_cb4=0/0/0/0/256/0"))["display"]["cb4"]["reason_name"]
 for invalid in ("fb_cb4=0/0/0/0/0/18446744073709551616", "fb_cb4=0/0/0/0/0",
                 "ykb_tlmm=4294967296/0/0/0", "ykb_tlmm=0/0/0/0 ykb_tlmm=0/0/0/0"):
     assert summary(mapped + beat(61, invalid))["tick"] is None
+
+# GPU completion and recovery survive a display-generation change, while
+# INTF5 action bits need not imply successful EN readback or a valid rate.
+gpu_base = ("gpu_reg=9/0/6/5/0/0/6 gpu_selftest=11/0/1 gpu_plugin=3/1/18 "
+            "gpu_client=3/1/6/2 gpu_hw=0/20/1/16/5/1/1 "
+            "gpu_submit=15/3/556/2/9 gpu_fence=3/556/555/554/14/1/2 "
+            "gpu_recovery=2/1/1/100/7/1/2147483650/25 gpu_addon=5/0/5/1/13/5/0")
+gpu_next = gpu_base.replace("3/1/18", "15/11/19").replace("15/3/556/2/9", "17/4/560/12/10")
+gpu_next = gpu_next.replace("3/556/555/554/14/1/2", "1/560/559/0/16/1/2")
+gpu_result = summary(beat(60, "fb_gen=2 " + gpu_base) +
+                     beat(61, "fb_gen=3 fb_cb4=2/9/0/0/0/0 fb_repeat=4 "
+                              "fb_intf5=6/0/0/1/2/20/20/0/11 fb_vig=7/16/42/5/103/4 " + gpu_next))
+gpu_status = gpu_result["adreno"]
+assert gpu_status["registration"]["service_registered"] and gpu_status["registration"]["accelerator_registered"]
+assert gpu_status["plugin"]["window_server"] == ["init_entered", "publish_marker_passed", "device_returned"]
+assert gpu_status["fences"]["software_prefix"] is None and gpu_status["fences"]["hardware_prefix"] == 559
+assert gpu_status["recovery"]["last_fsr"] == 0x80000002
+assert gpu_status["hardware"]["cp_hw_fault"] == 5 and gpu_status["selftest"]["fence"] == 1
+assert gpu_result["interval"]["adreno"]["gpu_submit"] == dict(accepted=2, refused=1, window_server_accepted=1)
+assert gpu_status["addon"]["stage"] == 5 and gpu_status["addon"]["failed"] == 1
+assert summary(beat(5, "gpu_addon=0/4294967295/4294967295/0/0/0/0"))["adreno"]["addon"]["files"] == -1
+assert gpu_result["interval"]["adreno"]["gpu_fence"] == dict(completed_jobs=2)
+assert gpu_result["display"]["intf5"]["write_attempted"] and gpu_result["display"]["intf5"]["line_advanced"]
+assert gpu_result["display"]["intf5"]["en_after"] == 0 and not gpu_result["display"]["intf5"]["frame_advanced"]
+assert gpu_result["display"]["vig"]["stage_name"] == "AccessFailed"
+assert gpu_result["display"]["cb4"]["repeats"] == 4
+assert summary(beat(60, "fb_gen=3 fb_repeat=2") + beat(61, "fb_gen=3 fb_repeat=4"))["interval"]["fb_repeat"] == 2
+assert old["adreno"] is None and "intf5" not in old["display"]
+busy = summary(beat(60, gpu_base) +
+               beat(61, "gpu_reg=9/0/6/5/0/0/6 gpu_client=3/1/8/2"))
+assert busy["adreno"]["fences"] is None and "gpu_fence" not in busy["interval"]["adreno"]
+assert busy["segment"]["last_complete_gpu"]["tick"] == 60
+assert busy["segment"]["last_complete_gpu"]["adreno"]["fences"] is not None
+for cut in (b"[bytes omitted]"+b"\n", beat(61, "gpu_hw=1/2"), beat(50, gpu_next)):
+    assert summary(beat(60, gpu_base)+cut+beat(61,"fb_gen=2"))["segment"]["last_complete_gpu"] is None
+for torn in ("gpu_hw=1/2/3", "gpu_fence=1/2/3/4/5/6/4294967296", "fb_intf5=1/2/3/4/5/6/7/8"):
+    assert summary(beat(61, torn))["tick"] is None
 
 # Exercise both CLI inputs and the reader's real CRC and prior-slot selection.
 def run(*opts, stdin=b""):

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cstdio>
+#include <cstring>
 #include <initializer_list>
 
 namespace {
@@ -16,6 +17,10 @@ using yoga::producer::Snapshot;
 using yoga::producer::Check;
 using yoga::producer::verify;
 using yoga::producer::Guard;
+
+using BOOL = bool;
+constexpr BOOL YES = true, NO = false;
+#include "callback.inc"
 
 struct Route { bool external, runInline, waits; };
 Route ordinaryCommit(bool readShadow, bool writeShadow, bool deferred) {
@@ -72,6 +77,25 @@ void checkHandoff() {
         // on the calling thread participates.
         assert(needsSubmitWait(i&1,i&2,i&4,i&8,i&16,i&32,i&64,i&128,i&256,i&512)
             == (i==(1|4|8|256)));
+    }
+}
+
+void checkCallbackRoutes() {
+    struct Case { const char *program, *preference; unsigned queue; bool waits; };
+    constexpr Case cases[] = {
+        {"WindowServer", nullptr, 1, false},
+        {"WindowServer", "0", 1, true},
+        {"WindowServer", "0", 2, false},
+        {"WindowServer", "0", 0, false},
+        {"backboardd", nullptr, 1, false},
+        {"OtherApp", nullptr, 1, true},
+        {"OtherApp", "1", 1, false},
+    };
+    for (const auto &test : cases) {
+        yoga::metal::AdjacentWriter handoff{};
+        const bool eligible = eligibleCallbackQueue(test.program, test.preference, test.queue);
+        assert(!handoff.advance(1, 100, eligible, true, false, false));
+        assert(handoff.advance(2, 100, eligible, false, true, true) == (test.waits ? 100u : 0u));
     }
 }
 
@@ -294,6 +318,7 @@ int main() {
                     ordinaryCommit(false,true,false)})
         assert(mixed.external && !mixed.runInline && mixed.waits);
     checkHandoff();
+    checkCallbackRoutes();
     checkEpochs();
     for(auto path:{Path::Gop,Path::DpuXr,Path::DpuBgra}) {
         for(unsigned x:{0u,256u}) {
@@ -303,5 +328,5 @@ int main() {
         for(auto event:{Change::Unrelated,Change::Busy,Change::Reset}) replay(path,event,0,true);
         if(path!=Path::Gop) replay(path,Change::PostCache,0,true);
     }
-    std::puts("PASS mixed commit, late-window 102400/204800 control, GOP+DPU rejection, reset, busy, wrap and retry");
+    std::puts("PASS mixed commit, built-in and custom callback routes, late-window 102400/204800 control, GOP+DPU rejection, reset, busy, wrap and retry");
 }

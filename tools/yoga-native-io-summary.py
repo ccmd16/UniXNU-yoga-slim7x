@@ -34,6 +34,11 @@ REASON = "Ready Power Read DomainOff NotEnabled Halted".split()
 ARM_STAGE = ("None OpenType OpenBank OpenConfig OpenCheck OpenParent BeginCheck WatchCheck "
              "FinishCheck ArmSample ArmLevel AckCheck AckWrite AckReadback AckResample AckLevel ArmParent").split()
 ARM_CAUSE = "None InvalidState Lease Read Write Pin PdcInfo Config Bank Attention Sticky Parent Pending".split()
+INTF5 = "NotStarted Probe Write Verify Calibrate Ready NoProgress AccessFailed WrongMode WrongRate".split()
+VIG = "NotStarted Takeover Taken Submit Latch Restore LayoutError AccessFailed Timeout".split()
+GPU_BRINGUP = "NotStarted Map CX GMU CB0 SQE CP Submit Publish Published".split()
+GPU_METAL = "NotStarted Family Metaclass Allocate Attach RegisterRequested".split()
+METAL_MILESTONES = "init_entered publish_marker_passed device_state_ready device_returned".split()
 
 # YogaBootLog.cpp checkpoint. Unknown fields are deliberately discarded.
 SIZES = {
@@ -49,11 +54,15 @@ SIZES = {
     "ykb_sync": (16,)*4, "ypoll_us": (24, 24, 16), "ytp_evt": (8, 8, 16, 16, 16),
     "fb_mdss": (8,)*4, "fb_flip": (32,)*5, "fb_dp3": (32,)*5,
     "fb_cb4": (32, 32, 32, 32, 32, 64),
+    "fb_intf5": (32,)*9, "fb_vig": (32,)*6, "fb_src": (32, 32), "fb_import": (32, 32), "fb_repeat": (32,),
     "fb_gate": (32,), "fb_clk": (32, 32), "xr10_retry": (32,)*3,
     "gpu_move": (32,)*3,
     "fb_native": (64,)*6, "gpu_guard": (32,)*5,
     "fb_pulse": (32,)*2, "fb_wash": (32,)*5,
     "gpu_sw": (32,)*3, "gpu_wake": (32,)*4, "gpu_us": (64, 32, 32),
+    "gpu_reg": (32,)*7, "gpu_selftest": (32,)*3,
+    "gpu_plugin": (32,)*3, "gpu_client": (32,)*4, "gpu_hw": (32,)*7,
+    "gpu_submit": (32,)*5, "gpu_fence": (32,)*7, "gpu_recovery": (32,)*8, "gpu_addon": (32,)*7,
 }
 STAMP = re.compile(rb"^\[([0-9]{1,20})us\] ")
 EARLY = re.compile(rb"Yoga MDSS: stage=([0-9]{1,3}) epoch=([0-9]{1,20}) native=([01]) dma=([0-9]{1,3})")
@@ -81,7 +90,9 @@ def fields(body):
     return result if result else None
 
 
-def latest(payload):
+def latest(payload, rows=None):
+    # Optional history is limited to the final contiguous writer segment.
+    # Never backfill current fields from older samples or a prior boot.
     last = prior = early = None
     stamp = None
     boundary = "first"
@@ -94,6 +105,8 @@ def latest(payload):
         if (b"bytes omitted]" in body or body.startswith(b"Darwin Kernel Version ") or
                 (t is not None and stamp is not None and t < stamp)):
             last = prior = early = None
+            if rows is not None:
+                rows.clear()
             boundary = "discontinuity"
             stamp = None
         if t is not None:
@@ -118,6 +131,8 @@ def latest(payload):
                 continue
         if row is None or (last and t == last["us"]):
             last = prior = None
+            if rows is not None:
+                rows.clear()
             boundary = "ambiguous_or_truncated"
             continue
         prior, last = last, row
@@ -131,6 +146,10 @@ def latest(payload):
                 prior, boundary = None, "tick_gap"
             else:
                 boundary = None
+        if rows is not None:
+            if prior is None:
+                rows.clear()
+            rows.append(row)
     return prior, last or {}, early, boundary
 
 
@@ -247,6 +266,25 @@ def display(row):
                   flips=named(flip, "installed queued confirmed gop_restored refused"))
     if "fb_gate" in row:
         result["clock_gate"] = clock_gate(row["fb_gate"], "fb_cb4" in row)
+    if "fb_intf5" in row:
+        intf = named(row["fb_intf5"], "phase en_before en_after line0 line1 frame0 frame1 milli_hz flags")
+        intf["phase_name"] = label(INTF5, intf["phase"])
+        for bit, key in enumerate(("write_attempted", "ctl_flush_requested", "frame_advanced", "line_advanced")):
+            intf[key] = bool(intf["flags"] & (1 << bit))
+        result["intf5"] = intf
+    if "fb_import" in row:
+        count, code = row["fb_import"]
+        names = "None BadRange InFlight NoSlot Prepare Segment".split()
+        result["imports"] = dict(refused=count, last_reason=code, reason_name=label(names, code))
+    if "fb_src" in row:
+        fmt, planes = row["fb_src"]
+        tag = fmt.to_bytes(4, "big")
+        result["source"] = dict(format=fmt, planes=planes,
+                                fourcc=tag.decode("ascii") if all(32 <= c < 127 for c in tag) else None)
+    if "fb_vig" in row:
+        vig = named(row["fb_vig"], "stage offset expected actual format flush")
+        vig["stage_name"] = label(VIG, vig["stage"])
+        result["vig"] = vig
     if "fb_cb4" in row:
         cb = named(row["fb_cb4"], "cbMaps cbFlips cbRestores cbFsr cbReason cbFar")
         reason = cb["cbReason"]
@@ -258,6 +296,8 @@ def display(row):
                         "zero_copy_observed" if cb["cbMaps"] and cb["cbFlips"] else
                         "mapped_only" if cb["cbMaps"] else "no_latch" if not cb["cbFlips"] else None)
         result["cb4"] = cb
+        if "fb_repeat" in row:
+            cb["repeats"] = row["fb_repeat"]
     if "fb_clk" in row:
         result["timer"] = named(row["fb_clk"], "configured_hz flags")
     if "xr10_retry" in row:
@@ -278,6 +318,46 @@ def display(row):
     return result
 
 
+def gpu(row):
+    if "gpu_reg" not in row and "gpu_addon" not in row:
+        return None
+    reg = named(row.get("gpu_reg"), "bringup_stage bringup_status service_state accelerator_stage "
+                                    "accelerator_status family_status accelerator_state")
+    if reg is not None:
+        reg.update(bringup_name=label(GPU_BRINGUP, reg["bringup_stage"]),
+                   accelerator_name=label(GPU_METAL, reg["accelerator_stage"]),
+                   service_registered=(reg["service_state"] & 3) == 2,
+                   accelerator_registered=(reg["accelerator_state"] & 3) == 2)
+    addon = named(row.get("gpu_addon"), "stage lookup_status files failed install_error protected protect_error")
+    if addon is not None:
+        for key in ("lookup_status", "files", "install_error", "protect_error"):
+            if addon[key] >= 1 << 31:
+                addon[key] -= 1 << 32
+    plugin = named(row.get("gpu_plugin"), "milestone_bits window_server_bits plugin_name_reads")
+    if plugin is not None:
+        for key, mask in (("milestones", "milestone_bits"), ("window_server", "window_server_bits")):
+            plugin[key] = [name for bit, name in enumerate(METAL_MILESTONES) if plugin[mask] & (1 << bit)]
+    fences = named(row.get("gpu_fence"), "valid issued hardware_prefix software_prefix completed_jobs "
+                                      "recovery_epoch fault_epoch")
+    if fences is not None:
+        valid = fences["valid"]
+        for key, mask in (("issued", 3), ("hardware_prefix", 1), ("software_prefix", 2)):
+            if not valid & mask:
+                fences[key] = None
+    hardware = named(row.get("gpu_hw"), "irq_attach_status irqs cp_error_irqs cp_interrupt_status "
+                                      "cp_hw_fault restart_entries reset_sequences_issued")
+    if hardware is not None:
+        for key in ("cp_interrupt_status", "cp_hw_fault"):
+            if not hardware["cp_error_irqs"] or hardware[key] == 0xffffffff:
+                hardware[key] = None
+    return dict(registration=reg, addon=addon, plugin=plugin, hardware=hardware, fences=fences,
+                selftest=named(row.get("gpu_selftest"), "stage status fence"),
+                client=named(row.get("gpu_client"), "mounts refused wait_successes wait_errors"),
+                submissions=named(row.get("gpu_submit"), "accepted refused last_fence last_status window_server_accepted"),
+                recovery=named(row.get("gpu_recovery"), "hangs recovered failed last_fence last_status "
+                                                        "smmu_faults_cleared_for_recovery last_fsr last_fsynr0"))
+
+
 def interval(a, b):
     if a is None:
         return None
@@ -286,7 +366,7 @@ def interval(a, b):
     window = dict(start_us=a["us"], end_us=b["us"])
     for key in ("ykb_frames", "ykb_down", "ykb_up", "yinput_ticks", "ytp_frames", "ykb_irq", "ykb_tlmm",
                 "fb_flip", "fb_cb4", "gpu_wait", "gpu_ready", "gpu_na", "gpu_guard", "xr10_copies", "xr10_changed",
-                "gpu_move", "xr10_retry", "ykb_cancel_stage"):
+                "gpu_move", "xr10_retry", "ykb_cancel_stage", "fb_repeat"):
         if key not in a or key not in b:
             continue
         if key.startswith(("fb_", "gpu_", "xr10_")) and ("fb_gen" not in a or a["fb_gen"] != b.get("fb_gen")):
@@ -340,20 +420,66 @@ def interval(a, b):
                 window["activity"] = "cb4_zero_copy"
         elif direct["cbRestores"]:
             window["activity"] = "gop_restored"
+        elif (window.get("fb_repeat") and window.get("xr10_copies") == 0 and
+              b["fb_cb4"][0] and b["fb_cb4"][1] and not any(b["fb_cb4"][3:5]) and
+              "activity" not in window):
+            window["activity"] = "cb4_repeat"
     if "xr10_changed" in window:
         if "xr10_copies" not in window:
             del window["xr10_changed"]
         elif (window["xr10_changed"] > window["xr10_copies"] or
               any(row["xr10_changed"] > row["xr10_copies"] for row in (a, b))):
             return None
+    # Adreno's singleton outlives display generations. Only cumulative
+    # counts qualify here. The global fence prefixes wrap and can reset.
+    gpu_delta = {}
+    for field, indexes, names in (
+        ("gpu_client", (0, 1, 2, 3), "mounts refused wait_successes wait_errors"),
+        ("gpu_submit", (0, 1, 4), "accepted refused window_server_accepted"),
+        ("gpu_fence", (4,), "completed_jobs"),
+        ("gpu_hw", (1, 2, 5, 6), "irqs cp_error_irqs restart_entries reset_sequences_issued"),
+        ("gpu_recovery", (0, 1, 2, 5), "hangs recovered failed smmu_faults_cleared_for_recovery"),
+    ):
+        if field in a and field in b:
+            values = [b[field][i]-a[field][i] for i in indexes]
+            if min(values) >= 0:
+                gpu_delta[field] = named(values, names)
+    if gpu_delta:
+        window["adreno"] = gpu_delta
     if (window.get("ykb_up", 0) and keyboard(a)["balance"] is not None and
             keyboard(b)["balance"] == "balanced"):
         window["release_observed_balanced_at_end"] = True
     return window if len(window) > 2 else None
 
 
+def segment(rows):
+    if not rows:
+        return None
+    # The final heartbeat can be idle, after PM teardown or mid-submit.
+    # Count comparable windows and retain the last complete GPU sample
+    # with its own timestamp. Never sum fence cursors or infer an FPS.
+    paths = {}
+    last_complete = None
+    previous = None
+    for row in rows:
+        delta = interval(previous, row)
+        if delta and "activity" in delta:
+            path = delta["activity"]
+            paths[path] = paths.get(path, 0) + 1
+        if all(key in row for key in ("gpu_reg", "gpu_submit", "gpu_fence", "gpu_recovery")):
+            last_complete = row
+        previous = row
+    complete = None
+    if last_complete is not None:
+        complete = dict(us=last_complete["us"], tick=last_complete.get("tick"),
+                        adreno=gpu(last_complete))
+    return dict(start_us=rows[0]["us"], end_us=rows[-1]["us"], heartbeats=len(rows),
+                activity_intervals=paths, last_complete_gpu=complete)
+
+
 def summarize(payload):
-    before, row, early, boundary = latest(payload)
+    rows = []
+    before, row, early, boundary = latest(payload, rows)
     delta = interval(before, row)
     if before and not delta:
         boundary = "incomparable_counters"
@@ -364,10 +490,11 @@ def summarize(payload):
         "xr10_total_ticks xr10_map_ticks xr10_flush_ticks xr10_over_budget xr10_unstable"
     ).split() if key in row}
     return dict(us=row.get("us"), tick=row.get("tick"), boundary=boundary,
-                mdss_log=early, keyboard=keyboard(row), display=display(row),
+                segment=segment(rows), mdss_log=early, keyboard=keyboard(row), display=display(row), adreno=gpu(row),
                 counters=counts, interval=delta,
                 note="Null is unknown. Balanced totals do not prove all releases reached userspace. "
                      "DP3 measures timing, CB4 counts direct latches, XR10 counts GOP copies. "
+                     "Adreno completion totals include kernel jobs. Metal initializer milestones are reported by userspace. "
                      "Fence counters do not establish Metal acceleration or application FPS.")
 
 

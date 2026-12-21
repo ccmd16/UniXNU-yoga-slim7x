@@ -47,6 +47,7 @@ struct Lease {
     uint32_t width, height, stride, pixelHz;
     uint32_t intf, controller;
     bool len8ac2, linkActive, clocksHeld, powerHeld;
+    bool countersMoving=false;
 };
 struct Service {
     void *ctx;
@@ -86,7 +87,7 @@ class ReadPort final {
         // The eDP length is an upper limit in the sampler's logical namespace.
         // No contiguous eDP memory object is created. decode rejects all holes.
         *g = {l.generation, 0x39174, 0x42c, l.width, l.height, l.stride, l.pixelHz,
-              l.intf, l.len8ac2, l.linkActive, l.clocksHeld};
+              l.intf, l.len8ac2, l.linkActive, l.clocksHeld, l.countersMoving};
         return true;
     }
     static bool read(void *opaque, uint64_t epoch, Window window, uint32_t off, uint32_t *out) {

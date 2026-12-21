@@ -41,7 +41,8 @@ constexpr uint64_t pageFlags=readOnly|3;
 constexpr uint64_t blockFlags=readOnly|1;
 
 inline bool validRange(uint64_t length,uint64_t base,uint64_t bytes) {
-    return !(base&(pageBytes-1)) && bytes && bytes<=slotBytes &&
+    // Each leaf grants access to a whole page of the prepared raster.
+    return !((base|bytes)&(pageBytes-1)) && bytes && bytes<=slotBytes &&
            base<=length && bytes<=length-base;
 }
 
@@ -51,7 +52,7 @@ template<class SegmentReader>
 bool buildSlotMap(uint64_t *staged,uint64_t length,uint64_t base,uint64_t bytes,
                   uint64_t paLimit,SegmentReader readSegment) {
     if(!staged || !validRange(length,base,bytes)) return false;
-    const auto pages=unsigned((bytes+pageBytes-1)/pageBytes);
+    const auto pages=unsigned(bytes/pageBytes);
     unsigned written=0;
     while(written<pages) {
         uint64_t span=0;

@@ -1,6 +1,6 @@
 # Yoga 83ED 内置键盘、图形渲染与屏幕输出
 
-上一轮实机记录见 [#135 复盘](yoga-135-review.md)。下表保留 [#130 对照](yoga-130-review.md) 的原始现象。当前分支沿用固件的 60 Hz 模式，接入 GPIO67 TLMM 汇总中断和 CB4 双 VIG 直扫。Hardware: NOT RUN。
+[#137 实机与新日志判读](yoga-137-review.md) 记录了键盘真中断、显示接管失败和顶栏异常。#137 的 3967 次 TLMM 中断与 0 次回退是当前键盘基线。下表是 [#130](yoga-130-review.md) 至 [#135](yoga-135-review.md) 的历史对照。#137 后的修改仅做离线验证。Hardware: NOT RUN。
 
 | 部分 | 原机已知现象 | 本次进入实际代码的改动 | 还缺哪一步 |
 | --- | --- | --- | --- |
@@ -33,11 +33,11 @@
 
 带 `mdss-smmu-cb4` 授权的配置使用 [DpuSmmu](../package/yoga-dpu/YogaDpuSmmu.h) 校验固定的流绑定和 CB4 初始状态，保留固件上下文并建立供 DPU 读取的 IOSurface 页表。四个 32 MiB IOVA 窗口按需复用，槽位未命中时更新并同步对应页表和 TLB。当前槽位重提不再触发一次 GOP 全帧复制。
 
-[双 VIG 提交](../package/yoga-dpu/YogaVigScanout.h) 先保存固件源地址、格式与 PCC 寄存器。提交后异步核对刷新位、帧号和两条管线。恢复时先确认固件画面锁存，才可撤回映射。早期没有 CB4 授权的配置仍使用[私有缓冲队列](../package/yoga-display/YogaScanoutRing.h)，其 `fb_flip` 不能证明 IOSurface 直扫。
+[双 VIG 提交](../package/yoga-dpu/YogaVigScanout.h) 先保存固件源地址和格式。仅在显式请求 XR 范围转换时读取并保存 PCC。提交后异步核对刷新位、帧号和两条管线。恢复时先确认固件画面锁存，才可撤回映射。早期没有 CB4 授权的配置仍使用[私有缓冲队列](../package/yoga-display/YogaScanoutRing.h)，其 `fb_flip` 不能证明 IOSurface 直扫。
 
 ## 离线复现
 
-本轮主机结果对应 `69f5b32fd6d041d7207c3f72615fff370871de20` 上的未提交修改。`porting.toml` 中的该 SHA 标识基线，不代表只检出该提交即可复现。命令中的 `core` 指向 UniXNU `6f346bb4616a5e04e97f7d8fbc5d6a301fb2e7f4`，`ref` 与下文 `D` 相同，`m=$ref/metal`。
+下列历史主机结果对应 `69f5b32fd6d041d7207c3f72615fff370871de20` 上的未提交修改。`porting.toml` 中的该 SHA 标识基线，不代表只检出该提交即可复现。命令中的 `core` 指向 UniXNU `6f346bb4616a5e04e97f7d8fbc5d6a301fb2e7f4`，`ref` 与下文 `D` 相同，`m=$ref/metal`。
 
 使用 AArch64 Linux、Clang、LLVM、QEMU 用户态及已缓存的 Rust 依赖。沿用 [固定源版本](yoga-130-review.md) 的 `S`（Snapintosh 源根）、`U`（国光 native-display）、`G`（GopFramebuffer Git 检出）和 `n`（NativeMetal `24d15979cf470f90b312c2c5db42f41a80638e0b` 的未修改源码目录）。`m/gpu-review-kits` 包含 AdrenoPM4 `282606b528b2595bc4274ea7490b62b323f35a5f` 与 ArmSmmu4K `83969cd874503e65997ff7639f7dcf3d0a92cd17`。若框架已备齐两个 kit，可省略 `--kits`。
 
