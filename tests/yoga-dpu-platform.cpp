@@ -163,7 +163,7 @@ struct Sample {
     uint32_t cbMaps,cbFlips,cbRestores,cbFsr,cbReason;
     uint64_t cbFar;
     uint32_t intf5[9],timing[13],vig[6],cbRepeats,imports[2],cbReadback[4];
-    uint32_t cbUs[5];
+    uint32_t cbUs[5],pace[5];
     bool cbUsValid;
 };
 static bool fixedCbBits,wrongPaSize;
@@ -1136,6 +1136,7 @@ void directScanout() {
     rig.edge();wakeTimer.fire();clean();
     bootPanel.sample(s);
     assert(s.cbMaps==2 && s.cbFlips==2 && s.cbRestores==2 && !s.cbReason && !s.cbFsr);
+    assert(s.pace[0]==0 && s.pace[1]==1 && s.pace[2]==0 && s.pace[3]==0);
     assert(!smmu[2][0] && surfaces[1].refs==1 && frames[0].refs==1 && frames[1].refs==1);
     freshBoot();
     // A fault during the asynchronous identity test must restore CB4

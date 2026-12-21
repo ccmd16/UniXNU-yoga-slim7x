@@ -50,6 +50,7 @@ struct VigScanout {
     } saved[2]{};
     struct Issue { uint32_t stage,offset,expected,actual; } issue{};
     uint32_t boot{}, front{}, lastFlush{}, activePipes{}, attempted{};
+    uint32_t observedFrame{};
     bool pccSaved{};
     bool reject(uint32_t stage,uint32_t off,uint32_t expected,uint32_t actual) {
         if(!issue.stage) issue={stage,off,expected,actual};
@@ -223,6 +224,7 @@ struct VigScanout {
             waits=0;
             return Result::Fault;
         }
+        observedFrame=now;
         front=pending.address;
         xrActive=pending.wide;
         decoding=pending.decode;

@@ -57,6 +57,7 @@ def main():
             "display": [
                 [*PY, "tests/yoga-xr10-upstream-fence.py", gop],
                 [*PY, "tests/yoga-worker.py"],
+                [*PY, "tests/yoga-ss0-host.py"],
                 ["env", "SANITIZE=1", *PY, "tests/yoga-present-race.py", metal, gop],
                 [*PY, "tests/yoga-present-race.py", metal, gop, "--qemu"],
                 [*PY, "tests/yoga-present-90hz.py"],
@@ -91,7 +92,8 @@ def main():
             raise ValueError("review changed GopFramebuffer CPU writer")
         for name in ("yoga-dpu-smmu", "yoga-vig-scanout", "yoga-mdss-dma", "yoga-xr10-dense-latency", "yoga-xr10-transfer", "yoga-flush-pool",
                      "yoga-bgra-transfer",
-                     "yoga-colour-plane", "yoga-scanout"):
+                     "yoga-colour-plane", "yoga-scanout", "yoga-vblank", "yoga-battery",
+                     "yoga-backlight", "yoga-gpu-dcvs", "yoga-ss0"):
             build = ["clang++", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
                      "-Ipackage/yoga-usb", "-Ipackage/yoga-dpu", "-I", sql, "-I", gop,
                      f"tests/{name}.cpp", "-o", d/name]

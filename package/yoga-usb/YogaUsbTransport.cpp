@@ -13,6 +13,8 @@
 extern "C" void yoga_bootlog_start(void);
 extern "C" bool yoga_bootlog_ready(void);
 extern "C" __attribute__((weak,noinline)) void yoga_qup0_bootstrap(void) {}
+extern "C" __attribute__((weak,noinline)) void yoga_battery_start(void) {}
+extern "C" __attribute__((weak,noinline)) void yoga_ss0_start(void) {}
 extern "C" void yoga_display_report(void) __attribute__((weak));
 extern "C" void yoga_gpu_power_report(void);
 extern "C" void yoga_gpu_cx_probe(void);
@@ -734,6 +736,10 @@ void yogaSampleReport()
         yogaPeripheralUsbPreflight(1);
     }
     serviceInput(current);
+    if (current >= 3 && !yogaCriticalPending() && yogaBootFlag("ykb")) {
+        if(current==3) yoga_battery_start();
+        if(current>=4) yoga_ss0_start(); // idempotent, allow late event-service registration
+    }
     if ((reports >= 30 || reports % 10 == 0) && yoga_display_report)
         yoga_display_report();
     yogaSampleProgress(current, 3);

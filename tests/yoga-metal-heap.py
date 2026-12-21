@@ -375,7 +375,8 @@ with tempfile.TemporaryDirectory() as temp:
     for sub in ('schema', 'rust', 'cpp/air-to-nir/include'):
         shutil.copytree(source/sub, root/sub)
     for rel in (objc, objc.with_name('NativeMetalXR10.h'), 'Cargo.toml', 'Cargo.lock', 'cpp/air-to-nir/src/air_to_nir_cabi.cpp',
-                'cpp/air-to-nir/src/ir3_pipeline.cpp', 'cpp/pm4-a740/src/emitter.cpp'):
+                'cpp/air-to-nir/src/ir3_pipeline.cpp', 'cpp/pm4-a740/src/emitter.cpp',
+                'cpp/pm4-a740/src/ib_writer.cpp', 'cpp/pm4-a740/include/pm4_a740/ib_writer.hpp'):
         (root/rel).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source/rel, root/rel)
     check_patches(root)

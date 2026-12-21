@@ -325,18 +325,74 @@ def patch_yoga_air_progress(objc: Path) -> None:
 ''' + anchor)
 
 
+def patch_yoga_blit(pm: Path) -> None:
+    """Publish X1-85 A2D copies before the segment returns to the ring."""
+    # sqlsec/Snapdragon-Hackintosh 03937b39 (MIT, package/yoga-metal/LICENSE.sqlsec).
+    # 24d15979 uses exact dirty domains and CACHE_CLEAN, and also marks
+    # CP_MEM_TO_MEM and CP_NOP segments as blits. Require a real CP_BLIT.
+    header = pm / 'include/pm4_a740/ib_writer.hpp'
+    writer = pm / 'src/ib_writer.cpp'
+    anchor = '    bool seg_had_lrz_flush_ = false;'
+    replace_once(header, anchor, anchor + '''
+    bool yoga_segment_cp_blit_ = false;
+    bool yoga_batch_published_ = false;''')
+    anchor = '''                case CP_BLIT:
+                    reset_barrier_state();'''
+    replace_once(header, anchor, anchor + '\n                    yoga_segment_cp_blit_ = true;')
+    anchor = '    batch_.segments.push_back(seg);'
+    replace_once(writer, anchor, anchor + '\n    yoga_segment_cp_blit_ = false;')
+    # Recycled batch constructors use member initializers. Scratch reset reuses the writer.
+    replace_once(writer, '    limits_ = IbLimits{};', '    limits_ = IbLimits{};\n    yoga_batch_published_ = false;')
+    anchor = 'uint32_t src_stages, uint32_t dst_stages, uint32_t resource_hints);'
+    replace_once(header, anchor, anchor[:-2] + ',\n                                      bool yoga_blit_tail = false);')
+    anchor = 'uint32_t resource_hints) {\n    const bool fast_sync = !fast_sync_disabled();'
+    replace_once(writer, anchor, anchor.replace('resource_hints)', 'resource_hints, bool yoga_blit_tail)'))
+    anchor = '        fast_sync && !is_a750() && !sDisableA740CacheCleanOnly &&'
+    replace_once(writer, anchor, anchor + ' !yoga_blit_tail &&')
+    anchor = '        const bool split_clean_inv =\n            sSplitAllBarriers'
+    replace_once(writer, anchor, anchor.replace('sSplitAllBarriers', '(sSplitAllBarriers || yoga_blit_tail)'))
+    anchor = '        if (is_final_segment && !is_a750() && !fast_sync_disabled() && !fast_submit_end_disabled()) {'
+    replace_once(writer, anchor, '''        if (limits_.chip_id == NM_ADRENO_X185_CHIP_ID && yoga_segment_cp_blit_ &&
+            (batch_.segments.back().flags & NM_IB_SEG_CONTAINS_BLIT)) {
+            // A previous coalesced barrier may have consumed the dirty bits.
+            // Preserve all other dirty domains and the continuation invalidates.
+            reset_barrier_state();
+            dirty_domains_ |= NM_DIRTY_CCU_COLOR | NM_DIRTY_BLIT_CACHE | NM_DIRTY_UCHE_WRITE;
+            const bool invalidate = !is_final_segment || fast_sync_disabled() || fast_submit_end_disabled();
+            BarrierOriginScope origin(*this, is_final_segment ? NmBarrierOrigin::SegInit
+                                                              : NmBarrierOrigin::SegSplit);
+            NmEmitStatus st = emit_a740_barrier_ex(true, invalidate, true, 0u, 0u, 0u, true);
+            if (st != NM_EMIT_OK) return st;
+            yoga_batch_published_ = true;
+        } else ''' + anchor.lstrip())
+    anchor = 'NmEmitStatus IbWriter::finish(SegmentedBatch &out) {'
+    replace_once(writer, anchor, '''static std::atomic<bool> yoga_blit_published{false};
+extern "C" bool yoga_pm4_blit_published(void) {
+    return yoga_blit_published.load(std::memory_order_relaxed);
+}
+
+''' + anchor)
+    anchor = '    out = std::move(batch_);'
+    replace_once(writer, anchor, anchor + '''
+    if (yoga_batch_published_ && !yoga_pm4_blit_published())
+        yoga_blit_published.store(true, std::memory_order_relaxed);''')
+
+
 def patch_yoga_plugin_progress(objc: Path) -> None:
     """Record what ran in the actual NativeMetal accelerator initializer."""
     # Reuse periodic snapshots after successful commits. These counts only
     # advance on writer.finish() success. fb.sysmem_demoted is speculative.
     anchor = '''            nm_pm4_a740_get_pass_emit_stats(&ps);
             nm_pm4_a740_get_fb_guard_stats(&fb);'''
+    declaration = 'extern "C" bool yoga_pm4_blit_published(void);'
+    replace_once(objc, '#include "YogaMetalOrder.h"', '#include "YogaMetalOrder.h"\n' + declaration)
     replace_once(objc, anchor, anchor + '''
             if (TARGET_OS_OSX && self->_devInfo.chip_id == NM_ADRENO_X185_CHIP_ID) {
                 const char *prog = getprogname();
                 if (prog && strcmp(prog, "WindowServer") == 0) {
                     if (ps.gmem_emitted) yoga_ws_once(self->_acceleratorPort, 21u);
                     if (ps.sysmem_emitted) yoga_ws_once(self->_acceleratorPort, 22u);
+                    if (yoga_pm4_blit_published()) yoga_ws_once(self->_acceleratorPort, 23u);
                 }
             }''')
     header = '@implementation NativeAdrenoMetalDevice\n\n'
@@ -611,6 +667,7 @@ def patch_nativemetal_for_x185(nm: Path) -> None:
         print(f'Patched {em_count} A740_GEN2 chip_id checks in emitter.cpp', flush=True)
     import runpy
     runpy.run_path(str(Path(__file__).resolve().parents[1] / 'scripts/yoga_render_mode.py'))['patch_emitter'](emitter_path)
+    patch_yoga_blit(nm / 'cpp/pm4-a740')
     patch_yoga_presentation(nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm')
     patch_yoga_planes(nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm')
     patch_yoga_handoff(nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm')

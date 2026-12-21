@@ -1,0 +1,185 @@
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -868,6 +868,8 @@
+ 	}
+ }
+
++extern "C" uint64_t yoga_halt_event(const char *, const char *, uint64_t, uint64_t);
++
+ /* IOShutdownNotificationsTimedOut
+  * - Called from a timer installed by PEHaltRestart
+  */
+@@ -881,6 +883,7 @@
+ {
+ #if !defined(__x86_64__)
+ 	/* 30 seconds has elapsed - panic */
++	yoga_halt_event("timeout", "PE", 0, 0);
+ 	panic("Halt/Restart Timed Out");
+
+ #else /* !defined(__x86_64__) */
+@@ -1013,6 +1016,7 @@
+ 			goto skip_to_haltRestart;
+ 		}
+
++		yoga_halt_event("requested", "PE", type, 0);
+ 		pmRootDomain = IOService::getPMRootDomain();
+ 		/* Notify IOKit PM clients of shutdown/restart
+ 		 *  Clients subscribe to this message with a call to
+@@ -1053,7 +1057,9 @@
+ 			thread_call_enter1_delayed( shutdown_hang, (thread_call_param_t)(uintptr_t)timeout, deadline );
+ 		}
+
++		const uint64_t yogaRoot = yoga_halt_event("root", "PM", type, 0);
+ 		pmRootDomain->handlePlatformHaltRestart(type);
++		yoga_halt_event("root", "PM", type, yogaRoot);
+ 		/* This notification should have few clients who all do
+ 		 *  their work synchronously.
+ 		 *
+@@ -1108,6 +1114,9 @@
+ 	if (gIOPlatform) {
+ 		// note that this will not necessarily halt or restart the system...
+ 		// Implementors of this function will check the type and take action accordingly
++		if (type == kPEHaltCPU || type == kPERestartCPU || type == kPEUPSDelayHaltCPU) {
++			yoga_halt_event("platform", "haltRestart", type, 0);
++		}
+ 		return gIOPlatform->haltRestart(type);
+ 	} else {
+ 		return -1;
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -6018,6 +6018,8 @@
+ 	}
+ }
+
++extern "C" uint64_t yoga_halt_event(const char *, const char *, uint64_t, uint64_t);
++
+ static void
+ platformHaltRestartApplier( OSObject * object, void * context )
+ {
+@@ -6041,7 +6043,9 @@
+ 	}
+
+ 	clock_get_uptime(&startTime);
++	const uint64_t yoga_priority = yoga_halt_event("priority", ctx->LogString, ctx->Counter, 0);
+ 	ctx->RootDomain->messageClient( ctx->MessageType, object, (void *)&notify );
++	yoga_halt_event("priority", ctx->LogString, ctx->Counter, yoga_priority);
+ 	deltaTime = computeDeltaTimeMS(&startTime, &elapsedTime);
+
+ 	if ((deltaTime > kPMHaltTimeoutMS) && notifier) {
+@@ -6094,10 +6098,14 @@
+ 		gHaltRestartCtx.PowerState  = ON_STATE;
+ 		gHaltRestartCtx.MessageType = kIOMessageSystemPagingOff;
+ 		gHaltRestartCtx.LogString   = "PagingOff";
++		{
++			const uint64_t yoga_paging = yoga_halt_event("paging", "console", pe_type, 0);
+ 		IOService::updateConsoleUsers(NULL, kIOMessageSystemPagingOff);
+ #if HIBERNATION
+ 		IOHibernateSystemRestart();
+ #endif
++			yoga_halt_event("paging", "console", pe_type, yoga_paging);
++		}
+ 		break;
+
+ 	default:
+@@ -6105,12 +6113,16 @@
+ 	}
+
+ 	if (nvramSync) {
++		const uint64_t yoga_nvram = yoga_halt_event("nvram", "sync", pe_type, 0);
+ 		PESyncNVRAM();
++		yoga_halt_event("nvram", "sync", pe_type, yoga_nvram);
+ 	}
+
+ 	gHaltRestartCtx.phase = kNotifyPriorityClients;
+ 	// Notify legacy clients
++	const uint64_t yoga_notify = yoga_halt_event("notify", "legacy", pe_type, 0);
+ 	applyToInterested(gIOPriorityPowerStateInterest, platformHaltRestartApplier, &gHaltRestartCtx);
++	yoga_halt_event("notify", "legacy", pe_type, yoga_notify);
+
+ 	// For normal shutdown, turn off File Server Mode.
+ 	if (kPEHaltCPU == pe_type) {
+@@ -6124,9 +6136,12 @@
+ 	if (kPEPagingOff != pe_type) {
+ 		gHaltRestartCtx.phase = kNotifyPowerPlaneDrivers;
+ 		// Notify in power tree order
++		const uint64_t yoga_plane = yoga_halt_event("plane", "power", pe_type, 0);
+ 		notifySystemShutdown(this, gHaltRestartCtx.MessageType);
++		yoga_halt_event("plane", "power", pe_type, yoga_plane);
+ 	}
+
++	const uint64_t yoga_actions = yoga_halt_event("actions", "platform", pe_type, 0);
+ 	gHaltRestartCtx.phase = kNotifyHaltRestartAction;
+ #if defined(XNU_TARGET_OS_OSX)
+ 	IOCPURunPlatformHaltRestartActions(pe_type);
+@@ -6136,9 +6151,11 @@
+ 	}
+ #endif /* !defined(XNU_TARGET_OS_OSX) */
+
++	yoga_halt_event("actions", "platform", pe_type, yoga_actions);
+ 	// Wait for PM to quiesce
+ 	if ((kPEPagingOff != pe_type) && gPMHaltLock) {
+ 		gHaltRestartCtx.phase = kQuiescePM;
++		const uint64_t yoga_quiesce = yoga_halt_event("quiesce", "PM", pe_type, 0);
+ 		AbsoluteTime quiesceTime = mach_absolute_time();
+
+ 		IOLockLock(gPMHaltLock);
+@@ -6153,6 +6170,7 @@
+ 		deltaTime = computeDeltaTimeMS(&quiesceTime, &elapsedTime);
+ 		DLOG("PM quiesce took %u ms\n", deltaTime);
+ 		halt_log_enter("Quiesce", NULL, elapsedTime);
++		yoga_halt_event("quiesce", "PM", pe_type, yoga_quiesce);
+ 	}
+ 	gHaltRestartCtx.phase = kNotifyDone;
+
+@@ -10702,7 +10720,12 @@
+ 			me->timeout   = false;
+ 			IOLockUnlock(me->lock);
+
++			const char *yogaName = service->getMetaClass()->getClassName();
++			const uint64_t yogaID = service->getRegistryEntryID();
++			const uint64_t yogaCall = yoga_halt_event("driver", yogaName, yogaID, 0);
+ 			service->systemWillShutdown( gPMHaltMessageType);
++			yoga_halt_event("driver", yogaName, yogaID, yogaCall);
++			const uint64_t yogaAck = yoga_halt_event("ack", yogaName, yogaID, 0);
+
+ 			// Wait for driver acknowledgement
+ 			IOLockLock(me->lock);
+@@ -10712,6 +10735,7 @@
+ 			me->service = NULL;
+ 			timeout = me->timeout;
+ 			IOLockUnlock(me->lock);
++			yoga_halt_event("ack", yogaName, yogaID, yogaAck);
+ 		}
+
+ 		deltaTime = computeDeltaTimeMS(&startTime, &elapsedTime);
+--- a/iokit/Kernel/IOPlatformActions.cpp
++++ b/iokit/Kernel/IOPlatformActions.cpp
+@@ -104,6 +104,8 @@
+ 	remque(&entry->link);
+ }
+
++extern "C" uint64_t yoga_halt_event(const char *, const char *, uint64_t, uint64_t);
++
+ static kern_return_t
+ iocpu_run_platform_actions(queue_head_t * queue, uint32_t first_priority, uint32_t last_priority,
+     void * param1, void * param2, void * param3, uint64_t platform_action_flags)
+@@ -117,6 +119,9 @@
+ 	{
+ 		uint32_t pri = (next->priority < 0) ? -next->priority : next->priority;
+ 		if ((pri >= first_priority) && (pri <= last_priority)) {
++			const bool yogaHalt = queue == &gActionQueues[kQueueHaltRestart] &&
++			    (allow_nested_callouts || !next->callout_in_progress);
++			const uint64_t yogaAction = yogaHalt ? yoga_halt_event("action", next->name, pri, 0) : 0;
+ 			if (!allow_nested_callouts && !next->callout_in_progress) {
+ 				next->callout_in_progress = TRUE;
+ 				ret = (*next->action)(next->refcon0, next->refcon1, pri, param1, param2, param3, next->name, platform_action_flags);
+@@ -124,6 +129,9 @@
+ 			} else if (allow_nested_callouts) {
+ 				ret = (*next->action)(next->refcon0, next->refcon1, pri, param1, param2, param3, next->name, platform_action_flags);
+ 			}
++			if (yogaHalt) {
++				yoga_halt_event("action", next->name, pri, yogaAction);
++			}
+ 		}
+ 		if (KERN_SUCCESS == result) {
+ 			result = ret;

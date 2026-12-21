@@ -60,6 +60,16 @@ script = once(script, "command += ['-I', str(out)]",
               f"command += ['-I', str(out), '-I', {str(gop.parent)!r}, '-I', {str(probe.parent)!r}]")
 compiler.write_text(script)
 recipe = once(recipe, "ROOT / 'scripts/build-arm-driver.py'", 'yoga_driver')
+# The inherited property handler used to be collected automatically from
+# the unmodified virtual slot. The Yoga override still forwards other keys.
+# Recover its parent binding from that same compiler-selected, verified slot.
+recipe = once(recipe, "        owned.append(i)\n", """        owned.append(i)
+        if name == '__ZN19NativeLegacyDisplay13setPropertiesEP8OSObject':
+            parent = '__ZN25IOMobileFramebufferLegacy13setPropertiesEP8OSObject'
+            require(i < BASE and i not in pure and slots[i][0], 'invalid parent property handler')
+            require(parent not in bindings, 'review pre-bound property handler')
+            bindings[parent] = slots[i][0] + slide
+""")
 sys.path.insert(0, str(tree / 'scripts'))
 ctx = dict(__file__=str(tree / 'scripts/build-yoga-display.py'), yoga_abi=abi_path, yoga_probe=probe, yoga_driver=compiler)
 exec(compile(recipe, str(builder), 'exec'), ctx)

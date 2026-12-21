@@ -21,6 +21,9 @@ with tempfile.TemporaryDirectory() as work:
         for op in ("start","deliver","stop"):
             name=f"yoga_{family}_{op}"
             code.append(f"auto ref_{name} = &{name};")
+    code += ["void *(*open_mouse)(void *,void *,uint32_t,uint32_t,uint32_t) = &yoga_mouse_open;",
+             "bool (*emit_mouse)(void *,uint32_t,int32_t,int32_t) = &yoga_mouse_emit;",
+             "void (*close_mouse)(void *) = &yoga_mouse_close;"]
     subprocess.run(["clang++","-target","arm64e-apple-ios27.0","-std=c++17",
                     "-ffreestanding","-I",str(root/"package/yoga-input-lab"),
                     "-x","c++","-c","-","-o",str(obj)],check=True,
@@ -29,6 +32,8 @@ with tempfile.TemporaryDirectory() as work:
 
 keys={name for name in actual if name.startswith("_yoga_native_keyboard_")}
 ptrs={name for name in actual if "yoga_event_pointer_" in name}
+assert {name for name in actual if "yoga_mouse_" in name} == {
+    "_yoga_mouse_open","_yoga_mouse_emit","_yoga_mouse_close"}
 assert len(keys)==len(ptrs)==3
 assert len(check(actual,keys,ptrs))==3
 def reject(needed,k,p):
@@ -45,4 +50,4 @@ for symbol in keys|ptrs:
 for symbol in ptrs:
     reject(actual,keys,(ptrs-{symbol})|{symbol+"i"})
     reject(actual+[symbol+"i"],keys,ptrs)
-print("PASS: six arm64e callback references from project headers, 24 negative cases. No IOKit linkage.")
+print("PASS: six paired and three SS0 mouse arm64e callback references, 24 negative cases. No IOKit linkage.")

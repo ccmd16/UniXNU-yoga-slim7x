@@ -35,6 +35,8 @@ extern "C" __attribute__((weak,noinline)) uint64_t yoga_key_recheck_snapshot() {
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_key_arm_snapshot() { return 0; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_data_health() { return UINT64_MAX; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_data_shape() { return UINT64_MAX; }
+extern "C" __attribute__((weak,noinline)) uint64_t yoga_battery_status() { return 0; }
+extern "C" __attribute__((weak,noinline)) void yoga_ss0_sample(uint32_t *) {}
 extern "C" __attribute__((weak,noinline)) uint32_t yoga_isc_errors() { return UINT32_MAX; }
 extern "C" __attribute__((weak,noinline)) uint32_t yoga_input_first_denial() { return 0; }
 extern "C" void yoga_display_sample(yoga::DisplaySample *) __attribute__((weak));
@@ -203,7 +205,7 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
     if (__atomic_exchange_n(&checkpointBusy, 1u, __ATOMIC_ACQUIRE)) return;
     // Single reservation. A console producer can interrupt this writer
     // without splitting a heartbeat or disturbing the console timestamp.
-    static char line[4096];
+    static char line[5120];
     unsigned used = 0;
     // Leave room for LF. Saturation discards this record's entire body.
     auto literal = [&](const char *s) { while (*s && used + 1 < sizeof(line)) line[used++] = *s++; };
@@ -236,6 +238,7 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
     const uint64_t fatal = __atomic_load_n(&criticalState, __ATOMIC_ACQUIRE);
     literal(" critical_pid="); decimal(fatal >> 8);
     literal(" critical_stage="); decimal(fatal & 255);
+    literal(" fmt=2");
     const auto data=yoga_data_health();
     if(data!=UINT64_MAX) {
         literal(" data_pages="); decimal(data & 0xffffff);
@@ -309,6 +312,9 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
         words(" fb_import=", display.imports);
         literal(" fb_repeat="); decimal(display.cbRepeats);
         if(display.cbUsValid) words(" fb_cb_us=",display.cbUs);
+        if(display.cbUsValid) words(" fb_pace=",display.pace);
+        words(" fb_irq=",display.vblank);
+        words(" fb_bl=",display.backlight);
         if(display.nativeCostValid) {
             literal(" fb_native="); decimal(display.nativeCost[0]);
             for(unsigned i=1;i<6;++i) {literal("/"); decimal(display.nativeCost[i]);}
@@ -348,6 +354,7 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
         }
         words(" gpu_hw=", gpu.hardware);
         words(" gpu_power=", gpu.power);
+        words(" gpu_dcvs=",gpu.dcvs);
         if (gpu.publisherSample) {
             words(" gpu_submit=", gpu.submission);
             words(" gpu_fence=", gpu.fence);
@@ -495,6 +502,13 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
         decimal((ptp>>60)&1u);
         literal(" ytp_sw="); decimal(ptp>>61);
     }
+    const auto battery=yoga_battery_status();
+    const uint32_t batt[]={uint32_t(battery)&255u,uint32_t(battery>>8)&255u,
+        uint32_t(battery>>16)&3u,uint32_t(battery>>24)&255u,uint32_t(battery>>32)};
+    words(" batt=",batt);
+    uint32_t mouse[8]{};
+    yoga_ss0_sample(mouse);
+    words(" ss0_mouse=",mouse);
     uint64_t census = 0;
     const uint64_t masks=yogaMediaCensus();
     const uint64_t failuresByMedia=yogaMediaFailures();
@@ -613,6 +627,40 @@ extern "C" void yoga_live_status(yoga::LiveStatus *out)
 void yogaSampleProgress(uint64_t report, uint8_t phase)
 {
     __atomic_store_n(&progress, (report << 8) | phase, __ATOMIC_RELEASE);
+}
+
+static unsigned yogaHalt;
+extern "C" bool yoga_halting(void) {
+    return __atomic_load_n(&yogaHalt,__ATOMIC_ACQUIRE)!=0;
+}
+
+// Invoked by the kernel on several PM workers at once. Reserve each whole
+// record in RAM. No locks, console formatting, allocation or synchronous I/O.
+extern "C" uint64_t yoga_halt_event(const char *op,const char *name,uint64_t id,uint64_t begin) {
+    __atomic_store_n(&yogaHalt,1u,__ATOMIC_RELEASE);
+    const auto now=xhci_now_us();
+    char line[192];
+    unsigned n=0;
+    auto put=[&](const char *s){while(*s && n<sizeof(line)-1) line[n++]=*s++;};
+    auto number=[&](uint64_t v) {
+        char a[20];unsigned used=0;
+        do {a[used++]=char('0'+v%10);v/=10;} while(v);
+        while(used && n<sizeof(line)-1) line[n++]=a[--used];
+    };
+    put("\nYoga halt: at=");number(now);
+    put(" op=");put(op);put(" target=");
+    for(unsigned i=0;name && name[i] && i<48 && n<sizeof(line)-1;i++) {
+        const char c=name[i];
+        line[n++]=((c>='A' && c<='Z') || (c>='a' && c<='z') || (c>='0' && c<='9'))?c:'_';
+    }
+    put(" id=");number(id);put(" begin=");number(begin);
+    put(" us=");number(begin && now>=begin?now-begin:0);
+    line[n++]='\n';
+    __atomic_fetch_add(&pendingWriters,1u,__ATOMIC_RELAXED);
+    const auto pos=__atomic_fetch_add(&total,n,__ATOMIC_RELEASE);
+    for(unsigned i=0;i<n;++i) storeByte(pos+i,line[i]);
+    __atomic_fetch_sub(&pendingWriters,1u,__ATOMIC_RELEASE);
+    return now;
 }
 
 static void appendByte(char value)

@@ -16,6 +16,9 @@ METAL_PIN = "24d15979cf470f90b312c2c5db42f41a80638e0b"
 IRQ = {"_armcpu_yoga_gpio67_" + name for name in ("claim", "owned", "rearm", "quiesce", "release")}
 PRODUCERS = {"_yoga_adreno_capture", "_yoga_adreno_retirement", "_yoga_gpu_live_is_active"}
 ENTRIES = IRQ | {
+    "_yoga_halting","_yoga_halt_event","_yoga_backlight_properties",
+    "_yoga_battery_start","_yoga_battery_status","_yoga_ss0_start","_yoga_ss0_sample",
+    "_yoga_mouse_open","_yoga_mouse_emit","_yoga_mouse_close",
     "_yoga_cdc_start", "_yoga_live_status", "_qdwc3_poll", "_qdwc3_write",
     "_yoga_mdss_reserved_slots", "_yoga_mdss_status", "_native_legacy_display_late_probe",
     "_yoga_safe_mmio_rd32", "_yoga_safe_mmio_wr32", "_yoga_qup0_bootstrap",
@@ -129,6 +132,10 @@ def self_test():
              (1,"native_driver_entries",sorted(ENTRIES-{"_yoga_key_tlmm_snapshot"})),
              (1,"native_driver_entries",sorted(ENTRIES-{"_yoga_key_arm_snapshot"})),
              (1,"native_driver_entries",sorted(ENTRIES-{"_yoga_live_status"})),
+             (1,"native_driver_entries",sorted(ENTRIES-{"_yoga_mouse_emit"})),
+             (1,"native_driver_entries",sorted(ENTRIES-{"_yoga_ss0_start"})),
+             (1,"native_driver_entries",sorted(ENTRIES-{"_yoga_battery_status"})),
+             (1,"native_driver_entries",sorted(ENTRIES-{"_yoga_backlight_properties"})),
              (1,"native_driver_entries",sorted(ENTRIES-{"_qdwc3_poll"})),
              (1,"producer_entries",sorted(PRODUCERS)[:-1]), (1,"producer_entries",sorted(PRODUCERS)[1:]),
              (1,"producer_entries",sorted(PRODUCERS - {"_yoga_adreno_retirement"})),

@@ -26,6 +26,8 @@
 #include <IOKit/IOLocks.h>
 #include "YogaFlushPool.h"
 #include "../yoga-dpu/YogaMdssPlatform.h"
+#include "../yoga-dpu/YogaPanelIrq.h"
+#include "../yoga-dpu/YogaBacklight.h"
 
 namespace {
 yoga::FlushPool stripes{};
@@ -90,6 +92,18 @@ bool unbindPanel(uint64_t epoch) {return session.disconnect(epoch);}
 namespace yoga::dpu::hamoa {
 extern "C" unsigned yoga_scanout_generation();
 bool cb4Active() {return bootPanel.nativeCB();}
+void startPanelEvents(IOService *display,IOService *nub,IOMemoryMap *map,uint32_t rate) {
+    vblankOwner.start(display,nub,map,rate);
+    backlightStart(display,nub);
+}
+bool stopPanelEvents() {
+    const bool masked=vblankOwner.stop();
+    return backlightStop() && masked;
+}
+void samplePanelEvents(uint32_t *irq,uint32_t *bl) {
+    vblankOwner.irq.sample(irq);
+    backlightSample(bl);
+}
 bool cb4Pending() {return bootPanel.pendingCB();}
 bool cb4Firmware() {return bootPanel.firmwareCB();}
 Direct cb4Present(IOMemoryDescriptor *memory,OSObject *surface,uint64_t skip,bool wide,

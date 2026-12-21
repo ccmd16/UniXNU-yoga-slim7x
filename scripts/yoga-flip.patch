@@ -23,10 +23,11 @@
      void fenceTick(bool fromIrq=false) {
          if(!directOn) {
              if(!fenceFor || (fromIrq && !fenceWatchArmed))return;
-@@ -1392,4 +1400,5 @@
+@@ -1392,4 +1400,6 @@
      }
  public:
 +#include "../yoga-display/YogaMeasuredVsync.inc"
++#include "../yoga-display/YogaPanelEvents.inc"
      // Called by the GPU client's completion (any thread): the swap is finished on the framebuffer's work loop.
      void gpuComplete(int status) {
 @@ -1406,11 +1415,18 @@
@@ -247,9 +248,12 @@
          native_legacy_swap_timeouts=native_legacy_swap_timeouts+1;
          disarmFenceWatch();
          if(fenceTimer)fenceTimer->cancelTimeout();
-@@ -2452,2 +2536,5 @@
+@@ -2452,2 +2537,8 @@
  IOService *native_legacy_display_allocate(void) {return new NativeLegacyDisplay;}
  extern "C" void native_legacy_gpu_complete(void *display,int status) {if(display)static_cast<NativeLegacyDisplay *>(display)->gpuComplete(status);}
 +void yoga::dpu::hamoa::followPanelRate(IOService *owner,uint32_t milliHz) {
 +    static_cast<NativeLegacyDisplay *>(owner)->yogaFollowRate(milliHz);
++}
++void yoga::dpu::hamoa::dispatchPanelVblank(IOService *owner,uint64_t stamp) {
++    static_cast<NativeLegacyDisplay *>(owner)->yogaPanelEdge(stamp);
 +}

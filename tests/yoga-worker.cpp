@@ -279,9 +279,9 @@ static int testLineBudget() {
     assert(!total && checkpointBusy);
     checkpointBusy=0;
     checkpoint(60,UINT32_MAX,UINT64_MAX);
-    assert(total>2048 && total<4096 && !checkpointBusy);
+    assert(total>2048 && total<5120 && !checkpointBusy);
     uint64_t cursor=0;
-    uint8_t snapshot[4096];
+    uint8_t snapshot[5120];
     pendingWriters=1;
     assert(!yoga_bootlog_read(&cursor,snapshot,sizeof(snapshot)) && !cursor);
     assert(!yoga_bootlog_caught_up(total));
@@ -293,7 +293,7 @@ static int testLineBudget() {
     assert(live.arm==yoga_key_arm_snapshot() && live.copies==UINT64_MAX);
     assert(live.globalAlias==UINT32_MAX && live.gate==0x0c082053u && live.confirmed==UINT32_MAX);
     assert(cursor==total); // telemetry never echoes the request into the boot log
-    static char overflow[5000];
+    static char overflow[6000];
     memset(overflow,'x',sizeof(overflow)-1);
     hidProbe.readiness.check=overflow;
     checkpoint(61,0,0);
@@ -309,6 +309,20 @@ int main(int argc, char **argv) {
     storage.in_endpoint = 3;
     storage.out_endpoint = 2;
     if (argc == 2 && !strcmp(argv[1], "--pending")) return testPendingDMA();
+    if (argc == 2 && !strcmp(argv[1], "--halt")) {
+        assert(!yoga_halting());
+        mockNowUs=50;
+        auto start=yoga_halt_event("driver","FakePanel",11,0);
+        assert(yoga_halting() && start==50);
+        mockNowUs=65;
+        yoga_halt_event("driver","FakePanel",11,start);
+        yoga_halt_event("ack","FakePanel",11,0);
+        yoga_halt_event("driver","USB",12,0);
+        mockNowUs=30000000;
+        yoga_halt_event("timeout","PE",0,0);
+        assert(fwrite(earlyCapture,1,total,stdout)==total);
+        return 0;
+    }
 #ifdef VERIFY_STRONG_YOGA_KBD_HOOKS
     if (argc == 2 && !strcmp(argv[1], "--budget")) return testLineBudget();
 #endif

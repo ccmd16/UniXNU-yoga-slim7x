@@ -3,11 +3,12 @@
 // Native EL1 Adreno X1-85 (X1E-78-100, gen70500 / a7xx) bounded GPU bring-up
 // probe. Reuses the Yoga Slim 7x hardware-verified sequence from Snapintosh-X1E
 // (yoga-gpu-stage3.h, yoga-gpu-hfi.h, yoga-gpu-sqe.h) adapted to EL1 MMIO and
-// separate kernel-virtual / DMA-physical addresses. Always quiesces back to
-// clean off state before returning.
+// separate kernel-virtual / DMA-physical addresses. The live path retains
+// the GMU queues for one subsequent owner.
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include "YogaGpuDcvs.h"
 
 struct YogaGpuDmaArena {
     uint8_t *cb1TablesVa = nullptr;
@@ -72,6 +73,7 @@ struct YogaGpuBringupReport {
     uint32_t gxVote0 = 0, gxVote1 = 0, cxVote0 = 0, cxVote1 = 0;
     uint32_t hfiStepMask = 0;
     int32_t hfiLastErr = 0;
+    uint32_t lastSequence = 0, maxOpp = 1;
     uint32_t ackGxKHz = 0, ackBwKBps = 0;
     bool a7xxBw = false;
     uint32_t oobG2h = 0, gxPwrStatus = 0xffffffffu, rbbmStatus = 0;
@@ -91,7 +93,7 @@ struct YogaGpuBringupReport {
 
 struct YogaGpuBringup {
     // X1E80100 LOW_SVS_D1. Firmware acknowledgment is not a clock measurement.
-    static constexpr uint32_t kGxKHz = 300000u, kBwKBps = 2136719u;
+    static constexpr uint32_t kGxKHz = yoga::dcvs::opp[1].khz, kBwKBps = yoga::dcvs::bandwidth[1];
     static constexpr uint32_t kClkOffsets[8] = {
         0x9004u,  // gpu_cc_cxo_aon_clk
         0x911cu,  // gpu_cc_ahb_clk
@@ -373,18 +375,121 @@ struct YogaGpuBringup {
     // Linux v6.18 a6xx_gmu_rpmh_bw_votes_init and a6xx_catalog (0x43050c01).
     // A7xx uses both vote fields. Preserve the old table as a unit if this
     // firmware does not supply the width, unit and clock-domain metadata.
-    static uint32_t bcmVote(const CmdDbEntry &bcm, uint32_t busWidth, bool commit, bool a7xx) {
+    static uint32_t bcmVote(const CmdDbEntry &bcm, uint32_t busWidth, bool commit, bool a7xx, uint32_t rate) {
         const uint32_t unit = le32(bcm.aux);
         uint64_t vote;
         if (a7xx) {
-            vote = (uint64_t(kBwKBps) * bcmWidth(bcm) / busWidth) * 1000u / unit;
+            vote = (uint64_t(rate) * bcmWidth(bcm) / busWidth) * 1000u / unit;
             if (!vote) vote = 1u;
         } else {
             const uint64_t den = uint64_t(unit ? unit : 1000u) * busWidth;
-            vote = (uint64_t(kBwKBps) * 1000u + den - 1u) / den;
+            vote = (uint64_t(rate) * 1000u + den - 1u) / den;
         }
         const uint32_t peak = vote > 0x3fffu ? 0x3fffu : uint32_t(vote);
         return bcmCmd(commit, true, a7xx ? peak : 0u, peak);
+    }
+
+    // Startup hands its sequence to the live worker and never touches
+    // the queues again. Runtime commands are exactly one aligned 4-dword
+    // vote, with a short bounded ACK poll.
+    template<class Read, class Write, class Clean, class Delay>
+    static int32_t send(uint8_t *hfiVa, uint32_t &hfiSeq, uint32_t msgId,
+                        const uint32_t *payload, uint32_t payloadDw, bool live,
+                        Read readGpu, Write writeGpu, Clean cleanVa, Delay delayUs) {
+        auto loadHfi32 = [&](uint32_t off) -> uint32_t {
+            cleanVa(hfiVa + off, 4u);
+            return *reinterpret_cast<const volatile uint32_t *>(hfiVa + off);
+        };
+        auto storeHfi32 = [&](uint32_t off, uint32_t val) {
+            cleanVa(hfiVa + off, 4u);
+            *reinterpret_cast<volatile uint32_t *>(hfiVa + off) = val;
+            cleanVa(hfiVa + off, 4u);
+        };
+
+        constexpr uint32_t q0Hdr = 24u;
+        constexpr uint32_t q1Hdr = 24u + 48u;
+        constexpr uint32_t q0Dat = 4096u;
+        constexpr uint32_t q1Dat = 8192u;
+        constexpr uint32_t qSize = 1024u;
+
+        uint32_t ridx = 0, widx = 0;
+        for (unsigned t = 0; t < (live ? 2u : 200u); ++t) {
+            ridx = loadHfi32(q0Hdr + 40u);
+            widx = loadHfi32(q0Hdr + 44u);
+            if (ridx == widx) break;
+            delayUs(500u);
+        }
+        if ((live && payloadDw != 3u) || widx >= qSize || (widx & 3u) || payloadDw > 254u) return -6;
+        if (ridx != widx) return -1;
+
+        hfiSeq = (hfiSeq + 1u) & 0xfffu;
+        const uint32_t totalDw = 1u + payloadDw;
+        const uint32_t hdrWord = (hfiSeq << 20) | (totalDw << 8) | (msgId & 0xffu);
+        auto *q0 = reinterpret_cast<volatile uint32_t *>(hfiVa + q0Dat);
+        uint32_t idx = widx;
+        q0[idx] = hdrWord;
+        idx = (idx + 1u) % qSize;
+        for (uint32_t i = 0; i < payloadDw; ++i) {
+            q0[idx] = payload[i];
+            idx = (idx + 1u) % qSize;
+        }
+        while (idx & 3u) {
+            q0[idx] = 0xfafafafau;
+            idx = (idx + 1u) % qSize;
+        }
+        cleanVa(hfiVa + q0Dat + (live ? widx*4u : 0u), live ? 16u : 4096u);
+        storeHfi32(q0Hdr + 44u, idx);
+        writeGpu(kGmuH2gIntrSet, 1u);
+
+        for (unsigned round = 0; round < (live ? 2u : 4u); ++round) {
+            uint32_t info = 0, rr = 0, rw = 0;
+            for (unsigned t = 0; t < (live ? 8u : 400u); ++t) {
+                info = readGpu(kGmuG2hIrqInfo);
+                rr = loadHfi32(q1Hdr + 40u);
+                rw = loadHfi32(q1Hdr + 44u);
+                if (info == UINT32_MAX) return -7;
+                if ((info & 1u) || rr != rw) break;
+                delayUs(1000u);
+            }
+            if (!(info & 1u) && rr == rw) return -2;
+            if (info & 1u) writeGpu(kGmuG2hIrqClr, 1u);
+
+            for (unsigned m = 0; m < 16u; ++m) {
+                rr = loadHfi32(q1Hdr + 40u);
+                rw = loadHfi32(q1Hdr + 44u);
+                if (rr == rw) break;
+                if (rr >= qSize || rw >= qSize || (rr & 3u)) return -6;
+                cleanVa(hfiVa + q1Dat, 4096u);
+                auto *q1 = reinterpret_cast<const volatile uint32_t *>(hfiVa + q1Dat);
+                const uint32_t w0 = q1[rr];
+                const uint32_t rdw = (w0 >> 8) & 0xffu;
+                const uint32_t rid = w0 & 0xffu;
+                const uint32_t w1 = q1[(rr + 1u) % qSize];
+                const uint32_t w2 = q1[(rr + 2u) % qSize];
+                const uint32_t adv = rdw ? ((rdw + 3u) & ~3u) : 4u;
+                if (!rdw || adv > ((rw - rr) & (qSize - 1))) return -6;
+                storeHfi32(q1Hdr + 40u, (rr + adv) % qSize);
+                if (rid == 100u) return -3;
+                if (rdw >= 3u && w1 == hdrWord)
+                    return w2 == 0u ? 0 : -4;
+            }
+        }
+        return -5;
+    }
+
+    static bool validRail(const CmdDbEntry &rail) {
+        if (rail.len < 4 || rail.len % 2 || rail.aux[0] || rail.aux[1]) return false;
+        uint32_t last = 0;
+        for (unsigned i = 2; i < rail.len; i += 2) {
+            const uint32_t level = rail.aux[i] | (uint32_t(rail.aux[i+1]) << 8);
+            if (level && level <= last) return false;
+            if (!level) {
+                for (; i < rail.len; ++i) if (rail.aux[i]) return false;
+                break;
+            }
+            last = level;
+        }
+        return last > 0;
     }
 
     template <typename ReadCc, typename WriteCc, typename ReadGpu, typename WriteGpu,
@@ -400,7 +505,7 @@ struct YogaGpuBringup {
                     IcachePagePa icachePagePa,
                     CleanVa cleanVa, DelayUs delayUs,
                     YogaGpuBringupReport &rep,
-                    bool keepGmuLive = false) {
+                    bool keepGmuLive = false, yoga::dcvs::Limits limits = {}) {
         rep = {};
         if (!arena.cb1TablesVa || !arena.gmuMiscVa || !arena.icacheVa ||
             arena.icacheBytes < kGmuIcacheSize || !gmuFw || gmuFwLen < 16u ||
@@ -753,85 +858,13 @@ struct YogaGpuBringup {
         writeGpu(kGmuG2hIrqClr, 0xffffffffu);
         writeGpu(kGmuG2hIrqMask, ~(1u << 23));
 
-        auto loadHfi32 = [&](uint32_t off) -> uint32_t {
-            cleanVa(hfiVa + off, 4u);
-            return *reinterpret_cast<const volatile uint32_t *>(hfiVa + off);
-        };
-        auto storeHfi32 = [&](uint32_t off, uint32_t val) {
-            cleanVa(hfiVa + off, 4u);
-            *reinterpret_cast<volatile uint32_t *>(hfiVa + off) = val;
-            cleanVa(hfiVa + off, 4u);
+        auto hfiSend = [&](uint32_t id, const uint32_t *payload, uint32_t count) {
+            return send(hfiVa, rep.lastSequence, id, payload, count, false,
+                        readGpu, writeGpu, cleanVa, delayUs);
         };
 
-        uint32_t hfiSeq = 0;
-        auto hfiSend = [&](uint32_t msgId, const uint32_t *payload, uint32_t payloadDw) -> int32_t {
-            constexpr uint32_t q0Hdr = 24u;
-            constexpr uint32_t q1Hdr = 24u + 48u;
-            constexpr uint32_t q0Dat = 4096u;
-            constexpr uint32_t q1Dat = 8192u;
-            constexpr uint32_t qSize = 1024u;
-
-            uint32_t ridx = 0, widx = 0;
-            for (unsigned t = 0; t < 200u; ++t) {
-                ridx = loadHfi32(q0Hdr + 40u);
-                widx = loadHfi32(q0Hdr + 44u);
-                if (ridx == widx) break;
-                delayUs(500u);
-            }
-            if (ridx != widx) return -1;
-
-            hfiSeq = (hfiSeq + 1u) & 0xfffu;
-            const uint32_t totalDw = 1u + payloadDw;
-            const uint32_t hdrWord = (hfiSeq << 20) | (totalDw << 8) | (msgId & 0xffu);
-            auto *q0 = reinterpret_cast<volatile uint32_t *>(hfiVa + q0Dat);
-            uint32_t idx = widx;
-            q0[idx] = hdrWord;
-            idx = (idx + 1u) % qSize;
-            for (uint32_t i = 0; i < payloadDw; ++i) {
-                q0[idx] = payload[i];
-                idx = (idx + 1u) % qSize;
-            }
-            while (idx & 3u) {
-                q0[idx] = 0xfafafafau;
-                idx = (idx + 1u) % qSize;
-            }
-            cleanVa(hfiVa + q0Dat, 4096u);
-            storeHfi32(q0Hdr + 44u, idx);
-            writeGpu(kGmuH2gIntrSet, 1u);
-
-            for (unsigned round = 0; round < 4u; ++round) {
-                uint32_t info = 0, rr = 0, rw = 0;
-                for (unsigned t = 0; t < 400u; ++t) {
-                    info = readGpu(kGmuG2hIrqInfo);
-                    rr = loadHfi32(q1Hdr + 40u);
-                    rw = loadHfi32(q1Hdr + 44u);
-                    if ((info & 1u) || rr != rw) break;
-                    delayUs(1000u);
-                }
-                if (!(info & 1u) && rr == rw) return -2;
-                if (info & 1u) writeGpu(kGmuG2hIrqClr, 1u);
-
-                for (unsigned m = 0; m < 16u; ++m) {
-                    rr = loadHfi32(q1Hdr + 40u);
-                    rw = loadHfi32(q1Hdr + 44u);
-                    if (rr == rw) break;
-                    cleanVa(hfiVa + q1Dat, 4096u);
-                    auto *q1 = reinterpret_cast<const volatile uint32_t *>(hfiVa + q1Dat);
-                    const uint32_t w0 = q1[rr];
-                    const uint32_t rdw = (w0 >> 8) & 0xffu;
-                    const uint32_t rid = w0 & 0xffu;
-                    const uint32_t w1 = q1[(rr + 1u) % qSize];
-                    const uint32_t w2 = q1[(rr + 2u) % qSize];
-                    const uint32_t adv = rdw ? ((rdw + 3u) & ~3u) : 4u;
-                    storeHfi32(q1Hdr + 40u, (rr + adv) % qSize);
-                    if (rid == 100u) return -3;
-                    if (rdw >= 3u && (w1 & 0xffu) == msgId && ((w1 >> 20) & 0xfffu) == hfiSeq)
-                        return w2 == 0u ? 0 : -4;
-                }
-            }
-            return -5;
-        };
-
+        rep.a7xxBw = sh0.len >= 8u && mc0.len >= 8u && acv.len >= 8u &&
+                     bcmWidth(sh0) && bcmWidth(mc0) && le32(sh0.aux) && le32(mc0.aux);
         uint32_t perf[58] = {};
         perf[0] = 2u;
         perf[1] = 2u;
@@ -845,6 +878,28 @@ struct YogaGpuBringup {
         perf[51] = 0u;
         perf[52] = rep.cxVote1;
         perf[53] = 220000u;
+        // Preserve the tested two-row tables on missing/invalid metadata.
+        // Populate a contiguous prefix only. Never clamp a missing primary
+        // corner to a lower voltage.
+        if (limits.maxOpp > 1 && limits.maxOpp <= 11 && rep.a7xxBw &&
+            validRail(gfx) && validRail(gxSec) && validRail(cx) && validRail(mx) &&
+            arcIndex(cx, 128, false) && sh0.addr && mc0.addr && acv.addr && cn0.addr) {
+            for (uint32_t i = 2; i <= limits.maxOpp; ++i) {
+                const auto &row = yoga::dcvs::opp[i];
+                const uint32_t vote = arcVote(gfx, gxSec, row.level);
+                if (!(vote & 255u) || !(vote & 0xff00u) || (vote >> 16) < row.level) break;
+                perf[2+3*i] = vote;
+                perf[3+3*i] = UINT32_MAX;
+                perf[4+3*i] = row.khz;
+                rep.maxOpp = i;
+            }
+            if (rep.maxOpp > 1) {
+                perf[0] = rep.maxOpp + 1;
+                perf[1] = 3;
+                perf[54] = arcVote(cx, mx, 128);
+                perf[55] = 550000;
+            }
+        }
         if ((rep.hfiLastErr = hfiSend(4u, perf, 58u)) != 0) {
             rep.phase = "hfi-perf-fail";
             quiesceCb1AndGmu();
@@ -853,12 +908,10 @@ struct YogaGpuBringup {
         rep.hfiStepMask |= 1u << 0;
 
         uint32_t bw[159] = {};
-        bw[0] = 2u;
+        bw[0] = limits.bwIndex(rep.maxOpp) + 1u;
         bw[1] = 1u;
         bw[2] = 3u;
         bw[3] = 1u;
-        rep.a7xxBw = sh0.len >= 8u && mc0.len >= 8u && acv.len >= 8u &&
-                     bcmWidth(sh0) && bcmWidth(mc0) && le32(sh0.aux) && le32(mc0.aux);
         // Commit at the end of each VCD group. HFI waits only for commits.
         const bool commitSh = !rep.a7xxBw || sh0.aux[6] != mc0.aux[6];
         const bool commitMc = !rep.a7xxBw || mc0.aux[6] != acv.aux[6];
@@ -872,9 +925,12 @@ struct YogaGpuBringup {
         bw[31] = bcmCmd(commitSh, false, 0, 0);
         bw[32] = bcmCmd(commitMc, false, 0, 0);
         bw[33] = bcmCmd(true, false, 0, 0);
-        bw[39] = bcmVote(sh0, 16u, commitSh, rep.a7xxBw);
-        bw[40] = bcmVote(mc0, 4u, commitMc, rep.a7xxBw);
-        bw[41] = bcmCmd(true, true, 0, !rep.a7xxBw || kBwKBps >= 16500000u ? 1u << 3 : 0u);
+        for (uint32_t i = 1; i < bw[0]; ++i) {
+            const uint32_t rate = yoga::dcvs::bandwidth[i];
+            bw[31+8*i] = bcmVote(sh0, 16u, commitSh, rep.a7xxBw, rate);
+            bw[32+8*i] = bcmVote(mc0, 4u, commitMc, rep.a7xxBw, rate);
+            bw[33+8*i] = bcmCmd(true, true, 0, !rep.a7xxBw || rate >= 16500000u ? 1u << 3 : 0u);
+        }
         if ((rep.hfiLastErr = hfiSend(3u, bw, 159u)) != 0) {
             rep.phase = "hfi-bw-fail";
             quiesceCb1AndGmu();

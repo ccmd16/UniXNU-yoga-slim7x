@@ -149,11 +149,12 @@ jobs:
         working-directory: UniXNU-yoga-slim7x
         run: |
           set -eu
-          for suite in yoga-dpu-evidence yoga-colour-plane; do
+          for suite in yoga-dpu-evidence yoga-colour-plane yoga-vblank yoga-gpu-dcvs yoga-battery yoga-backlight yoga-ss0; do
             clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Ipackage/yoga-usb "tests/$suite.cpp" -o "$RUNNER_TEMP/$suite"
             "$RUNNER_TEMP/$suite"
           done
           python3 -B tests/yoga-present-90hz.py
+          python3 -B tests/yoga-ss0-host.py
           clang -std=c11 -Wall -Wextra -Werror tools/qca-bt/clock_plan.c tools/qca-bt/test_clock_plan.c -o "$RUNNER_TEMP/bt-clock"
           "$RUNNER_TEMP/bt-clock"
       - name: Check Yoga XR10 scanout conversion

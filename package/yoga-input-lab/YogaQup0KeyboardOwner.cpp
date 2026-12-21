@@ -11,6 +11,7 @@
 #include <mach/kmod.h>
 
 extern "C" kmod_info_t g_kernel_kmod_info;
+extern "C" uint64_t yoga_halt_event(const char *,const char *,uint64_t,uint64_t);
 extern "C" OSReturn OSKextRegisterBoardClasses(const char *,void (*)(void));
 extern "C" void yoga_qup0_owner_static_init(void)
     __asm__("__GLOBAL__sub_I_YogaQup0KeyboardOwner.cpp");
@@ -138,7 +139,14 @@ class YogaQup0KeyboardOwner final : public IOService {
         auto *owner=static_cast<YogaQup0KeyboardOwner *>(target);
         // A permanently commissioned board owner need not receive stop()
         // before poweroff. Quiesce synchronously, leave destruction to stop.
-        return owner->loop->runAction(halt,owner);
+#ifndef YOGA_QUP0_HOST_TEST
+        const auto begin=yoga_halt_event("client","TLMM",type,0);
+#endif
+        const auto result=owner->loop->runAction(halt,owner);
+#ifndef YOGA_QUP0_HOST_TEST
+        yoga_halt_event("client","TLMM",type,begin);
+#endif
+        return result;
     }
     bool mayArmInterrupts() {
         auto *nub=getProvider();

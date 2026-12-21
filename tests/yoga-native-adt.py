@@ -51,6 +51,14 @@ def main():
     bus = parser(paired).child(b"arm-io")
     keyboard = bus.child(b"yoga-kbd-qup0").props
     display = bus.child(b"yoga-mdss").props
+    mouse = bus.child(b"y-ss0-mouse").props
+    assert mouse["ss0-sid"].data == struct.pack("<I",0x1420)
+    assert mouse["ss0-windows"].data == struct.pack("<6Q",0xa600000,32768,0xa60c000,4096,0x139000,4096)
+    for blob, expected in ((initial, []), (basic, []), (paired, [b"yoga-mdss\0"])):
+        owners = [n.props["name"].data for n in overlay["entries"](parser(blob))
+                  if {"mdss-vsync", "mdss-edp-aux"}.intersection(n.props)]
+        if owners != expected:
+            raise SystemExit("AUX or VSYNC grant outside the CB4 provider")
     if (bus.props["ranges"].data != original.props["ranges"].data or
             len(bus.props["ranges"].data) != 24 or
             any(key in props for props in (keyboard, display) for key in ("reg", "ranges")) or
@@ -63,6 +71,8 @@ def main():
                 0xae01000, 0x8f000, 0xaea0000, 0x200, 0xaea0400, 0xc00) or
             struct.unpack("<4Q", display["mdss-clock-ro"].data) != (0xaf08000, 0x2000, 0x127000, 0x1000) or
             struct.unpack("<2Q", display["mdss-smmu-cb4"].data) != (0x15084000, 4096) or
+            display["mdss-edp-aux"].data != struct.pack("<4Q", 0xaea0020, 4, 0xaea0230, 0xc) or
+            display["mdss-vsync"].data != struct.pack("<4I", 115, 23, 0xae00000, 0x1000) or
             struct.unpack("<2I", display["mdss-stream"].data) != (0x1c00, 2)):
         raise SystemExit("generated board overlay does not match Yoga 83ED")
     base = tools["compose_kernel_args"](board["payload"], True, tools["KEYBOARD_LAB_PROFILE"])
@@ -79,7 +89,7 @@ def main():
         key = flag.split("=", 1)[0]
         if [x for x in worst.split() if x.lstrip("-").split("=", 1)[0] == key] != [flag]:
             raise SystemExit(f"lost, overridden or duplicate driver setting: {flag}")
-    print(f"PASS real FDT to ADT {len(initial)} -> {len(paired)} bytes, GPIO67, DP3, "
+    print(f"PASS real FDT to ADT {len(initial)} -> {len(paired)} bytes, GPIO67, DP3, AUX, VSYNC, "
           f"unchanged ranges and trust slots, arguments with maximum suffix {len(worst)}/1023")
 
 

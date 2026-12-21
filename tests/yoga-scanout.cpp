@@ -20,6 +20,9 @@ unsigned shutdowns=0,suspends=0,wakes=0;
 bool cbReady=true,cbWaiting=false;
 bool cb4Firmware(){return cbReady;}
 bool cb4Pending(){return cbWaiting;}
+static unsigned delay=500,irqDone,watchdogs;
+unsigned vblankDelay(){return delay;}
+void panelWakeStat(bool watchdog){++(watchdog?watchdogs:irqDone);}
 uint64_t cb4TakeLatch(uint64_t serial,void *surface,void *mem,bool wide) {
     return serial==37 && surface && mem && wide && !cbWaiting?42:0;
 }
@@ -76,7 +79,7 @@ struct Display:IOService {
         }
         void release() {assert(!armed && !released);released=true;}
         void cancelTimeout() { armed=false; }
-        int setTimeoutUS(unsigned us) {assert(us==500 && !released);armed=!status;return status;}
+        int setTimeoutUS(unsigned us) {assert((us==500 || us==16666) && !released);armed=!status;return status;}
     } timer, drain, *fenceTimer=&timer;
     using IOTimerEventSource=Timer;
     bool allocate=true, add=true, added=false;
@@ -557,6 +560,18 @@ int main() {
         d.tick();assert(d.retry==1 && !d.done && d.yogaCbRecheck && !d.yogaCbSerial);
     }
     changed=0;
+    {
+        Display d; delay=16666;
+        d.yogaWaitCB(d.head,true,37,true);
+        assert(d.drain.armed && d.yogaAwaitingIrq);
+        d.yogaPanelTick(true);
+        d.yogaPanelTick(true);
+        assert(irqDone==1 && !watchdogs && d.done==1 && !d.drain.armed);
+        d.yogaWaitCB(d.head,true,37,true);
+        d.tick();
+        assert(irqDone==1 && watchdogs==1 && d.done==2);
+        delay=500;
+    }
     {
         Display d;
         cbWaiting=true;

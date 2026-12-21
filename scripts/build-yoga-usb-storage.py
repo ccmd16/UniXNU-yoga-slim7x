@@ -265,6 +265,8 @@ def adapt_runtime():
     # Keep the optional notification metaclass separate from mandatory storage.
     runtime = '''extern "C" void yoga_events_init(void) __asm__("__GLOBAL__sub_I_YogaKeyEvents.cpp");
 extern "C" void yoga_watchdog_init(void) __asm__("__GLOBAL__sub_I_YogaWatchdog.cpp");
+extern "C" void yoga_battery_init(void) __asm__("__GLOBAL__sub_I_YogaBattery.cpp");
+extern "C" void yoga_battery_registered(bool);
 ''' + runtime
     runtime = replace(runtime, '    start_data_disk(provider);', r'''    start_data_disk(provider);
     bool events = false;
@@ -287,6 +289,17 @@ extern "C" void yoga_watchdog_init(void) __asm__("__GLOBAL__sub_I_YogaWatchdog.c
         }
     }
     if (wd) wd->release();
+    bool battery = false;
+    const OSSymbol *batt = OSSymbol::withCString("YogaBattery");
+    if (batt && !OSMetaClass::getMetaClassWithName(batt)) {
+        void *optional = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+        if (optional) {
+            yoga_battery_init();
+            battery = OSMetaClass::postModLoad(optional) == kOSReturnSuccess;
+        }
+    }
+    if (batt) batt->release();
+    yoga_battery_registered(battery);
     yoga_start_services(provider, events, watchdog);''')
     runtime = replace(runtime, 'static const OSMetaClass *storageParent;',
                       'extern "C" void yoga_start_services(IOService *, bool, bool);\nstatic const OSMetaClass *storageParent;')
@@ -318,12 +331,13 @@ def main():
     sources = [base, adapted / 'NativeUfs.cpp', adapted / 'NativeRamBlock.cpp',
                adapted / 'SourceStorage.cpp', adapted / 'SourceRootPolicies.cpp',
                reference / 'SourceRootBinding.cpp', yoga / 'YogaUsbTransport.cpp', yoga / 'YogaBootLog.cpp', yoga / 'YogaKeyEvents.cpp', yoga / 'YogaWatchdog.cpp',
+               device / 'package/yoga-power/YogaBattery.cpp', yoga / 'YogaSs0Mouse.cpp', yoga / 'YogaSs0Host.c',
                cdc / 'YogaUsbConsole.cpp', cdc / 'qcom-dwc3.c',
                yoga / 'xhci.c', yoga / 'usb_msc.c', ROOT / 'kits/VerifiedRoot/src/verified_root.c',
                ROOT / 'kits/VerifiedRoot/adapters/xnu_crypto.c', anchor]
     latency = None
 ''' + script[last:]
-    script = replace(script, "'NativeRamBlock.cpp'):", "'NativeRamBlock.cpp', 'YogaKeyEvents.cpp', 'YogaWatchdog.cpp'):")
+    script = replace(script, "'NativeRamBlock.cpp'):", "'NativeRamBlock.cpp', 'YogaKeyEvents.cpp', 'YogaWatchdog.cpp', 'YogaBattery.cpp'):")
     script = replace(script, '        if source == base:\n',
                      "        if source in (base, adapted / 'NativeUfs.cpp'):\n")
     script = replace(script, "    (out / 'root-policies.bin').write_bytes(bundle)",

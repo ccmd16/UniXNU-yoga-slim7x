@@ -331,11 +331,44 @@ int main(int argc, char **argv) {
     subprocess.run([*cxx, '-DNDEBUG', '-Werror', '-c', *sources], cwd=root, check=True)
     subprocess.run([*cxx, '-Icpp/pm4-a740/tests', '-c', check], cwd=root, check=True)
     common = [obj for obj in root.glob('*.o') if obj.name != 'emitter.o']
+    # Build #143 with its own pristine IbWriter header AND implementation.
+    # Do not mix object layouts between revisions or substitute #142's SYSMEM policy.
+    fixture = Path(__file__).with_name('yoga-metal-blit.cpp').resolve()
+    blit = [*cxx, '-O0', '-Icpp/pm4-a740/tests', '-pthread', fixture]
+    subprocess.run([*blit, *[p for p in root.glob('*.o') if p.name != 'check.o'],
+                    '-o', 'blit144'], cwd=root, check=True)
+    old_pm = source/'cpp/pm4-a740'
+    old_sources = [pm/p if p == 'src/emitter.cpp' else old_pm/p for p in builder['PM4_SOURCES']]
+    subprocess.run([blit[0], '-I'+str(old_pm/'include'), '-DYOGA_BASELINE', *blit[1:],
+                    *old_sources, '-o', 'blit143'], cwd=root, check=True)
     subprocess.run([*cxx, '-DNDEBUG', '-Werror', '-c', baseline], cwd=root, check=True)
     for emitter, exe in [('baseline.o', 'reference'), ('emitter.o', 'check')]:
         subprocess.run([*cxx, emitter, *common, '-pthread', '-o', exe], cwd=root, check=True)
     env = {k:v for k,v in os.environ.items() if not k.startswith('NATIVE_METAL_')}
     run = ([os.environ['YOGA_QEMU']] if os.environ.get('YOGA_QEMU') else []) + [root/'check']
+
+    def blits(exe, controls):
+        data = subprocess.check_output([*run[:-1], root/exe], cwd=root,
+                                       env={**env, **controls}, text=True)
+        return {key: (target, ordered, stream)
+                for key, target, ordered, stream in (line.split() for line in data.splitlines())}
+
+    for controls in ({}, {'NATIVE_METAL_DISABLE_FAST_SYNC':'1'}, {'NATIVE_METAL_SPLIT_ALL_BARRIERS':'1'},
+                     {'NATIVE_METAL_DISABLE_FAST_SUBMIT_END':'1'}):
+        before, after = blits('blit143', controls), blits('blit144', controls)
+        assert len(before) == 12 and before.keys() == after.keys()
+        targets = {k for k, (target, _, _) in before.items() if target == '1'}
+        assert len(targets) == 5
+        for k in before:
+            assert before[k][2] == after[k][2], (k, controls)
+            if k in targets:
+                assert after[k][:2] == ('1', '1'), (k, controls)
+            else:
+                assert before[k] == after[k]
+        missing = sorted(k for k in targets if before[k][1] == '0')
+        if not controls:
+            assert '43050c01-read' in missing and '43050c01-write' in missing, missing
+        print('PASS blit', controls or 'default', '5 ordered, 7 identical controls; #143 missing:', missing)
 
     def routes(exe, controls):
         data = subprocess.check_output([*run[:-1], root/exe, '--routes'], cwd=root,

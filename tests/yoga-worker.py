@@ -52,6 +52,9 @@ static struct {
         s.vig[0]=4;
         s.cbRepeats=UINT32_MAX;
         s.cbUsValid=true;
+        for(auto &n:s.vblank) n=UINT32_MAX;
+        for(auto &n:s.pace) n=UINT32_MAX;
+        for(auto &n:s.backlight) n=UINT32_MAX;
         for (auto &n:s.cbUs) n=UINT32_MAX;
         s.imports[0]=UINT32_MAX;
         s.imports[1]=5;
@@ -97,6 +100,7 @@ extern "C" bool yoga_gpu_sample(yoga::GpuSample *out) {
     for (auto &n:out->recovery) n=UINT32_MAX;
     for (auto &n:out->hardware) n=UINT32_MAX;
     for (auto &n:out->power) n=UINT32_MAX;
+    for (auto &n:out->dcvs) n=UINT32_MAX;
     out->registration[2] = 2;
     out->publisherReady = out->publisherSample = true;
     return true;
@@ -179,13 +183,19 @@ extern "C" unsigned test_yoga_bootstrap_count() { return calls; }
     lines = subprocess.check_output([str(with_keyboard), "--budget"], timeout=15,
                                     env={**os.environ, "YOGA_TEST_RETIRED": "1", "YOGA_TEST_GPU_SAMPLE": "1"})
     wide, overflow, recovered = [line for line in lines.splitlines() if line]
-    assert 2046 < len(wide) <= 4096-2 and b"ykb_irq=4/65535/2/1" in wide and b"ykb_up=2 " in wide
+    assert 4096 < len(wide) <= 5120-2 and b"ykb_irq=4/65535/2/1" in wide and b"ykb_up=2 " in wide
     assert b" fb_cb_us=4294967295/" in wide and b" gpu_power=4294967295/" in wide
     assert wide.endswith(b" usb_ss1_ped=16") and recovered.endswith(b" usb_ss1_ped=16")
     assert overflow.endswith(b" tick=61 record_omitted=1") and b"report=" not in overflow
     summarize = runpy.run_path(str(root / "tools/yoga-native-io-summary.py"))["summarize"]
     assert summarize(wide+b"\n")["keyboard"]["up"] == 2
     decoded = summarize(wide+b"\n")
+    assert decoded["adreno"]["dcvs"]["changes"] == 2**32-1
+    assert decoded["display"]["vblank"]["irqs"] == 2**32-1
+    assert decoded["display"]["backlight"]["maximum"] == 2**32-1
+    halt = summarize(wide+b"\n"+subprocess.check_output([str(with_keyboard),"--halt"]))["shutdown"]
+    assert halt["timeout"] and halt["completed"][0]["us"]==15
+    assert [(e["op"],e["target"]) for e in halt["outstanding"]]==[("ack","FakePanel"),("driver","USB")]
     assert decoded["display"]["intf5"]["frame_advanced"] and decoded["display"]["intf5"]["phase_name"] == "Ready"
     assert decoded["display"]["timing"]["hs"] == 2**32-1
     assert decoded["display"]["timing"]["vs"] == 2**32-1

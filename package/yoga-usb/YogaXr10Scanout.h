@@ -54,6 +54,9 @@ struct DisplaySample {
     uint32_t cbRepeats; // same visible slot and format without a new hardware flip
     uint32_t cbUs[5]; // samples, submit sum, latch sum, last latch, single-pass completions
     bool cbUsValid;
+    uint32_t pace[5]; // INTF5 periods per flip (1,2,3,4+), most recent submission us
+    uint32_t vblank[8]; // state, IRQ, stray, wakes, late, peak interval us, IRQ completions, watchdogs
+    uint32_t backlight[5]; // state, observed raw, maximum, applied, failed
     unsigned mdssGate, retry[3]; // retained baseline, retained damage, leading stripe mismatch
     unsigned movement[3]; // writer, global alias epoch, unidentified prefix
     unsigned wakes[4]; // registered, armed, completion work-loop kicks, timer fallbacks

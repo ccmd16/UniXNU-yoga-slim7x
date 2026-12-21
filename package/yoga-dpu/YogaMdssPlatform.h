@@ -26,6 +26,12 @@ extern "C" bool yoga_safe_mmio_rd32(const volatile uint32_t *,uint32_t *,uint64_
 extern "C" bool yoga_safe_mmio_wr32(volatile uint32_t *,uint32_t,uint64_t *);
 
 namespace yoga::dpu::hamoa {
+#ifndef YOGA_DPU_BUFFER_FIXTURE
+extern "C" uint64_t yoga_halt_event(const char *,const char *,uint64_t,uint64_t);
+void startPanelEvents(IOService *,IOService *,IOMemoryMap *,uint32_t);
+bool stopPanelEvents();
+void samplePanelEvents(uint32_t *,uint32_t *);
+#endif
 bool firmwareCurrent(uint64_t address);
 enum class Resource : unsigned {
     None, Unpublished, Ambiguous, WrongBoard, OpenBusy, MissingPolicy, NoRoot, NoTimer,
@@ -150,6 +156,9 @@ struct BootMode {
 };
 
 class HamoaPanel final {
+#ifndef YOGA_DPU_BUFFER_FIXTURE
+    unsigned eventRetries{};
+#endif
     IOService *nub{}, *display{};
     IOPMrootDomain *root{};
     IOPMDriverAssertionID assertion{};
@@ -171,10 +180,21 @@ class HamoaPanel final {
     // The display workloop serializes submission, both timers and teardown.
     uint64_t commitSerial{},submittedUs{},prepareUs{},latchAbs{};
     uint32_t costSeq{},cost[5]{};
+    uint32_t cadence[5]{},previousFrame{};
+    bool previousValid=false;
     void recordLatch(uint64_t stamp) {
         if(stamp<submittedUs || submittedUs<prepareUs || stamp-prepareUs>UINT32_MAX) return;
         const auto latency=uint32_t(stamp-submittedUs);
         __atomic_add_fetch(&costSeq,1u,__ATOMIC_ACQ_REL);
+        // Actual INTF5 edges between fresh latches. Long gaps include idle,
+        // and a mode/PM or firmware handoff starts a new observation series.
+        if(previousValid) {
+            const uint32_t periods=vig.observedFrame-previousFrame;
+            if(periods) __atomic_add_fetch(&cadence[periods<4?periods-1:3],1u,__ATOMIC_RELAXED);
+        }
+        previousFrame=vig.observedFrame;
+        previousValid=true;
+        __atomic_store_n(&cadence[4],uint32_t(submittedUs-prepareUs),__ATOMIC_RELAXED);
         __atomic_add_fetch(&cost[0],1u,__ATOMIC_RELAXED);
         __atomic_add_fetch(&cost[1],uint32_t(submittedUs-prepareUs),__ATOMIC_RELAXED);
         __atomic_add_fetch(&cost[2],latency,__ATOMIC_RELAXED);
@@ -230,6 +250,7 @@ class HamoaPanel final {
         returning=result==Result::Pending;
         if(result!=Result::Visible) return result;
         if(moved) __atomic_add_fetch(&restores,1u,__ATOMIC_RELAXED);
+        previousValid=false;
         newLatch=false;
         smmu.discard();
         if(scanSurface) {scanSurface->release();scanSurface=nullptr;}
@@ -675,8 +696,12 @@ class HamoaPanel final {
         attempt=0;
         checking=false;
         direct=true;
+        previousValid=false;
         report(Resource::Native);
         followPanelRate(display,timerRate);
+#ifndef YOGA_DPU_BUFFER_FIXTURE
+        startPanelEvents(display,nub,mdp,timerRate);
+#endif
     }
     void calibrate() {
         Beam last{};
@@ -735,6 +760,12 @@ class HamoaPanel final {
            msg!=kIOMessageSystemWillRestart && msg!=kIOMessageSystemPagingOff)
             return kIOReturnSuccess;
         auto &s=*static_cast<HamoaPanel *>(ctx);
+#ifndef YOGA_DPU_BUFFER_FIXTURE
+        struct Notice {
+            uint64_t id,begin;
+            ~Notice() {if(begin) yoga_halt_event("client","MDSS",id,begin);}
+        } notice{msg,msg==kIOMessageSystemWillSleep?0ull:yoga_halt_event("client","MDSS",msg,0)};
+#endif
         // Logical display idle is reversible. A system transition permanently
         // disallows reacquiring this boot mode, also while the panel is parked.
         __atomic_store_n(&s.systemStop,1u,__ATOMIC_RELEASE);
@@ -779,6 +810,20 @@ class HamoaPanel final {
     }
     void drain() {
         __atomic_store_n(&closing,1u,__ATOMIC_RELEASE);
+#ifndef YOGA_DPU_BUFFER_FIXTURE
+        // A concurrent hard IRQ or AUX transaction still owns its mapping.
+        if(!stopPanelEvents()) {
+            if(timer && ++eventRetries<=80 && timer->setTimeoutMS(1)==kIOReturnSuccess) {
+                report(Resource::Draining);
+                return;
+            }
+            failed=true;report(Resource::Quarantined);
+            __atomic_store_n(&drained,1u,__ATOMIC_RELEASE);
+            acknowledge();
+            return;
+        }
+        eventRetries=0;
+#endif
         if(connected && !scanout::unbindPanel(grant.epoch)) {
             if(!failed && ++attempt<=80 && timer && timer->setTimeoutMS(1)==kIOReturnSuccess) {
                 report(Resource::Draining);
@@ -994,8 +1039,12 @@ public:
         s.cbFsr=__atomic_load_n(&fault,__ATOMIC_ACQUIRE);
         s.cbFar=__atomic_load_n(&badAddress,__ATOMIC_ACQUIRE);
         s.cbRepeats=__atomic_load_n(&repeats,__ATOMIC_ACQUIRE);
+#ifndef YOGA_DPU_BUFFER_FIXTURE
+        samplePanelEvents(s.vblank,s.backlight);
+#endif
         const auto version=__atomic_load_n(&costSeq,__ATOMIC_ACQUIRE);
         for(unsigned i=0;i<5;++i) s.cbUs[i]=__atomic_load_n(&cost[i],__ATOMIC_RELAXED);
+        for(unsigned i=0;i<5;++i) s.pace[i]=__atomic_load_n(&cadence[i],__ATOMIC_RELAXED);
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         s.cbUsValid=!(version&1u) && version==__atomic_load_n(&costSeq,__ATOMIC_RELAXED);
         s.imports[0]=__atomic_load_n(&importDeclines,__ATOMIC_ACQUIRE);
@@ -1122,6 +1171,7 @@ public:
     uint32_t status() const {return __atomic_load_n(&published,__ATOMIC_ACQUIRE);}
     uint32_t clockStatus() const {return __atomic_load_n(&gateReport,__ATOMIC_ACQUIRE);}
     bool active() const { return __atomic_load_n(&live,__ATOMIC_ACQUIRE)!=0; }
+    bool auxAllowed() const {return active() && !__atomic_load_n(&halted,__ATOMIC_ACQUIRE);}
     bool parked() const { return __atomic_load_n(&standby,__ATOMIC_ACQUIRE)!=0; }
     void stop(IOService *owner=nullptr) {
         if(owner && owner!=display) return;

@@ -19,4 +19,9 @@ bool yoga_event_keyboard_deliver(void *,const yoga_input_session *);
 // Called only on the owner work loop, while the keyboard is retained.
 bool yoga_take_pending_leds(void *keyboard,uint8_t *bits);
 void yoga_event_keyboard_stop(void *);
+// SS0 owns enumeration, the provider and a dedicated serial work loop.
+// Run all three calls on that loop. Close consumes the returned reference.
+void *yoga_mouse_open(void *provider,void *loop,uint32_t vendor,uint32_t product,uint32_t version);
+bool yoga_mouse_emit(void *device,uint32_t buttons,int32_t x,int32_t y);
+void yoga_mouse_close(void *device);
 }

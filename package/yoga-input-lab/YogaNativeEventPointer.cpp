@@ -67,6 +67,9 @@ int32_t delta(uint8_t byte) { return byte < 128u ? byte : int32_t(byte)-256; }
 class YogaNativeEventPointer final : public IOHIDEventService {
     OSDeclareDefaultStructors(YogaNativeEventPointer)
     IOService *physicalOwner=nullptr;
+    // Non-null only on an external mouse. IOHIDEventService retains its
+    // selected loop in start and releases it in free, including async stop.
+    IOWorkLoop *mouseLoop=nullptr;
     uint32_t heldButtons=0, vendor=0, product=0, version=0;
     int32_t subX=0,subY=0;
     uint32_t scrollEnd=0;
@@ -127,14 +130,19 @@ protected:
         }
         return true;
     }
-    OSString *getTransport() override {return OSString::withCString("I2C");}
-    OSString *getProduct() override {return OSString::withCString(keyboard ? "Yoga Slim 7x Keyboard" : "Yoga Slim 7x Touchpad");}
+    OSString *getTransport() override {return OSString::withCString(mouseLoop ? "USB" : "I2C");}
+    OSString *getProduct() override {
+        return OSString::withCString(mouseLoop ? "USB Mouse" :
+            keyboard ? "Yoga Slim 7x Keyboard" : "Yoga Slim 7x Touchpad");
+    }
     UInt32 getVendorID() override {return vendor;}
     UInt32 getProductID() override {return product;}
     UInt32 getVersion() override {return version;}
     UInt32 getPrimaryUsagePage() override {return 1;} /* Generic Desktop */
     UInt32 getPrimaryUsage() override {return keyboard ? 6 : 2;}
-    UInt32 getReportInterval() override {return 4000;}
+    // USB boot reports do not carry a polling interval. Use the public
+    // EventService default for that role without adding a base symbol.
+    UInt32 getReportInterval() override {return mouseLoop ? 8000 : 4000;}
 
 public:
     IOReturn setElementValue(UInt32 page,UInt32 usage,UInt32 value) override;
@@ -175,10 +183,11 @@ public:
         return true;
     }
     IOWorkLoop *getWorkLoop() const override {
+        if(mouseLoop) return mouseLoop;
         return physicalOwner ? physicalOwner->getWorkLoop() : nullptr;
     }
     bool start(IOService *p) override {
-        if(p!=physicalOwner || !p->getWorkLoop()) return false;
+        if(p!=physicalOwner || !getWorkLoop()) return false;
         // Registration inside start can synchronously report initial LED state.
         if(keyboard) __atomic_store_n(&ledMailbox,LedOpen,__ATOMIC_RELEASE);
         if(!IOHIDEventService::start(p)) {
@@ -196,7 +205,7 @@ public:
     }
     bool deliver(const yoga_legacy_pointer_report &packet) {
         const uint8_t *b=packet.bytes;
-        if(keyboard || !online || isInactive() || (b[0]&0xf8u) || b[1]==0x80 || b[2]==0x80 || b[3]==0x80)
+        if(mouseLoop || keyboard || !online || isInactive() || (b[0]&0xf8u) || b[1]==0x80 || b[2]==0x80 || b[3]==0x80)
             return false;
         const uint64_t timestamp=mach_absolute_time();
         subX=subY=0;
@@ -210,7 +219,7 @@ public:
         return online && !isInactive();
     }
     bool gesture(const yoga_precision_event &e) {
-        if(keyboard || !online || isInactive() || e.buttons>7) return false;
+        if(mouseLoop || keyboard || !online || isInactive() || e.buttons>7) return false;
         const uint64_t now=mach_absolute_time();
         if(e.phase) {
             if(e.buttons) return false;
@@ -237,6 +246,37 @@ public:
             }
         }
         return online && !isInactive();
+    }
+    bool isMouse() const {return mouseLoop!=nullptr;}
+    bool initializeMouse(IOService *owner,IOWorkLoop *loop,uint32_t vid,uint32_t pid,uint32_t rev) {
+        auto *props=OSDictionary::withCapacity(1);
+        if(!props) return false;
+        const bool ok=props->setObject(kIOHIDBuiltInKey,kOSBooleanFalse) &&
+                      IOHIDEventService::init(props);
+        props->release();
+        if(!ok) return false;
+        mouseLoop=loop;
+        physicalOwner=owner;
+        vendor=vid;
+        product=pid;
+        version=rev;
+        return true;
+    }
+    bool sendMouse(uint32_t buttons,int32_t x,int32_t y) {
+        if(!isMouse() || !online || isInactive() || !physicalOwner || physicalOwner->isInactive() ||
+           buttons>7 || x< -127 || x>127 || y< -127 || y>127) return false;
+        if(x || y || buttons!=heldButtons) {
+            heldButtons=buttons;
+            dispatchRelativePointerEvent(mach_absolute_time(),x,y,buttons,0);
+        }
+        return online && !isInactive();
+    }
+    void disconnectMouse() {
+        clearState();
+        online=false;
+        // SS0 calls this while holding the service work loop gate. Waiting
+        // for synchronous stop here could deadlock removal of event sources.
+        if(!isInactive()) (void)terminate(0);
     }
     bool sendKeys(const yoga_input_session *s) {
         uint8_t next[8];
@@ -334,11 +374,37 @@ bool yoga_event_pointer_deliver(void *d,const yoga_legacy_pointer_report *r)
 void yoga_event_pointer_stop(void *d)
 {
     auto *device=OSDynamicCast(YogaNativeEventPointer,static_cast<IOService *>(d));
-    if(!device) return;
+    if(!device || device->isMouse()) return;
     /* Release the host button state before base teardown, no physical I/O. */
     device->closeLeds();
     device->clearState();
     (void)device->terminate(kIOServiceSynchronous);
+    device->release();
+}
+extern "C" void *yoga_mouse_open(void *p,void *l,uint32_t vid,uint32_t pid,uint32_t rev) {
+    auto *provider=static_cast<IOService *>(p);
+    auto *loop=static_cast<IOWorkLoop *>(l);
+    if(!provider || provider->isInactive() || !loop || !vid || vid>=0xffff ||
+       pid>0xffff || rev>0xffff) return nullptr;
+    auto *device=OSTypeAlloc(YogaNativeEventPointer);
+    if(!device) return nullptr;
+    if(device->initializeMouse(provider,loop,vid,pid,rev) && device->attach(provider)) {
+        if(!provider->isInactive() && device->start(provider)) {
+            if(!provider->isInactive() && !device->isInactive()) return static_cast<IOService *>(device);
+            device->disconnectMouse();
+        } else device->detach(provider);
+    }
+    device->release();
+    return nullptr;
+}
+extern "C" bool yoga_mouse_emit(void *d,uint32_t buttons,int32_t x,int32_t y) {
+    auto *device=OSDynamicCast(YogaNativeEventPointer,static_cast<IOService *>(d));
+    return device && device->sendMouse(buttons,x,y);
+}
+extern "C" void yoga_mouse_close(void *d) {
+    auto *device=OSDynamicCast(YogaNativeEventPointer,static_cast<IOService *>(d));
+    if(!device || !device->isMouse()) return;
+    device->disconnectMouse();
     device->release();
 }
 #if defined(__clang__)

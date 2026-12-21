@@ -253,7 +253,10 @@ def native_driver_receipt(linked):
                      "_yoga_cdc_start", "_yoga_live_status", "_qdwc3_poll", "_qdwc3_write",
                      "_yoga_key_irq_snapshot", "_yoga_key_tlmm_snapshot", "_yoga_key_recheck_snapshot", "_yoga_key_arm_snapshot",
                      "_yoga_qup0_bootstrap", "_yoga_mdss_status",
-                     "_yoga_mdss_reserved_slots", "_native_legacy_display_late_probe"}
+                     "_yoga_mdss_reserved_slots", "_native_legacy_display_late_probe",
+                     "_yoga_halting","_yoga_halt_event","_yoga_backlight_properties",
+                     "_yoga_battery_start","_yoga_battery_status","_yoga_ss0_start","_yoga_ss0_sample",
+                     "_yoga_mouse_open","_yoga_mouse_emit","_yoga_mouse_close"}
     if (linked.get("paired_dispatch_verified") is not True or
             linked.get("gpio67_imports") != sorted(irq) or
             linked.get("native_driver_entries") != sorted(drivers)):

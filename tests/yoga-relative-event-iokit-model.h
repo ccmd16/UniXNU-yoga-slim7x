@@ -10,6 +10,8 @@ enum { kIOReturnSuccess=0,kIOReturnUnsupported=1,kIOReturnBadArgument=2,kIORetur
 constexpr unsigned kIOServiceSynchronous=1,kIOServiceRegisteredState=2;
 static constexpr const char *kIOHIDBuiltInKey="Built-In";
 inline bool kOSBooleanTrue=true;
+inline bool kOSBooleanFalse=false;
+class IOService;
 struct ModelEvent {unsigned kind;uint64_t time;int x,y;unsigned buttons;};
 struct Model {
     unsigned attach=0, starts=0, stops=0, reg=0, n=0;
@@ -19,6 +21,10 @@ struct Model {
     unsigned modifiers=0;
     unsigned scrollResolution=0;
     bool denyModifiers=false;
+    bool builtIn=false, rejectIdentity=false;
+    const char *transport=nullptr,*productName=nullptr;
+    unsigned vid=0,pid=0,version=0;
+    IOService *deferredStop=nullptr;
     unsigned forwarded=0;
     bool *revokeOnStart=nullptr;
     ModelEvent events[16]{};
@@ -26,16 +32,26 @@ struct Model {
 extern Model model;
 inline uint64_t mach_absolute_time() {return ++model.clock;}
 struct OSString {
+    const char *value=nullptr;
     void release() {}
-    static OSString *withCString(const char *) {static OSString s;return &s;}
+    static OSString *withCString(const char *v) {static OSString s;s.value=v;return &s;}
 };
 struct OSDictionary {
     static OSDictionary *withCapacity(unsigned n) {assert(n==1 || n==2);return new OSDictionary;}
     bool setObject(const char *,OSString *s) {return s!=nullptr;}
-    void setObject(const char *,bool value) {assert(value);}
+    bool setObject(const char *key,bool value) {
+        assert(!__builtin_strcmp(key,kIOHIDBuiltInKey));
+        model.builtIn=value;
+        return !model.rejectIdentity;
+    }
     void release() {delete this;}
 };
-class IOWorkLoop {};
+class IOWorkLoop {
+public:
+    unsigned refs=1;
+    void retain() {++refs;}
+    void release() {assert(refs);--refs;}
+};
 class IOService {
     IOService *provider=nullptr;
     unsigned refs=1;
@@ -50,9 +66,19 @@ public:
     bool attach(IOService *p) {assert(p && !provider);provider=p;++model.attach;return true;}
     void detach(IOService *p) {assert(provider==p);provider=nullptr;--model.attach;}
     bool isInactive() const {return __atomic_load_n(&inactive,__ATOMIC_ACQUIRE);}
+    void removeProvider() {__atomic_store_n(&inactive,true,__ATOMIC_RELEASE);}
     bool terminate(unsigned policy) {
-        assert(policy==kIOServiceSynchronous && provider); __atomic_store_n(&inactive,true,__ATOMIC_RELEASE);
+        assert(provider && !isInactive()); removeProvider();
+        if(!policy) {
+            assert(!model.deferredStop);
+            retain();model.deferredStop=this;return true;
+        }
+        assert(policy==kIOServiceSynchronous);
         stop(provider);detach(provider);return true;
+    }
+    void finishStop() {
+        assert(model.deferredStop==this && isInactive() && provider);
+        model.deferredStop=nullptr;stop(provider);detach(provider);release();
     }
     unsigned getState() const {return state;}
     void registerService() {
@@ -70,6 +96,7 @@ public:
     void release() {assert(refs);if(!--refs) delete this;}
 };
 class IOHIDEventService : public IOService {
+    IOWorkLoop *retainedLoop=nullptr;
 protected:
     bool setProperty(const char *name,UInt32 bits,unsigned width) {
         if(!__builtin_strcmp(name,"HIDScrollResolution")) {
@@ -113,14 +140,22 @@ protected:
         assert(phase && !z && model.n<16);model.events[model.n++]={2,t,v,h,phase};
     }
 public:
+    ~IOHIDEventService() override {if(retainedLoop) retainedLoop->release();}
     virtual IOReturn setElementValue(UInt32,UInt32,UInt32) {
         ++model.forwarded;
         return kIOReturnUnsupported;
     }
     bool init(OSDictionary *properties) {return properties;}
     bool start(IOService *p) override {
-        assert(getWorkLoop() && (getPrimaryUsage()==2 || getPrimaryUsage()==6) && getPrimaryUsagePage()==1 &&
-               getReportInterval()==4000 && getTransport() && getProduct());
+        assert(getWorkLoop() && (getPrimaryUsage()==2 || getPrimaryUsage()==6) && getPrimaryUsagePage()==1);
+        retainedLoop=getWorkLoop();
+        retainedLoop->retain();
+        model.transport=getTransport()->value;
+        model.productName=getProduct()->value;
+        model.vid=getVendorID();model.pid=getProductID();model.version=getVersion();
+        const bool usb=!__builtin_strcmp(model.transport,"USB");
+        assert(usb!=model.builtIn && getReportInterval()==(usb?8000:4000));
+        if(usb) assert(getPrimaryUsage()==2);
         if(!handleStart(p)) return false;
         // The pinned EventService base requests asynchronous registration.
         // The registered state may be observable only after start returns.

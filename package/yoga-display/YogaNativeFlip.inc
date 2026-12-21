@@ -14,6 +14,7 @@ unsigned yogaEpoch=0, yogaPolls=0;
 bool yogaCbRecheck=false;
 uint64_t yogaCbSerial=0;
 bool yogaCbWide=false;
+bool yogaAwaitingIrq=false;
 bool yogaRestoring=false, yogaAbandoned=false, yogaPaused=false, yogaStopping=false;
 
 static void yogaDrainFired(OSObject *owner,IOTimerEventSource *) {
@@ -54,6 +55,7 @@ void yogaForget() {
     if(yogaDrainTimer) yogaDrainTimer->cancelTimeout();
     yogaRequest=nullptr;
     yogaCbSerial=0;
+    yogaAwaitingIrq=false;
     yogaTicket=yogaRequestId=0;
     transferred=false;
 }
@@ -187,10 +189,12 @@ void yogaAwait(const OriginalLegacySwapRequest *r,unsigned generation,PanelStep 
 void yogaWaitCB(const OriginalLegacySwapRequest *request,bool keepFence,uint64_t serial=0,bool wide=false) {
     shadowValid=false;
     const auto id=traceId(request);
+    const auto delay=serial?yoga::dpu::hamoa::vblankDelay():500u;
     if(!yogaRequest && !yogaPaused && !yogaStopping && primary && logicalPM && bootMapping &&
        request==pendingSwapRequest() && isValidated(request) && id && yogaReserveDrain() &&
-       yogaDrainTimer->setTimeoutUS(500)==kIOReturnSuccess) {
+       yogaDrainTimer->setTimeoutUS(delay)==kIOReturnSuccess) {
         yogaTicket=0;
+        yogaAwaitingIrq=delay>500;
         yogaCbSerial=serial;
         yogaCbWide=wide;
         yogaRequest=request;
@@ -251,7 +255,7 @@ bool yogaFinishCB() {
 }
 #endif
 
-void yogaPanelTick() {
+void yogaPanelTick(bool fromEdge=false) {
     if(!yogaRequest) return;
     const uint64_t now=nowUs();
     if(!yogaTicket) {
@@ -259,9 +263,14 @@ void yogaPanelTick() {
             yogaEpoch==yoga_scanout_generation() && yogaRequest==pendingSwapRequest() &&
             isValidated(yogaRequest) && yogaRequestId==traceId(yogaRequest);
         if(valid && now>=yogaStarted && now-yogaStarted<100000 && ++yogaPolls<200) {
+            if(yogaAwaitingIrq && !fromEdge) yoga::dpu::hamoa::panelWakeStat(true);
+            yogaAwaitingIrq=false;
             if(!yoga::dpu::hamoa::cb4Pending()) {
 #if defined(YOGA_IOSURFACE_PROVIDER)
-                if(yogaFinishCB()) return;
+                if(yogaFinishCB()) {
+                    if(fromEdge) yoga::dpu::hamoa::panelWakeStat(false);
+                    return;
+                }
 #endif
                 // Recheck the descriptor even if the GPU was ready immediately.
                 yogaCbRecheck=fenceFor==yogaRequest;

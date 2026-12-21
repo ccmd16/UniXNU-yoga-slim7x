@@ -40,6 +40,16 @@ CLOCK_RO = ((0x0af08000, 0x2000), (0x00127000, 0x1000))
 SMMU_RO = ((0x15000000, 0x1000), (0x15001000, 0x1000), (0x15084000, 0x1000))
 MDSS_TOPOLOGY = (1, 3, 5, 0, 1)
 MDSS_STREAM = (0x1c00, 2)
+EDP_AUX = ((0x0aea0020, 4), (0x0aea0230, 0xc))
+MDSS_VSYNC = (115, 23, 0x0ae00000, 0x1000)  # GIC SPI, INTF5 bit, MDSS summary window
+SS0_NAME = b"y-ss0-mouse\0"
+SS0_VIEWS = ((0x0a600000, 0x8000), (0x0a60c000, 0x1000), (0x139000, 0x1000))
+
+
+def mouse_properties():
+    return [("name",SS0_NAME), ("compatible",b"lenovo,83ed-ss0-mouse\0"),
+            ("device_type",SS0_NAME), ("ss0-windows",pairs(SS0_VIEWS)),
+            ("ss0-sid",pack("<I",0x1420))]
 
 def pairs(windows):
     return b"".join(pack("<2Q", *w) for w in windows)
@@ -51,6 +61,7 @@ def display_properties():
         ("mdss-smmu-cb4", pairs(SMMU_RO[2:])),
         ("mdss-smmu-ro", pairs(SMMU_RO)), ("mdss-stream", pack("<2I", *MDSS_STREAM)),
         ("dpu-topology", pack("<5I", *MDSS_TOPOLOGY)),
+        ("mdss-edp-aux", pairs(EDP_AUX)), ("mdss-vsync", pack("<4I", *MDSS_VSYNC)),
     ]
 
 def need(ok, msg):
@@ -152,8 +163,24 @@ def plan(data, *, relative_pointer=False, mdss=False, native_irq=False):
     need(len(handle)==4 and unpack_from("<I",handle)[0] != 0
          and gic.props["#interrupt-cells"].data == pack("<I",3), "GIC interrupt provider mismatch")
     reserved_spis = (SPI, KEYBOARD_DOMAIN[3]) if native_irq else (SPI,)
+    mouse = mdss and relative_pointer and native_irq
+    if mdss:
+        # GIC DT specifiers use SPI numbers, while ArmCpu uses INTIDs.
+        reserved_spis += (MDSS_VSYNC[0]-32,)
+    if mouse:
+        reserved_spis += (355,)
     for existing_nub in entries(root):
         p=existing_nub.props
+        if mouse:
+            need("ss0-windows" not in p and "ss0-sid" not in p and
+                 p["name"].data != SS0_NAME, "duplicate SS0 provider")
+            if "reg" in p and len(p["reg"].data)%16==0:
+                for i in range(0,len(p["reg"].data),16):
+                    addr,size=unpack_from("<QQ",p["reg"].data,i)
+                    need(not any(overlaps(addr,size,a,z) for a,z in SS0_VIEWS[:2]),
+                         "SS0 already mapped")
+        if mdss:
+            need(not {"mdss-edp-aux", "mdss-vsync"}.intersection(p), "duplicate display grant")
         need(not {"yoga-keyboard-pdc-owner", "yoga-keyboard-pdc-ap", "yoga-keyboard-pdc-ro",
                   "yoga-keyboard-irq-domain"}.intersection(p),
              "legacy grant or duplicate keyboard interrupt domain")
@@ -168,7 +195,7 @@ def plan(data, *, relative_pointer=False, mdss=False, native_irq=False):
             for i in range(0,len(raw),12):
                 kind, number, _ = unpack_from("<3I",raw,i)
                 need(kind in (0,1) and not (kind == 0 and number in reserved_spis),
-                     "unknown IRQ or existing client claims a keyboard parent SPI")
+                     "unknown IRQ or existing client claims a reserved SPI")
         need("interrupts-extended" not in p, "baseline needs an extended-IRQ conflict audit")
     # Verify both original GIC windows still resolve under the unmodified
     # singleton range; the source ArmCpu boot implementation rejects any
@@ -178,8 +205,15 @@ def plan(data, *, relative_pointer=False, mdss=False, native_irq=False):
     for address,length in (unpack_from("<QQ",raw_gic,0),unpack_from("<QQ",raw_gic,16)):
         resolve(existing,address,length)
     apertures = (GENI, ATTN_GPIO67) + ((ATTN_GPIO3,) if relative_pointer else ())
+    if mouse:
+        apertures += SS0_VIEWS
     if mdss:
-        apertures += MDSS_VIEWS + CLOCK_RO + SMMU_RO
+        # AUX control is already in the first eDP view. The data registers
+        # sit in the gap. Keep the rest of the gap outside the grant.
+        control, size = EDP_AUX[0]
+        base, span = MDSS_VIEWS[1]
+        need(base <= control and control+size <= base+span, "AUX control outside eDP")
+        apertures += MDSS_VIEWS + CLOCK_RO + SMMU_RO + EDP_AUX[1:] + (MDSS_VSYNC[2:],)
     # A second board-private mapping must not alias these resources.
     for n in arm.children:
         for key in ("yoga-kbd-mmio", "yoga-keyboard-pdc-ap", "yoga-keyboard-pdc-ro", "yoga-legacy-pointer-gpio-ro",
@@ -216,15 +250,19 @@ def plan(data, *, relative_pointer=False, mdss=False, native_irq=False):
         # QTEC touchpad 0x2c/0x20, GPIO3. No secondary IRQ claim or reg range.
         properties.extend((("yoga-legacy-pointer-hid",pack("<3I",BOARD["PTR_ADDRESS"],BOARD["PTR_HID_DESC"],BOARD["PTR_GPIO"])),
                            ("yoga-legacy-pointer-gpio-ro",pack("<2Q",*ATTN_GPIO3))))
-    blob = plist(properties) + (plist(display_properties()) if mdss else b"")
-    out = (data[:arm.start+4] + pack("<I",len(arm.children)+1+int(mdss)) +
+    blob = plist(properties) + (plist(mouse_properties()) if mouse else b"") + (plist(display_properties()) if mdss else b"")
+    count = len(arm.children)+1+int(mdss)+int(mouse)
+    out = (data[:arm.start+4] + pack("<I",count) +
            data[arm.start+8:arm.end] + blob + data[arm.end:])
     transformed = parse(out)
     mod = transformed.child(b"arm-io")
     need(transformed.end == len(out), "trailing data in new ADT")
     need(mod.props["ranges"].data == old.data and len(old.data)==24,
          "shared ArmCpu singleton range ABI changed")
-    need(len(mod.children) == len(arm.children)+1+int(mdss), "unplanned provider count")
+    need(len(mod.children) == count, "unplanned provider count")
+    if mouse:
+        host=mod.child(SS0_NAME[:-1])
+        need(out[host.start:host.end]==plist(mouse_properties()),"SS0 shape drift")
     if mdss:
         display = mod.child(MDSS_NAME[:-1])
         need(out[display.start:display.end] == plist(display_properties()), "MDSS shape drift")

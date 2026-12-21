@@ -9,6 +9,8 @@
 #if defined(YOGA_DISPLAY_LINK)
 class IOMemoryDescriptor;
 class OSObject;
+class IOService;
+extern "C" int yoga_backlight_properties(IOService *,OSObject *);
 #endif
 class IOService;
 class IOMemoryMap;
@@ -16,6 +18,9 @@ namespace yoga::dpu::hamoa {
 // Lifecycle entry points in YogaDisplay.cpp, called on the display gate.
 bool modeHeld();
 void followPanelRate(IOService *,uint32_t milliHz);
+void dispatchPanelVblank(IOService *,uint64_t);
+unsigned vblankDelay();
+void panelWakeStat(bool);
 enum class Direct : uint8_t { Gop, Visible, Retry, Blocked, Pending };
 #if defined(YOGA_DISPLAY_LINK)
 bool cb4Active();

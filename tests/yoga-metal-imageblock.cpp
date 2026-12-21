@@ -123,6 +123,8 @@ static void testAir() {
     }
     puts("PASS X1-85 WindowServer AIR results 14-19, store errors and deduplication");
 }
+static bool published=false;
+extern "C" bool yoga_pm4_blit_published(void) { return published; }
 static void passReport(const NmPm4PassEmitStats &ps, const char *process="WindowServer",
                        unsigned chip=NM_ADRENO_X185_CHIP_ID) {
     struct State { struct {unsigned chip_id;} _devInfo; io_service_t _acceleratorPort; };
@@ -145,7 +147,14 @@ static void testPassReport() {
     assert(seen==(prior|(1u<<21)));
     for(unsigned i=1;i<4;++i) passReport({i,i+1,0});
     assert(seen==(prior|(1u<<20)|(1u<<21)));
-    puts("PASS WindowServer PM4 encoded pass markers 21/22, ignores demotions and duplicate observations");
+    published=true;
+    passReport({},"WindowServerHelper");
+    passReport({},"WindowServer",NM_ADRENO740_CHIP_ID);
+    assert(seen==(prior|(1u<<20)|(1u<<21)));
+    passReport({});
+    passReport({});
+    assert(seen==(prior|(1u<<20)|(1u<<21)|(1u<<22)));
+    puts("PASS WindowServer PM4 encoded markers 21/22/23, ignores demotions and duplicate observations");
 }
 static bool nm_v2_is_window_server_proc(){return ws;}
 static void dispatch(unsigned llx,unsigned lly,bool rewritten,const char *name) {

@@ -16,6 +16,64 @@ static IOHIDEventService *event(void *device) {
     return static_cast<IOHIDEventService *>(static_cast<IOService *>(device));
 }
 
+static void testMouse(IOService &qup,yoga_input_session &s) {
+    model=Model{};
+    IOService provider; // no inherited QUP work loop
+    IOWorkLoop usb;
+    const auto open=[&]() {return yoga_mouse_open(&provider,&usb,0x046d,0xc077,0x7200);};
+    assert(!yoga_mouse_open(nullptr,&usb,1,2,3) && !yoga_mouse_open(&provider,nullptr,1,2,3));
+    assert(!yoga_mouse_open(&provider,&usb,0,2,3) && !yoga_mouse_open(&provider,&usb,1,65536,3));
+    assert(!yoga_mouse_open(&provider,&usb,1,2,65536));
+    assert(!yoga_mouse_emit(nullptr,0,0,0));
+    yoga_mouse_close(nullptr);
+    model.rejectIdentity=true;
+    assert(!open() && !model.attach && usb.refs==1);
+    model.rejectIdentity=false;
+    model.allowStart=false;
+    assert(!open() && !model.attach && usb.refs==1);
+    model.allowStart=true;
+    auto *pad=yoga_event_pointer_start(&qup,&s);
+    assert(pad && model.builtIn && !strcmp(model.transport,"I2C"));
+    auto *mouse=open();
+    assert(mouse && !model.builtIn && !strcmp(model.transport,"USB") &&
+           !strcmp(model.productName,"USB Mouse"));
+    assert(model.vid==0x046d && model.pid==0xc077 && model.version==0x7200);
+    assert(model.attach==2 && model.reg==2 && usb.refs==2 && event(mouse)->getWorkLoop()==&usb);
+    assert(!yoga_mouse_emit(pad,1,0,0));
+    yoga_mouse_close(pad);
+    yoga_event_pointer_stop(mouse);
+    yoga_legacy_pointer_report report={{2,1,2,0}};
+    yoga_precision_event gesture={65536,0,0,0};
+    assert(!yoga_event_pointer_deliver(mouse,&report) && !yoga_event_gesture(mouse,&gesture));
+    assert(!yoga_mouse_emit(mouse,8,0,0) && !yoga_mouse_emit(mouse,0,-128,0));
+    assert(!yoga_mouse_emit(mouse,0,0,128) && !model.n);
+    assert(yoga_mouse_emit(mouse,1,127,-127) && yoga_mouse_emit(mouse,1,0,0));
+    assert(model.n==1 && model.events[0].buttons==1 && model.events[0].x==127 &&
+           model.events[0].y==-127);
+    assert(yoga_event_pointer_deliver(pad,&report) && model.events[1].buttons==2);
+    assert(yoga_mouse_emit(mouse,5,0,0) && model.events[2].buttons==5);
+    provider.removeProvider();
+    assert(!yoga_mouse_emit(mouse,7,1,2));
+    yoga_mouse_close(mouse);
+    assert(model.deferredStop==mouse && usb.refs==2 && model.n==4 && !model.events[3].buttons &&
+           !model.events[3].x && !model.events[3].y && !model.stops);
+    assert(!yoga_mouse_emit(mouse,1,0,0));
+    model.deferredStop->finishStop();
+    assert(model.n==4 && usb.refs==1 && model.stops==1 && model.attach==1 && !open());
+    assert(yoga_event_pointer_deliver(pad,&report) && model.n==5 && model.events[4].buttons==2);
+    yoga_event_pointer_stop(pad);
+    assert(model.n==6 && !model.events[5].buttons && !model.attach);
+    IOService reconnect;
+    mouse=yoga_mouse_open(&reconnect,&usb,1,2,3);
+    assert(mouse && yoga_mouse_emit(mouse,0,0,0) && model.n==6);
+    assert(yoga_mouse_emit(mouse,4,0,0) && yoga_mouse_emit(mouse,0,0,0));
+    yoga_mouse_close(mouse);
+    model.deferredStop->finishStop();
+    assert(model.n==8 && !model.events[7].buttons && !model.attach && usb.refs==1);
+    assert(qup.loop->refs==1 && !yoga_key_edges());
+    std::puts("PASS independent external USB boot mouse, role isolation, release and deferred disconnect");
+}
+
 static void testLeds(IOService &owner,yoga_input_session &s) {
     model=Model{};
     s.online=false;
@@ -104,6 +162,8 @@ int main()
     s.owner=&lease;
     assert(!yoga_event_pointer_start(&owner,&s));
     held=true;
+    testMouse(owner,s);
+    model=Model{};
     s.target=YOGA_SNAP_KEYBOARD;
     assert(!yoga_event_pointer_start(&owner,&s));
     s.target=YOGA_SNAP_TOUCHPAD;

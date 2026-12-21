@@ -6,4 +6,6 @@
 *.sh text eol=lf
 *.py text eol=lf
 *.patch text eol=lf
+# Unified diff context prefixes a tab-indented XNU line with a space.
+/patches/xnu/yoga-halt-timing.patch whitespace=-space-before-tab
 /package/yoga-input-lab/YogaArmCpuDomain.h text eol=lf

@@ -433,7 +433,19 @@ static void gpuBringupTests() {
         }
     }
 
-    for (unsigned mode = 0; mode < 9u; ++mode) {
+    for (unsigned mode = 0; mode < 12u; ++mode) {
+        const bool live = mode >= 9u;
+        const unsigned binMax = mode == 10u ? 4u : mode == 11u ? 9u : 11u;
+        if (live) {
+            // Reserve a longer GFX level list away from the other entries.
+            put32(cmdDb + dataBase + 20u, (512u << 16) | 24u);
+            uint8_t *levels = cmdDb + dataBase + 256u + 512u;
+            const uint16_t corners[] = {0,56,64,128,192,224,256,320,384,416,432,448};
+            for (unsigned i = 0; i < 12; ++i) {
+                levels[2*i] = uint8_t(corners[i]);
+                levels[2*i+1] = uint8_t(corners[i] >> 8);
+            }
+        }
         // SH0 and MC0 share a VCD. Missing width in mode 6 keeps the old table.
         uint8_t *sh = cmdDb + dataBase + 256u + 4u * 16u;
         put32(sh, 1000000u);
@@ -534,8 +546,30 @@ static void gpuBringupTests() {
                     const uint32_t hdr = q0d[*q0r];
                     const auto *payload = q0d + *q0r + 1;
                     const uint32_t id = hdr & 0xffu;
-                    if (id == 4u) assert(payload[7] == 300000u && payload[53] == 220000u);
+                    if (id == 4u) {
+                        assert(payload[7] == 300000u && payload[53] == 220000u);
+                        if (mode == 6u) assert(payload[0] == 2u && payload[1] == 2u);
+                        else if (live) {
+                            const unsigned khz = binMax == 4 ? 687000 : binMax == 9 ? 1100000 : 1250000;
+                            assert(payload[0] == binMax+1 && payload[4+3*binMax] == khz);
+                            assert(payload[4+3*(binMax+1)] == 0u);
+                            assert((payload[2+3*binMax] & 0xffff) == 0x300u + binMax);
+                        } else {
+                            assert(payload[0] == 4u && payload[1] == 3u);
+                            assert(payload[8] == 0x400202 && payload[10] == 390000);
+                            assert(payload[11] == 0x800303 && payload[13] == 550000);
+                            assert(payload[14] == 0 && payload[55] == 550000);
+                        }
+                    }
                     if (id == 3u && mode != 6u) {
+                        assert(payload[0] == (live ? 9u : 4u));
+                        if (live) {
+                            assert(payload[95] == YogaGpuBringup::bcmCmd(false, true, 8250, 8250));
+                            assert(payload[96] == YogaGpuBringup::bcmCmd(true, true, 16383, 16383));
+                            assert(payload[97] == 0x60000008u);
+                        }
+                        assert(payload[55] == YogaGpuBringup::bcmCmd(false, true, 3037, 3037));
+                        assert(payload[56] == YogaGpuBringup::bcmCmd(true, true, 6074, 6074));
                         assert(payload[4] == 6u && !payload[31] && payload[32] == 0x40000000u);
                         assert(payload[39] == YogaGpuBringup::bcmCmd(false, true, 1068, 1068));
                         assert(payload[40] == YogaGpuBringup::bcmCmd(true, true, 2136, 2136));
@@ -588,7 +622,14 @@ static void gpuBringupTests() {
             arena, gmuFw, 68u, sqeFw, sizeof(sqeFw),
             readCc, writeCc, readGpu, writeGpu, readSmmu, writeSmmu, readCmdDb,
             [](uint32_t off) -> uint64_t { return 0xa0000000ULL + off; },
-            [](const void *, size_t) {}, [](unsigned) {}, rep);
+            [](const void *, size_t) {}, [](unsigned) {}, rep, live, {binMax});
+
+        if (live) {
+            assert(!strcmp(rep.phase, "gx-live") && rep.gxOn && !rep.faultCount);
+            assert(rep.maxOpp == binMax && rep.lastSequence == 5);
+            assert(rep.ackGxKHz == 300000 && rep.ackBwKBps == 2136719);
+            continue;
+        }
 
         for (unsigned i = 0; i < 8u; ++i) assert((ccClk[i] & 1u) == 0u);
         assert(smmuScr0 == 0x002d0406u);
@@ -597,6 +638,7 @@ static void gpuBringupTests() {
             assert(rep.clkReadyMask == 0xffu && rep.itcmWords == 2u && rep.dtcmWords == 1u && rep.icacheBytesLoaded == 8u);
             assert(rep.gmuReady && rep.hfiReady && rep.gxOn && rep.sqeFenceOk && rep.a2dOk);
             assert(rep.hfiStepMask == 0x1fu && rep.cmdDbFoundMask == 0xffu);
+            assert(rep.lastSequence == 5 && rep.maxOpp == 3);
             assert(rep.a7xxBw && rep.ackGxKHz == 300000u && rep.ackBwKBps == 2136719u);
             assert(rep.sqeFenceGot == 0xdeadbeefu && rep.a2dFenceGot == 0x11223344u && rep.a2dPx0 == 0xff2288eeu);
             assert(rep.smr5Rb == ((1u << 31) | 5u) && rep.smr0Rb == (1u << 31));

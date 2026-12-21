@@ -8,6 +8,7 @@ namespace yoga {
 // publisher lock is busy or the panic path interrupts its owner.
 struct GpuSample {
     uint32_t power[4];        // HFI ACK: GX kHz, peak kB/s. CP cycles and sample us, low words
+    uint32_t dcvs[7];         // flags, busy %, peak dC, cap kHz, peak ACK kHz, changes, failures
     uint32_t registration[7]; // bring-up stage/status, GPU service state, Metal stage/status/kext, accelerator state
     uint32_t selftest[3];     // stage, status, fence (kernel only)
     uint32_t plugin[3];       // init milestone bits, WindowServer milestone bits, MetalPluginName reads

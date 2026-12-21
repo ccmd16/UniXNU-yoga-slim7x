@@ -42,7 +42,7 @@ METAL_MILESTONES = ("init_entered publish_marker_passed device_state_ready devic
                     "apple4_reported imageblock_encoded partial_x partial_y parallel_slice "
                     "parallel_partial_x parallel_partial_y blur_parallel_partial_y apple4_suppressed "
                     "air_disk_hit air_seed_hit air_cold_ok air_stored air_store_failed air_no_dir "
-                    "sampler_cubic_linear gmem_encoded sysmem_encoded").split()
+                    "sampler_cubic_linear gmem_encoded sysmem_encoded blit_published").split()
 
 # YogaBootLog.cpp checkpoint. Unknown fields are deliberately discarded.
 SIZES = {
@@ -64,6 +64,9 @@ SIZES = {
     "fb_gate": (32,), "fb_clk": (32, 32), "xr10_retry": (32,)*3,
     "gpu_move": (32,)*3,
     "fb_native": (64,)*6, "gpu_guard": (32,)*5, "gpu_power": (32,)*4,
+    "fb_irq": (32,)*8, "fb_bl": (32,)*5, "gpu_dcvs": (32,)*7,
+    "fb_pace": (32,)*5,
+    "ss0_mouse": (32,)*8, "batt": (8,8,2,8,32),
     "fb_pulse": (32,)*2, "fb_wash": (32,)*5,
     "gpu_sw": (32,)*3, "gpu_wake": (32,)*4, "gpu_us": (64, 32, 32),
     "gpu_reg": (32,)*7, "gpu_selftest": (32,)*3,
@@ -128,8 +131,9 @@ def latest(payload, rows=None):
             continue
         # The old 2048-byte line reserves both a leading and trailing LF.
         # A saturated old heartbeat can end in a silently truncated decimal.
+        complete_size = (len(line)<5118 if b" fmt=2 " in body else len(line)!=2046 and len(line)<4094)
         row = fields(body[len(WRITER):]) if (full and t is not None and
-                body.startswith(WRITER) and len(line) != 2046 and len(line) < 4094 and
+                body.startswith(WRITER) and complete_size and
                 b" record_omitted=" not in body) else None
         if row is not None:
             row["us"] = t
@@ -268,6 +272,9 @@ def clock_gate(word, cb4=False):
 def display(row):
     dp, mdss, flip = row.get("fb_dp3"), row.get("fb_mdss"), row.get("fb_flip")
     result = dict(generation=row.get("fb_gen"), mdss=named(mdss, "stage reject dma buffer"),
+                  vblank=named(row.get("fb_irq"),"state irqs stray wakes late max_gap_us irq_done watchdogs"),
+                  cadence=named(row.get("fb_pace"),"one two three four_or_more last_submit_us"),
+                  backlight=named(row.get("fb_bl"),"state raw maximum applied failed"),
                   dp3=named(dp, "status frames milli_hz samples gaps"),
                   flips=named(flip, "installed queued confirmed gop_restored refused"))
     if "fb_gate" in row:
@@ -373,6 +380,7 @@ def gpu(row):
             if not hardware["cp_error_irqs"] or hardware[key] == 0xffffffff:
                 hardware[key] = None
     return dict(registration=reg, addon=addon, plugin=plugin, hardware=hardware, fences=fences,
+                dcvs=named(row.get("gpu_dcvs"),"flags busy_pct peak_dC cap_khz peak_ack_khz changes failures"),
                 power=named(row.get("gpu_power"), "ack_gx_khz ack_peak_kBps cp_cycles_lo sample_us_lo"),
                 selftest=named(row.get("gpu_selftest"), "stage status fence"),
                 client=named(row.get("gpu_client"), "mounts refused wait_successes wait_errors"),
@@ -391,6 +399,10 @@ def cp_rate(a, b):
     gx, bw, cycles, stamp = a["gpu_power"]
     end_gx, end_bw, end_cycles, end_stamp = b["gpu_power"]
     if not (gx and bw and stamp and end_stamp) or (gx, bw) != (end_gx, end_bw):
+        return None
+    if a.get("gpu_dcvs", ())[5:] != b.get("gpu_dcvs", ())[5:]:
+        return None
+    if any(r.get("gpu_dcvs", (0,))[0] & 0x380 for r in (a,b)):
         return None
     if a.get("fb_gen") != b.get("fb_gen"):
         return None
@@ -437,6 +449,10 @@ def cb4_active(a, b, window):
                   ws_validated_hz=None if validated is None else round(validated * 1e6 / elapsed, 3))
     if not all("fb_cb_us" in r for r in (a, b)):
         return result
+    if all("fb_pace" in r for r in (a,b)):
+        gaps=[u32_delta(x,y) for x,y in zip(a["fb_pace"][:4],b["fb_pace"][:4])]
+        if sum(gaps) in (fresh-1,fresh):
+            result.update(periods_per_latch=gaps,last_submit_us=b["fb_pace"][4])
     # The fourth word is the last wait, not a cumulative counter. Reject
     # raced or reset timing snapshots independently of the latch count.
     start, end = a["fb_cb_us"], b["fb_cb_us"]
@@ -560,6 +576,14 @@ def interval(a, b):
     return window if len(window) > 2 else None
 
 
+def battery(row):
+    result=named(row.get("batt"), "stage percent power_flags error publications")
+    if result and (result["stage"]!=8 or result["percent"]>100 or not result["publications"]):
+        result["percent"]=None
+        result["power_flags"]=None
+    return result
+
+
 def segment(rows):
     if not rows:
         return None
@@ -568,9 +592,14 @@ def segment(rows):
     # with its own timestamp. Never infer presentation from fence cursors.
     paths = {}
     active = []
+    last_running = None
     last_complete = None
     previous = None
     for row in rows:
+        if row.get("fb_mdss",(0,))[0]==18 and "fb_irq" in row:
+            last_running=dict(tick=row.get("tick"),us=row["us"],display=display(row),
+                keyboard=keyboard(row),battery=battery(row),adreno=gpu(row),
+                ss0_mouse=row.get("ss0_mouse"))
         delta = interval(previous, row)
         if delta and "activity" in delta:
             path = delta["activity"]
@@ -587,7 +616,33 @@ def segment(rows):
         complete = dict(us=last_complete["us"], tick=last_complete.get("tick"),
                         adreno=gpu(last_complete))
     return dict(start_us=rows[0]["us"], end_us=rows[-1]["us"], heartbeats=len(rows),
-                activity_intervals=paths, cb4_active_intervals=active, last_complete_gpu=complete)
+                activity_intervals=paths, cb4_active_intervals=active, last_complete_gpu=complete,
+                last_running=last_running)
+
+
+def shutdown(payload):
+    # Multiple PM workers can have concurrent driver calls and ACK waits.
+    pending, done, marks = {}, [], []
+    for line in payload.splitlines():
+        if b"Darwin Kernel Version " in line or b"bytes omitted]" in line:
+            pending.clear()
+            done.clear()
+            marks.clear()
+        match=re.fullmatch(rb"Yoga halt: at=(\d{1,20}) op=(\w+) target=(\w{0,48}) id=(\d{1,20}) begin=(\d{1,20}) us=(\d{1,20})",line)
+        if not match:
+            continue
+        at,op,target,identity,begin,us=match.groups()
+        event=dict(at=int(at),op=op.decode(),target=target.decode(),id=int(identity),us=int(us))
+        key=(op,target,identity)
+        if op in (b'requested',b'platform',b'timeout'):
+            marks.append(event)
+        elif int(begin):
+            if pending.pop((*key,int(begin)),None):
+                done.append(event)
+        else:
+            pending[(*key,int(at))]=event
+    return dict(timeout=any(x['op']=='timeout' for x in marks),marks=marks,
+                outstanding=list(pending.values()),completed=done)
 
 
 def summarize(payload):
@@ -603,6 +658,9 @@ def summarize(payload):
         "xr10_total_ticks xr10_map_ticks xr10_flush_ticks xr10_over_budget xr10_unstable"
     ).split() if key in row}
     return dict(us=row.get("us"), tick=row.get("tick"), boundary=boundary,
+                shutdown=shutdown(payload),
+                battery=battery(row),
+                mouse=named(row.get("ss0_mouse"),"stage port speed error attaches packets published disconnects"),
                 segment=segment(rows), mdss_log=early, keyboard=keyboard(row), display=display(row), adreno=gpu(row),
                 counters=counts, interval=delta,
                 note="Null is unknown. Balanced totals do not prove all releases reached userspace. "

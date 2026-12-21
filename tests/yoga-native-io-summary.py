@@ -265,6 +265,17 @@ active = dict(generation=2, fresh_flips=100, repeats=10, fresh_flip_fps=50, ws_v
               timed_latches=100, fast_completions=90, mean_submit_us=200,
               mean_observed_latch_us=8000, last_observed_latch_us=7000)
 assert sample["interval"]["cb4_active"] == active
+timed = summary(beat(60,cb0+" "+cp0+" fb_pace=0/0/0/0/0 gpu_dcvs=31/20/500/1250000/550000/2/0") +
+                beat(61,cb1+" "+cp1+" fb_pace=67/24/8/1/715 gpu_dcvs=31/44/525/1250000/550000/4/0 "
+                     "gpu_plugin=4194304/4194304/1 ss0_mouse=5/1/1/0/1/50/49/0 batt=8/84/1/0/15"))
+assert timed["interval"]["cb4_active"]["periods_per_latch"] == [67,24,8,1]
+assert timed["interval"]["cb4_active"]["last_submit_us"] == 715
+assert "gpu_power" not in timed["interval"].get("adreno",{})
+assert timed["mouse"]["published"]==49 and timed["battery"]["percent"]==84
+assert timed["adreno"]["plugin"]["window_server"]==["blit_published"]
+halted = summary(beat(60,cb0+" fb_irq=2/555/0/500/1/22000/301/0 batt=8/80/1/0/12") +
+                 beat(61,"fb_mdss=21/0/0/0 batt=9/0/0/15/12"))
+assert halted["battery"]["percent"] is None and halted["segment"]["last_running"]["battery"]["percent"]==80
 idle = beat(62, cb1.replace("repeat=15", "repeat=20"))
 history = summary(start + end + idle)
 assert history["segment"]["activity_intervals"] == {"cb4_zero_copy": 1, "cb4_repeat": 1}

@@ -49,6 +49,7 @@ extern const uint8_t *yoga_gen70500_gmu_fw(uint32_t *len);
 extern const uint8_t *yoga_gen70500_sqe_fw(uint32_t *len);
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
 extern void ml_io_unmap(vm_offset_t addr, vm_size_t size);
+extern bool yoga_halting(void);
 extern bool yoga_usb_read_zap(uint8_t *buf, uint32_t maxBytes, uint32_t *outBytes);
 
 // Defined here so NativeAdrenoService.cpp (SM8550-specific) is not needed.
@@ -341,6 +342,8 @@ uint64_t gCpErrorStatus;
 uint32_t gGpuIrqAttachSt = 0xdead;
 uint32_t gGpuIrqReadback = 0;
 uint64_t gGpuIrqRouter = ~0ull;
+
+#include "YogaAdrenoDcvs.inc"
 
 void yogaGpuIrq(void *) {
     const uint32_t status = gpuRd(A740_RBBM_INT_0_STATUS);
@@ -1195,6 +1198,8 @@ extern "C" bool yoga_gpu_sample(yoga::GpuSample *out) {
     out->hardware[4] = uint32_t(cp >> 32);
     out->hardware[5] = __atomic_load_n(&gRestartCount, __ATOMIC_ACQUIRE);
     out->hardware[6] = __atomic_load_n(&gResetPulses, __ATOMIC_RELAXED);
+    for (unsigned i = 0; i < 7; ++i)
+        out->dcvs[i] = __atomic_load_n(&gpuPower::telemetry[i], __ATOMIC_ACQUIRE);
     const uint64_t ack = __atomic_load_n(&gAckPower, __ATOMIC_ACQUIRE);
     out->power[0] = uint32_t(ack);
     out->power[1] = uint32_t(ack >> 32);
@@ -1276,8 +1281,8 @@ static bool bringupProgress(uint32_t stage, IOReturn status = kIOReturnNotReady)
 }
 
 extern "C" bool yoga_gpu_live_bringup(void) {
-    if (gAttempted) return gLiveActive;
-    gAttempted = true;
+    if (__atomic_exchange_n(&gAttempted, true, __ATOMIC_ACQ_REL))
+        return __atomic_load_n(&gLiveActive, __ATOMIC_ACQUIRE);
     bringupProgress(1);
 
     native_adreno_vm_now_us = vmNowUs;
@@ -1348,6 +1353,7 @@ extern "C" bool yoga_gpu_live_bringup(void) {
     const uint8_t *gmuFw = yoga_gen70500_gmu_fw(&gmuFwLen);
     const uint8_t *sqeFw = yoga_gen70500_sqe_fw(&sqeFwLen);
 
+    gpuPower::limits = gpuPower::readLimits();
     YogaGpuBringupReport rep4 = {};
     YogaGpuBringup::run(
         arena,
@@ -1385,13 +1391,13 @@ extern "C" bool yoga_gpu_live_bringup(void) {
         [](const void *va, size_t len) { cleanVa(va, len); },
         [](unsigned us) { IODelay(us); },
         rep4,
-        /*keepGmuLive=*/true);
+        /*keepGmuLive=*/true, gpuPower::limits);
 
     cmdDbMap->release();
     cmdDbMap = nullptr;
     __atomic_store_n(&gAckPower, uint64_t(rep4.ackBwKBps) << 32 | rep4.ackGxKHz, __ATOMIC_RELEASE);
-    IOLog("Yoga GPU HFI vote: gx_khz=%u bw_kBps=%u a7xx_bw=%u\n",
-          rep4.ackGxKHz, rep4.ackBwKBps, unsigned(rep4.a7xxBw));
+    IOLog("Yoga GPU HFI vote: gx_khz=%u bw_kBps=%u a7xx_bw=%u bin_cap=%u table_cap=%u\n",
+          rep4.ackGxKHz, rep4.ackBwKBps, unsigned(rep4.a7xxBw), gpuPower::limits.maxOpp, rep4.maxOpp);
 
     IOLog("Yoga GPU live GMU: phase=%s faults=%u ver=%x hfi=%x err=%d oob=%x pwr=%x gx_on=%u rbbm=%x\n",
           rep4.phase, rep4.faultCount, rep4.coreFwVer, rep4.hfiStepMask, rep4.hfiLastErr,
@@ -1614,5 +1620,6 @@ extern "C" bool yoga_gpu_live_bringup(void) {
         IOLog("Yoga Metal: stage=%u kext=0x%x status=0x%x reg=%u\n",
               gMetalStage, unsigned(gMetalKext), unsigned(gMetalStatus), gMetalRegistered);
     }
+    gpuPower::start(rep4);
     return true;
 }
