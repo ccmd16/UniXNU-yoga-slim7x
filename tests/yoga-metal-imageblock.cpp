@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
+#include "schema/include/native_metal/resource_contract.h"
 
 constexpr uint32_t NM_AIR_CHIP_ADRENO_X185=0x43050c01;
 using nir_def=uint32_t;
@@ -46,10 +47,41 @@ static void yoga_plugin_progress(io_service_t port,uint32_t marker){
     assert(port==77 && !(seen&bit));seen|=bit;
 }
 #include "progress.inc"
+struct NMV2DeviceState { io_service_t _acceleratorPort; uint32_t chip; };
+static NMV2DeviceState *nm_v2_state(NMV2DeviceState *self){return self;}
+static uint32_t nm_v2_state_chip_id(NMV2DeviceState *st){return st->chip;}
+constexpr bool NO=false;
+static bool macApple4(NMV2DeviceState *self,bool sWsApple4,const char *process="WindowServer"){
+#define getprogname() process
+#define TARGET_OS_OSX 1
+#include "apple4.inc"
+#undef TARGET_OS_OSX
+#undef getprogname
+}
+static bool mobileApple4(NMV2DeviceState *self,bool sWsApple4){
+#define TARGET_OS_OSX 0
+#include "apple4.inc"
+#undef TARGET_OS_OSX
+}
+static void testApple4(){
+    NMV2DeviceState yoga{77,NM_ADRENO_X185_CHIP_ID}, a740{77,NM_ADRENO740_CHIP_ID},
+                    a750{77,NM_ADRENO750_CHIP_ID}, noPort{0,NM_ADRENO_X185_CHIP_ID};
+    const unsigned prior=seen, denied=1u<<(13-1), reported=1u<<(5-1);
+    assert(!macApple4(&yoga,false) && !mobileApple4(&yoga,false));
+    assert(macApple4(nullptr,true) && !macApple4(&noPort,true) && seen==prior);
+    for(int i=0;i<3;++i) assert(!macApple4(&yoga,true));
+    assert(seen==(prior|denied));
+    assert(macApple4(&yoga,true,"backboardd") && macApple4(&yoga,true,nullptr));
+    assert(macApple4(&yoga,true,"WindowServerHelper"));
+    assert(!macApple4(&yoga,false,"Finder"));
+    assert(macApple4(&a740,true) && macApple4(&a750,true));
+    assert(mobileApple4(&yoga,true) && !macApple4(&yoga,true));
+    assert(seen==(prior|denied|reported));
+}
 static bool ws=false;
 static bool nm_v2_is_window_server_proc(){return ws;}
 static void dispatch(unsigned llx,unsigned lly,bool rewritten,const char *name) {
-    struct NMV2DeviceState {unsigned _acceleratorPort;} state{77};
+    NMV2DeviceState state{77,NM_ADRENO_X185_CHIP_ID};
     struct Command {NMV2DeviceState *_deviceState;} cmd{&state}, *_cmdBuf=&cmd;
     struct String {const char *UTF8String;};
     struct Fn {unsigned _shaderFlags; String _name;} fn{rewritten?512u:0u,{name}};
@@ -86,6 +118,8 @@ int main(){
     dispatch(12,6,true,"other");assert(seen==2016);
     for(int i=0;i<3;++i) dispatch(16,6,true,"variable_blur_compute");
     assert(seen==4064);
+    testApple4();
+    puts("PASS Apple4 suppressed only for macOS X1-85 WindowServer, markers 5/13 deduplicated");
     printf("PASS X1-85 imageblock stride model: %u cases, %u full, %u old misses, 0 new. WS markers deduplicated\n",
            total,full,holes);
 }

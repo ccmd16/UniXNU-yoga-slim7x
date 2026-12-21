@@ -164,7 +164,7 @@ class HamoaPanel final {
     OSObject *scanSurface{}, *candidate{};
     using Result=VigScanout::Result;
     bool direct{},adopting{},checking{},returning{};
-    uint32_t checkFrame{},repeats{},measuredRate{};
+    uint32_t checkFrame{},repeats{},measuredRate{},timerRate{};
     uint64_t checkUs{};
     bool newLatch=false, pathLost=false;
     Intf5Counters counters{};
@@ -190,8 +190,16 @@ class HamoaPanel final {
         __atomic_store_n(&vigReport[0],words[0],__ATOMIC_RELEASE);
     }
     uint32_t installed{},flips{},restores{},fault{},cause{},importDeclines{},lastDecline{};
+    uint32_t readbackReport[4]{};
     uint64_t badAddress{};
     void recordCB() {
+        // Single workloop writer. Keep the first mismatch through rollback,
+        // close and logical wake. Publish its mask last for the log reader.
+        const auto *rb=smmu.readback();
+        if(rb[3] && !__atomic_load_n(&readbackReport[3],__ATOMIC_RELAXED)) {
+            for(unsigned i=0;i<3;++i) __atomic_store_n(&readbackReport[i],rb[i],__ATOMIC_RELAXED);
+            __atomic_store_n(&readbackReport[3],rb[3],__ATOMIC_RELEASE);
+        }
         if(smmu.reason()) __atomic_store_n(&cause,smmu.reason(),__ATOMIC_RELEASE);
         if(smmu.fsr()) {
             __atomic_store_n(&badAddress,smmu.far(),__ATOMIC_RELEASE);
@@ -218,7 +226,10 @@ class HamoaPanel final {
         direct=adopting=checking=false;
         recordCB();
         const auto result=returnGop();
-        if(result==Result::Fault && !clockDenied) vigFault();
+        if(result==Result::Fault) {
+            recordCB(); // a final ownership check can itself be the first mismatch
+            if(!clockDenied) vigFault();
+        }
         if(result!=Result::Visible) return result;
         const bool closed=smmu.close();
         recordCB(); // include faults first observed while restoring the bank
@@ -382,7 +393,7 @@ class HamoaPanel final {
                 s.timingIssue(status);
             },
             [](void *ctx) {
-                return (static_cast<HamoaPanel *>(ctx)->measuredRate+500u)/1000u;
+                return (static_cast<HamoaPanel *>(ctx)->timerRate+500u)/1000u;
             }};
     }
     static bool begin(void *arg,uint64_t epoch,unsigned slot) {
@@ -651,7 +662,7 @@ class HamoaPanel final {
         checking=false;
         direct=true;
         report(Resource::Native);
-        followPanelRate(display,measuredRate);
+        followPanelRate(display,timerRate);
     }
     void calibrate() {
         Beam last{};
@@ -670,7 +681,7 @@ class HamoaPanel final {
             counterFailure(Status::Unstable);return;
         }
         if(last.hz!=baseline.hz) {counterFailure(Status::RateMismatch);return;}
-        const auto rate=panel::calibrate(baseline,last);
+        const auto rate=panel::calibrate(baseline,last,&timerRate);
         if(rate.status!=Status::Ready) {counterFailure(rate.status,rate.milliHz);return;}
         measuredRate=rate.milliHz;
         publishIntf(Intf5Counters::Measured,measuredRate);
@@ -913,7 +924,7 @@ class HamoaPanel final {
         attempt=0;
         clockRetry=0;
         counters={};
-        measuredRate=0;
+        measuredRate=timerRate=0;
         pathLost=false;
         publishIntf(Intf5Counters::None);
         newLatch=false;
@@ -970,6 +981,9 @@ public:
         for(unsigned i=0;i<13;++i) s.timing[i]=__atomic_load_n(&timingReport[i],__ATOMIC_RELAXED);
         for(unsigned i=0;i<6;++i) s.vig[i]=__atomic_load_n(&vigReport[i],__ATOMIC_ACQUIRE);
         s.cbReason=__atomic_load_n(&cause,__ATOMIC_ACQUIRE);
+        s.cbReadback[3]=__atomic_load_n(&readbackReport[3],__ATOMIC_ACQUIRE);
+        for(unsigned i=0;i<3;++i)
+            s.cbReadback[i]=s.cbReadback[3]?__atomic_load_n(&readbackReport[i],__ATOMIC_RELAXED):0;
     }
     bool rd(uint32_t off,uint32_t &v) const {
         // The frame counter, unlike a gate, has a valid all-ones value.

@@ -78,14 +78,21 @@ class DpuSmmu final {
     };
     static constexpr unsigned none=cb4::slotCount;
     static constexpr uint32_t faultMask=0xc00001feu;
-    static constexpr uint32_t enabled=(1u<<6)|(1u<<5)|1u;
-    static constexpr uint32_t fields[]={0x20,0x24,0x10,0x30,0x38}; // TTBR0 lo/hi, TCR2, TCR, MAIR0
-    static constexpr unsigned count=sizeof(fields)/sizeof(fields[0]);
+    // Arm IHI 0062D.c sections 16.5.29, 16.5.38-40. This is a non-secure
+    // stage-1 AArch64 bank. AFE/TRE are effectively one for long descriptors
+    // even on implementations where they do not read back as written.
+    static constexpr uint32_t enabled=(1u<<6)|(1u<<5)|(1u<<2)|(1u<<1)|1u;
+    static constexpr uint32_t ctlMask=0x4fdfd7f9u; // exclude NSCFG, RES, AFE and TRE
+    static constexpr uint32_t epd1=1u<<23, as16=1u<<4;
+    // TCR2 must precede TCR, which defines the interpretation of TTBR0.
+    enum Field : unsigned { Tcr2,Tcr,BaseLo,BaseHi,Mair,count };
+    static constexpr uint32_t fields[count]={0x10,0x30,0x20,0x24,0x38};
     static constexpr unsigned ptBytes=cb4::tableCount*cb4::pageBytes;
     static constexpr unsigned mapBytes=cb4::pagesPerSlot*sizeof(uint64_t);
     static_assert(kBytes%cb4::pageBytes==0 && kBytes<=cb4::slotBytes);
     DmaWindow io{};
     uint32_t saved[count]{}, installed[count]{}, error{}, fault{}, mapped{};
+    uint32_t mismatch[4]{}; // offset, expected, actual, mask. Offset zero is SCTLR.
     // Surface-local refusals are recoverable and distinct from a CB fault.
     enum Import : uint32_t { Eligible, BadRange, InFlight, NoSlot, Prepare, Segment };
     uint32_t importStatus{};
@@ -155,9 +162,42 @@ class DpuSmmu final {
         auto *reg=reinterpret_cast<volatile uint32_t *>(io.view[2]->getVirtualAddress()+offset);
         return (yoga_safe_mmio_wr32(reg,value,&esr) && !esr) || fail(Access);
     }
-    bool eq(uint32_t offset,uint32_t expected) {
+    bool matches(uint32_t offset,uint32_t expected,uint32_t actual,uint32_t mask,
+                 Error reason=Readback) {
+        if(!((actual^expected)&mask)) return true;
+        if(!mismatch[3]) {
+            mismatch[0]=offset;
+            mismatch[1]=expected;
+            mismatch[2]=actual;
+            mismatch[3]=mask;
+            IOLog("Yoga CB4: readback off=%x expected=%x actual=%x mask=%x\n",
+                  offset,expected,actual,mask);
+        }
+        return fail(reason);
+    }
+    bool checkCtl(uint32_t expected) {
         uint32_t actual=0;
-        return rd(offset,actual) && (actual==expected || fail(Readback));
+        return rd(0,actual) && matches(0,expected,actual,ctlMask);
+    }
+    bool checkTranslation(const uint32_t (&image)[count]) {
+        // TBI only affects tagged 64-bit inputs. The two VIGs supply
+        // 32-bit IOVAs. Preserve both TBI bits, including fixed-one TBI.
+        // Check EPD1 and A1 before ignoring an inactive TTBR1 geometry.
+        // Table 2-9: T0SZ=32, 4K, L1 starts at bit 37-32=5, not bit 12.
+        // Firmware may use another geometry, so retain bits 4:3 there.
+        // Only Attr0 is changed or referenced by these block/leaf PTEs.
+        const uint32_t masks[count]={
+            0x00038f17u, // SEP, HD/HA/HAD, AS, PASize
+            (image[Tcr]&epd1) ? 0x00c0ffbfu : 0xffffffbfu,
+            (image[Tcr]&0xc03fu)==32u ? 0xffffffe0u : 0xfffffff8u,
+            (image[Tcr2]&as16) ? UINT32_MAX : 0x00ffffffu,
+            0xffu
+        };
+        for(unsigned i=0;i<count;++i) {
+            uint32_t actual=0;
+            if(!rd(fields[i],actual) || !matches(fields[i],image[i],actual,masks[i])) return false;
+        }
+        return true;
     }
     bool flush() {
         barrier();
@@ -212,8 +252,8 @@ class DpuSmmu final {
             if(pa<0x80000000ull || pa>=paLimit || (pa&4095u) || span<4096 ||
                (pa>=console && pa-console<kBytes)) return fail(Table);
             if(!i) {
-                installed[0]=uint32_t(pa);
-                installed[1]=uint32_t(pa>>32);
+                installed[BaseLo]=uint32_t(pa);
+                installed[BaseHi]=uint32_t(pa>>32);
             } else if(i==1) pt[0]=pa|3;
             else l2[128+i-2]=pa|3;
         }
@@ -227,50 +267,47 @@ class DpuSmmu final {
         constexpr unsigned bits[]={32,36,40,42,44,48};
         if(oas>=sizeof(bits)/sizeof(bits[0])) return fail(BadOas);
         paLimit=1ull<<bits[oas];
-        if(!allocate() || !sameRoute() || !status() || !eq(0,io.config.ctl)) return false;
+        if(!allocate() || !sameRoute() || !status() || !checkCtl(io.config.ctl)) return false;
         for(unsigned i=0;i<count;++i)
             if(!rd(fields[i],saved[i])) return false;
-        installed[2]=oas|(7u<<15);
-        installed[3]=32u|(1u<<23);
-        installed[4]=0x44;
+        installed[Tcr2]=oas|(7u<<15)|(saved[Tcr2]&0x70u); // preserve AS and TBI
+        installed[Tcr]=32u|epd1|(32u<<16)|(2u<<30); // legal 4K TG1 even when disabled
+        installed[Mair]=(saved[Mair]&~0xffu)|0x44u;
         modified=true;
         for(unsigned i=0;i<count;++i)
             if(!wr(fields[i],installed[i])) return false;
         barrier();
-        for(unsigned i=0;i<count;++i)
-            if(!eq(fields[i],installed[i])) return false;
+        if(!checkTranslation(installed)) return false;
         if(!flush() || !status() || !wr(0,enabled)) return false;
         barrier();
-        if(!eq(0,enabled)) return false;
+        if(!checkCtl(enabled)) return false;
         // HamoaPanel defers the first import for three measured firmware
         // scans. Keep the identity GOP visible without spinning the gate.
-        return sameRoute() && eq(0,enabled);
+        return sameRoute() && checkCtl(enabled);
     }
     bool restore() {
         // VIGs must already be on their identity-mapped boot addresses.
         // No translation table may be released on uncertain readback.
         if(!sameRoute()) return false;
         uint32_t ctl=0,fs=0;
-        if(!rd(0,ctl) || (ctl!=enabled && ctl!=io.config.ctl)) return fail(BadContext);
+        if(!rd(0,ctl)) return false;
+        const bool translating=ctl&1u;
+        if(!matches(0,translating?enabled:io.config.ctl,ctl,ctlMask,BadContext)) return false;
         // An enabled CB with different translation registers is no longer
         // ours. A disabled CB can be an interrupted install or restore.
-        if(ctl==enabled) {
-            for(unsigned i=0;i<count;++i)
-                if(!eq(fields[i],installed[i])) return false;
-        }
+        if(translating && !checkTranslation(installed)) return false;
         if(!rd(0x58,fs)) return false;
         if(fs&faultMask) (void)status();
         if(!wr(0,io.config.ctl)) return false;
         barrier();
-        if(!eq(0,io.config.ctl)) return false;
+        if(!checkCtl(io.config.ctl)) return false;
         for(unsigned i=0;i<count;++i)
             if(!wr(fields[i],saved[i])) return false;
         barrier();
-        for(unsigned i=0;i<count;++i)
-            if(!eq(fields[i],saved[i])) return false;
+        if(!checkTranslation(saved)) return false;
         if((fs&(1u<<30)) && !wr(8,1)) return false; // terminate stalled request
         if((fs&faultMask) && !wr(0x58,fs&faultMask)) return false;
-        if(!flush() || !eq(0,io.config.ctl) || !status()) return false;
+        if(!flush() || !checkCtl(io.config.ctl) || !status()) return false;
         modified=false;
         return true;
     }
@@ -339,12 +376,14 @@ public:
     uint32_t maps() const {return mapped;}
     uint32_t importReason() const {return importStatus;}
     uint32_t reason() const {return error;}
+    const uint32_t *readback() const {return mismatch;}
     uint32_t fsr() const {return fault;}
     uint64_t far() const {return faultAddress;}
 
     bool open(IOService *nub,IOService *client,uint64_t consolePa) {
         if(held()) return false;
         error=fault=mapped=io.error=0;
+        for(auto &word:mismatch) word=0;
         faultAddress=0;
         if(!nub || !client || nub==client || nub->isInactive() || client->isInactive() ||
            !nub->isOpen(client)) return fail(BadOwner);
@@ -372,10 +411,7 @@ public:
         return live && sameRoute() && installedContext();
     }
     bool installedContext() {
-        if(!eq(0,enabled)) return false;
-        for(unsigned i=0;i<count;++i)
-            if(!eq(fields[i],installed[i])) return false;
-        return true;
+        return checkCtl(enabled) && checkTranslation(installed);
     }
     bool poll() {
         return ready() && owner() && status() && installedContext();

@@ -161,7 +161,7 @@ def patch_yoga_sampler(objc: Path) -> None:
 
 
 def patch_yoga_imageblock(nm: Path) -> None:
-    """Use active lanes for parallel slice writes in a partial X1-85 group."""
+    """Limit WindowServer Apple4 and fix partial-group slice copies on X1-85."""
     air = nm / 'cpp/air-to-nir/src'
     ir = air / 'ir3_pipeline.cpp'
     replace_once(ir, 'bool parallelize_single_lane_imageblock_writes(nir_shader *nir) {',
@@ -196,9 +196,12 @@ def patch_yoga_imageblock(nm: Path) -> None:
                 wgs = nir_bcsel(&b, nir_ult(&b, start, grid), nir_umin(&b, wgs, remain), wgs);
             }
             nir_def *lid_x = nir_channel(&b, lid, 0);''')
-    # Both the disk cache and the seed-pack lookup use this revision.
-    replace_once(air / 'air_to_nir_cabi.cpp', '    return sRev.c_str();',
-                 '    static const std::string yogaRev = sRev + "-yib1";\n    return yogaRev.c_str();')
+    # Both the disk cache and the seed-pack lookup use this revision. A local
+    # checkout at the same pin can already contain the #141 adapter.
+    cabi = air / 'air_to_nir_cabi.cpp'
+    old_rev = '    static const std::string yogaRev = sRev + "-yib1";\n    return yogaRev.c_str();'
+    replace_once(cabi, old_rev if old_rev in cabi.read_text() else '    return sRev.c_str();',
+                 old_rev.replace('-yib1', '-yib2'))
 
     objc = nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm'
     anchor = '        if (r.flags & NM_AIR_REFL_CS_WGS_LOOP) fn->_shaderFlags |= 1u << 8;'
@@ -217,11 +220,25 @@ static void yoga_ws_once(io_service_t port, uint32_t milestone) {
 }
 
 ''' + anchor)
-    replace_once(objc, '            return sWsApple4;', '''            if (sWsApple4) {
+    begin = '''            if (sWsApple4) {
                 NMV2DeviceState *st = nm_v2_state(self);
-                if (st) yoga_ws_once(st->_acceleratorPort, 5u);
+'''
+    end = '''                if (st) yoga_ws_once(st->_acceleratorPort, 5u);
             }
-            return sWsApple4;''')
+            return sWsApple4;'''
+    gate = '''#if TARGET_OS_OSX
+                // sWsApple4 also includes backboardd. Select the multipass
+                // backdrop path only in WindowServer on this specific device.
+                const char *prog = getprogname();
+                if (st && nm_v2_state_chip_id(st) == NM_ADRENO_X185_CHIP_ID &&
+                    prog && strcmp(prog, "WindowServer") == 0) {
+                    yoga_ws_once(st->_acceleratorPort, 13u);
+                    return NO;
+                }
+#endif
+'''
+    anchor = begin + end if 'if (sWsApple4)' in objc.read_text() else '            return sWsApple4;'
+    replace_once(objc, anchor, begin + gate + end)
     anchor = '''        if (needCsBindless) {
             _csBindlessDirty = NO;
             _csDirtyBufMask &= ~(uint32_t)((uint64_t)csReflBufMask << openClShift);'''
@@ -848,7 +865,8 @@ def main():
         'driver': 'UniXNU/NativeMetal (NativeAdrenoMetalV2)',
         'nativemetal_commit': NATIVEMETAL_PIN['commit'],
         'heap_color_policy': 'upstream-gpu-ordered-alias-init',
-        'imageblock': 'x185-active-lane-stride-yib1',
+        'imageblock': 'x185-active-lane-stride-yib2',
+        'windowserver_apple4': 'disabled-on-macos-x185',
         'presentation': 'yoga-gop-linear-no-ca-hooks',
         'mesa_compiler_commit': pins['mesa']['commit'],
         'chip_id': '0x43050c01',

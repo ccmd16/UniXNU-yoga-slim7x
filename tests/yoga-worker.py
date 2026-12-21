@@ -42,6 +42,8 @@ static struct {
         s.cbFsr=0x80000002u;
         s.cbReason=22;
         s.cbFar=0x100002000ull;
+        for (auto &n:s.cbReadback) n=UINT32_MAX;
+        s.cbReadback[2]=UINT32_MAX-1;
         for (auto &n:s.intf5) n=UINT32_MAX;
         for (auto &n:s.timing) n=UINT32_MAX;
         for (auto &n:s.vig) n=UINT32_MAX;
@@ -174,7 +176,7 @@ extern "C" unsigned test_yoga_bootstrap_count() { return calls; }
     lines = subprocess.check_output([str(with_keyboard), "--budget"], timeout=15,
                                     env={**os.environ, "YOGA_TEST_RETIRED": "1", "YOGA_TEST_GPU_SAMPLE": "1"})
     wide, overflow, recovered = [line for line in lines.splitlines() if line]
-    assert len(wide) > 2046 and b"ykb_irq=4/65535/2/1" in wide and b"ykb_up=2 " in wide
+    assert 2046 < len(wide) <= 4096-2 and b"ykb_irq=4/65535/2/1" in wide and b"ykb_up=2 " in wide
     assert wide.endswith(b" usb_ss1_ped=16") and recovered.endswith(b" usb_ss1_ped=16")
     assert overflow.endswith(b" tick=61 record_omitted=1") and b"report=" not in overflow
     summarize = runpy.run_path(str(root / "tools/yoga-native-io-summary.py"))["summarize"]
@@ -184,6 +186,8 @@ extern "C" unsigned test_yoga_bootstrap_count() { return calls; }
     assert decoded["display"]["timing"]["hs"] == 2**32-1
     assert decoded["display"]["timing"]["vs"] == 2**32-1
     assert decoded["display"]["vig"]["stage_name"] == "Latch" and decoded["display"]["cb4"]["repeats"] == 2**32-1
+    assert decoded["display"]["cb4"]["readback"] == dict(offset=2**32-1, expected=2**32-1,
+                                                         actual=2**32-2, mask=2**32-1)
     assert decoded["adreno"]["registration"]["service_registered"]
     assert decoded["adreno"]["recovery"]["last_fsynr0"] == 2**32-1
     assert decoded["adreno"]["addon"]["stage"] == 5 and decoded["adreno"]["addon"]["protect_error"] == -1

@@ -92,7 +92,7 @@ def exercise_imageblock(root, patched, upstream):
     ir = (root/air/'ir3_pipeline.cpp').read_text()
     assert ir.count('if (yoga_slice) refl.flags |= NM_AIR_REFL_YOGA_SLICE;') == 1
     assert 'chip_id, &used_shfl_deriv, &yoga_slice)' in ir
-    assert 'sRev + "-yib1"' in (root/air/'air_to_nir_cabi.cpp').read_text()
+    assert 'sRev + "-yib2"' in (root/air/'air_to_nir_cabi.cpp').read_text()
     assert 'put_lstr(buf, nm_air_compiler_revision());' in (source/air/'air_cache.cpp').read_text()
     assert 'fn->_shaderFlags |= 1u << 9;' in patched
     assert 'dpWords[5] = (uint32_t)nonUniformThreads.height;' in patched
@@ -111,10 +111,17 @@ def exercise_imageblock(root, patched, upstream):
     start = patched.index('if (_pipeline->_imageblockSampleBytes && nm_v2_is_window_server_proc())')
     assert patched.rindex('if (drc != NM_V2_OK)', 0, start) > patched.index('const int32_t drc = nm_v2_batch_commit_compute_bundle(')
     (root/'dispatch.inc').write_text(patched[start:patched.index('        if (needCsBindless)', start)])
-    for name in ('sWsApple3', 'sWsApple4'):
-        begin = f'static const BOOL {name} ='
-        block = upstream[upstream.index(begin):upstream.index('}();', upstream.index(begin))+4]
-        assert block in patched and f'return {name};' in patched
+    # The only change in supportsFamily: must follow the upstream WindowServer
+    # and opt-out checks. Compile that one block for macOS and mobile below.
+    def family(text):
+        start = text.index('- (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily {')
+        return text[start:text.index('\n}', start)]
+    original = family(upstream)
+    start = original.index('            return sWsApple4;')
+    end = original.index('\n', start)
+    current = family(patched)
+    assert current.startswith(original[:start]) and current.endswith(original[end:])
+    (root/'apple4.inc').write_text(current[start:-len(original[end:])] + '\n')
     app = root/'imageblock'
     subprocess.run([*cxx, '-std=c++20', '-O2', '-Wall', '-Wextra', '-Werror', '-I', str(root),
                     Path(__file__).with_name('yoga-metal-imageblock.cpp'), '-o', app], check=True)
@@ -126,9 +133,20 @@ def check_patches(root):
     patch(root)
     patched = (root/objc).read_text()
     compiler = (root/'cpp/air-to-nir/src/ir3_pipeline.cpp').read_bytes()
+    cabi = root/'cpp/air-to-nir/src/air_to_nir_cabi.cpp'
+    revision = cabi.read_bytes()
     patch(root)
     assert (root/objc).read_text() == patched
     assert (root/'cpp/air-to-nir/src/ir3_pipeline.cpp').read_bytes() == compiler
+    assert cabi.read_bytes() == revision
+    # Reuse a #141 checkout. In particular, do not report Apple4 YES before
+    # entering the device-specific gate or retain the previous cache key.
+    begin = patched.index('#if TARGET_OS_OSX', patched.index('if (sWsApple4)'))
+    end = patched.index('#endif\n', begin) + len('#endif\n')
+    (root/objc).write_text(patched[:begin] + patched[end:])
+    cabi.write_bytes(revision.replace(b'-yib2', b'-yib1'))
+    patch(root)
+    assert (root/objc).read_text() == patched and cabi.read_bytes() == revision
     # Keep the upstream system logger. No per-error file writes on the render thread.
     assert 'nmv2-err.log' not in patched
     assert 'os_log(nm_v2_os_log(), "nmv2-err #' in patched

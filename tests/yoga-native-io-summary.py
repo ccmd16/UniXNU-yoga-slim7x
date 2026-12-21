@@ -176,7 +176,13 @@ assert err["keyboard"]["irq"]["path"] == "poll_fallback"
 assert err["keyboard"]["tlmm"]["exit_name"] == "Storm"
 assert err["keyboard"]["arm"] == dict(storm=True, fault=True, flags=3, attempts=8, ok=7, drain=2)
 assert summary(beat(5, "fb_cb4=0/0/0/0/256/0"))["display"]["cb4"]["reason_name"] == "Vig"
-for invalid in ("fb_cb4=0/0/0/0/0/18446744073709551616", "fb_cb4=0/0/0/0/0",
+readback = "fb_cb4=0/0/0/0/19/0 fb_cb_readback=0/3/2/"
+failed = summary(beat(5, readback + "1"))["display"]["cb4"]
+assert failed["reason_name"] == "Readback" and failed["status"] == "error"
+assert failed["readback"] == dict(offset=0, expected=3, actual=2, mask=1)
+assert "readback" not in summary(beat(5, readback + "0"))["display"]["cb4"]
+for invalid in (readback[:-1], readback + "4294967296", readback + "1 fb_cb_readback=0/3/2/1",
+                "fb_cb4=0/0/0/0/0/18446744073709551616", "fb_cb4=0/0/0/0/0",
                 "ykb_tlmm=4294967296/0/0/0", "ykb_tlmm=0/0/0/0 ykb_tlmm=0/0/0/0"):
     assert summary(mapped + beat(61, invalid))["tick"] is None
 
@@ -186,6 +192,12 @@ gpu_base = ("gpu_reg=9/0/6/5/0/0/6 gpu_selftest=11/0/1 gpu_plugin=3/1/18 "
             "gpu_client=3/1/6/2 gpu_hw=0/20/1/16/5/1/1 "
             "gpu_submit=15/3/556/2/9 gpu_fence=3/556/555/554/14/1/2 "
             "gpu_recovery=2/1/1/100/7/1/2147483650/25 gpu_addon=5/0/5/1/13/5/0")
+legacy = summary(beat(60, gpu_base.replace("3/1/18", "319/319/18")))["adreno"]["plugin"]
+assert legacy["window_server"] == ["init_entered", "publish_marker_passed", "device_state_ready",
+                                   "device_returned", "apple4_reported", "imageblock_encoded", "parallel_slice"]
+suppressed = summary(beat(60, gpu_base.replace("3/1/18", "4415/4111/18")))["adreno"]["plugin"]
+assert suppressed["milestones"] == legacy["window_server"] + ["apple4_suppressed"]
+assert suppressed["window_server"] == legacy["window_server"][:4] + ["apple4_suppressed"]
 gpu_next = gpu_base.replace("3/1/18", "15/11/19").replace("15/3/556/2/9", "17/4/560/12/10")
 gpu_next = gpu_next.replace("3/556/555/554/14/1/2", "1/560/559/0/16/1/2")
 gpu_result = summary(beat(60, "fb_gen=2 " + gpu_base) +

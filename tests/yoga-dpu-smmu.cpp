@@ -29,6 +29,8 @@ static void (*duringPrepare)();
 static constexpr unsigned offsets[]={0,0x20,0x24,0x10,0x30,0x38};
 static constexpr uint32_t initial[]={0x40,0xdeadbeef,0x12,0x14001,0x1234,0xff};
 static unsigned messageCount;
+static unsigned distortOff, distortAfter;
+static uint32_t distortBits;
 template<typename...Args>
 void IOLog(const char *,Args...){++messageCount;}
 static bool yoga_cb4_test_clean(const void *p,unsigned n) {
@@ -125,6 +127,7 @@ extern "C" bool yoga_safe_mmio_rd32(const volatile uint32_t *p,uint32_t *v,uint6
     assert(distance<sizeof(regs) && !(distance&3));
     if(failRead){failRead=false;*esr=1;return false;}
     *v=*p;
+    if(distortBits && writes>=distortAfter && p==cb+distortOff/4) *v^=distortBits;
     return true;
 }
 extern "C" bool yoga_safe_mmio_wr32(volatile uint32_t *p,uint32_t v,uint64_t *esr) {
@@ -132,7 +135,7 @@ extern "C" bool yoga_safe_mmio_wr32(volatile uint32_t *p,uint32_t v,uint64_t *es
     assert(off<4096 && !(off&3));
     if(++writes==failWrite){*esr=1;return false;}
     switch(off) {
-        case 0x00: assert(v==0x61 || v==initial[0]); *p=v; break;
+        case 0x00: assert(v==0x67 || v==initial[0]); *p=v; break;
         case 0x08: assert(v==1); *p=v; break;
         case 0x10: case 0x20: case 0x24: case 0x30: case 0x38:
             assert(!(cb[0]&1)); *p=v; break;
@@ -157,6 +160,7 @@ static void reset() {
     grant=true;
     hang=failRead=false;
     duringPrepare=nullptr;
+    distortOff=distortAfter=distortBits=0;
     writes=tlbis=cleaned=cleans=failWrite=failClean=failedComplete=loseRoute=messageCount=0;
     memset(regs,0,sizeof(regs));
     memset(tables,0xff,sizeof(tables));
@@ -207,8 +211,8 @@ static void flips() {
     reset();
     assert(open() && display.ready() && display.poll());
     assert(tlbis==1 && held==1 && maps==3);
-    assert(cb[0]==0x61 && cb[8]==uint32_t(tablePa) && cb[9]==8 &&
-           cb[4]==0x38002 && cb[12]==0x800020 && cb[14]==0x44);
+    assert(cb[0]==0x67 && cb[8]==uint32_t(tablePa) && cb[9]==8 &&
+           cb[4]==0x38002 && cb[12]==0x80a00020 && cb[14]==0x44);
     assert(tables[0]==((tablePa+8192)|3) && !tables[1]);
     assert(tables[2]==(0x80000000|cb4::blockFlags));
     assert(tables[3]==(0xc0000000|cb4::blockFlags));
@@ -260,6 +264,56 @@ static void flips() {
     restored();
     for(auto &f:frames) assert(f.refs==1 && !f.pins);
 }
+static void readbackMasks() {
+    // Exercise the actual programming, ownership, polling and shutdown
+    // paths. A fixed read bit is not a device write or a failed MMIO read.
+    for(auto pair : {0u,1u,2u,3u,4u,5u}) {
+        constexpr uint32_t ignored[]={0xb0202806u,0x18u,0xff000000u,0x40000068u,0x40u,0xffffff00u};
+        reset();
+        distortOff=offsets[pair];distortBits=ignored[pair];distortAfter=1;
+        assert(open() && display.poll() && display.translationOwned() && !display.readback()[3]);
+        if(distortOff==0x20) distortBits=0; // the saved TTBR geometry differs
+        assert(display.close() && !display.reason());restored();
+    }
+    // TTBR1 is disabled for scanout. The firmware's saved context has
+    // EPD1 clear, so restore must also check its upper geometry fields.
+    reset();assert(open());
+    distortOff=0x30;distortBits=0xff3f0000;
+    assert(display.poll() && display.translationOwned());
+    assert(!display.close() && display.held() && held==1 && !(cb[0]&1));
+    assert(display.readback()[0]==0x30 && display.readback()[3]==0xffffffbf);
+    distortBits=0;assert(display.close());restored();
+    // Preserve non-selected attributes and cover both ASID widths.
+    reset();cb[4]|=0x70u;cb[14]|=0x12345600u;
+    assert(open() && cb[4]==0x38072u && cb[14]==0x12345644u);
+    cb[9]^=1u<<31;
+    assert(!display.poll() && display.readback()[3]==UINT32_MAX);
+    cb[9]^=1u<<31;
+    assert(display.close() && cb[4]==(initial[3]|0x70u) && cb[14]==0x123456ffu);
+    // A single changed active bit must stop use and deny retirement.
+    constexpr uint32_t masks[]={0x4fdfd7f9u,0xffffffe0u,0x00ffffffu,0x38f17u,0xc0ffbfu,0xffu};
+    unsigned rejected=0;
+    for(unsigned i=0;i<6;++i) for(unsigned b=0;b<32;++b) {
+        const uint32_t bit=1u<<b;
+        if(!(masks[i]&bit)) continue;
+        reset();assert(open());
+        const auto num=writes,off=offsets[i],want=cb[off/4];
+        distortOff=off;distortBits=bit;
+        assert(!display.poll() && display.reason()==19 && messageCount==1);
+        const auto *r=display.readback();
+        assert(r[0]==off && r[1]==want && r[2]==(want^bit) && r[3]==masks[i]);
+        assert(!display.close() && display.held() && held==1 && writes==num);
+        assert(display.reason()==19 && messageCount==1 && r[0]==off && r[2]==(want^bit));
+        distortBits=0;assert(display.close());restored();++rejected;
+    }
+    // A first failure in close() is also observable. Offset zero is valid.
+    reset();assert(open());distortOff=0;distortBits=0x20;
+    assert(!display.close() && display.reason()==25 && display.readback()[0]==0 &&
+           display.readback()[2]==0x47 && display.readback()[3]==masks[0]);
+    distortBits=0;assert(display.close());restored();
+    reset();assert(open() && !display.readback()[3]);assert(display.close());restored();
+    printf("PASS CB4 masked program, poll, restore, two ASID widths and %u active-bit faults\n",rejected);
+}
 static void failures() {
     uint32_t address=0;
     IOMemoryDescriptor frame;
@@ -308,6 +362,7 @@ static void failures() {
 }
 int main() {
     conditions();
+    readbackMasks();
     flips();
     failures();
     puts("PASS Yoga CB4: discontiguous 40-bit PAs, four slots, active repeat, PTE-only BBM, FAR, rollback and retained pins");

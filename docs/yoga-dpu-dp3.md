@@ -87,6 +87,8 @@ The `mdss-smmu-cb4` property supplies a writable window for CB4 only.
 routing for SID 0x1c00 and for 0x1c02 when present. It saves the context,
 keeps the boot raster identity mapped and starts four 32 MiB import slots
 at 0x10000000. At least three measured edges must follow the CB4 switch.
+Programming, polling and restore share the [CB4 readback rules](yoga-141-review.md).
+The first failed comparison survives teardown in `fb_cb_readback`.
 The first timer covers three periods rounded up plus 1 ms. Each new slot updates up to
 eleven leaf pages for the 2944 × 1840 plane, with L2 and TLB synchronization.
 An active hit rechecks format, producer and scanout state.

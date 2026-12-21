@@ -301,6 +301,7 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
         literal(" fb_cb4="); decimal(display.cbMaps); literal("/"); decimal(display.cbFlips);
         literal("/"); decimal(display.cbRestores); literal("/"); decimal(display.cbFsr);
         literal("/"); decimal(display.cbReason); literal("/"); decimal(display.cbFar);
+        if (display.cbReadback[3]) words(" fb_cb_readback=", display.cbReadback);
         words(" fb_intf5=", display.intf5);
         words(" fb_timing=", display.timing);
         words(" fb_vig=", display.vig);

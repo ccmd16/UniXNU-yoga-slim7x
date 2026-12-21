@@ -162,8 +162,9 @@ unsigned intfFlushes;
 struct Sample {
     uint32_t cbMaps,cbFlips,cbRestores,cbFsr,cbReason;
     uint64_t cbFar;
-    uint32_t intf5[9],timing[13],vig[6],cbRepeats,imports[2];
+    uint32_t intf5[9],timing[13],vig[6],cbRepeats,imports[2],cbReadback[4];
 };
+static bool fixedCbBits,wrongPaSize;
 unsigned enables,commits,leafCleans;
 alignas(4096) static uint64_t tableMemory[82*512];
 static bool yoga_cb4_test_clean(const void *p,unsigned n) {
@@ -217,6 +218,10 @@ extern "C" bool yoga_safe_mmio_rd32(const volatile uint32_t *p,uint32_t *v,uint6
         if(frameReads==crossedAgain) ++rig.mdp[frame];
     }
     *v=(p==disp+0x1000/4 && gdscDrop && ++gdscReads==gdscDrop)?0:*p;
+    if(fixedCbBits && p==smmu[2]) *v|=6;
+    if(fixedCbBits && p==smmu[2]+4) *v|=0x60;
+    if(fixedCbBits && p==smmu[2]+12 && (*v&(1u<<23))) *v&=~(1u<<31);
+    if(wrongPaSize && p==smmu[2]+4 && (*v&7)==2) *v^=1;
     *esr=0;
     return true;
 }
@@ -957,7 +962,7 @@ void counterHandoff() {
     leafCleans=0;
     puts("PASS INTF5: non-echoing EN, actual frame/line motion, isolated CTL latch, freeze, PM and MMIO loss");
 }
-void replay140() {
+void replayFirmware() {
     // seq 3585. valid=11: CTL words were not sampled on that boot. They
     // are independent fixture inputs below, never inferred from the log.
     constexpr uint32_t raw[]={1,99090448,2903040,121000,2903039,125832144,
@@ -967,31 +972,39 @@ void replay140() {
     i[0]=raw[0]; i[2]=raw[1]; i[3]=raw[2]; i[7]=raw[3]; i[9]=raw[4];
     d[7]=raw[5]; d[8]=raw[6]; d[10]=raw[7]; i[0x26c/4]=raw[12];
     cbGranted=true;
+    fixedCbBits=true;
     smmu[0][10]=0x5522;
     const auto writes=enables;
     struct Test {unsigned delta,ns,mhz,wait,late,edges;};
-    // First elapsed interval reconstructed from the reported delta/mHz.
-    for(auto t:{Test{92,1021053683,90103,35,100,9},Test{54,1200000000,45000,68,68,3},
+    // #141 seq 3658 confirmed INTF5 and both CTL words. Reconstruct
+    // elapsed time from the recorded delta and rate. CB bits are synthetic.
+    for(auto t:{Test{91,1021049325,89124,35,100,9},
+                Test{92,1021053683,90103,35,100,9},Test{54,1200000000,45000,68,68,3},
                 Test{250,2000000000,125000,25,64,8},Test{90,1200000000,75000,41,41,3}}) {
+        const bool run141=t.mhz==89124;
+        const unsigned initial=run141?1869:1854,line0=run141?28:283,line1=run141?1743:77;
         rig.mdp[counter]=0;
-        rig.mdp[frame]=1853;rig.mdp[lineCount]=100;
+        rig.mdp[frame]=initial-1;rig.mdp[lineCount]=100;
         rig.mdp[intfActive]=32;rig.mdp[0x150fc/4]=0x30000;
         adopt();wakeTimer.fire();
-        rig.mdp[frame]=1854;rig.mdp[lineCount]=283;
+        rig.mdp[frame]=initial;rig.mdp[lineCount]=line0;
         wakeTimer.fire();
         assert(wakeTimer.armed==1020 && !wired);
         Sample s{};
         bootPanel.sample(s);
         for(unsigned k=0;k<13;++k) assert(s.timing[k]==raw[k]);
-        rig.time+=t.ns;rig.mdp[frame]+=t.delta;rig.mdp[lineCount]=77;
+        rig.time+=t.ns;rig.mdp[frame]+=t.delta;rig.mdp[lineCount]=line1;
         wakeTimer.fire();
         bootPanel.sample(s);
-        assert(s.intf5[0]==5 && !s.intf5[1] && !s.intf5[2] && s.intf5[3]==283 && s.intf5[4]==77);
-        assert(s.intf5[5]==1854 && s.intf5[6]==1854+t.delta && s.intf5[7]==t.mhz && s.intf5[8]==12);
+        assert(s.intf5[0]==5 && !s.intf5[1] && !s.intf5[2] && s.intf5[3]==line0 && s.intf5[4]==line1);
+        assert(s.intf5[5]==initial && s.intf5[6]==initial+t.delta && s.intf5[7]==t.mhz && s.intf5[8]==12);
         assert(s.timing[8]==32 && s.timing[9]==0x30000 && s.timing[10]==15 && !s.timing[11]);
         assert(wakeTimer.armed==t.wait && wired==1 && !bootPanel.nativeCB());
         rig.time+=t.late*1000000;rig.mdp[frame]+=t.edges;wakeTimer.fire();
-        assert(bootPanel.nativeCB() && adoptedRate==t.mhz && wakeTimer.armed==panel::delayMs(t.mhz,1));
+        assert(bootPanel.nativeCB() && wakeTimer.armed==panel::delayMs(t.mhz,1));
+        const unsigned nominal=(run141 || t.mhz==90103) ? 90u : t.mhz/1000u;
+        assert((adoptedRate+500u)/1000u==nominal);
+        if(run141) assert(adoptedRate==89999);
         dp3::observe(generation);
         rig.time+=t.ns;rig.mdp[frame]+=t.delta;
         dp3::observe(generation);
@@ -1005,8 +1018,9 @@ void replay140() {
         assert(!bootPanel.pendingCB());
         bootPanel.sample(s);
         assert(s.vig[0]==4 && s.cbMaps==1 && s.cbFlips==1 && !s.cbRestores && !s.cbReason && !s.cbFsr);
-        assert(!s.imports[0] && enables==writes);
-        printf("PASS seq3585 raster %u mHz: CTL fixture, identity, DP3 and VIG, cbMaps=1 cbFlips=1 cbFsr=0\n",t.mhz);
+        assert(!s.imports[0] && enables==writes && !s.cbReadback[3]);
+        printf("PASS %s raster %u mHz: synthetic CB, identity, DP3 and VIG, cbMaps=1 cbFlips=1 cbFsr=0\n",
+               run141?"seq3658":"seq3585",t.mhz);
         bootPanel.stop();rig.edge();wakeTimer.fire();clean();freshBoot();
         assert(surface.refs==1 && mem.refs==1);
     }
@@ -1023,7 +1037,23 @@ void replay140() {
     b.frame=UINT32_MAX;assert(panel::calibrate(a,b).status==Status::RateMismatch);
     b.frame=0;assert(panel::calibrate(a,b).status==Status::RateMismatch);
     assert(!panel::plausible(30,100000,90103) && !panel::plausible(3,100000,90103));
+    fixedCbBits=false; smmu[2][0]=smmu[2][4]=0;
     cbGranted=false;rig.mode(kTiming60);rig.mdp[counter]=3;rig.mdp[lineCount]=0;leafCleans=0;
+}
+void cbReadbackFailure() {
+    cbGranted=true;
+    smmu[0][10]=0x5522;
+    wrongPaSize=true;
+    activate();
+    wrongPaSize=false;
+    clean();
+    Sample s{};bootPanel.sample(s);
+    assert(cause()==Resource::NoDomain && s.cbReason==19 && !s.cbFlips && !s.cbFsr);
+    assert(s.vig[0]==2 && s.cbReadback[0]==0x10 && s.cbReadback[1]==0x38002 &&
+           s.cbReadback[2]==0x38003 && s.cbReadback[3]==0x38f17);
+    assert(!smmu[2][0]);
+    cbGranted=false;freshBoot();
+    puts("PASS CB4: active PASize mismatch survived release, no import or unverified DMA");
 }
 void directScanout() {
     cbGranted=true;
@@ -1048,7 +1078,7 @@ void directScanout() {
     rig.mdp[intfActive]=32;
     rig.edge();
     wakeTimer.fire();
-    assert(wired==1 && smmu[2][0]==0x61 && !bootPanel.nativeCB() && wakeTimer.armed==52);
+    assert(wired==1 && smmu[2][0]==0x67 && !bootPanel.nativeCB() && wakeTimer.armed==52);
     for(unsigned i=0;i<3;++i) rig.edge();
     wakeTimer.fire();
     assert(bootPanel.nativeCB() && phase()==Resource::Native && !Queue::attached());
@@ -1196,7 +1226,8 @@ int main(int argc,char **argv) {
         return 0;
     }
     counterHandoff();
-    replay140();
+    replayFirmware();
+    cbReadbackFailure();
     directScanout();
     settledBoot();
     nativeAdmissionEdge();

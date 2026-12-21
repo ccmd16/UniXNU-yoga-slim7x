@@ -15,12 +15,12 @@ Native **macOS 27.3 (`26C5035r`, arm64e, EL1 4 KiB XNU)** bring-up repository fo
 
 ## Current evidence
 
-[Run #140](docs/yoga-140-review.md) measured 90.103 Hz on the inherited
-INTF5 raster. The old rate check stopped before CTL inspection and CB4.
-The [DP3 owner](docs/yoga-dpu-dp3.md) now follows the measured cadence.
-The X1-85 compiler adapter corrects partial-group imageblock copy strides.
-The link to the Search artifacts still needs a panel comparison.
-Post-#140 changes — Hardware: NOT RUN.
+[Run #141](docs/yoga-141-review.md) measured live INTF5 timing and adopted
+both firmware VIGs. CB4 register verification failed before the first map.
+The [display owner](docs/yoga-dpu-dp3.md) now checks effective translation
+fields and reports the first mismatch. The X1-85 WindowServer adapter
+selects the multipass backdrop path for a Search artifact comparison.
+Post-#141 changes — Hardware: NOT RUN.
 
 [Yoga #130 review, upstream choices and offline reproduction](docs/yoga-130-review.md)
 covers the external-root desktop, lost keyboard releases, XR10 corruption and the remaining MDSS handoff.

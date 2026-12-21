@@ -204,18 +204,24 @@ inline Measurement measure(uint32_t hz, uint32_t frames, uint64_t elapsed) {
 // a 1020 ms sample can cross 45 or 128 edges at exactly 45 or 125 Hz.
 // Use the measured beam phase to resolve that one-frame ambiguity. Do
 // not round a genuinely out-of-range cadence up or down to the limit.
-inline Measurement calibrate(const Beam &a,const Beam &b) {
+inline Measurement calibrate(const Beam &a,const Beam &b,uint32_t *timerMilliHz=nullptr) {
     if(b.ns<=a.ns) return {Status::Clock,0,0,0};
     auto m=measure(b.hz,b.frame-a.frame,b.ns-a.ns);
+    if(timerMilliHz) *timerMilliHz=m.milliHz;
     const uint64_t lines=b.totalLines;
-    if(b.hz || m.status!=Status::RateMismatch || !m.milliHz || !lines ||
+    if(b.hz || !m.milliHz || !lines ||
        lines>UINT16_MAX || a.totalLines!=lines || a.line>=lines || b.line>=lines) return m;
     // measure() bounds frames to 251 and elapsed to 2 s. Even at 65535
     // lines the scaled numerator fits in a uint64_t.
     const auto scans=m.frames*lines+b.line-a.line;
     const auto interval=m.elapsedNs*lines;
     const auto refined=uint32_t((scans*1000000000000ull+interval/2)/interval);
-    if(supported(refined)) return {Status::Ready,refined,m.frames,m.elapsedNs};
+    // #141 crossed 91 edges plus 1715/1920 of a frame. Preserve the raw
+    // 89124 mHz diagnostic but use the beam phase before rounding to Hz.
+    if(supported(refined)) {
+        if(timerMilliHz) *timerMilliHz=refined;
+        if(m.status==Status::RateMismatch) return {Status::Ready,refined,m.frames,m.elapsedNs};
+    }
     return m;
 }
 } // namespace panel

@@ -40,7 +40,7 @@ GPU_BRINGUP = "NotStarted Map CX GMU CB0 SQE CP Submit Publish Published".split(
 GPU_METAL = "NotStarted Family Metaclass Allocate Attach RegisterRequested".split()
 METAL_MILESTONES = ("init_entered publish_marker_passed device_state_ready device_returned "
                     "apple4_reported imageblock_encoded partial_x partial_y parallel_slice "
-                    "parallel_partial_x parallel_partial_y blur_parallel_partial_y").split()
+                    "parallel_partial_x parallel_partial_y blur_parallel_partial_y apple4_suppressed").split()
 
 # YogaBootLog.cpp checkpoint. Unknown fields are deliberately discarded.
 SIZES = {
@@ -56,6 +56,7 @@ SIZES = {
     "ykb_sync": (16,)*4, "ypoll_us": (24, 24, 16), "ytp_evt": (8, 8, 16, 16, 16),
     "fb_mdss": (8,)*4, "fb_flip": (32,)*5, "fb_dp3": (32,)*5,
     "fb_cb4": (32, 32, 32, 32, 32, 64),
+    "fb_cb_readback": (32,)*4,
     "fb_timing": (32,)*13,
     "fb_intf5": (32,)*9, "fb_vig": (32,)*6, "fb_src": (32, 32), "fb_import": (32, 32), "fb_repeat": (32,),
     "fb_gate": (32,), "fb_clk": (32, 32), "xr10_retry": (32,)*3,
@@ -307,6 +308,8 @@ def display(row):
                         "restore_observed" if cb["cbRestores"] else
                         "zero_copy_observed" if cb["cbMaps"] and cb["cbFlips"] else
                         "mapped_only" if cb["cbMaps"] else "no_latch" if not cb["cbFlips"] else None)
+        if "fb_cb_readback" in row and row["fb_cb_readback"][3]:
+            cb["readback"] = named(row["fb_cb_readback"], "offset expected actual mask")
         result["cb4"] = cb
         if "fb_repeat" in row:
             cb["repeats"] = row["fb_repeat"]

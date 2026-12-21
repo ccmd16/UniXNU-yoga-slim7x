@@ -51,8 +51,10 @@ alone cannot qualify a frame. See [the #139 analysis](yoga-139-review.md).
 3. After the second sample proceed immediately to attach under that same
    owner. The boot hook stays frozen. For the paired CB4 owner,
    [the workloop](../package/yoga-display/YogaMeasuredVsync.inc) updates
-   the running timer and slot 301 after the identity scans, without
-   programming panel timing. On cancellation or grant loss before attach, discard the
+   the running timer and slot 301 after the identity scans. The integer
+   software rate uses the beam phase at both endpoints. The original
+   frame-count estimate remains visible in `fb_intf5` for in-range samples.
+   Panel timing is unchanged. On cancellation or grant loss before attach, discard the
    result via `resetWhileStopped`. After attach, quiesce consumers and
    stop the upstream timer before resetting. The adapter retains no mappings,
    provider pointers or lease handles.
