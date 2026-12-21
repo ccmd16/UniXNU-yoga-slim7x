@@ -70,7 +70,7 @@ with tempfile.TemporaryDirectory(prefix="yoga-dp3-") as temp:
     consumer.write_text(consumer_source())
     for path in (src, hamoa, platform):
         run(*test, path, consumer, "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-o", app)
-        scenarios = [(), ("--route-loss",), ("--mode-loss",)] if path == platform else [()]
+        scenarios = [(), ("--route-loss",), ("--mode-loss",), ("--stream-loss",)] if path == platform else [()]
         for args in scenarios:
             run(app, *args)
         run(*test, path, consumer, "--target=aarch64-linux-gnu", "-static", "-o", app)

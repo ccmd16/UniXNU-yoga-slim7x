@@ -18,7 +18,8 @@ with tempfile.TemporaryDirectory() as temp:
     root = Path(temp)
     for sub in ('cpp/pm4-a740', 'cpp/air-to-nir/include', 'schema/include'):
         shutil.copytree(source/sub, root/sub)
-    for path in ('cpp/air-to-nir/src/air_to_nir_cabi.cpp', 'schema/rust/src/resource.rs',
+    for path in ('cpp/air-to-nir/src/air_to_nir_cabi.cpp', 'cpp/air-to-nir/src/ir3_pipeline.cpp',
+                 'schema/rust/src/resource.rs',
                  'rust/native-metal-v2-ffi/src/lib.rs', 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm'):
         (root/path).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source/path, root/path)

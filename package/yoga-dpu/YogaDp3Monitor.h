@@ -23,6 +23,7 @@ struct History {
         report = {uint32_t(status), 0, 0, 0, gaps + (gaps != UINT32_MAX)};
     }
     void accept(const Beam &b, uint32_t generation) {
+        if (!b.hz) return discard(Status::Waiting); // calibration still owns this interval
         if (report.samples && (displayGeneration != generation ||
             ownerGeneration != b.generation || hz != b.hz || !timing.same(b.timing)))
             discard(Status::Revoked);

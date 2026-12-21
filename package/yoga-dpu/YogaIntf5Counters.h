@@ -27,7 +27,8 @@ struct Intf5Counters {
 
     // Some firmware leaves EN low even though the counters are live.
     // A changing line is a hint. Require a real frame edge before using
-    // a non-echoing counter and then measure the full 60 Hz interval.
+    // a non-echoing counter and then measure a full calibration interval.
+    static constexpr unsigned probeMs=panel::delayMs(panel::kMinMilliHz,1)+1;
     Status later(Step next,unsigned ms) {
         step=next;
         delayMs=ms;
@@ -63,7 +64,7 @@ struct Intf5Counters {
         if(step==Inspect) {
             if(!polls && (echo || (actions&LineMoved))) {
                 polls=1;
-                return later(Inspect,20);
+                return later(Inspect,probeMs);
             }
             if(!echo) {
                 if(direct) {
@@ -82,7 +83,7 @@ struct Intf5Counters {
         }
         if(step==Settle && !polls) {
             polls=1;
-            return later(Settle,20);
+            return later(Settle,probeMs);
         }
         if(step==Drain || !direct) return Status::CountersOff;
 
@@ -100,7 +101,7 @@ struct Intf5Counters {
         b.barrier();
         actions|=Flushed;
         polls=0;
-        return later(Drain,20);
+        return later(Drain,probeMs);
     }
 };
 } // namespace yoga::dpu::hamoa

@@ -16,7 +16,8 @@ struct Grant {
     uint32_t intf;
     bool len8ac2, linkActive, clocksHeld;
     bool countersMoving=false; // direct hardware observation by this epoch's board owner
-    bool firmware60=false; // inherited target, never evidence of a measured rate
+    bool firmwareMode=false;
+    uint32_t measuredHz=0; // only populated after this epoch's calibration
 };
 struct Owner {
     void *ctx;
@@ -36,6 +37,20 @@ struct Measurement {
     uint64_t elapsedNs;
 };
 namespace panel {
+constexpr uint32_t kMinMilliHz=45000, kMaxMilliHz=125000;
+constexpr bool supported(uint32_t milliHz) {
+    return milliHz>=kMinMilliHz && milliHz<=kMaxMilliHz;
+}
+// Elapsed time never proves an edge. Bound observed deltas using the
+// measured clock, allowing two frames for phase, timer and sampling skew.
+inline bool plausible(uint32_t frames,uint64_t us,uint32_t milliHz) {
+    if(!supported(milliHz) || us>2000000) return false;
+    const uint64_t expected=us*milliHz, actual=uint64_t(frames)*1000000000ull;
+    return actual<=expected+2000000000ull && expected<=actual+2000000000ull;
+}
+constexpr unsigned delayMs(uint32_t milliHz,unsigned frames) {
+    return (frames*1000000u+milliHz-1)/milliHz;
+}
 // Compare the two live samples to each other. The firmware owns all porch,
 // pulse, fetch and clock programming. No EDID mode table is used here.
 struct Timing {
@@ -66,14 +81,14 @@ struct Timing {
                start == t.start && end == t.end && linkTotal == t.linkTotal &&
                linkStart == t.linkStart && active == t.active;
     }
-    // A separate, clock-supplying owner may also observe a 90 Hz mode.
-    // Firmware scanout accepts only measured 60 Hz, regardless of blanking.
+    // Zero is an uncalibrated boot owner. Never infer a pixel clock from
+    // the porch geometry or the WindowServer software timer.
     uint32_t target(const Grant &g) const {
-        if (g.firmware60) return 60;
+        if (g.firmwareMode && !g.pixelHz) return g.measuredHz;
         const uint64_t pixels = uint64_t(linkTotal >> 16) * (linkTotal & 65535u);
         if (!pixels) return 0;
         const auto hz = (g.pixelHz + pixels / 2) / pixels;
-        return hz == 60 || hz == 90 ? uint32_t(hz) : 0;
+        return hz>=kMinMilliHz/1000 && hz<=kMaxMilliHz/1000 ? uint32_t(hz) : 0;
     }
 };
 } // namespace panel
@@ -104,7 +119,7 @@ inline Beam first;
 inline bool valid(const Grant &g) {
     return g.generation && g.len8ac2 && g.linkActive && g.clocksHeld &&
            g.intf == 5 && g.width == 2944 && g.height == 1840 &&
-           g.stride == 11776 && (g.firmware60 || g.pixelHz) &&
+           g.stride == 11776 && (g.firmwareMode || g.pixelHz) &&
            g.mdpBytes >= kMdpSpan && g.edpBytes >= kEdpSpan;
 }
 
@@ -156,7 +171,7 @@ inline Status capture(const Owner &owner, const Grant &g, Beam &out) {
     if (frame != endFrame || !timing.same(again)) return Status::Unstable;
     if (!timing.panelActive()) return Status::Fingerprint;
     const auto hz = timing.target(g);
-    if (!hz) return Status::RateMismatch;
+    if (!hz && (!g.firmwareMode || g.pixelHz)) return Status::RateMismatch;
     const auto total = timing.lines();
     if (line >= total) return Status::Unstable;
     // A wrapped or undocumented active start cannot attest vblank. Frame
@@ -177,12 +192,31 @@ inline Measurement discard(Status s) {
 inline Measurement measure(uint32_t hz, uint32_t frames, uint64_t elapsed) {
     if (elapsed < kSecond) return {Status::TooEarly, 0, 0, elapsed};
     if (elapsed > 2 * kSecond) return {Status::Expired, 0, 0, elapsed};
-    if (!frames || frames > 181) return {Status::RateMismatch, 0, frames, elapsed};
+    if (!frames || frames > 2*kMaxMilliHz/1000+1) return {Status::RateMismatch, 0, frames, elapsed};
     const auto mhz = uint32_t((1000000000000ull * frames + elapsed / 2) / elapsed);
     const auto target = hz * 1000u;
     // Integer frame quantization plus at most 1 ms of read skew.
-    const bool valid = mhz + 1200u >= target && mhz <= target + 1200u;
+    const bool valid = hz ? (mhz + 1200u >= target && mhz <= target + 1200u) : supported(mhz);
     return {valid ? Status::Ready : Status::RateMismatch, mhz, frames, elapsed};
+}
+
+// Call only for a stable, bracketed pair from one epoch. Near a limit,
+// a 1020 ms sample can cross 45 or 128 edges at exactly 45 or 125 Hz.
+// Use the measured beam phase to resolve that one-frame ambiguity. Do
+// not round a genuinely out-of-range cadence up or down to the limit.
+inline Measurement calibrate(const Beam &a,const Beam &b) {
+    if(b.ns<=a.ns) return {Status::Clock,0,0,0};
+    auto m=measure(b.hz,b.frame-a.frame,b.ns-a.ns);
+    const uint64_t lines=b.totalLines;
+    if(b.hz || m.status!=Status::RateMismatch || !m.milliHz || !lines ||
+       lines>UINT16_MAX || a.totalLines!=lines || a.line>=lines || b.line>=lines) return m;
+    // measure() bounds frames to 251 and elapsed to 2 s. Even at 65535
+    // lines the scaled numerator fits in a uint64_t.
+    const auto scans=m.frames*lines+b.line-a.line;
+    const auto interval=m.elapsedNs*lines;
+    const auto refined=uint32_t((scans*1000000000000ull+interval/2)/interval);
+    if(supported(refined)) return {Status::Ready,refined,m.frames,m.elapsedNs};
+    return m;
 }
 } // namespace panel
 
@@ -240,13 +274,14 @@ inline Measurement sampleForStart(const Owner &owner) {
         return {Status::First, 0, 0, 0};
     }
     if (current.ns <= first.ns) return discard(Status::Clock);
-    const auto m = measure(current.hz, current.frame - first.frame, current.ns - first.ns);
+    const auto m = calibrate(first,current);
     if (m.status == Status::TooEarly) return m;
     if (m.status == Status::Expired) return discard(m.status);
     first = {};
     if (m.status != Status::Ready) return m;
     uint32_t empty = kBound;
-    if (!__atomic_compare_exchange_n(&choice, &empty, kBound | current.hz, false,
+    const auto hz=current.hz ? current.hz : (m.milliHz+500u)/1000u;
+    if (!__atomic_compare_exchange_n(&choice, &empty, kBound | hz, false,
                                      __ATOMIC_RELEASE, __ATOMIC_RELAXED))
         return discard(Status::AlreadyStarted);
     return m;

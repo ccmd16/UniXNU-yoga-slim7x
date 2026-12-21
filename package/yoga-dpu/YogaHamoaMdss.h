@@ -15,6 +15,7 @@ class IOMemoryMap;
 namespace yoga::dpu::hamoa {
 // Lifecycle entry points in YogaDisplay.cpp, called on the display gate.
 bool modeHeld();
+void followPanelRate(IOService *,uint32_t milliHz);
 enum class Direct : uint8_t { Gop, Visible, Retry, Blocked, Pending };
 #if defined(YOGA_DISPLAY_LINK)
 bool cb4Active();
@@ -77,6 +78,9 @@ struct Platform {
     bool (*prepareBoot)(void *,uint64_t epoch,uint32_t active)=nullptr;
     // A failed timing or boot-plane probe precedes DP3 registration.
     void (*probeRejected)(void *,Status)=nullptr;
+    // Queried only under the current pin, including after calibration
+    // when the direct presenter keeps its original DP3 registration.
+    uint32_t (*measuredHz)(void *)=nullptr;
 };
 
 // SDK constants are supplied by the IOKit caller. The three IOMemoryMaps
@@ -186,7 +190,7 @@ class Provider final {
                 if (id != p.board.display || p.enter(Use::Observe,0) != Enter::Held) return false;
                 *out = {id,p.nextToken,p.board.epoch,kMdpBytes,kAhbBytes,kLinkBytes,
                         2944,1840,kPitch,p.board.pixelHz,5,3,true,true,true,true,p.board.countersMoving,
-                        bool(p.board.held & FirmwareMode)};
+                        bool(p.board.held & FirmwareMode),p.measuredHz()};
                 return true;
             },
             readTiming, now,
@@ -197,6 +201,9 @@ class Provider final {
             }};
     }
 
+    uint32_t measuredHz() const {
+        return owner.measuredHz ? owner.measuredHz(owner.ctx) : 0;
+    }
     // Reuse the same bracketed timing validation under our existing pin.
     Status beam(Beam &b) {
         const Owner o{this,nullptr,
@@ -206,7 +213,7 @@ class Provider final {
                 return dp3::decode(win,off,w) && readTiming(ctx,p.nextToken,epoch,w,out);
             },now,nullptr};
         const Grant g{board.epoch,panel::kMdpSpan,panel::kEdpSpan,2944,1840,kPitch,board.pixelHz,5,true,true,true,board.countersMoving,
-                      bool(board.held & FirmwareMode)};
+                      bool(board.held & FirmwareMode),measuredHz()};
         return panel::capture(o,g,b);
     }
     bool read(uint32_t off,uint32_t &out) const {
@@ -363,6 +370,7 @@ public:
             // old plane checks. A failed read or layout mismatch is terminal.
             for (unsigned attempt=0; attempt<2; ++attempt) {
                 Status result = mapped ? beam(probe) : Status::BadGrant;
+                if(result==Status::Ready && flip && !probe.hz) result=Status::RateMismatch;
                 if (result==Status::Ready && flip) {
                     uint32_t after=0;
                     if (!is(kCtlFlush,0) || !planes(b.boot.iova) || !read(kFrame,after)) break;

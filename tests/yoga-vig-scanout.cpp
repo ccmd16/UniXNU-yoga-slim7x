@@ -21,6 +21,7 @@ struct Bus {
     std::map<uint32_t,uint32_t> words;
     std::vector<uint32_t> writes;
     unsigned barriers{}, failBarrier{}, failWrite{}, checks{}, failCheck{}, ticks{};
+    uint64_t elapsedUs{};
     uint32_t mask{}, stuck{}, badRead{}, corrupt{}, failLayout{};
     bool lost{}, clockStopped{}, crossDuringStore{};
     Bus() {
@@ -42,6 +43,7 @@ struct Bus {
         }
     }
     void resetTrace(){
+        elapsedUs+=1000ull*ticks; // reset trace counters, keep the bus clock monotonic
         barriers=failBarrier=failWrite=checks=failCheck=ticks=mask=stuck=badRead=corrupt=failLayout=0;
         lost=clockStopped=false;
         writes.clear();
@@ -76,7 +78,9 @@ struct Bus {
     // by failing the next transaction after that barrier.
     void barrier(){if(++barriers==failBarrier) lost=true;}
     bool healthy(){return ++checks!=failCheck;}
-    uint64_t us() const{return clockStopped?0:1000ull*ticks;}
+    uint32_t rate=60000;
+    uint32_t cadenceMilliHz() const{return rate;}
+    uint64_t us() const{return elapsedUs+(clockStopped?0:1000ull*ticks);}
     void advance(){
         assert(mask && barriers==2 && ticks<130);
         ++ticks;
@@ -416,6 +420,13 @@ static void faults(){
 }
 
 int main(){
+    for(bool drain:{false,true}) {
+        Bus b; VigScanout s{};
+        b.rate=90103;b.words[frame]=1946;
+        assert(s.adopt(b,gop)==Result::Ready && s.present(b,slot[0],true,ready)==Result::Pending);
+        b.words[ctl]=0;b.words[frame]=0;b.ticks=12;
+        assert(s.poll(b,drain)==Result::Fault && s.pending.mask && s.dirty);
+    }
     preflight();
     inherited();
     splitAndEdge();

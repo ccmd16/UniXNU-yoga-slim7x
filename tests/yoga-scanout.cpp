@@ -91,6 +91,22 @@ struct Display:IOService {
         ++errors;
     }
 #include "../yoga-display/YogaNativeFlip.inc"
+    Timer refresh, *vsyncTimer=&refresh;
+    bool vsyncArmed=true,gated=true,publish=true;
+    unsigned vsyncHz=60,updates=0;
+    uint64_t vsyncInterval=16666666, vsyncPllAnchor=1, measuredPeriod=1, lastConfirmedLatchAbs=1;
+    struct Period {void reset(){}} periodEst;
+    bool inGate(){return gated;}
+    void nanoseconds_to_absolutetime(uint64_t n,uint64_t *out){*out=n;}
+    bool native_legacy_set_refresh_properties(void *owner){
+        assert(owner==this && !vsyncArmed && !refresh.armed && vsyncHz==yogaMeasuredHz);
+        return publish;
+    }
+    void native_legacy_vsync_observed(unsigned event,unsigned hz){
+        assert(event==(publish?6u:7u) && hz==vsyncHz);++updates;
+    }
+    void armVsync(){vsyncArmed=refresh.armed=true;}
+#include "../yoga-display/YogaMeasuredVsync.inc"
     void tick() {
         assert((timer.armed!=drain.armed) && transferred && yogaRequest);
         clock+=500;
@@ -490,6 +506,23 @@ void invalid(unsigned which) {
 }
 }
 int main() {
+    {
+        Display d;
+        d.refresh.armed=true;
+        d.gated=false;d.yogaFollowRate(90103);d.gated=true;
+        for(auto bad:{0u,44999u,125001u}) d.yogaFollowRate(bad);
+        assert(!d.updates && d.vsyncHz==60);
+        d.yogaFollowRate(90103);d.yogaFollowRate(90103);
+        assert(d.updates==1 && d.refresh.armed && d.vsyncArmed && d.vsyncHz==90);
+        assert(d.vsyncInterval==11111111 && !d.measuredPeriod && !d.vsyncPllAnchor);
+        d.yogaFollowRate(45000);assert(d.vsyncHz==45 && d.vsyncInterval==22222222);
+        d.yogaFollowRate(125000);assert(d.vsyncHz==125 && d.vsyncInterval==8000000);
+        d.yogaFollowRate(59804);assert(d.vsyncHz==60 && d.vsyncInterval==16666666);
+        d.publish=false;d.yogaFollowRate(90103);
+        assert(d.updates==5 && d.yogaRetryRefresh && d.vsyncHz==90 && d.vsyncArmed);
+        d.publish=true;d.yogaFollowRate(90103);d.yogaFollowRate(90103);
+        assert(d.updates==6 && !d.yogaRetryRefresh);
+    }
     {
         Display d;
         cbWaiting=true;

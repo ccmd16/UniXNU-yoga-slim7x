@@ -242,7 +242,7 @@ class DpuSmmu final {
         if(!flush() || !status() || !wr(0,enabled)) return false;
         barrier();
         if(!eq(0,enabled)) return false;
-        // HamoaPanel defers the first import for three measured 60 Hz
+        // HamoaPanel defers the first import for three measured firmware
         // scans. Keep the identity GOP visible without spinning the gate.
         return sameRoute() && eq(0,enabled);
     }
@@ -366,11 +366,19 @@ public:
         (void)close();
         return false;
     }
-    bool poll() {
-        if(!ready() || !owner() || !status() || !eq(0,enabled)) return false;
+    bool translationOwned() {
+        // A latched FSR still permits a controlled restore. A foreign stream
+        // or replacement translation table does not.
+        return live && sameRoute() && installedContext();
+    }
+    bool installedContext() {
+        if(!eq(0,enabled)) return false;
         for(unsigned i=0;i<count;++i)
             if(!eq(fields[i],installed[i])) return false;
         return true;
+    }
+    bool poll() {
+        return ready() && owner() && status() && installedContext();
     }
     bool stage(IOMemoryDescriptor *mem,uint64_t offset,uint64_t length,uint32_t &iova) {
         iova=0;

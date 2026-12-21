@@ -72,7 +72,7 @@ The eDP profile records Vsync status for diagnostics. Running DP3 link,
 interface and pixel clocks may rely on shared votes. During CB4 operation
 the DP3 observer shares the owner's MDP mapping through a restricted read
 interface and has no queue ticket. An asynchronous 1020 ms observation
-requires an advancing frame counter within 1.2 Hz of 60 Hz. The vertical
+requires advancing frames and a measured cadence in 45–125 Hz. The vertical
 total must agree with DP3, allowing a fractional final line. The MDP
 clock count per line may differ from the DP3 link width. The owner logs
 TIMING_ENGINE_EN independently of the live INTF_STATUS bit. The paired
@@ -86,7 +86,8 @@ The `mdss-smmu-cb4` property supplies a writable window for CB4 only.
 [YogaDpuSmmu](../package/yoga-dpu/YogaDpuSmmu.h) checks the live stage-1
 routing for SID 0x1c00 and for 0x1c02 when present. It saves the context,
 keeps the boot raster identity mapped and starts four 32 MiB import slots
-at 0x10000000. Only 60 Hz timing qualifies. Each new slot updates up to
+at 0x10000000. At least three measured edges must follow the CB4 switch.
+The first timer covers three periods rounded up plus 1 ms. Each new slot updates up to
 eleven leaf pages for the 2944 × 1840 plane, with L2 and TLB synchronization.
 An active hit rechecks format, producer and scanout state.
 
@@ -139,8 +140,9 @@ A logical display blank parks the session only after a confirmed firmware
 latch. Logical wake must still belong to the same primary console and pass
 the acquisition, timing and memory checks in a new epoch. A machine halt,
 uncertain latch or owner withdrawal cannot use this path to reopen the
-display. The software display timer retains its configured rate. Observing
-a 90 Hz counter does not change the panel mode or compositor cadence.
+display. After the identity check the owner updates the software timer
+and refresh properties to the nearest measured Hz on the same workloop.
+The firmware mode is untouched. Check actual client pacing separately.
 
 ## Platform and board responsibilities
 

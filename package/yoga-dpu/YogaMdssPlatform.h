@@ -200,7 +200,8 @@ class HamoaPanel final {
     }
     Result returnGop() {
         if(!vig.valid) return Result::Visible;
-        if(!clocked() || !validGop(console,firmware) || !currentCBPath()) return Result::Fault;
+        if(!clocked() || !validGop(console,firmware) || !currentCBPath() ||
+           (smmu.held() && !smmu.translationOwned())) return Result::Fault;
         const bool moved=vig.dirty || vig.front!=vig.boot;
         const auto result=vig.restore(*this);
         if(moved) publishVig(result==Result::Visible?5u:3u);
@@ -379,6 +380,9 @@ class HamoaPanel final {
                 auto &s=*static_cast<HamoaPanel *>(ctx);
                 if(status==Status::ReadFailed) s.probeReadDenied=true;
                 s.timingIssue(status);
+            },
+            [](void *ctx) {
+                return (static_cast<HamoaPanel *>(ctx)->measuredRate+500u)/1000u;
             }};
     }
     static bool begin(void *arg,uint64_t epoch,unsigned slot) {
@@ -628,23 +632,26 @@ class HamoaPanel final {
             if(!rd(VigScanout::frame,checkFrame)) {counterFailure(Status::ReadFailed);return;}
             checkUs=us();
             checking=true;
-            if(timer->setTimeoutMS(52)!=kIOReturnSuccess) refuse(Resource::NoTimer);
+            if(timer->setTimeoutMS(panel::delayMs(measuredRate,3)+1)!=kIOReturnSuccess)
+                refuse(Resource::NoTimer);
             return;
         }
         // Observe the first three scans of the identity mapping without
         // blocking the workloop. Do not expose a new IOVA until verified.
         uint32_t frame=0;
-        if(!smmu.poll()) {refuse(Resource::NoDomain);return;}
+        if(!smmu.poll() || !smmu.translationOwned()) {refuse(Resource::NoDomain);return;}
         if(!rd(VigScanout::frame,frame)) {counterFailure(Status::ReadFailed);return;}
         const auto now=us();
-        if(now<checkUs || frame-checkFrame<3 || frame-checkFrame>2+(now-checkUs)/16000) {
+        if(now<checkUs || frame-checkFrame<3 ||
+           !panel::plausible(frame-checkFrame,now-checkUs,measuredRate)) {
             counterFailure(Status::RateMismatch,measuredRate);return;
         }
-        if(timer->setTimeoutMS(16)!=kIOReturnSuccess) {refuse(Resource::NoTimer);return;}
+        if(timer->setTimeoutMS(panel::delayMs(measuredRate,1))!=kIOReturnSuccess) {refuse(Resource::NoTimer);return;}
         attempt=0;
         checking=false;
         direct=true;
         report(Resource::Native);
+        followPanelRate(display,measuredRate);
     }
     void calibrate() {
         Beam last{};
@@ -663,14 +670,13 @@ class HamoaPanel final {
             counterFailure(Status::Unstable);return;
         }
         if(last.hz!=baseline.hz) {counterFailure(Status::RateMismatch);return;}
-        if(last.ns<=baseline.ns) {counterFailure(Status::Clock);return;}
-        const auto rate=panel::measure(last.hz,last.frame-baseline.frame,last.ns-baseline.ns);
+        const auto rate=panel::calibrate(baseline,last);
         if(rate.status!=Status::Ready) {counterFailure(rate.status,rate.milliHz);return;}
         measuredRate=rate.milliHz;
         publishIntf(Intf5Counters::Measured,measuredRate);
         baseline={};
         if(grant.directObserver) {
-            if(last.hz!=60 || !clocked() || !firmwareCurrent(console) || !validGop(console,firmware)) {
+            if(!clocked() || !firmwareCurrent(console) || !validGop(console,firmware)) {
                 refuse(Resource::WrongDisplay);return;
             }
             adopting=true;
@@ -839,6 +845,9 @@ class HamoaPanel final {
         const bool restoring=returning;
         const auto result=restoring?returnGop():vig.poll(*this);
         if(result==Result::Visible && !restoring) {
+            // The stream may have been rerouted after submission. Check at
+            // retirement, not on every 500 us poll of a pending CTL flush.
+            if(!smmu.translationOwned()) return Result::Fault;
             acceptSurface();
             newLatch=true;
             publishVig(4);
@@ -854,7 +863,7 @@ class HamoaPanel final {
         if(adopting || checking) {startCB();return;}
         if(direct) {
             if(!clocked() || progressCB()==Result::Fault) refuse(Resource::NoDomain);
-            else if(timer->setTimeoutMS(16)!=kIOReturnSuccess) refuse(Resource::NoTimer);
+            else if(timer->setTimeoutMS(panel::delayMs(measuredRate,1))!=kIOReturnSuccess) refuse(Resource::NoTimer);
             return;
         }
         if(connected) {if(baseline.generation) calibrate();return;}
@@ -986,6 +995,7 @@ public:
         absolutetime_to_nanoseconds(mach_absolute_time(),&ns);
         return ns/1000;
     }
+    uint32_t cadenceMilliHz() const {return measuredRate;}
     bool healthy() {return !revoked() && smmu.poll() && currentCBPath();}
     bool nativeCB() const {return direct && loop && loop->inGate() && !stopping() && !revoked();}
     bool pendingCB() {

@@ -160,6 +160,95 @@ def patch_yoga_sampler(objc: Path) -> None:
             : nm_v2_map_sampler_border(descriptor.borderColor);''')
 
 
+def patch_yoga_imageblock(nm: Path) -> None:
+    """Use active lanes for parallel slice writes in a partial X1-85 group."""
+    air = nm / 'cpp/air-to-nir/src'
+    ir = air / 'ir3_pipeline.cpp'
+    replace_once(ir, 'bool parallelize_single_lane_imageblock_writes(nir_shader *nir) {',
+                 'bool parallelize_single_lane_imageblock_writes(nir_shader *nir, uint32_t chip_id) {')
+    # Carry one reflection bit to the dispatch observer, including on an AIR
+    # cache hit. It never becomes a PM4 flag or changes the reflection size.
+    header = air.parent / 'include/air_to_nir/air_to_nir_cabi.h'
+    anchor = '    NM_AIR_REFL_CS_WGS_LOOP        = 1u << 28,'
+    replace_once(header, anchor, '    NM_AIR_REFL_YOGA_SLICE         = 1u << 29,\n' + anchor)
+    replace_once(ir, 'bool *out_used_shfl_deriv = nullptr) {',
+                 'bool *out_used_shfl_deriv = nullptr, bool *yoga_slice = nullptr) {')
+    replace_once(ir, 'if (parallelize_single_lane_imageblock_writes(nir)) {',
+                 '''if (parallelize_single_lane_imageblock_writes(nir, chip_id)) {
+            if (yoga_slice && chip_id == NM_AIR_CHIP_ADRENO_X185) *yoga_slice = true;''')
+    replace_once(ir, '    bool used_shfl_deriv = false;',
+                 '    bool yoga_slice = false;\n    bool used_shfl_deriv = false;')
+    replace_once(ir, 'chip_id, &used_shfl_deriv)) {', 'chip_id, &used_shfl_deriv, &yoga_slice)) {')
+    replace_once(ir, '    refl.idiv_ubo_count = ubo_div_refl.idiv_ubo_count;',
+                 '''    if (yoga_slice) refl.flags |= NM_AIR_REFL_YOGA_SLICE;
+    refl.idiv_ubo_count = ubo_div_refl.idiv_ubo_count;''')
+    # dpWords[4:7] carries the exact dispatchThreads grid. ThreadPosInGrid
+    # and all other shaders must keep the nominal group size. Only the
+    # two cooperative copy loops distribute work among the active lanes.
+    anchor = '''            nir_def *wgs = nir_load_workgroup_size(&b);
+            nir_def *lid_x = nir_channel(&b, lid, 0);'''
+    replace_once(ir, anchor, '''            nir_def *wgs = nir_load_workgroup_size(&b);
+            if (chip_id == NM_AIR_CHIP_ADRENO_X185) {
+                nir_def *grid = nir_load_base_workgroup_id(&b, 32);
+                nir_def *start = nir_imul(&b, nir_load_workgroup_id(&b), wgs);
+                nir_def *remain = nir_isub(&b, grid, start);
+                // Uniform and indirect dispatches supply zero grid dimensions.
+                wgs = nir_bcsel(&b, nir_ult(&b, start, grid), nir_umin(&b, wgs, remain), wgs);
+            }
+            nir_def *lid_x = nir_channel(&b, lid, 0);''')
+    # Both the disk cache and the seed-pack lookup use this revision.
+    replace_once(air / 'air_to_nir_cabi.cpp', '    return sRev.c_str();',
+                 '    static const std::string yogaRev = sRev + "-yib1";\n    return yogaRev.c_str();')
+
+    objc = nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm'
+    anchor = '        if (r.flags & NM_AIR_REFL_CS_WGS_LOOP) fn->_shaderFlags |= 1u << 8;'
+    replace_once(objc, anchor, anchor + '''
+        if (r.flags & NM_AIR_REFL_YOGA_SLICE) fn->_shaderFlags |= 1u << 9;''')
+    # Report each condition just once per process using the existing
+    # diagnostic open. Never record shader names, pixels or GPU addresses.
+    anchor = 'static inline BOOL nm_v2_is_window_server_proc(void) {'
+    replace_once(objc, anchor, '''static void yoga_plugin_progress(io_service_t, uint32_t);
+static void yoga_ws_once(io_service_t port, uint32_t milestone) {
+    static uint32_t seen = 0;
+    const uint32_t bit = 1u << (milestone - 1u);
+    if (!port || (__atomic_load_n(&seen, __ATOMIC_RELAXED) & bit)) return;
+    if (!(__atomic_fetch_or(&seen, bit, __ATOMIC_RELAXED) & bit))
+        yoga_plugin_progress(port, milestone);
+}
+
+''' + anchor)
+    replace_once(objc, '            return sWsApple4;', '''            if (sWsApple4) {
+                NMV2DeviceState *st = nm_v2_state(self);
+                if (st) yoga_ws_once(st->_acceleratorPort, 5u);
+            }
+            return sWsApple4;''')
+    anchor = '''        if (needCsBindless) {
+            _csBindlessDirty = NO;
+            _csDirtyBufMask &= ~(uint32_t)((uint64_t)csReflBufMask << openClShift);'''
+    replace_once(objc, anchor, '''        if (_pipeline->_imageblockSampleBytes && nm_v2_is_window_server_proc()) {
+            NMV2DeviceState *st = _cmdBuf->_deviceState;
+            if (st) {
+                const auto port = st->_acceleratorPort;
+                yoga_ws_once(port, 6u);
+                const bool tailX = llx && llx < threadsPerThreadgroup.width && llx < _blockWidth;
+                const bool tailY = lly && lly < threadsPerThreadgroup.height && lly < _blockHeight;
+                if (tailX) yoga_ws_once(port, 7u);
+                if (tailY) yoga_ws_once(port, 8u);
+                if (_pipeline->_function && (_pipeline->_function->_shaderFlags & (1u << 9))) {
+                    yoga_ws_once(port, 9u);
+                    if (tailX) yoga_ws_once(port, 10u);
+                    if (tailY) {
+                        yoga_ws_once(port, 11u);
+                        const char *name = _pipeline->_function->_name.UTF8String;
+                        if (name && (strstr(name, "blur") || strstr(name, "Blur") || strstr(name, "backdrop")))
+                            yoga_ws_once(port, 12u);
+                    }
+                }
+            }
+        }
+''' + anchor)
+
+
 def patch_yoga_plugin_progress(objc: Path) -> None:
     """Record what ran in the actual NativeMetal accelerator initializer."""
     header = '@implementation NativeAdrenoMetalDevice\n\n'
@@ -437,6 +526,7 @@ def patch_nativemetal_for_x185(nm: Path) -> None:
     patch_yoga_handoff(nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm')
     patch_yoga_plugin_progress(nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm')
     patch_yoga_sampler(nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm')
+    patch_yoga_imageblock(nm)
     # Keep extended XR disabled: our BGR10A2 compatibility target is UNORM.
     # Select the A8 view only on the second plane of a verified b3a8 surface.
     replace_once(
@@ -758,6 +848,7 @@ def main():
         'driver': 'UniXNU/NativeMetal (NativeAdrenoMetalV2)',
         'nativemetal_commit': NATIVEMETAL_PIN['commit'],
         'heap_color_policy': 'upstream-gpu-ordered-alias-init',
+        'imageblock': 'x185-active-lane-stride-yib1',
         'presentation': 'yoga-gop-linear-no-ca-hooks',
         'mesa_compiler_commit': pins['mesa']['commit'],
         'chip_id': '0x43050c01',

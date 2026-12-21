@@ -38,7 +38,9 @@ INTF5 = "NotStarted Probe Write Verify Calibrate Ready NoProgress AccessFailed W
 VIG = "NotStarted Takeover Taken Submit Latch Restore LayoutError AccessFailed Timeout".split()
 GPU_BRINGUP = "NotStarted Map CX GMU CB0 SQE CP Submit Publish Published".split()
 GPU_METAL = "NotStarted Family Metaclass Allocate Attach RegisterRequested".split()
-METAL_MILESTONES = "init_entered publish_marker_passed device_state_ready device_returned".split()
+METAL_MILESTONES = ("init_entered publish_marker_passed device_state_ready device_returned "
+                    "apple4_reported imageblock_encoded partial_x partial_y parallel_slice "
+                    "parallel_partial_x parallel_partial_y blur_parallel_partial_y").split()
 
 # YogaBootLog.cpp checkpoint. Unknown fields are deliberately discarded.
 SIZES = {
@@ -276,6 +278,7 @@ def display(row):
     if "fb_timing" in row:
         t = named(row["fb_timing"], "te hs vs start end link_total link_start active ctl_intf ctl_fetch valid issue status")
         t["engine_on"] = bool(t["status"] & 1) if t["valid"] & 8 else None
+        t["ctl_sampled"] = bool(t["valid"] & 4)
         t["issue_name"] = label("None EngineOff Period Geometry Changed Route Fetch Access".split(), t["issue"])
         horizontal = t["hs"] >> 16
         if t["valid"] & 1 and horizontal and t["hs"] != 0xffffffff and t["vs"] != 0xffffffff:
@@ -309,6 +312,8 @@ def display(row):
             cb["repeats"] = row["fb_repeat"]
     if "fb_clk" in row:
         result["timer"] = named(row["fb_clk"], "configured_hz flags")
+        flags = result["timer"]["flags"]
+        result["timer"].update(refresh_published=bool(flags & 64), refresh_publish_failed=bool(flags & 128))
     if "xr10_retry" in row:
         result["retry"] = named(row["xr10_retry"], "baseline_retained damage_retained leading_changed")
     if "gpu_move" in row:

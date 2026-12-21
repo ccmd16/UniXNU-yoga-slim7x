@@ -34,11 +34,12 @@ def predicates(metal, gop, tmp):
     build = runpy.run_path(str(ROOT / "tools/build-yoga-gpu-addon-ci.py"))
     if build["NATIVEMETAL_PIN"]["commit"] != METAL:
         raise ValueError("review ordinary commit semantics against the new NativeMetal pin")
-    # Only the seven source inputs touched by the X1-85 adapter. Stage in
+    # Only the source inputs touched by the X1-85 adapter. Stage in
     # isolation so neither checkout needs to be writable.
     for rel in (OBJC, "schema/rust/src/resource.rs", "schema/include/native_metal/resource_contract.h",
                 "cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h", "cpp/air-to-nir/src/air_to_nir_cabi.cpp",
-                "cpp/pm4-a740/src/emitter.cpp", "rust/native-metal-v2-ffi/src/lib.rs"):
+                "cpp/air-to-nir/src/ir3_pipeline.cpp", "cpp/pm4-a740/src/emitter.cpp",
+                "rust/native-metal-v2-ffi/src/lib.rs"):
         source = (metal / rel).read_text(encoding="utf-8").encode()
         if rel == OBJC and hashlib.sha256(source).hexdigest() != OBJC_SHA256:
             raise ValueError("unexpected NativeMetal input; use the pristine pinned tree")

@@ -41,15 +41,18 @@ alone cannot qualify a frame. See [the #139 analysis](yoga-139-review.md).
 2. Call `sampleForStart` twice on the serialized owner workloop, 1–2 seconds
    apart during other startup work. It does no waiting. Within one sample
    the same frame must bracket both eight-word reads in at most 1 ms. Across
-   samples the generation and mode must agree. Frequency tolerance is
-   1,200 mHz for integer frame quantization and read skew. The owner must
+   samples the generation and mode must agree. The firmware owner accepts
+   a measured 45–125 Hz, with line phase resolving ambiguous limits.
+   With a known frequency, the tolerance is 1,200 mHz. The owner must
    bump the generation on a mode, power or mapping change. Independent
    `readBeam` calls can report a bracketed frame number, line, total lines,
    first active line and timestamp. Blanking is inferred from the observed
    line position. This is a snapshot without an IRQ or latch notification.
 3. After the second sample proceed immediately to attach under that same
-   owner. If evidence arrives late, keep the software setting for this
-   lifecycle. On cancellation or grant loss before attach, discard the
+   owner. The boot hook stays frozen. For the paired CB4 owner,
+   [the workloop](../package/yoga-display/YogaMeasuredVsync.inc) updates
+   the running timer and slot 301 after the identity scans, without
+   programming panel timing. On cancellation or grant loss before attach, discard the
    result via `resetWhileStopped`. After attach, quiesce consumers and
    stop the upstream timer before resetting. The adapter retains no mappings,
    provider pointers or lease handles.

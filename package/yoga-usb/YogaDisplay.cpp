@@ -147,7 +147,7 @@ void native_legacy_display_probe(void) {
           (unsigned)panel.v_height, (unsigned)panel.v_rowBytes);
 }
 
-// Stable across startVsync, property publication and refresh queries.
+// Stable startup value until the workloop adopts a measured CB4 cadence.
 // No direct controller access on a firmware-framebuffer-only handoff.
 unsigned native_legacy_refresh_hz(void) {
     unsigned hz=0;
@@ -463,7 +463,7 @@ void yoga_display_sample(yoga::DisplaySample *out)
 void native_legacy_retirement_observed(IOService *) { count(retired); }
 void native_legacy_gpu_fallback_observed(int) { count(faults); }
 void native_legacy_vsync_observed(unsigned event,unsigned hz) {
-    if(event<=5) __atomic_fetch_or(&clockFlags,1u<<event,__ATOMIC_RELAXED);
+    if(event<=7) __atomic_fetch_or(&clockFlags,1u<<event,__ATOMIC_RELAXED);
     __atomic_store_n(&clockHz,hz,__ATOMIC_RELAXED);
     if (event == 1) count(vsyncs);
     if (event == 3) count(missed);

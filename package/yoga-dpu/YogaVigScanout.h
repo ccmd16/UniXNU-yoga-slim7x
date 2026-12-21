@@ -5,6 +5,7 @@
 // Copyright (c) 2026 sqlsec and the Snapdragon Hackintosh contributors
 #pragma once
 #include <stdint.h>
+#include "YogaPanelClock.h"
 
 namespace yoga::dpu::hamoa {
 // Only the inherited, unscaled, linear dual VIG layout. No timing writes.
@@ -208,10 +209,10 @@ struct VigScanout {
         if((!draining && !pending.restoring && !b.healthy()) ||
            !read(b,flush,busy) || !read(b,frame,now)) return Result::Fault;
         if((busy&pending.mask) || now==pending.before) return wait(b);
-        // Account for late callbacks at 60 Hz. Unsigned frame subtraction
-        // admits the 32-bit wrap, but not a reset or impossible jump.
+        // Apply the same frame proof while draining. An unsigned wrap is
+        // valid, a reset must not retire a still-reachable DMA mapping.
         const auto stamp=b.us();
-        if(!draining && (stamp<started || now-pending.before>2+(stamp-started)/16000)) {
+        if(stamp<started || !panel::plausible(now-pending.before,stamp-started,b.cadenceMilliHz())) {
             reject(6,frame,pending.before+1,now);
             return Result::Fault;
         }

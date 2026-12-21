@@ -1,6 +1,6 @@
 # Yoga 83ED 内置键盘、图形渲染与屏幕输出
 
-[#139 复盘及测试判据](yoga-139-review.md) 记录了 23,262 次 TLMM 中断、0 次回退、WindowServer 提交与 INTF5 首拒。另见 [#137 日志说明](yoga-137-review.md)。下表为 #130 至 #135 的历史对照。#139 后的修改仅做离线验证。Hardware: NOT RUN。
+[#140 复盘及测试判据](yoga-140-review.md) 记录了 90.103 Hz 实测时序与零拷贝拒绝原因。[#139](yoga-139-review.md) 记录了 23,262 次 TLMM 中断、0 次回退。另见 [#137 日志说明](yoga-137-review.md)。下表为 #130 至 #135 的历史对照。#140 后的修改仅做离线验证。Hardware: NOT RUN。
 
 | 部分 | 原机已知现象 | 本次进入实际代码的改动 | 还缺哪一步 |
 | --- | --- | --- | --- |
@@ -29,7 +29,7 @@
 
 ## 显示资源与回退
 
-[板级资源层](../package/yoga-dpu/YogaMdssPlatform.h) 在主屏启动后使用同一工作循环接管 `/arm-io/yoga-mdss`。独占打开、供电、显示时钟以及 DP3 和 INTF5 双计数验证后，才能申请显示 DMA 资源。固件未启动 INTF5 帧行计数时，驱动先启用计数。视频模式下 Vsync 分支只做观测。固件的 eDP 模式保持 60 Hz。
+[板级资源层](../package/yoga-dpu/YogaMdssPlatform.h) 在主屏启动后使用同一工作循环接管 `/arm-io/yoga-mdss`。独占打开、供电、显示时钟以及 DP3 和 INTF5 双计数验证后，才能申请显示 DMA 资源。固件未启动 INTF5 帧行计数时，驱动先启用计数。视频模式下 Vsync 分支只做观测。沿用固件当前 eDP 模式，实测 45–125 Hz 才进入接管。
 
 带 `mdss-smmu-cb4` 授权的配置使用 [DpuSmmu](../package/yoga-dpu/YogaDpuSmmu.h) 校验固定的流绑定和 CB4 初始状态，保留固件上下文并建立供 DPU 读取的 IOSurface 页表。四个 32 MiB IOVA 窗口按需复用，槽位未命中时更新并同步对应页表和 TLB。当前槽位重提不再触发一次 GOP 全帧复制。
 

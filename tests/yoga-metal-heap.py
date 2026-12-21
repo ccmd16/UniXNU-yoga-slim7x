@@ -87,12 +87,48 @@ def exercise_samplers(root, patched, upstream):
     subprocess.run([*runner, app], check=True)
 
 
+def exercise_imageblock(root, patched, upstream):
+    air = Path('cpp/air-to-nir/src')
+    ir = (root/air/'ir3_pipeline.cpp').read_text()
+    assert ir.count('if (yoga_slice) refl.flags |= NM_AIR_REFL_YOGA_SLICE;') == 1
+    assert 'chip_id, &used_shfl_deriv, &yoga_slice)' in ir
+    assert 'sRev + "-yib1"' in (root/air/'air_to_nir_cabi.cpp').read_text()
+    assert 'put_lstr(buf, nm_air_compiler_revision());' in (source/air/'air_cache.cpp').read_text()
+    assert 'fn->_shaderFlags |= 1u << 9;' in patched
+    assert 'dpWords[5] = (uint32_t)nonUniformThreads.height;' in patched
+    assert 'dpWords[9] = (uint32_t)threadsPerThreadgroup.height;' in patched
+    assert 'if (region) extent=nir_umin' in (source/air/'air_imageblock.inc').read_text()
+    assert 'SP_CS_NDRANGE_7(' in (source/'cpp/pm4-a740/src/emitter.cpp').read_text()
+    for filename, text in [('before', (source/air/'ir3_pipeline.cpp').read_text()), ('after', ir)]:
+        start = text.index('nir_def *wgs = nir_load_workgroup_size(&b);',
+                           text.index('for (auto &cand : candidates)'))
+        end = text.index('nir_def *lid_x', start)
+        (root/(filename+'.inc')).write_text(text[start:end])
+        for axis in 'xy':
+            assert f'{axis}_axis.step_const_idx].src, wgs_{axis});' in text[end:]
+    start = patched.index('static void yoga_plugin_progress(io_service_t, uint32_t);')
+    (root/'progress.inc').write_text(patched[start:patched.index('static inline BOOL nm_v2_is_window_server_proc', start)])
+    start = patched.index('if (_pipeline->_imageblockSampleBytes && nm_v2_is_window_server_proc())')
+    assert patched.rindex('if (drc != NM_V2_OK)', 0, start) > patched.index('const int32_t drc = nm_v2_batch_commit_compute_bundle(')
+    (root/'dispatch.inc').write_text(patched[start:patched.index('        if (needCsBindless)', start)])
+    for name in ('sWsApple3', 'sWsApple4'):
+        begin = f'static const BOOL {name} ='
+        block = upstream[upstream.index(begin):upstream.index('}();', upstream.index(begin))+4]
+        assert block in patched and f'return {name};' in patched
+    app = root/'imageblock'
+    subprocess.run([*cxx, '-std=c++20', '-O2', '-Wall', '-Wextra', '-Werror', '-I', str(root),
+                    Path(__file__).with_name('yoga-metal-imageblock.cpp'), '-o', app], check=True)
+    subprocess.run([*runner, app], check=True)
+
+
 def check_patches(root):
     patch = builder['patch_nativemetal_for_x185']
     patch(root)
     patched = (root/objc).read_text()
+    compiler = (root/'cpp/air-to-nir/src/ir3_pipeline.cpp').read_bytes()
     patch(root)
     assert (root/objc).read_text() == patched
+    assert (root/'cpp/air-to-nir/src/ir3_pipeline.cpp').read_bytes() == compiler
     # Keep the upstream system logger. No per-error file writes on the render thread.
     assert 'nmv2-err.log' not in patched
     assert 'os_log(nm_v2_os_log(), "nmv2-err #' in patched
@@ -132,6 +168,7 @@ int main() {
     assert 'isWs && !sWsInlineCommit && hasExtIosWrite && !wsAsyncOk' in patched
     exercise_planes(root, patched, (source/objc).read_text())
     exercise_samplers(root, patched, (source/objc).read_text())
+    exercise_imageblock(root, patched, (source/objc).read_text())
     # Sizing, placement and GPU-ordered alias init must stay on the same upstream
     # implementation. In particular, no return to a blanket heap UBWC override.
     for rel in ('rust/metal-plan/src/batch_builder.rs', 'rust/metal-plan/src/resource.rs',
@@ -290,7 +327,7 @@ with tempfile.TemporaryDirectory() as temp:
     for sub in ('schema', 'rust', 'cpp/air-to-nir/include'):
         shutil.copytree(source/sub, root/sub)
     for rel in (objc, objc.with_name('NativeMetalXR10.h'), 'Cargo.toml', 'Cargo.lock', 'cpp/air-to-nir/src/air_to_nir_cabi.cpp',
-                'cpp/pm4-a740/src/emitter.cpp'):
+                'cpp/air-to-nir/src/ir3_pipeline.cpp', 'cpp/pm4-a740/src/emitter.cpp'):
         (root/rel).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source/rel, root/rel)
     check_patches(root)

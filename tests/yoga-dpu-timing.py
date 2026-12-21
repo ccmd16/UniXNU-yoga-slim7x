@@ -5,6 +5,7 @@ import argparse
 from hashlib import sha256
 from pathlib import Path
 import re
+import runpy
 import shutil
 import subprocess
 import tempfile
@@ -99,9 +100,56 @@ yoga::dpu::Measurement sample(yoga::dpu::Owner const &owner) {
             weak_obj, boot_obj = work / "upstream.o", work / "boot.o"
             run(*darwin, weak, "-o", weak_obj)
             run(*darwin, stub, "-o", boot_obj)
+            # Include the callback and slot 301 from the materialized paired
+            # adapter. Only the SDK timer, family and timebase are simulated.
+            stage = runpy.run_path(str(ROOT/'scripts/yoga_display_source.py'))['materialize']
+            staged = stage(gop, retire=True, provider=True)
+            begin = staged.index('    bool getRefreshAttributes(uint64_t *words,bool fixed) override {')
+            attributes = staged[begin:staged.index('\n    }', begin)+6]
+            begin = staged.index('void yoga::dpu::hamoa::followPanelRate(')
+            callback = staged[begin:staged.index('\n}', begin)+2]
+            adapter = work/'refresh.cpp'
+            adapter.write_text('''#include "YogaHamoaMdss.h"
+#include <pexpert/pexpert.h>
+extern "C" unsigned native_legacy_refresh_hz();
+class IOService {};
+struct IOMobileFramebufferLegacy : IOService {
+    virtual bool getRefreshAttributes(uint64_t *,bool) {return true;}
+};
+struct NativeLegacyDisplay : IOMobileFramebufferLegacy {
+    bool primary=true, bootMapping=true, yogaStopping=false, yogaPaused=false, vsyncArmed=true;
+    uint64_t vsyncInterval=0,vsyncPllAnchor=0,measuredPeriod=0,lastConfirmedLatchAbs=0;
+    unsigned vsyncHz=60;
+    struct Timer {void cancelTimeout(){}} timer,*vsyncTimer=&timer;
+    struct Est {void reset(){}} periodEst;
+    NativeLegacyDisplay *getWorkLoop(){return this;}
+    bool inGate(){return true;}
+    void armVsync(){vsyncArmed=true;}
+    void nanoseconds_to_absolutetime(uint64_t n,uint64_t *v){*v=n;}
+    void native_legacy_vsync_observed(unsigned,unsigned){}
+    bool native_legacy_set_refresh_properties(void *){return true;}
+#include "../yoga-display/YogaMeasuredVsync.inc"
+''' + attributes + '\n};\n' + callback + '''
+extern "C" bool checkAttributes(NativeLegacyDisplay *display,uint64_t *words) {
+    return display->NativeLegacyDisplay::getRefreshAttributes(words,true);
+}
+#ifdef YOGA_HOST_RATE
+int main(){
+    NativeLegacyDisplay display;
+    uint64_t words[4]{};
+    yoga::dpu::hamoa::followPanelRate(&display,90103);
+    return !checkAttributes(&display,words) || words[0]!=(1ull<<32)/90 ||
+           words[2]!=words[0] || display.vsyncInterval!=11111111 || display.vsyncHz!=90;
+}
+#endif
+''')
+            run(*host, '-DYOGA_HOST_RATE', adapter, src, stub, '-o', app)
+            run(app)
+            adapter_obj = work/'refresh.o'
+            run(*darwin, '-fapple-kext', adapter, '-o', adapter_obj)
             linked, layout = work / "hook.dylib", work / "hook.map"
             run(ld, "-arch", "arm64e", "-platform_version", "ios", "26.0", "26.0",
-                "-dylib", "-map", layout, "-o", linked, weak_obj, obj, boot_obj)
+                "-dylib", "-undefined", "error", "-map", layout, "-o", linked, weak_obj, obj, boot_obj, adapter_obj)
             table = layout.read_text().split("# Dead Stripped Symbols:")[0].splitlines()
             selected = [line for line in table if line.rstrip().endswith(" _native_legacy_refresh_hz")]
             board_ids = [re.search(r"\[\s*(\d+)\]", line).group(1) for line in table

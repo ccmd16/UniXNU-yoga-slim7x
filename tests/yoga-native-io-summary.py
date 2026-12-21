@@ -207,6 +207,15 @@ assert gpu_result["display"]["vig"]["stage_name"] == "AccessFailed"
 assert gpu_result["display"]["cb4"]["repeats"] == 4
 assert summary(beat(60, "fb_gen=3 fb_repeat=2") + beat(61, "fb_gen=3 fb_repeat=4"))["interval"]["fb_repeat"] == 2
 assert old["adreno"] is None and "intf5" not in old["display"]
+control140 = "fb_timing=1/99090448/2903040/121000/2903039/125832144/4718664/120589184/0/0/11/0/1"
+control = summary(beat(60, control140 + " fb_clk=60/16 fb_intf5=9/0/0/283/77/1854/1946/90103/12"))["display"]
+assert control["intf5"]["phase_name"] == "WrongRate" and not control["timing"]["ctl_sampled"]
+assert (control["timing"]["h_period"], control["timing"]["v_lines"]) == (1512, 1920)
+probe = summary(beat(60, gpu_base.replace("3/1/18", "4095/3519/23") + " fb_clk=90/80 " +
+                     control140.replace("/0/0/11/", "/32/196608/15/")))
+assert probe["display"]["timing"]["ctl_sampled"] and probe["display"]["timer"]["refresh_published"]
+ws = probe["adreno"]["plugin"]["window_server"]
+assert ws[-3:] == ["parallel_slice", "parallel_partial_y", "blur_parallel_partial_y"] and "partial_x" not in ws
 busy = summary(beat(60, gpu_base) +
                beat(61, "gpu_reg=9/0/6/5/0/0/6 gpu_client=3/1/8/2"))
 assert busy["adreno"]["fences"] is None and "gpu_fence" not in busy["interval"]["adreno"]

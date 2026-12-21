@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: MIT
+// Evaluate the actual staged NIR builder expressions on scalar lanes. Each
+// vector component is independent. This does not run the Mesa backend.
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <initializer_list>
+
+constexpr uint32_t NM_AIR_CHIP_ADRENO_X185=0x43050c01;
+using nir_def=uint32_t;
+struct Builder {
+    unsigned size,grid,group;
+    nir_def values[5]{};
+    unsigned count=0;
+    nir_def *constant(unsigned n) { assert(count<5);values[count]=n;return &values[count++]; }
+};
+static nir_def *nir_load_workgroup_size(Builder *b){return &b->size;}
+static nir_def *nir_load_base_workgroup_id(Builder *b,int bits){assert(bits==32);return &b->grid;}
+static nir_def *nir_load_workgroup_id(Builder *b){return &b->group;}
+static nir_def *nir_imul(Builder *b,nir_def *x,nir_def *y){return b->constant(*x * *y);}
+static nir_def *nir_isub(Builder *b,nir_def *x,nir_def *y){return b->constant(*x - *y);}
+static nir_def *nir_ult(Builder *b,nir_def *x,nir_def *y){return b->constant(*x < *y);}
+static nir_def *nir_umin(Builder *b,nir_def *x,nir_def *y){return b->constant(*x < *y ? *x : *y);}
+static nir_def *nir_bcsel(Builder *,nir_def *cond,nir_def *x,nir_def *y){return *cond ? x : y;}
+static unsigned before(Builder b) {
+#include "before.inc"
+    return *wgs;
+}
+static unsigned after(Builder b,unsigned chip_id=NM_AIR_CHIP_ADRENO_X185) {
+#include "after.inc"
+    return *wgs;
+}
+static unsigned missing(unsigned live,unsigned step,unsigned extent) {
+    unsigned writes[97]{},holes=0;
+    assert(step && extent<=97);
+    for(unsigned lid=0;lid<live;++lid)
+        for(unsigned i=lid;i<extent;i+=step) ++writes[i];
+    for(unsigned i=0;i<extent;++i) {assert(writes[i]<=1);holes+=!writes[i];}
+    return holes;
+}
+using io_service_t=unsigned;
+static unsigned seen=0;
+static void yoga_plugin_progress(io_service_t port,uint32_t marker){
+    const auto bit=1u<<(marker-1u);
+    assert(port==77 && !(seen&bit));seen|=bit;
+}
+#include "progress.inc"
+static bool ws=false;
+static bool nm_v2_is_window_server_proc(){return ws;}
+static void dispatch(unsigned llx,unsigned lly,bool rewritten,const char *name) {
+    struct NMV2DeviceState {unsigned _acceleratorPort;} state{77};
+    struct Command {NMV2DeviceState *_deviceState;} cmd{&state}, *_cmdBuf=&cmd;
+    struct String {const char *UTF8String;};
+    struct Fn {unsigned _shaderFlags; String _name;} fn{rewritten?512u:0u,{name}};
+    struct Pipe {unsigned _imageblockSampleBytes; Fn *_function;} p{8,&fn}, *_pipeline=&p;
+    struct Size {unsigned width,height;} threadsPerThreadgroup{16,8};
+    unsigned _blockWidth=16,_blockHeight=16;
+#include "dispatch.inc"
+}
+int main(){
+    unsigned total=0,holes=0,full=0;
+    for(unsigned n=1;n<=64;++n) {
+        assert(after({n,0,7})==n); // dispatchThreadgroups and indirect
+        for(unsigned g=1;g<=3*n;++g) for(unsigned group=0;group*n<g;++group) {
+            const unsigned live=g-group*n<n?g-group*n:n;
+            const Builder b{n,g,group};
+            const unsigned old=before(b),fixed=after(b);
+            assert(fixed==live && after(b,0x43051401)==old && after(b,0x43050a01)==old);
+            for(unsigned extent:{1u,4u,8u,13u,16u,20u,24u,32u,64u,97u}) {
+                ++total;
+                if(live==n){++full;assert(old==fixed);}
+                holes+=missing(live,old,extent)!=0;
+                assert(!missing(live,fixed,extent));
+            }
+        }
+    }
+    assert(total==124800 && holes==29634 && full==64320);
+    const Builder y{8,14,1};
+    assert(missing(6,before(y),16)*16==64 && missing(6,after(y),16)==0);
+    dispatch(12,6,true,"blur");assert(!seen);
+    ws=true;
+    dispatch(16,8,false,nullptr);assert(seen==32);
+    dispatch(16,6,false,"blur");assert(seen==160);
+    dispatch(16,8,true,"blur");assert(seen==416);
+    dispatch(12,6,true,"other");assert(seen==2016);
+    for(int i=0;i<3;++i) dispatch(16,6,true,"variable_blur_compute");
+    assert(seen==4064);
+    printf("PASS X1-85 imageblock stride model: %u cases, %u full, %u old misses, 0 new. WS markers deduplicated\n",
+           total,full,holes);
+}
