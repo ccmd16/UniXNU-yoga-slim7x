@@ -34,18 +34,26 @@ struct Cluster {
         for(unsigned i=0;i<count;++i) if(levels[i]==level) return i;
         return MaxLevels;
     }
-    unsigned target(const Sample &sample,int hottest,bool ready) {
+    unsigned target(const Sample &sample,int hottest,bool ready,unsigned hint=0) {
         if(!changed && (!ready || (!sample.mhz && hottest<750))) return current;
         // Use ranks from this cluster's own table. No MHz-to-level guesses.
         const unsigned mid=count/2, light=count/4;
-        unsigned goal=sample.duty>=80?count-1:sample.duty>=35?mid:light;
+        // Target the middle ranks independently, including short UI work
+        // diluted by a 50 ms AMU sample. Require a recent, nonzero AMU sample.
+        const unsigned top=count-1;
+        unsigned goal=sample.duty>=78?top:sample.duty>=60?(top*3+3)/4:
+                      sample.duty>=35?mid:sample.duty>=18?(top*3+7)/8:light;
+        if(hint && ready && sample.mhz && hottest<750) {
+            const unsigned floor=hint==3?(top*5+5)/6:hint==2?(top*2+2)/3:mid;
+            if(goal<floor) goal=floor;
+        }
         if(!ready || !sample.mhz) {
             hold=quiet=0;
             // No speculative initial SET, and never increase a missing sample.
             goal=!changed?current:!ready?low:(initial<light?initial:light);
             if(goal>current) goal=current;
         } else if(goal>=current) {
-            hold=3; quiet=0;
+            hold=hint?1:3; quiet=0;
         } else if(hold) {
             --hold; goal=current;
         } else if(++quiet<2) {
@@ -176,7 +184,7 @@ struct Governor {
         state=Probed; detail=0;
         return true;
     }
-    template<class Bus> bool tick(Bus &bus,const Sample (&sample)[Clusters]) {
+    template<class Bus> bool tick(Bus &bus,const Sample (&sample)[Clusters],unsigned hint=0) {
         if(state<Probed || state>Waiting) return false;
         if(bus.halting()) return fail(Halted);
         const bool refresh=++ticks%10==0;
@@ -190,7 +198,7 @@ struct Governor {
         state=!ready?Waiting:peak>=750?Thermal:active?Running:Waiting;
         for(unsigned c=0;c<Clusters;++c) {
             auto &d=cluster[c];
-            const unsigned target=d.target(sample[c],peak,ready);
+            const unsigned target=d.target(sample[c],peak,ready,hint);
             if(target==d.current && !refresh) continue;
             const unsigned old=d.current;
             // Refresh the limit and actual level before each transition.

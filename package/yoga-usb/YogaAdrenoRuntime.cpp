@@ -38,6 +38,7 @@
 
 #include "YogaAdreno.h"
 #include "YogaGpuBringup.h"
+#include "YogaInteraction.h"
 #include "YogaGpuSample.h"
 
 extern "C" {

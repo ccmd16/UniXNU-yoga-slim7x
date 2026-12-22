@@ -38,6 +38,7 @@ def predicates(metal, gop, tmp):
     # isolation so neither checkout needs to be writable.
     for rel in (OBJC, "schema/rust/src/resource.rs", "schema/include/native_metal/resource_contract.h",
                 "cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h", "cpp/air-to-nir/src/air_to_nir_cabi.cpp",
+                "cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp", "cpp/air-to-nir/src/air_to_nir.cpp",
                 "cpp/air-to-nir/src/ir3_pipeline.cpp", "cpp/pm4-a740/src/emitter.cpp",
                 "cpp/pm4-a740/src/ib_writer.cpp", "cpp/pm4-a740/include/pm4_a740/ib_writer.hpp",
                 "rust/native-metal-v2-ffi/src/lib.rs"):

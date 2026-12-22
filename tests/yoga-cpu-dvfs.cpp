@@ -99,7 +99,7 @@ struct IOMemoryMap {
 };
 static IOMemoryMap tx,shm,tm[3],*sensors[]={&tm[0],&tm[1],&tm[2]};
 static YogaCoreSample samples[3][4];
-static uint64_t xhci_now_us() {return 100000+rounds*100000;}
+static uint64_t xhci_now_us() {return 100000+rounds*50000;}
 struct IODeviceMemory {
     static IODeviceMemory *withRange(uint64_t pa,unsigned bytes) {
         assert(bytes==4096 && (pa==0x18830000 || pa==0x18b4e000));
@@ -123,15 +123,17 @@ extern "C" bool yoga_safe_mmio_wr32(volatile uint32_t *ptr,uint32_t v,uint64_t *
     if(ptr==tx.storage+0x104/4) {assert(!v);return live.ring();}
     return live.write(unsigned(uintptr_t(ptr)-shm.getVirtualAddress()),v);
 }
-extern "C" bool yoga_halting() {return rounds>=3;}
+extern "C" bool yoga_halting() {return rounds>=5;}
 static void IODelay(unsigned us) {assert(us==10);}
-static void IOSleep(unsigned ms) {assert(ms==1 || ms==100);if(ms==100) ++rounds;}
+static void IOSleep(unsigned ms) {assert(ms==1 || ms==50);if(ms==50) ++rounds;}
 static int kernel_thread_start(void(*fn)(void *,int),void *arg,thread_t *out) {
     *out=&live;fn(arg,0);return 0;
 }
 static thread_t current_thread() {return &live;}
 static void thread_deallocate(thread_t t) {assert(t==&live);}
 static void thread_terminate(thread_t t) {assert(t==&live);++exits;}
+#include "YogaInteraction.h"
+extern "C" unsigned yoga_ui_event(unsigned kind) {assert(kind==yoga::ui::Cpu);return 0;}
 #include "YogaCpuDvfs.inc"
 
 int main() {
@@ -192,6 +194,19 @@ int main() {
     for(auto &sensor:blank) {sensor.peak=856;sensor.valid=true;}
     assert(clean.tick(idle,blank) && clean.state==Thermal && idle.sets==3);
     for(unsigned i=0;i<3;++i) assert(idle.actual[i]==idle.level(i,0));
+    for(unsigned hint: {0u,1u,2u,3u}) {
+        Model ui;ui.initialize();ui.actual[0]=ui.level(0,0);Governor g;
+        assert(g.probe(ui));
+        Sample burst[3]={{720,2,490,true},{1930,61,490,true},{0,0,485,true}};
+        const unsigned expected[]={2,4,6,7};
+        assert(g.tick(ui,burst,hint));
+        assert(g.cluster[0].current==expected[hint] && g.cluster[1].current==(hint==3?7:6));
+        assert(g.cluster[2].current==g.cluster[2].initial);
+        burst[2].peak=815;
+        assert(g.tick(ui,burst,3) && g.cluster[0].current<=2 && g.cluster[1].current<=2);
+        burst[2].valid=false;
+        assert(g.tick(ui,burst,3) && g.cluster[0].current==0);
+    }
     live.initialize();
     samples[0][0].update(50000,1,1);
     samples[0][0].update(100000,150000001,960001);

@@ -50,6 +50,7 @@ extern "C" {
 #define X1E_GENI_STATUS            0x040u
 #define X1E_GENI_SER_M_CLK_CFG     0x048u
 #define X1E_GENI_SER_S_CLK_CFG     0x04Cu
+#define X1E_GENI_IF_DISABLE_RO     0x064u
 #define X1E_GENI_FW_REVISION_RO    0x068u
 #define X1E_GENI_CLK_SEL           0x07Cu
 #define X1E_UART_LOOPBACK_CFG      0x22Cu
@@ -87,11 +88,11 @@ extern "C" {
 #define X1E_GENI_RX_WATERMARK      0x810u
 #define X1E_GENI_RX_RFR_WATERMARK  0x814u
 #define X1E_GENI_IOS               0x908u
+#define X1E_GENI_GSI_EVENT_EN      0xE18u
 #define X1E_GENI_SE_IRQ_EN         0xE1Cu
 #define X1E_GENI_HW_PARAM_0        0xE24u
 #define X1E_GENI_HW_PARAM_1        0xE28u
-#define X1E_GENI_DMA_TX_IRQ_CLR    0xC44u
-#define X1E_GENI_DMA_RX_IRQ_CLR    0xD44u
+#define X1E_GENI_DMA_DEBUG_REG0    0xE40u
 
 #define X1E_GENI_PROTO_UART        2u
 #define X1E_GENI_RX_RING_SIZE      16384u
@@ -110,6 +111,13 @@ extern "C" {
 #define X1E_GENI_SE_M_IRQ_EN       (1u << 2)
 #define X1E_GENI_SE_S_IRQ_EN       (1u << 3)
 
+// GPIO116: a saved output latch cannot drive BT_EN while OE is clear.
+// Always reject a high pin sample, a driven-high latch or a foreign mux.
+static inline bool x1e_bt_disabled(uint32_t cfg, uint32_t io)
+{
+    return !(cfg & (15u << 2)) && !(io & 1u) && !((cfg & (1u << 9)) && (io & 2u));
+}
+
 struct x1e_geni_uart_io {
     void *ctx;
     uint32_t (*rd_se)(void *ctx, uint32_t off);
@@ -118,6 +126,16 @@ struct x1e_geni_uart_io {
     void (*wr_gcc)(void *ctx, uint32_t off, uint32_t val);
     void (*delay_us)(void *ctx, uint32_t us);
     uint64_t (*now_us)(void *ctx);
+    // Board-exclusive UART14, pins unchanged and controller held off.
+    bool (*owns_se)(void *ctx);
+};
+
+// yoga_bt_detail[0]. Keep these values stable in saved boot logs.
+enum x1e_uart_reject {
+    X1E_OK = 0, X1E_OWNER = 1, X1E_PROTOCOL = 2, X1E_VERSION = 3,
+    X1E_FIFO = 4, X1E_MMIO = 5, X1E_GSI = 6, X1E_DMA = 7,
+    X1E_TX = 8, X1E_RX = 9, X1E_CHANGED = 10, X1E_CANCEL = 11,
+    X1E_DRAIN = 12, X1E_MODE = 13, X1E_CLOCK = 14, X1E_POWER = 15
 };
 
 struct x1e_geni_uart {
@@ -126,6 +144,7 @@ struct x1e_geni_uart {
     uint32_t fw_rev;
     uint32_t tx_fifo_words;
     uint32_t rx_fifo_words;
+    uint32_t reject, status, dma, fifo;
     uint32_t oversampling;
     uint32_t baud;
     bool initialized;

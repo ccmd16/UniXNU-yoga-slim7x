@@ -11,10 +11,21 @@
 
 static uint32_t gcc[X1E_GCC_SIZE / 4], se[X1E_UART14_SIZE / 4], writes;
 static uint64_t ticks;
+static bool owned = true, stuck_rx, stuck_mode, stuck_cancel, loop;
+static unsigned flip, reads, cancellations, count;
+static uint8_t echo[16];
+static bool owns_se(void *ctx) { (void)ctx; return owned; }
 static uint32_t read_se(void *ctx, uint32_t off)
 {
     (void)ctx;
     assert(!(off & 3) && off < sizeof(se));
+    if (off == X1E_GENI_RX_FIFO) {
+        uint32_t *wc = &se[X1E_GENI_RX_FIFO_STATUS / 4];
+        assert(*wc && *wc <= 64);
+        ++reads;
+        if (!stuck_rx) --*wc;
+        if (loop) return echo[count - *wc - 1];
+    }
     return se[off / 4];
 }
 static void write_se(void *ctx, uint32_t off, uint32_t value)
@@ -22,6 +33,20 @@ static void write_se(void *ctx, uint32_t off, uint32_t value)
     (void)ctx;
     ++writes;
     assert(!(off & 3) && off < sizeof(se) && (off < 0xc00 || off >= 0xe00));
+    assert(!se[X1E_GENI_GSI_EVENT_EN / 4] && !(se[X1E_GENI_DMA_DEBUG_REG0 / 4] & 3u));
+    if (off == X1E_GENI_DMA_MODE_EN && stuck_mode) return;
+    if (off == X1E_GENI_S_CMD_CTRL) {
+        assert(value == 4 && !(se[X1E_GENI_DMA_MODE_EN / 4] & 1u));
+        ++cancellations;
+        if (!stuck_cancel) se[X1E_GENI_STATUS / 4] &= ~0x1000u;
+    }
+    if (off == X1E_GENI_M_IRQ_CLEAR) se[X1E_GENI_M_IRQ_STATUS / 4] &= ~value;
+    if (off == X1E_GENI_TX_FIFO && loop) {
+        assert(se[X1E_UART_LOOPBACK_CFG / 4] == 3 && count <= 12);
+        for (unsigned i = 0; i < 4; ++i) echo[count++] = (uint8_t)(value >> (8*i));
+        se[X1E_GENI_RX_FIFO_STATUS / 4] += 4;
+        if (count == sizeof(echo)) se[X1E_GENI_M_IRQ_STATUS / 4] = 0x41;
+    }
     se[off / 4] = value;
 }
 static uint32_t read_gcc(void *ctx, uint32_t off)
@@ -37,37 +62,109 @@ static void write_gcc(void *ctx, uint32_t off, uint32_t value)
            (off >= X1E_GCC_RCGR_S6 && off <= X1E_GCC_RCGR_S6 + 20)));
     gcc[off / 4] = off == X1E_GCC_RCGR_S6 ? 0 : value;
 }
-static void delay(void *ctx, uint32_t t) { (void)ctx; ticks += t; }
+static void delay(void *ctx, uint32_t t)
+{
+    (void)ctx;
+    ticks += t;
+    if (flip) { ++se[flip / 4]; flip = 0; }
+}
 static uint64_t now(void *ctx) { (void)ctx; return ticks; }
 static void engine(void)
 {
     static struct x1e_geni_uart u;
-    const struct x1e_geni_uart_io io = {NULL, read_se, write_se, read_gcc, write_gcc, delay, now};
+    const struct x1e_geni_uart_io io = {NULL, read_se, write_se, read_gcc, write_gcc, delay, now, owns_se};
     const unsigned version = 0x20050000u;
+    assert(x1e_bt_disabled(0, 2) && x1e_bt_disabled(512, 0));
+    assert(!x1e_bt_disabled(512, 2) && !x1e_bt_disabled(0, 1));
+    assert(!x1e_bt_disabled(4, 0) && !x1e_bt_disabled(0, UINT32_MAX));
     gcc[X1E_GCC_VOTE2 / 4] = UINT32_MAX;
     assert(x1e_geni_uart_init(&u, &io, version, 115200) == -EIO);
     gcc[X1E_GCC_VOTE2 / 4] = 0x123;
     assert(x1e_geni_uart_init(&u, &io, version, 115200) == -ENXIO);
     assert(gcc[X1E_GCC_VOTE2 / 4] == (0x123 | X1E_GCC_QUP1_SE6_VOTES));
-    se[X1E_GENI_FW_REVISION_RO / 4] = 2 << 8;
-    se[X1E_GENI_HW_PARAM_0 / 4] = se[X1E_GENI_HW_PARAM_1 / 4] = 16 << 16;
-    se[X1E_GENI_STATUS / 4] = 1;
-    assert(x1e_geni_uart_init(&u, &io, version, 115200) == -EBUSY);
-    se[X1E_GENI_STATUS / 4] = 0;
+    assert(u.reject == X1E_PROTOCOL);
+    se[X1E_GENI_FW_REVISION_RO / 4] = 0x205;
+    se[X1E_GENI_HW_PARAM_0 / 4] = se[X1E_GENI_HW_PARAM_1 / 4] = 0x20100000;
+    assert(x1e_geni_uart_init(&u, &io, 0x20040000u, 115200) == -ENXIO && u.reject == X1E_VERSION);
+    assert(x1e_geni_uart_init(&u, &io, UINT32_MAX, 115200) == -ENXIO && u.reject == X1E_VERSION);
+    owned = false;
+    assert(x1e_geni_uart_init(&u, &io, version, 115200) == -EBUSY && u.reject == X1E_OWNER);
+    owned = true;
+    const struct { unsigned off, value, reason; int error; } bad[] = {
+        {X1E_GENI_STATUS, 1, X1E_TX, EBUSY},
+        {X1E_GENI_STATUS, 0x1000, X1E_RX, EBUSY},
+        {X1E_GENI_IF_DISABLE_RO, 1, X1E_FIFO, ENXIO},
+        {X1E_GENI_TX_FIFO_STATUS, 1, X1E_TX, EBUSY},
+        {X1E_GENI_RX_FIFO_STATUS, 17, X1E_MMIO, EIO},
+        {X1E_GENI_GSI_EVENT_EN, 8, X1E_GSI, EBUSY},
+        {X1E_GENI_DMA_DEBUG_REG0, 1, X1E_DMA, EBUSY},
+        {X1E_GENI_DMA_DEBUG_REG0, 2, X1E_DMA, EBUSY},
+        {X1E_GENI_DMA_DEBUG_REG0, UINT32_MAX, X1E_MMIO, EIO},
+        {X1E_GENI_DMA_MODE_EN, UINT32_MAX, X1E_MMIO, EIO}
+    };
+    for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+        se[bad[i].off / 4] = bad[i].value;
+        assert(x1e_geni_uart_init(&u, &io, version, 115200) == -bad[i].error);
+        assert(u.reject == bad[i].reason);
+        se[bad[i].off / 4] = 0;
+    }
+    flip = X1E_GENI_RX_FIFO_STATUS;
+    assert(x1e_geni_uart_init(&u, &io, version, 115200) == -EBUSY && u.reject == X1E_CHANGED);
+    se[X1E_GENI_STATUS / 4] = 0x1000;
+    se[X1E_GENI_S_CMD0 / 4] = 1u << 27;
+    se[X1E_GENI_SE_IRQ_EN / 4] = 8;
+    assert(x1e_geni_uart_init(&u, &io, version, 115200) == -EBUSY && u.reject == X1E_RX);
+    se[X1E_GENI_SE_IRQ_EN / 4] = 0;
     se[X1E_GENI_DMA_MODE_EN / 4] = 1;
-    assert(x1e_geni_uart_init(&u, &io, version, 115200) == -EBUSY);
+    assert(x1e_geni_uart_init(&u, &io, version, 115200) == -EBUSY && u.reject == X1E_DMA);
     se[X1E_GENI_DMA_MODE_EN / 4] = 0;
-    assert(!writes);
+    flip = X1E_GENI_DMA_DEBUG_REG0;
+    assert(x1e_geni_uart_init(&u, &io, version, 115200) == -EBUSY && u.reject == X1E_DMA);
+    se[X1E_GENI_DMA_DEBUG_REG0 / 4] = 0;
+    assert(x1e_geni_uart_stop(&u) == -EBUSY);
+    assert(!writes && !reads);
+    stuck_cancel = true;
+    const uint64_t start = ticks;
+    assert(x1e_geni_uart_init(&u, &io, version, 115200) == -ETIMEDOUT && u.reject == X1E_CANCEL);
+    assert(writes == 1 && !reads && cancellations == 1 && ticks - start == 10100);
+    stuck_cancel = false;
+    se[X1E_GENI_RX_FIFO_STATUS / 4] = 3;
     assert(!x1e_geni_uart_init(&u, &io, version, 115200));
+    assert(cancellations == 2 && reads == 3 && !u.rx_bytes && !u.rx_head && !u.reject);
+    assert(u.status == 0x1000 && u.dma == 0x08000000 && u.fifo == 0x10100003);
     assert(se[X1E_GENI_SER_M_CLK_CFG / 4] == 0x41);
     assert(!x1e_geni_uart_set_baud(&u, 3200000));
     assert(se[X1E_GENI_SER_M_CLK_CFG / 4] == 0x11);
     assert(gcc[(X1E_GCC_RCGR_S6 + 8) / 4] == 64);
     assert(x1e_geni_uart_set_baud(&u, 3000000) == -EINVAL);
     assert(x1e_geni_uart_loopback_test(&u) == -ETIMEDOUT);
+    loop = true;
+    assert(!x1e_geni_uart_loopback_test(&u) && count == 16);
+    loop = false;
     se[X1E_GENI_RX_FIFO_STATUS / 4] = UINT32_MAX;
     assert(!x1e_geni_uart_poll_rx(&u) && u.rx_overflows == 1);
+    se[X1E_GENI_DMA_DEBUG_REG0 / 4] = 2;
+    const unsigned before = writes;
+    assert(x1e_geni_uart_stop(&u) == -EBUSY && writes == before);
+    se[X1E_GENI_DMA_DEBUG_REG0 / 4] = 0;
     assert(!x1e_geni_uart_stop(&u));
+    se[X1E_GENI_RX_FIFO_STATUS / 4] = 2;
+    stuck_rx = true;
+    reads = 0;
+    assert(x1e_geni_uart_init(&u, &io, version, 115200) == -EIO && u.reject == X1E_DRAIN);
+    assert(reads == 2);
+    stuck_rx = false;
+    se[X1E_GENI_RX_FIFO_STATUS / 4] = 0;
+    se[X1E_GENI_DMA_MODE_EN / 4] = 1;
+    stuck_mode = true;
+    assert(x1e_geni_uart_init(&u, &io, 0x30020001, 115200) == -EIO && u.reject == X1E_MODE);
+    stuck_mode = false;
+    assert(!x1e_geni_uart_init(&u, &io, 0x30020001, 115200));
+    assert(u.dma == 0x10000 && !se[X1E_GENI_DMA_MODE_EN / 4] && u.oversampling == 16);
+    se[X1E_GENI_HW_PARAM_0 / 4] = se[X1E_GENI_HW_PARAM_1 / 4] = 0x20400000;
+    assert(x1e_geni_uart_init(&u, &io, 0x30090000, 115200) == -ENXIO && u.reject == X1E_FIFO);
+    assert(!x1e_geni_uart_init(&u, &io, 0x300a0000, 115200) && u.fifo == 0x40400000);
+    assert(se[X1E_GENI_RX_RFR_WATERMARK / 4] == 60);
 }
 
 static bool transmit;

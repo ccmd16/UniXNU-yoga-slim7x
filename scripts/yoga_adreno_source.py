@@ -27,10 +27,11 @@ static uint32_t yogaMounts, yogaMountRefusals, yogaWaits, yogaWaitErrors;
 // Protected by the publisher lock, alongside the device fence cursors.
 static uint32_t yogaAccepted, yogaRejected, yogaLastFence, yogaLastSubmitStatus;
 static uint32_t yogaWindowServerAccepted;
+extern "C" unsigned yoga_ui_event(unsigned);
 
 '''),
         ('        const uint32_t value=type&0xffff,slot=native_adreno_metal_diag.marks_total&15;', '''
-        if (owningTask != kernel_task && value >= 0x5901u && value <= 0x591au) {
+        if (owningTask != kernel_task && value >= 0x5901u && value <= 0x591fu) {
             const uint32_t bit = 1u << (value - 0x5901u);
             char caller[20] = {};
             proc_selfname(caller, sizeof(caller));
@@ -55,8 +56,10 @@ static uint32_t yogaWindowServerAccepted;
                 ++yogaRejected;
             } else {
                 ++yogaAccepted;
-                if (isRenderServer(connection->name_, sizeof(connection->name_)))
+                if (isRenderServer(connection->name_, sizeof(connection->name_))) {
                     ++yogaWindowServerAccepted;
+                    (void)yoga_ui_event(4u); // yoga::ui::Submit, after successful admission
+                }
                 NativeAdrenoAbiSubmitReply result{};
                 if (output && output_size == sizeof(result)) {
                     memcpy(&result, output, sizeof(result));

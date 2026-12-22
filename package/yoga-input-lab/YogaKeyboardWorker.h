@@ -23,6 +23,8 @@ struct yoga_keyboard_worker {
     void *device;
     /* Work-loop local only. No key identities or event history. */
     uint64_t published_us, last_make_us;
+    uint32_t max_read_us, max_hid_us;
+    void (*published_make)(void);
     bool made_key;
 };
 

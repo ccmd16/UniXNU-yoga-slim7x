@@ -234,9 +234,9 @@ def patch_yoga_imageblock(nm: Path) -> None:
     # checkout at the same pin can already contain the #141 adapter.
     cabi = air / 'air_to_nir_cabi.cpp'
     old_rev = '    static const std::string yogaRev = sRev + "-yib1";\n    return yogaRev.c_str();'
-    versions = (old_rev, old_rev.replace('-yib1', '-yib2'))
+    versions = tuple(old_rev.replace('-yib1', f'-yib{i}') for i in (1, 2, 3))
     prior = next((rev for rev in versions if rev in cabi.read_text()), '    return sRev.c_str();')
-    replace_once(cabi, prior, old_rev.replace('-yib1', '-yib3'))
+    replace_once(cabi, prior, old_rev.replace('-yib1', '-yib4'))
 
     objc = nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm'
     anchor = '        if (r.flags & NM_AIR_REFL_CS_WGS_LOOP) fn->_shaderFlags |= 1u << 8;'
@@ -685,6 +685,7 @@ def patch_nativemetal_for_x185(nm: Path) -> None:
     patch_yoga_sampler(nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm')
     patch_yoga_imageblock(nm)
     rules['patch_txf'](nm)
+    runpy.run_path(str(Path(__file__).resolve().parents[1] / 'scripts/yoga_metal_fragment.py'))['patch'](nm)
     runpy.run_path(str(Path(__file__).resolve().parents[1] / 'scripts/yoga_sampler_lod.py'))['patch'](nm)
     patch_yoga_air_progress(nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm')
     # Keep extended XR disabled: our BGR10A2 compatibility target is UNORM.
@@ -1065,7 +1066,13 @@ def main():
         'nativemetal_commit': NATIVEMETAL_PIN['commit'],
         'heap_color_policy': 'gpu-ordered-alias-init-and-texture-hints',
         'texture_markers': {'heap_color_alias': 24, 'deferred_sampler_lod': 25, 'texel_add_preserved': 26},
-        'imageblock': 'x185-active-lane-stride-yib3',
+        'imageblock': 'x185-active-lane-stride-yib4',
+        'fragment_derivatives': 'x185-fine-no-shfl-xor',
+        'windowserver_render_pso_markers': {
+            'fragment_fine_derivatives': 27, 'fragment_inline_transparent_border': 28,
+            'fragment_inline_opaque_border': 29, 'fragment_inline_lod_clamped': 30,
+            'mrt0_premultiplied_over': 31,
+        },
         'windowserver_apple4': 'disabled-on-macos-x185',
         'windowserver_cubic': 'x185-dynamic-linear-fallback-aniso1',
         'windowserver_air_markers': [14, 15, 16, 17, 18, 19],

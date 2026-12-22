@@ -94,6 +94,77 @@ def exercise_samplers(root, patched, upstream):
     subprocess.run([*runner, app], check=True)
 
 
+def exercise_fragment(root, patched):
+    air = Path('cpp/air-to-nir')
+    pm = source/'cpp/pm4-a740'
+    src = root/air/'src'
+    lower = (src/'air_to_nir.cpp').read_text()
+    ir = (src/'ir3_pipeline.cpp').read_text()
+    cabi = (src/'air_to_nir_cabi.cpp').read_text()
+    rb = (pm/'src/sysmem_3d.cpp').read_text()
+
+    def emit(name, text, start, end):
+        assert text.count(start) == 1, start
+        pos = text.index(start)
+        (root/(name+'.inc')).write_text(text[pos:text.index(end, pos)] + '\n')
+
+    emit('opts', cabi, 'nm::air::LoweringOptions lopts;', '    lopts.allow_fp16')
+    emit('deriv', lower, 'const bool derivative_x = starts_with(name,', '        // Workgroup / SIMD barriers:')
+    emit('shfl', ir, 'bool lower_fs_deriv_to_shfl_xor(', '    unsigned deriv_cnt = 0;')
+    emit('reflect', ir, 'if (res.meta.yoga_used_fine_fs)', '    if (yoga_txf)')
+    assert 'res.meta = std::move(built.meta);' in ir and 'out.meta = std::move(meta_);' in lower
+    assert 'out_shader->reflection = res.reflection;' in cabi
+    assert 'fsFn->_shaderFlags |= 1u << 31' not in patched
+    emit('publish', patched, 'id yogaPublished = nm_v2_publish_pipeline(', '\n}')
+    emit('fp16', lower, 'static float fp16_bits_to_float32(', 'static bool parse_user_locn_tag')
+    emit('decode', lower, 'si.address_s = static_cast<uint32_t>', '                si.raw_state[0]')
+    emit('inline-map', patched, 'static uint32_t nm_v2_map_air_inline_addr(', 'static BOOL nm_v2_map_mtl_fc_type')
+    emit('inline-params', patched, 'sp.min_filter = is.min_filter', '            NMV2InlineSamplerSlot &outSlot')
+    emit('blend-map', patched, 'static inline uint32_t nm_v2_map_blend_factor(', 'static inline uint32_t nm_v2_map_vertex_format')
+    emit('blend-params', patched, 'ms.blend_enable = (!synthesizedEmptyDepthFs', '        uint32_t regid = fsFn')
+    emit('rb-map', rb, 'enum adreno_rb_blend_factor map_blend_factor(', 'enum adreno_stencil_op map_stencil_op(')
+    emit('rb-pack', rb, 'const auto rb_bl = A6XX_RB_MRT_BLEND_CONTROL(', '            const uint32_t pair[2]')
+    # ARC uses real ObjC pointer comparisons and the target C ABI. Stub only
+    # the SDK and surrounding object fields needed by the observer.
+    mm = root/'publish.mm'
+    mm.write_text('''
+#include "air_to_nir/air_to_nir_cabi.h"
+#include "native_metal/resource_contract.h"
+#define TARGET_OS_OSX 1
+#define NM_V2_HAS_AIR_COMPILER 1
+enum { NM_BLEND_ONE=1, NM_BLEND_ONE_MINUS_SRC_ALPHA=5, NM_BLEND_OP_ADD=0 };
+extern "C" const char *getprogname();
+extern "C" int strcmp(const char *,const char *);
+void yoga_ws_once(unsigned,unsigned);
+struct Slot { unsigned slot,dwords[16]; };
+@interface Pipeline { @public unsigned _fsInlineSamplerCount; Slot _fsInlineSamplers[16]; } @end
+@interface Device { @public struct {unsigned chip_id;} _devInfo; unsigned _acceleratorPort; } @end
+@interface Function { @public bool _hasAirCompiled; NmAirCompiledShader _airCompiled; } @end
+id nm_v2_publish_pipeline(Device *,id,id);
+id publish(Device *st,id cacheKey,Pipeline *pso,Function *fsFn,bool synthesizedEmptyDepthFs,
+           unsigned blendEnable,unsigned colorWriteMask,
+           unsigned rgbOp,unsigned alphaOp,unsigned srcRgb,unsigned srcAlpha,unsigned dstRgb,unsigned dstAlpha) {
+#include "publish.inc"
+}
+''')
+    subprocess.run(['clang++', '-std=c++20', '-target', 'arm64e-apple-macos27.0', '-fobjc-arc',
+                    '-Wall', '-Wextra', '-Werror', '-ffreestanding', '-I', root/air/'include',
+                    '-I', root/'schema/include', '-c', mm, '-o', root/'publish.o'], check=True)
+    # Link the complete portable AIR frontend and cache. The Mesa-only builder
+    # blocks above run with a host quad evaluator, without a GPU or Apple SDK.
+    app = root/'fragment'
+    files = [src/name if (src/name).exists() else source/air/'src'/name for name in builder['AIR_SOURCES']]
+    flags = ['-std=c++20', '-I', root, '-I', root/air/'include', '-I', source/air/'src',
+             '-I', pm/'include', '-I', root/'schema/include', '-I', pm/'third_party/mesa-registers/generated']
+    if os.environ.get('SANITIZE'):
+        flags += ['-fsanitize=address,undefined', '-fno-sanitize-recover=all']
+    subprocess.run([*cxx, *flags, Path(__file__).with_name('yoga-metal-fragment.cpp'), *files,
+                    pm/'src/descriptors_a740.cpp', pm/'src/ubwc_a740.cpp', '-o', app], check=True)
+    env = {k:v for k,v in os.environ.items() if not k.startswith('NM_AIR_')}
+    subprocess.run([*runner, app], cwd=root, env=env, check=True)
+    subprocess.run([*runner, app, 'force'], cwd=root, env=dict(env, NM_AIR_FORCE_FINE_DERIV='1'), check=True)
+
+
 def exercise_imageblock(root, patched, upstream):
     air = Path('cpp/air-to-nir/src')
     ir = (root/air/'ir3_pipeline.cpp').read_text()
@@ -110,7 +181,7 @@ def exercise_imageblock(root, patched, upstream):
         (root/(name+'-txf.inc')).write_text(text[begin:end])
     first = ir.index('static bool yoga_keep_txf_add(')
     (root/'txf.inc').write_text(ir[first:ir.index('\n}',first)+2])
-    assert 'sRev + "-yib3"' in (root/air/'air_to_nir_cabi.cpp').read_text()
+    assert 'sRev + "-yib4"' in (root/air/'air_to_nir_cabi.cpp').read_text()
     assert 'put_lstr(buf, nm_air_compiler_revision());' in (source/air/'air_cache.cpp').read_text()
     assert 'fn->_shaderFlags |= 1u << 9;' in patched
     assert 'dpWords[5] = (uint32_t)nonUniformThreads.height;' in patched
@@ -186,6 +257,9 @@ def check_patches(root):
     for rel in ('cpp/pm4-a740/src/ib_writer.cpp', 'cpp/pm4-a740/include/pm4_a740/ib_writer.hpp'):
         assert (root/rel).read_bytes() == (source/rel).read_bytes()
     compiler = (root/'cpp/air-to-nir/src/ir3_pipeline.cpp').read_bytes()
+    lowering = {p:p.read_bytes() for p in (root/'cpp/air-to-nir/src/air_to_nir.cpp',
+                root/'cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp',
+                root/'cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h')}
     cabi = root/'cpp/air-to-nir/src/air_to_nir_cabi.cpp'
     revision = cabi.read_bytes()
     patch(root)
@@ -197,10 +271,11 @@ def check_patches(root):
     begin = patched.index('#if TARGET_OS_OSX', patched.index('if (sWsApple4)'))
     end = patched.index('#endif\n', begin) + len('#endif\n')
     (root/objc).write_text(patched[:begin] + patched[end:])
-    for old in (b'-yib1', b'-yib2'):
-        cabi.write_bytes(revision.replace(b'-yib3', old))
+    for old in (b'-yib1', b'-yib2', b'-yib3'):
+        cabi.write_bytes(revision.replace(b'-yib4', old))
         patch(root)
         assert (root/objc).read_text() == patched and cabi.read_bytes() == revision
+        assert all(p.read_bytes() == data for p, data in lowering.items())
     # Keep the upstream system logger. No per-error file writes on the render thread.
     assert 'nmv2-err.log' not in patched
     assert 'os_log(nm_v2_os_log(), "nmv2-err #' in patched
@@ -241,6 +316,7 @@ int main() {
     exercise_planes(root, patched, (source/objc).read_text())
     exercise_samplers(root, patched, (source/objc).read_text())
     exercise_imageblock(root, patched, (source/objc).read_text())
+    exercise_fragment(root, patched)
     # Sizing, placement and GPU-ordered alias init must stay on the same upstream
     # implementation. In particular, no return to a blanket heap UBWC override.
     for rel in ('rust/metal-plan/src/batch_builder.rs', 'rust/backend-xnu-adreno/src/lib.rs'):
@@ -485,7 +561,8 @@ with tempfile.TemporaryDirectory() as temp:
     for sub in ('schema', 'rust', 'cpp/air-to-nir/include'):
         shutil.copytree(source/sub, root/sub)
     for rel in (objc, objc.with_name('NativeMetalXR10.h'), 'Cargo.toml', 'Cargo.lock', 'cpp/air-to-nir/src/air_to_nir_cabi.cpp',
-                'cpp/air-to-nir/src/ir3_pipeline.cpp', 'cpp/pm4-a740/src/emitter.cpp',
+                'cpp/air-to-nir/src/air_to_nir.cpp', 'cpp/air-to-nir/src/ir3_pipeline.cpp',
+                'cpp/pm4-a740/src/emitter.cpp',
                 'cpp/pm4-a740/src/ib_writer.cpp', 'cpp/pm4-a740/include/pm4_a740/ib_writer.hpp'):
         (root/rel).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source/rel, root/rel)

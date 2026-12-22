@@ -25,6 +25,7 @@ void yoga_keyboard_worker_stop(struct yoga_keyboard_worker *w) {
     void *device=w->device;
     w->device=0;
     if(device) w->publisher.stop(device);
+    w->published_make=0;
     w->publisher=(struct yoga_keyboard_publisher){0};
 }
 enum yoga_snap_result yoga_keyboard_worker_start(
@@ -65,15 +66,27 @@ enum yoga_input_poll yoga_keyboard_worker_poll_marker(
     if(marker) *marker=YOGA_MARK_NONE;
     if(!w || w->state!=YOGA_KW_ONLINE) return YOGA_INPUT_RETIRED;
     w->made_key=false;
+    const struct yoga_snap_lease *lease=w->input.owner;
+    const uint64_t began=lease && lease->micros ? lease->micros(lease->owner) : 0;
     const enum yoga_input_poll status=yoga_input_poll_marker(&w->input,bytes,cap,marker);
     if(status==YOGA_INPUT_FRAME) {
+        const uint64_t ready=w->input.owner && w->input.owner->micros ?
+            w->input.owner->micros(w->input.owner->owner) : 0;
         if(!w->input.owner || !w->input.owner->exclusive(w->input.owner->owner))
             w->input.retire_reason=YOGA_IR_LEASE;
         else if(!w->publisher.send(w->device,&w->input))
             w->input.retire_reason=YOGA_IR_PUBLISH;
         else if(w->input.owner && w->input.owner->micros) {
             w->published_us=w->input.owner->micros(w->input.owner->owner);
-            if(w->made_key) w->last_make_us=w->published_us;
+            if(began && ready>=began && ready-began<=UINT32_MAX && ready-began>w->max_read_us)
+                w->max_read_us=(uint32_t)(ready-began);
+            if(ready && w->published_us>=ready && w->published_us-ready<=UINT32_MAX &&
+               w->published_us-ready>w->max_hid_us)
+                w->max_hid_us=(uint32_t)(w->published_us-ready);
+            if(w->made_key) {
+                w->last_make_us=w->published_us;
+                if(w->published_make) w->published_make();
+            }
         }
         yoga_input_bump(w->input.retire_reason?&w->input.counters.dropped:&w->input.counters.emitted);
     }

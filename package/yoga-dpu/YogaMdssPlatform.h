@@ -7,6 +7,7 @@
 #include "YogaDpuSmmu.h"
 #include "YogaVigScanout.h"
 #include "YogaIntf5Counters.h"
+#include "../yoga-usb/YogaInteraction.h"
 #ifndef YOGA_DPU_BUFFER_FIXTURE
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IODeviceTreeSupport.h>
@@ -184,6 +185,7 @@ class HamoaPanel final {
     bool previousValid=false;
     void recordLatch(uint64_t stamp) {
         if(stamp<submittedUs || submittedUs<prepareUs || stamp-prepareUs>UINT32_MAX) return;
+        (void)yoga_ui_event(yoga::ui::Latch);
         const auto latency=uint32_t(stamp-submittedUs);
         __atomic_add_fetch(&costSeq,1u,__ATOMIC_ACQ_REL);
         // Actual INTF5 edges between fresh latches. Long gaps include idle,

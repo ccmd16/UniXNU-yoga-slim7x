@@ -30,11 +30,12 @@ const uint8_t *yoga_wireless_blob(const char *, size_t *);
 IOReturn armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *);
 void yoga_bluetooth_start(void);
 void yoga_bluetooth_sample(uint32_t *);
+void yoga_bt_detail(uint32_t *);
 }
 
 namespace {
 enum Stage : uint32_t { Off, Firmware, Resources, Clocks, Uart, Loopback, Power, Loader, Tty, Ready };
-uint32_t telemetry[6];
+uint32_t telemetry[11];
 bool started, faulted;
 uint32_t wakePending;
 struct x1e_geni_uart uart;
@@ -98,6 +99,17 @@ struct Region {
 } gcc, qup, se, tlmm;
 
 uint32_t readSe(void *, uint32_t off) { return se.read(off); }
+// This profile assigns only this worker to UART14. Revalidate the board
+// handoff during admission and before taking GPIO116 after loopback.
+bool ownsSe(void *)
+{
+    for (unsigned i = 0; i < 5; ++i)
+        if (tlmm.read(pins[i] * pinStride) != pinConfig[i]) return false;
+    const uint32_t supply = tlmm.read(rail * pinStride + 4);
+    const uint32_t enable = tlmm.read(btEnable * pinStride + 4);
+    return !failed() && supply != UINT32_MAX && (supply & 3u) &&
+           x1e_bt_disabled(pinConfig[4], enable) && !((enable ^ oldEnable) & 2u);
+}
 void writeSe(void *, uint32_t off, uint32_t val) { se.write(off, val); }
 uint32_t readGcc(void *, uint32_t off) { return gcc.read(off); }
 void writeGcc(void *, uint32_t off, uint32_t val)
@@ -249,34 +261,47 @@ int boot()
     // The WCN common 3.3 V rail and WLAN_EN belong to platform/Wi-Fi.
     // Do not drive either pin. Decline an already enabled controller.
     const uint32_t supply = tlmm.read(rail * pinStride + 4);
-    if (supply == UINT32_MAX || !(supply & 3u)) return -ENXIO;
+    if (supply == UINT32_MAX || !(supply & 3u)) { record(6, X1E_POWER); return -ENXIO; }
+    record(6, X1E_OWNER);
     for (unsigned i = 0; i < 5; i++) {
         pinConfig[i] = tlmm.read(pins[i] * pinStride);
         const unsigned function = (pinConfig[i] >> 2) & 15;
         if (function > (i == 4 ? 0u : 1u)) return -EBUSY;
     }
     oldEnable = tlmm.read(btEnable * pinStride + 4);
-    if (failed() || (oldEnable & 3u)) return -EBUSY;
-    const x1e_geni_uart_io io = {nullptr, readSe, writeSe, readGcc, writeGcc, delayUs, nowUs};
+    if (failed() || !x1e_bt_disabled(pinConfig[4], oldEnable)) return -EBUSY;
+    const x1e_geni_uart_io io = {nullptr, readSe, writeSe, readGcc, writeGcc, delayUs, nowUs, ownsSe};
     uart.io = io;
     record(0, Clocks);
+    record(6, X1E_CLOCK);
     int e = x1e_geni_uart_enable_clocks(&uart);
     if (e) return e;
     clocksReady = true;
     const uint32_t version = qup.read(4);
+    record(7, version);
+    record(6, X1E_MMIO);
     record(0, Uart);
     record(2, se.read(X1E_GENI_FW_REVISION_RO));
     if (failed()) return -EIO;
     e = x1e_geni_uart_init(&uart, &io, version, 115200);
+    record(8, uart.status);
+    record(9, uart.dma);
+    record(10, uart.fifo);
+    record(6, failed() ? (uint32_t)X1E_MMIO : uart.reject);
     if (e) return e;
+    if (failed()) return -EIO;
     record(0, Loopback);
     e = x1e_geni_uart_loopback_test(&uart);
     if (e || failed()) return e ? e : -EIO;
     record(0, Power);
+    if (!ownsSe(nullptr)) { record(6, X1E_OWNER); return -EBUSY; }
+    record(6, X1E_POWER);
     ownsPins = true;
     tlmm.write(btEnable * pinStride + 4, 0);
     tlmm.write(btEnable * pinStride, (7u << 6) | (1u << 9));
     IOSleep(100);
+    if (!(tlmm.read(btEnable * pinStride) & (1u << 9)) ||
+        (tlmm.read(btEnable * pinStride + 4) & 3u)) return -EIO;
     static const uint32_t pulls[] = {2, 0, 0, 3};
     for (unsigned i = 0; i < 4; ++i) {
         const uint32_t cfg = (1u << 2) | pulls[i];
@@ -286,6 +311,7 @@ int boot()
     tlmm.write(btEnable * pinStride + 4, 2u);
     IOSleep(60);
     if (!(tlmm.read(btEnable * pinStride + 4) & 2u) || failed()) return -EIO;
+    record(6, X1E_OK);
     flush(nullptr);
     record(0, Loader);
     const x1e_qca_bt_ops ops = {nullptr, sendBytes, receiveBytes, rate, flow, flush, delayMs,
@@ -354,19 +380,22 @@ void worker(void *, wait_result_t)
     record(1, (uint32_t)(e < 0 ? -e : e));
     if (radio) radio->setProperty("YogaH4Ready", kOSBooleanFalse);
     x1e_bt_tty_set_ready(EIO, speed);
-    if (uart.initialized && !failed()) {
-        int stop = x1e_geni_uart_stop(&uart);
+    int stop = -EBUSY;
+    if (uart.initialized && !failed() && (ownsPins || ownsSe(nullptr))) {
+        stop = x1e_geni_uart_stop(&uart);
         if (stop) printf("[yoga-bt] stop failed %d\n", stop);
     }
     if (ownsPins && !failed()) {
-        tlmm.write(btEnable * pinStride + 4, oldEnable & 2u);
+        tlmm.write(btEnable * pinStride + 4, 0);
         for (unsigned i = 0; i < 5; ++i)
             tlmm.write(pins[i] * pinStride, pinConfig[i]);
+        if ((oldEnable & 2u) && tlmm.read(btEnable * pinStride) == pinConfig[4])
+            tlmm.write(btEnable * pinStride + 4, 2u);
     }
     // Never gate QUP1 core or AHB for another engine. Only unvote our
     // exclusive SE6 branch when it was off and the engine is idle.
     if (voted && !irqAttached && !(voteBefore & X1E_GCC_WRAP1_S6) && !failed() &&
-        (!clocksReady || (uart.initialized && !(se.read(X1E_GENI_STATUS) & 0x1001u)))) {
+        (!clocksReady || (!stop && !(se.read(X1E_GENI_STATUS) & 0x1001u)))) {
         const uint32_t now = gcc.read(X1E_GCC_VOTE2);
         if (now != UINT32_MAX) gcc.write(X1E_GCC_VOTE2, now & ~X1E_GCC_WRAP1_S6);
     }
@@ -403,4 +432,12 @@ extern "C" void yoga_bluetooth_sample(uint32_t *out)
 {
     for (unsigned i = 0; i < 6; ++i)
         out[i] = __atomic_load_n(&telemetry[i], __ATOMIC_ACQUIRE);
+}
+
+// Reject code, QUP version, status, transport flags, depths/counts.
+// Only published worker samples are visible here. No diagnostic MMIO.
+extern "C" void yoga_bt_detail(uint32_t *v)
+{
+    for (unsigned i = 0; i < 5; ++i)
+        v[i] = __atomic_load_n(&telemetry[6+i], __ATOMIC_ACQUIRE);
 }

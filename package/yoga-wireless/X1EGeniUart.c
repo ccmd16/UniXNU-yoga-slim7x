@@ -240,6 +240,91 @@ int x1e_geni_uart_set_baud(struct x1e_geni_uart *u, uint32_t baud)
     return 0;
 }
 
+static int reject(struct x1e_geni_uart *u, enum x1e_uart_reject why, int error)
+{
+    u->reject = why;
+    return -error;
+}
+
+// QUP SE register layout per Linux include/linux/soc/qcom/geni-se.h.
+// DMA_MODE_EN selects a transport. DMA_DEBUG_REG0[1:0] reports live RX/TX.
+// GSI event routing indicates an external client. Never reset a DMA FSM.
+static int sample(struct x1e_geni_uart *u)
+{
+    if (!u->io.owns_se || !u->io.owns_se(u->io.ctx))
+        return reject(u, X1E_OWNER, EBUSY);
+    const uint32_t disable = rd_se(u, X1E_GENI_IF_DISABLE_RO);
+    const uint32_t gsi = rd_se(u, X1E_GENI_GSI_EVENT_EN);
+    const uint32_t mode = rd_se(u, X1E_GENI_DMA_MODE_EN);
+    const uint32_t tx = rd_se(u, X1E_GENI_TX_FIFO_STATUS) & 0x0fffffffu;
+    const uint32_t rx = rd_se(u, X1E_GENI_RX_FIFO_STATUS) & 0x01ffffffu;
+    const uint32_t status = rd_se(u, X1E_GENI_STATUS);
+    const uint32_t cmd = status & GENI_S_ACTIVE ? rd_se(u, X1E_GENI_S_CMD0) : 0;
+    const uint32_t dma = rd_se(u, X1E_GENI_DMA_DEBUG_REG0);
+    u->status = status;
+    u->dma = (dma & 0xffffu) | ((mode & 1u) << 16) | ((gsi & 15u) << 20) |
+             ((disable & 1u) << 24) | (cmd & 0xf8000000u);
+    u->fifo = (u->tx_fifo_words << 24) | (u->rx_fifo_words << 16) |
+              ((tx > 255 ? 255 : tx) << 8) | (rx > 255 ? 255 : rx);
+    if (disable == UINT32_MAX || gsi == UINT32_MAX || mode == UINT32_MAX ||
+        status == UINT32_MAX || cmd == UINT32_MAX || dma == UINT32_MAX ||
+        tx > u->tx_fifo_words || rx > u->rx_fifo_words)
+        return reject(u, X1E_MMIO, EIO);
+    if (disable & 1u) return reject(u, X1E_FIFO, ENXIO);
+    if (gsi) return reject(u, X1E_GSI, EBUSY);
+    if ((dma & 3u) || ((mode & 1u) && ((status & GENI_S_ACTIVE) || rx)))
+        return reject(u, X1E_DMA, EBUSY);
+    if ((status & GENI_M_ACTIVE) || tx) return reject(u, X1E_TX, EBUSY);
+    if ((status & GENI_S_ACTIVE) &&
+        (cmd != (UART_START_READ << GENI_OPCODE_SHIFT) ||
+         (rd_se(u, X1E_GENI_SE_IRQ_EN) & X1E_GENI_SE_S_IRQ_EN)))
+        return reject(u, X1E_RX, EBUSY);
+    return 0;
+}
+
+static int take_fifo(struct x1e_geni_uart *u)
+{
+    int e = sample(u);
+    if (e) return e;
+    const uint32_t status = u->status, dma = u->dma, fifo = u->fifo;
+    u->io.delay_us(u->io.ctx, 100);
+    if (rd_se(u, X1E_GENI_FW_REVISION_RO) != u->fw_rev)
+        return reject(u, X1E_PROTOCOL, ENXIO);
+    e = sample(u);
+    if (e) return e;
+    if (status != u->status || dma != u->dma || fifo != u->fifo)
+        return reject(u, X1E_CHANGED, EBUSY);
+
+    // The only inherited command we cancel is an isolated FIFO START_READ.
+    // Unlike stop_rx() for our own commands, never escalate to ABORT here.
+    if (status & GENI_S_ACTIVE) {
+        wr_se(u, X1E_GENI_S_CMD_CTRL, GENI_CMD_CANCEL);
+        for (unsigned i = 0; i < 1000; ++i) {
+            if (!(rd_se(u, X1E_GENI_STATUS) & GENI_S_ACTIVE)) break;
+            u->io.delay_us(u->io.ctx, 10);
+        }
+        e = sample(u);
+        if (e) return e;
+        if (u->status & GENI_S_ACTIVE) return reject(u, X1E_CANCEL, ETIMEDOUT);
+        if (u->dma & (1u << 16)) return reject(u, X1E_CHANGED, EBUSY);
+    }
+    // Discard at most one validated FIFO of stale RX, never feed it to H4.
+    for (unsigned n = u->fifo & 255u; n; --n)
+        (void)rd_se(u, X1E_GENI_RX_FIFO);
+    e = sample(u);
+    if (e) return e;
+    if ((u->status & GENI_S_ACTIVE) || ((u->dma ^ dma) & (1u << 16)))
+        return reject(u, X1E_CHANGED, EBUSY);
+    if (u->fifo & 255u) return reject(u, X1E_DRAIN, EIO);
+    u->status = status;
+    u->dma = dma;
+    u->fifo = fifo;
+    wr_se(u, X1E_GENI_SE_IRQ_EN, 0);
+    wr_se(u, X1E_GENI_M_IRQ_EN, 0);
+    wr_se(u, X1E_GENI_S_IRQ_EN, 0);
+    return 0;
+}
+
 int x1e_geni_uart_init(struct x1e_geni_uart *u, const struct x1e_geni_uart_io *io,
                        uint32_t qup_hw_ver, uint32_t initial_baud)
 {
@@ -252,33 +337,35 @@ int x1e_geni_uart_init(struct x1e_geni_uart *u, const struct x1e_geni_uart_io *i
     u->oversampling = (qup_hw_ver >= 0x20050000u) ? 16u : 32u;
 
     int e = x1e_geni_uart_enable_clocks(u);
-    if (e)
-        return e;
+    if (e) return reject(u, X1E_CLOCK, -e);
 
     u->fw_rev = rd_se(u, X1E_GENI_FW_REVISION_RO);
     const uint32_t proto = (u->fw_rev >> 8) & 0xFFu;
     if (proto != X1E_GENI_PROTO_UART)
-        return -ENXIO;
+        return reject(u, X1E_PROTOCOL, ENXIO);
+    // QUP 2.5+ uses 16x sampling, including 3.x. Reject other IP families.
+    if (qup_hw_ver < 0x20050000u || qup_hw_ver >= 0x40000000u)
+        return reject(u, X1E_VERSION, ENXIO);
 
     const uint32_t hw0 = rd_se(u, X1E_GENI_HW_PARAM_0);
     const uint32_t hw1 = rd_se(u, X1E_GENI_HW_PARAM_1);
-    u->tx_fifo_words = (hw0 >> 16) & 0x3Fu;
-    u->rx_fifo_words = (hw1 >> 16) & 0x3Fu;
+    const unsigned depth_mask = qup_hw_ver >= 0x300a0000u ? 0xffu : 0x3fu;
+    u->tx_fifo_words = (hw0 >> 16) & depth_mask;
+    u->rx_fifo_words = (hw1 >> 16) & depth_mask;
+    u->fifo = (u->tx_fifo_words << 24) | (u->rx_fifo_words << 16);
     if (hw0 == UINT32_MAX || hw1 == UINT32_MAX ||
-        u->tx_fifo_words < 4u || u->rx_fifo_words < 8u) return -ENXIO;
-    if (qup_hw_ver < 0x20050000u || (qup_hw_ver >> 28) != 2u ||
-        (rd_se(u, X1E_GENI_STATUS) & (GENI_M_ACTIVE | GENI_S_ACTIVE)) ||
-        (rd_se(u, X1E_GENI_DMA_MODE_EN) & 1u) ||
-        (rd_se(u, X1E_GENI_RX_FIFO_STATUS) & 0x1ffffffu) ||
-        (rd_se(u, X1E_GENI_TX_FIFO_STATUS) & 0xfffffffu)) return -EBUSY;
-    wr_se(u, X1E_GENI_SE_IRQ_EN, 0);
-    wr_se(u, X1E_GENI_M_IRQ_EN, 0);
-    wr_se(u, X1E_GENI_S_IRQ_EN, 0);
+        u->tx_fifo_words < 4u || u->rx_fifo_words < 8u ||
+        u->tx_fifo_words > 64u || u->rx_fifo_words > 64u)
+        return reject(u, X1E_FIFO, ENXIO);
+    e = take_fifo(u);
+    if (e) return e;
 
     wr_se(u, X1E_GENI_CGC_CTRL, rd_se(u, X1E_GENI_CGC_CTRL) | 0x7Fu);
     wr_se(u, X1E_GENI_OUTPUT_CTRL, 0x7Fu);
     wr_se(u, X1E_GENI_FORCE_DEFAULT, 1u);
-    wr_se(u, X1E_GENI_DMA_MODE_EN, 0u); // FIFO mode
+    wr_se(u, X1E_GENI_DMA_MODE_EN, 0u);
+    if (rd_se(u, X1E_GENI_DMA_MODE_EN) & 1u)
+        return reject(u, X1E_MODE, EIO);
 
     wr_se(u, X1E_GENI_TX_PACKING_CFG0, GENI_TX_PACKING_4X8_CFG0);
     wr_se(u, X1E_GENI_TX_PACKING_CFG1, GENI_TX_PACKING_4X8_CFG1);
@@ -301,8 +388,7 @@ int x1e_geni_uart_init(struct x1e_geni_uart *u, const struct x1e_geni_uart_io *i
     x1e_geni_uart_set_flow(u, true);
 
     e = x1e_geni_uart_set_baud(u, initial_baud ? initial_baud : 115200u);
-    if (e)
-        return e;
+    if (e) return reject(u, X1E_CLOCK, -e);
 
     start_rx(u);
     u->initialized = true;
@@ -421,7 +507,8 @@ int x1e_geni_uart_write(struct x1e_geni_uart *u, const uint8_t *data, size_t len
             const uint32_t m_irq = rd_se(u, X1E_GENI_M_IRQ_STATUS);
             const uint32_t tx_wc = rd_se(u, X1E_GENI_TX_FIFO_STATUS) & 0x0FFFFFFFu;
             const bool m_act = (rd_se(u, X1E_GENI_STATUS) & GENI_M_ACTIVE) != 0;
-            if (m_irq & 0x7eu) return -EIO;
+            // Bits 1..5 are errors/cancel/abort. Bit 6 is a timestamp.
+            if (m_irq & 0x3eu) return -EIO;
             if ((m_irq & GENI_IRQ_CMD_DONE) && tx_wc == 0u && !m_act) {
                 wr_se(u, X1E_GENI_M_IRQ_CLEAR, m_irq);
                 break;
@@ -492,6 +579,10 @@ void x1e_geni_uart_set_rx_irq(struct x1e_geni_uart *u, bool enable)
 
 int x1e_geni_uart_stop(struct x1e_geni_uart *u)
 {
+    // Never run the local abort path on an unclaimed or repurposed SE.
+    if (!u || !u->initialized || rd_se(u, X1E_GENI_FW_REVISION_RO) != u->fw_rev ||
+        rd_se(u, X1E_GENI_GSI_EVENT_EN) || (rd_se(u, X1E_GENI_DMA_MODE_EN) & 1u) ||
+        (rd_se(u, X1E_GENI_DMA_DEBUG_REG0) & 3u)) return -EBUSY;
     x1e_geni_uart_set_rx_irq(u, false);
     const int tx = stop_tx(u);
     const int rx = stop_rx(u);

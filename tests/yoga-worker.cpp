@@ -38,6 +38,27 @@ volatile uint64_t ml_cpu_up_processors = 4095;
 volatile uint32_t armcpu_core_timer[12], armcpu_core_sgi[12], armcpu_cpu_init_completed;
 }
 static uint8_t media[kFileBlocks * 4096], dma[kChunkBytes];
+static void interactionTest() {
+    using namespace yoga::ui;
+    Response r{};
+    assert(!r.event(Cpu,1) && !r.event(Gpu,1));
+    r.event(Make,1000);
+    assert(!r.event(Cpu,900) && r.event(Gpu,70999)==3 && r.event(Cpu,71000)==1);
+    assert(!r.event(Gpu,156000));
+    r.event(Scroll,170000);
+    assert(r.event(Gpu,172000)==2 && r.event(Cpu,230000)==1 && !r.event(Gpu,280000));
+    // Ignore a stale timestamp and an out-of-order display callback.
+    r.event(Latch,1200); r.event(Submit,900);
+    r.event(Submit,40000);r.event(Submit,41000);r.event(Latch,45000);
+    r.event(Make,310000);r.event(Make,320000);r.event(Submit,322000);
+    r.event(Make,323000);r.event(Submit,340000);r.event(Latch,400000);
+    r.event(Make,410000);r.event(Submit,910001);
+    r.event(Make,940000);r.event(Submit,942000);r.event(Latch,1442001);
+    uint32_t v[12]{};
+    r.read(v);
+    const uint32_t expected[]={6,1,4,39000,1,1,2,60000,1,1,2,1};
+    for(unsigned i=0;i<12;++i) assert(v[i]==expected[i]);
+}
 static unsigned ticks, syncs, sampled;
 static bool fail;
 // Each boot case runs in a fresh process. Record the scheduled entries,
@@ -274,6 +295,7 @@ static int testLineBudget() {
         peripheralUsb[i]={yoga::UsbPortState::Running,16,16,16,0,16};
         peripheralUsbPublished[i]=true;
     }
+    for(auto &v:uiResponse.counts) v=UINT32_MAX;
     checkpointBusy=1;
     checkpoint(55,0,0);
     assert(!total && checkpointBusy);
@@ -306,6 +328,7 @@ static int testLineBudget() {
 #endif
 
 int main(int argc, char **argv) {
+    interactionTest();
     storage.in_endpoint = 3;
     storage.out_endpoint = 2;
     if (argc == 2 && !strcmp(argv[1], "--pending")) return testPendingDMA();

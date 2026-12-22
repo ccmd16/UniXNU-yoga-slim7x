@@ -343,9 +343,10 @@ enum {EACCES=13,EFAULT=14,EINVAL=22,EMSGSIZE=40,ENETDOWN=50,ENOBUFS=55,ENOENT=2,
         return {line.split()[-1] for line in result.splitlines() if line and not line.endswith(":")}
     have = symbols("-gU", objects)
     need = symbols("-u", objects) - have
-    assert {"_yoga_wifi_start","_yoga_wifi_sample","_nw_board_bhie","_nw_board_bhie_quiet",
+    assert {"_yoga_wifi_start","_yoga_wifi_sample","_yoga_wifi_detail","_nw_board_bhie","_nw_board_bhie_quiet",
             "_nw_board_debug_mask_sink","_x1e_a80211_kernel","_x1e_a80211_ioctl"} <= have
     assert not any(s.startswith("_x1e_") for s in need), need
+    assert not any(s.startswith(("_yoga_wifi_power", "_yoga_wifi_set_power")) for s in need), need
     ath_objects = sorted((ath.parent/"obj").glob("*.o"))
     if ath_objects:
         missing = {s for s in need if s.startswith(("_nw_", "_ath12k_"))} - symbols("-gU", ath_objects)
@@ -393,6 +394,13 @@ def main():
         for case in range(32):
             subprocess.run([work/"test", str(case)], timeout=10, check=True)
         print("PASS generated Wi-Fi and Apple80211 syntax, 32 simulated PCIe4, MSI, DMA and BHIe cases")
+        subprocess.run(["clang", "-std=c11", "-I", args.ath/"include", "-c",
+                        args.ath/"src/nw_control_wire.c", "-o", work/"wire.o"], check=True)
+        subprocess.run([*flags, "-O2", "-fvisibility=hidden", "-ffunction-sections", "-fdata-sections", strip,
+                        Path(__file__).with_name("yoga-wifi-station.cpp"), work/"X1EApple80211.cpp",
+                        work/"wire.o", work/"pci.o", "-o", work/"station"], check=True)
+        subprocess.run([work/"station"], timeout=10, check=True)
+        print("PASS generated Apple80211 power, asynchronous station retries and native SCAN protocol")
 
 
 if __name__ == "__main__":

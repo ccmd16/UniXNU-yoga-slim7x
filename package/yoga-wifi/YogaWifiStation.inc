@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Inside X1EWifi.cpp. gControlLock serializes framework power commands
+// with worker retries. No socket sends or Apple events under that lock.
+uint32_t stationDetail[5]{};
+bool powerWanted = true, powerApplied, enableQueued;
+unsigned enableTries;
+uint64_t nextEnable;
+
+void stationPublish(unsigned index, uint32_t value) {
+    __atomic_store_n(&stationDetail[index], value, __ATOMIC_RELEASE);
+}
+
+void resetDiscovery() {
+    if (!gControlClient) return;
+    gControlClient->scanGeneration = 0;
+    gControlClient->discovered = false;
+    gControlClient->announced = false;
+    gControlClient->probes = 0;
+    gControlClient->nextProbe = 0;
+}
+
+void stationPower(bool on) {
+    IOLockLock(gControlLock);
+    powerWanted = on;
+    if (!on || !powerApplied) {
+        enableTries = 0;
+        enableQueued = false;
+        nextEnable = 0;
+        resetDiscovery();
+        if (!on) {
+            __atomic_store_n(&powerApplied, false, __ATOMIC_RELEASE);
+            nw_wifi_power(0); // cancels pending UI work too
+        }
+    }
+    IOLockUnlock(gControlLock);
+}
+
+// Only count datagrams delivered to the current owner. INFO is answered
+// even while powered off. SCAN can fail after SCAN_REQUEST was delivered.
+int ctlSend(void *, uint64_t session, const void *bytes, size_t length) {
+    int result = controlSocketSend(session, bytes, length);
+    nw_control_view v;
+    if (result || nw_control_decode(bytes, length, &v)) return result;
+    const auto &h = v.header;
+    IOLockLock(gControlLock);
+    auto *c = gControlClient;
+    if (c && c->session == session && h.session == session) {
+        // Each byte is 0 if unseen, otherwise NW_CONTROL_* status + 1.
+        const uint32_t code = uint32_t(h.status + 1);
+        unsigned shift = 32;
+        switch (h.operation) {
+        case NW_CONTROL_INFO:
+            c->info = !h.status;
+            shift = 0;
+            break;
+        case NW_CONTROL_SCAN_REQUEST:
+            ++scanRequests;
+            break;
+        case NW_CONTROL_SCAN:
+            shift = 8;
+            break;
+        case NW_CONTROL_SCAN_STARTED:
+            if (powerApplied && !h.status) c->scanGeneration = h.generation;
+            break;
+        case NW_CONTROL_JOIN_REQUEST:
+        case NW_CONTROL_DISCONNECT_REQUEST:
+        case NW_CONTROL_POWER_REQUEST:
+            c->scanGeneration = 0;
+            break;
+        case NW_CONTROL_SCAN_DONE:
+            shift = 16;
+            if (powerApplied && c->info && c->scanGeneration && c->scanGeneration == h.generation) {
+                c->discovered = !h.status;
+                c->scanGeneration = 0;
+            }
+            break;
+        }
+        if (shift < 32)
+            controlCodes = (controlCodes & ~(255u << shift)) | (code << shift);
+    }
+    IOLockUnlock(gControlLock);
+    return result;
+}
+
+// Run after nw_wifi_step. ready() alone sets IDLE, even after a failed
+// enable. Require an actual drained request and the registered channel set.
+void stationStep(uint64_t now, nw_wifi_status &st) {
+    IOLockLock(gControlLock);
+    nw_wifi_status_get(&st);
+    const bool primary = nw_wifi_stats.stage == 4 && st.channels;
+    bool pending = nw_wifi_teardown_pending();
+    const bool wasOn = powerApplied;
+    bool applied = wasOn;
+    if (enableQueued && !pending) {
+        enableQueued = false;
+        applied = st.state != NW_STA_OFF;
+    }
+    if (!primary || !powerWanted || st.state == NW_STA_OFF) {
+        applied = false;
+    }
+    if (wasOn && !applied) {
+        resetDiscovery();
+        enableTries = 0;
+        nextEnable = now + 1000;
+    }
+    if (primary && powerWanted && !applied && !pending && now >= nextEnable && enableTries < 6) {
+        nw_wifi_power(1);
+        enableQueued = pending = true;
+        wifiWake();
+        ++powerRequests;
+        nextEnable = now + (1000u << enableTries++);
+    }
+    auto *c = gControlClient;
+    bool ready = c && c->info && applied;
+    if (ready && !pending && !c->discovered && st.state == NW_STA_IDLE &&
+        now >= c->nextProbe && c->probes < 4) {
+        // A full scan can outlast the 12 s UI timeout. Do not submit a
+        // second request over the first or disturb an in-progress join.
+        int r = nw_wifi_scan(nullptr, 0);
+        if (!r) wifiWake();
+        ++c->probes;
+        c->nextProbe = now + 20000;
+        controlCodes = (controlCodes & 0xffffffu) | (uint32_t(-r) << 24);
+        if (r == -100) { // Linux -ENETDOWN: radio.enabled differs from IDLE
+            applied = ready = false;
+            resetDiscovery();
+            if (nextEnable < now + 1000) nextEnable = now + 1000;
+        }
+    }
+    __atomic_store_n(&powerApplied, applied, __ATOMIC_RELEASE);
+    const bool announce = ready && !c->announced;
+    if (announce) c->announced = true;
+    const bool scanned = ready && c->discovered;
+    stationPublish(0, (powerWanted ? 1u : 0u) | (primary ? 2u : 0u) |
+                      (applied ? 4u : 0u) | (c && c->info ? 8u : 0u) |
+                      (c && c->scanGeneration ? 16u : 0u) | (scanned ? 32u : 0u) |
+                      (pending ? 64u : 0u));
+    stationPublish(1, powerRequests);
+    stationPublish(2, scanRequests);
+    stationPublish(3, controlCodes);
+    stationPublish(4, nw_wifi_stats.bss_seen);
+    publish(8, (c ? 1u : 0u) | (__atomic_load_n(&gMsiAttached, __ATOMIC_ACQUIRE) ? 2u : 0u));
+    publish(0, ready && st.state == NW_STA_UP ? 7u : scanned ? 6u : 5u);
+    IOLockUnlock(gControlLock);
+    if (wasOn != applied && gEthAttached) x1e_a80211_power_changed();
+    if (announce) x1e_a80211_driver_available();
+}

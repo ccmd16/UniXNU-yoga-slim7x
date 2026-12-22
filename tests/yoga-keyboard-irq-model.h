@@ -108,6 +108,12 @@ extern "C" bool yoga_take_pending_leds(void *device,uint8_t *bits) {
     return true;
 }
 #include "../package/yoga-input-lab/YogaQup0KeyboardOwner.cpp"
+static unsigned makeHints;
+extern "C" unsigned yoga_ui_event(unsigned kind) {
+    assert(kind==yoga::ui::Make || kind==yoga::ui::Scroll);
+    if(kind==yoga::ui::Make) ++makeHints;
+    return 0;
+}
 #undef PAGE_SIZE
 
 extern "C" bool armcpu_yoga_gpio67_claim(IOService *client,bool(*notify)(void *),void *context) {
@@ -247,6 +253,9 @@ static void exerciseGpio67(const IOPlatformDevice &board) {
                 // A fresh IRQ can arrive before its readable FIFO. A short
                 // low at the next timer tick must still admit the report.
                 const unsigned before=writes;
+                const auto hintsBefore=makeHints;
+                uint32_t baseline[8]{};
+                yoga_key_detail(baseline);
                 tlmm.signal();
                 if(what==ShortWake) {
                     fixture_delay(2317);
@@ -263,6 +272,11 @@ static void exerciseGpio67(const IOPlatformDevice &board) {
                 assert((timing>>48)==1 && ((timing>>16)&65535)>0 && !yoga_key_poll_snapshot());
                 fixture_queue(0,0);tlmm.signal();wl->irq->deliver();
                 assert(keys==2 && (yoga_key_latency_snapshot()>>48)==2 && !yoga_key_sync_snapshot());
+                uint32_t detail[8]{};
+                yoga_key_detail(detail);
+                assert(detail[0]==baseline[0]+1 && detail[1]==baseline[1]+1);
+                assert(detail[2] && detail[4] && detail[5] && makeHints==hintsBefore+1);
+                if(what==ShortWake) assert(detail[6]==baseline[6]+1 && detail[7]>=2317);
             } else if(what==Backlog) {
                 for(unsigned n=0;n<4;++n) fixture_queue(1-(n&1),0);
                 tlmm.signal();

@@ -81,7 +81,7 @@ struct Governor {
         if (gpuFault()) state |= Frozen | Fault;
         uint32_t flags = state, busy = 0, cap = 1;
         const uint32_t target = policy.choose(current, maxOpp, now, ticks, valid,
-                                              dc, flags, busy, cap);
+                                              dc, flags, busy, cap, yoga_ui_event(yoga::ui::Gpu));
         if (target != current || (state & Uncertain)) {
             const int32_t error = vote(target);
             if (error) {

@@ -387,6 +387,7 @@ OSObject *IOService::copyProperty(const char *key) {
 }
 
 #include "YogaMdssPlatform.h"
+extern "C" unsigned yoga_ui_event(unsigned kind) {assert(kind==yoga::ui::Latch);return 0;}
 bool originalConsole=true;
 bool yoga::dpu::hamoa::firmwareCurrent(uint64_t pa) {return originalConsole && pa==boot;}
 uint32_t disabled=1;

@@ -161,7 +161,7 @@ struct Policy {
     // One worker owns all state. Inputs are current readings and the last
     // acknowledged level. 10 ms cadence for the 90 Hz panel.
     uint32_t choose(uint32_t current, uint32_t ceiling, uint64_t now, uint32_t ticks,
-                    bool valid, uint32_t dc, uint32_t &flags, uint32_t &pct, uint32_t &cap) {
+                    bool valid, uint32_t dc, uint32_t &flags, uint32_t &pct, uint32_t &cap, unsigned hint=0) {
         const uint64_t elapsed = now - lastUs;
         const uint32_t delta = ticks - lastTicks; // wraps every ~224s at 100%
         const bool ok = valid && lastUs && elapsed >= 1000 && elapsed <= 50000 &&
@@ -193,7 +193,7 @@ struct Policy {
             if (asleep) wakeUs = now;
             asleep = false;
             activeUs = now;
-        } else if (asleep || now - activeUs >= 80000) {
+        } else if (!hint && (asleep || now - activeUs >= 80000)) {
             asleep = true;
             flags |= Idle;
             filteredKhz = 0;
@@ -204,7 +204,9 @@ struct Policy {
         // Track work in kHz to avoid interpreting a frequency increase as
         // a drop in demand. React immediately to bursts and decay slowly.
         uint32_t want = current;
-        const uint32_t nowKhz = opp[current].khz * pct / 40;
+        // Burst headroom for an interactive frame. Keep the steady-state
+        // target for noninteractive loads. All hints expire in wall time.
+        const uint32_t nowKhz = opp[current].khz * pct / (hint>=2 ? 35u : 40u);
         filteredKhz = (3 * filteredKhz + nowKhz) / 4;
         const uint64_t need = nowKhz > filteredKhz ? nowKhz : filteredKhz;
         if (pct > 85) want = cap;
@@ -216,7 +218,11 @@ struct Policy {
         // One quiet window must not immediately undo a raise. A brief
         // wake gets the mid tier. Sustained heavy frames can still saturate.
         if (need * 10 > uint64_t(opp[current].khz) * 8) down = 0;
-        if (now - wakeUs < 70000 && want < 6) want = 6;
+        if (!asleep && now - wakeUs < 70000 && want < 6) want = 6;
+        // A press can precede GPU work. Pre-vote before the first nonzero
+        // XO sample, but do not turn a hint into 80 ms of fake busy time.
+        const unsigned floor = hint==3 ? 8 : hint==2 ? 7 : hint ? 5 : 1;
+        if (want < floor) want = floor;
         if (want > cap) want = cap;
         if (want != current) down = 0;
         return want;

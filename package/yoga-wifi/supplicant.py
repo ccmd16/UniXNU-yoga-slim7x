@@ -29,10 +29,11 @@ SOURCE_SHA = '08e23937e16d0155e55cab2b51f51fbe10d80a1aa91c4e15442645059b737ef6'
 
 def job():
     # The privileged kernel control socket can appear after launchd starts.
-    # Run in the foreground and throttle retries when the endpoint is absent.
+    # driver_sheng ends its event loop on transport loss. A clean exit also
+    # needs a fresh session. Reattaching while off does not request power.
     return plistlib.dumps(dict(
         Label=LABEL, ProgramArguments=['/' + WPA, '-Dsheng', '-ien0', '-c/' + CONFIG, '-s', '-q'],
-        RunAtLoad=True, KeepAlive={'SuccessfulExit': False}, ThrottleInterval=30,
+        RunAtLoad=True, KeepAlive=True, ThrottleInterval=10,
         UserName='root', Umask=0o077, ProcessType='Background',
     ))
 

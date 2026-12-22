@@ -2,6 +2,7 @@
 #include "YogaQup0KeyboardNative.h"
 #include "YogaKeyboardIrq.h"
 #include "YogaLedPump.h"
+#include "../yoga-usb/YogaInteraction.h"
 #ifndef YOGA_QUP0_HOST_TEST
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOWorkLoop.h>
@@ -55,6 +56,11 @@ static uint32_t keyboardInit,openFrames;
 static uint64_t pairTicks,ledStats;
 static uint64_t pointerActivity,pollTiming;
 static uint64_t keyLatency;
+static uint32_t keyDetail[8];
+extern "C" void yoga_key_detail(uint32_t *);
+extern "C" void yoga_key_detail(uint32_t *out) {
+    for(unsigned i=0;i<8;++i) out[i]=__atomic_load_n(keyDetail+i,__ATOMIC_RELAXED);
+}
 extern "C" uint64_t yoga_key_latency_snapshot() {
     return __atomic_load_n(&keyLatency,__ATOMIC_ACQUIRE);
 }
@@ -117,6 +123,32 @@ class YogaQup0KeyboardOwner final : public IOService {
     bool timerAdded=false,attempted=false,stopping=false;
     yoga::keylease::InputCadence cadence;
     yoga::keylease::KeyLatency latency;
+    // One gated producer. Count only successful publications. A short
+    // empty wake may precede a later frame, but need not be its interrupt.
+    uint64_t firstEmpty=0;
+    void recordWork(bool irqAction,unsigned frames,uint64_t wake,uint64_t entered) {
+        const auto &w=device.worker;
+        if(firstEmpty && (entered<firstEmpty || entered-firstEmpty>16000)) firstEmpty=0;
+        if(!frames) {
+            if(wake && !firstEmpty) firstEmpty=wake;
+            return;
+        }
+        auto peak=[](unsigned i,uint64_t elapsed) {
+            if(elapsed<=UINT32_MAX && elapsed>__atomic_load_n(keyDetail+i,__ATOMIC_RELAXED))
+                __atomic_store_n(keyDetail+i,uint32_t(elapsed),__ATOMIC_RELAXED);
+        };
+        __atomic_fetch_add(keyDetail+(irqAction?0:1),frames,__ATOMIC_RELAXED);
+        peak(2,w.max_read_us);
+        peak(3,w.max_hid_us);
+        if(w.published_us>=entered) {
+            peak(irqAction?4:5,w.published_us-entered);
+            if(firstEmpty && w.published_us>=firstEmpty && w.published_us-firstEmpty<=16000) {
+                __atomic_fetch_add(keyDetail+6,1u,__ATOMIC_RELAXED);
+                peak(7,w.published_us-firstEmpty);
+            }
+        }
+        firstEmpty=0;
+    }
     yoga::keylease::KeyHold held;
     yoga::keylease::KeyboardIrq irq;
     uint64_t nextOffer=0, releasedAt=0, wakeAt=0;
@@ -263,6 +295,9 @@ class YogaQup0KeyboardOwner final : public IOService {
             yogaKbdPhase(status==YOGA_SNAP_OK ? 32u :
                         0x100u | (uint32_t(owner->device.lastClaim)<<4) | uint32_t(status));
             if(status!=YOGA_SNAP_OK) return;
+            // Timestamp the real make immediately after dispatch. Do not
+            // charge any queued touchpad or LED work to the input path.
+            owner->device.worker.published_make=[](){(void)yoga_ui_event(yoga::ui::Make);};
         } else {
             unsigned wait=0;
             auto &dev=owner->device;
@@ -322,9 +357,14 @@ class YogaQup0KeyboardOwner final : public IOService {
             // earlier credit. A queued notification alone never grants it.
             if(sender || !irq.domain.reserved || irq.draining) dev.cancelPulseProof();
 #endif
+#if defined(YOGA_RELATIVE_EVENT_TRIAL)
+            const auto scrollBefore=dev.pointer.wheel_events;
+#endif
             auto result=dev.pollSerialized(sender!=nullptr || warm || recent || irq.fastDrain(),
                                             [&irq](){return irq.pulseStillValid();});
 #if defined(YOGA_RELATIVE_EVENT_TRIAL)
+            if(result!=YOGA_INPUT_RETIRED && dev.usePointer && dev.pointer.wheel_events!=scrollBefore)
+                (void)yoga_ui_event(yoga::ui::Scroll);
             if(result!=YOGA_INPUT_RETIRED && !owner->pumpLeds()) result=YOGA_INPUT_RETIRED;
 #endif
             const auto finish=dev.micros(&dev);
@@ -358,6 +398,7 @@ class YogaQup0KeyboardOwner final : public IOService {
 #endif
             __atomic_store_n(&gYogaKeyAttention,attention,__ATOMIC_RELEASE);
             owner->recordKeyFrames(frames);
+            owner->recordWork(sender!=nullptr,frames,wake,entered);
             const auto timing=owner->latency.observe(wake,entered,frames?dev.worker.published_us:0);
             __atomic_store_n(&keyLatency,timing,__ATOMIC_RELEASE);
             __atomic_store_n(&keyHold,owner->held.observe(k.route.keys,finish,issue),__ATOMIC_RELEASE);
@@ -388,6 +429,9 @@ class YogaQup0KeyboardOwner final : public IOService {
             // One early, fully guarded check per empty wake or withdrawn
             // low. No extra transactions or unbounded retries on a quiet pin.
             if(!frames && (withdrawn || wake)) delay=250;
+            // Keep the next few gated checks close to a genuine IRQ. Do
+            // not buy a long fast-poll interval with an empty interrupt.
+            else if(warm && !frames && delay>500) delay=500;
         }
         if(owner->stopping) return;
         const auto scheduled=owner->timer->setTimeoutUS(irq.fastDrain()?100:delay);

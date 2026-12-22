@@ -19,13 +19,13 @@ ENTRIES = IRQ | {
     "_yoga_halting","_yoga_halt_event","_yoga_backlight_properties",
     "_yoga_battery_start","_yoga_battery_status","_yoga_ss0_start","_yoga_ss0_sample",
     "_yoga_battery_raw","_yoga_ss0_detail",
-                          "_yoga_cpu_snapshot","_yoga_wifi_start","_yoga_wifi_sample","_yoga_bluetooth_start","_yoga_bluetooth_sample",
+                          "_yoga_ui_event","_yoga_wifi_detail","_yoga_bt_detail","_yoga_cpu_snapshot","_yoga_wifi_start","_yoga_wifi_sample","_yoga_bluetooth_start","_yoga_bluetooth_sample",
                           "_yoga_wireless_import","_yoga_wireless_blob","_yoga_backlight_gated","_yoga_backlight_swap","_yoga_backlight_service",
     "_yoga_mouse_open","_yoga_mouse_emit","_yoga_mouse_close",
     "_yoga_cdc_start", "_yoga_live_status", "_qdwc3_poll", "_qdwc3_write",
     "_yoga_mdss_reserved_slots", "_yoga_mdss_status", "_native_legacy_display_late_probe",
     "_yoga_safe_mmio_rd32", "_yoga_safe_mmio_wr32", "_yoga_qup0_bootstrap",
-    "_yoga_key_irq_snapshot", "_yoga_key_tlmm_snapshot", "_yoga_key_latency_snapshot", "_yoga_kbd_snapshot", "_yoga_key_recheck_snapshot", "_yoga_key_arm_snapshot",
+    "_yoga_key_irq_snapshot", "_yoga_key_tlmm_snapshot", "_yoga_key_latency_snapshot", "_yoga_key_detail", "_yoga_kbd_snapshot", "_yoga_key_recheck_snapshot", "_yoga_key_arm_snapshot",
 }
 REQUIRED = {"com.apple.filesystems.apfs", "com.apple.iokit.IOStorageFamily", "com.apple.iokit.IOSurface",
             "com.apple.iokit.IOMobileGraphicsFamily", "com.apple.iokit.IOHIDFamily"}

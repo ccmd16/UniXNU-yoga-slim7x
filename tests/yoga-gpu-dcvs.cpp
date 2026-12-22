@@ -5,6 +5,9 @@
 #include <cstring>
 #include <initializer_list>
 #include "YogaGpuBringup.h"
+#include "YogaInteraction.h"
+static unsigned hint;
+extern "C" unsigned yoga_ui_event(unsigned kind) {assert(kind==yoga::ui::Gpu);return hint;}
 
 using namespace yoga::dcvs;
 using G = YogaGpuBringup;
@@ -282,6 +285,25 @@ int main() {
     assert(mid.current==11);
     mid.step(1100000,true,ticks+=192000,850);
     assert(mid.current==1);
+    Governor ui;
+    ui.step(10000,true,0,420);
+    hint=3;
+    ui.step(20000,true,0,420);
+    assert(ui.current==8 && observedBw==7);
+    ui.step(30000,true,0,790);
+    assert(ui.current==3 && observedBw==3);
+    ui.step(40000,true,0,0);
+    assert(ui.current==1);
+    hint=2;
+    ui.step(50000,true,0,420);
+    assert(ui.current==7);
+    hint=0;
+    ui.step(60000,true,0,420);
+    assert(ui.current==1);
+    hint=1;
+    ui.step(70000,true,0,420);
+    assert(ui.current==5);
+    hint=0;
     Governor idle;
     idle.step(10000, true, 0, 500);
     idle.step(20000, true, 190000, 500);

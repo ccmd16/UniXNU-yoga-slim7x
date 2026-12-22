@@ -178,6 +178,9 @@ extern "C" uint32_t yoga_isc_errors() { return 7; }
 extern "C" uint64_t yoga_key_irq_snapshot() {return 0x10002ffff0004ull;}
 extern "C" uint64_t yoga_key_tlmm_snapshot() {return (72000ull<<32)|69000ull;}
 extern "C" uint64_t yoga_key_latency_snapshot() {return 0x8000700060005ull;}
+extern "C" void yoga_wifi_detail(uint32_t *v) {for(int i=0;i<5;++i)v[i]=UINT32_MAX;}
+extern "C" void yoga_bt_detail(uint32_t *v) {for(int i=0;i<5;++i)v[i]=UINT32_MAX;}
+extern "C" void yoga_key_detail(uint32_t *v) {for(int i=0;i<8;++i)v[i]=UINT32_MAX;}
 extern "C" void yoga_wifi_sample(uint32_t *v) {for(int i=0;i<10;++i)v[i]=UINT32_MAX;}
 extern "C" void yoga_bluetooth_sample(uint32_t *v) {for(int i=0;i<6;++i)v[i]=UINT32_MAX;}
 extern "C" uint64_t yoga_key_poll_snapshot() {return 0x4000300020001ull;}
@@ -220,6 +223,8 @@ extern "C" unsigned test_yoga_bootstrap_count() { return calls; }
     assert decoded["display"]["backlight_input"]["gated"]==2**32-1
     assert decoded["keyboard"]["latency"]["max_wake_us"]==5 and decoded["keyboard"]["latency"]["samples"]==8
     assert decoded["wifi"]["stage"]==decoded["bluetooth"]["stage"]==2**32-1
+    assert decoded["wifi"]["station"]["bss_count"]==decoded["bluetooth"]["uart"]["fifo"]==2**32-1
+    assert decoded["keyboard"]["work"]["max_hid_us"]==2**32-1 and "interaction" in decoded
     assert decoded["cpu"]["stage"]==3 and decoded["adreno"]["ack_ms"]["1250"]==2**32-1
     assert decoded["display"]["backlight"]["maximum"] == 2**32-1
     halt = summarize(wide+b"\n"+subprocess.check_output([str(with_keyboard),"--halt"]))["shutdown"]

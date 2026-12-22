@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "YogaUsbTransport.h"
 #include "YogaGpuSample.h"
+#include "YogaInteraction.h"
 #include "YogaXr10Scanout.h"
 #include "../yoga-cdc/YogaCdcQuery.h"
 #include "usb_msc.h"
@@ -9,6 +10,11 @@
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 
+extern "C" uint64_t xhci_now_us(void);
+static yoga::ui::Response uiResponse{};
+extern "C" unsigned yoga_ui_event(unsigned kind) {
+    return uiResponse.event(kind,xhci_now_us());
+}
 extern "C" void yoga_bootlog_putc(char);
 extern "C" unsigned yoga_paced_opens(void);
 extern "C" uint32_t yoga_mdss_status(void);
@@ -28,6 +34,9 @@ extern "C" __attribute__((weak,noinline)) uint64_t yoga_poll_timing() { return 0
 extern "C" uint32_t yoga_cpu_snapshot(unsigned);
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_key_latency_snapshot() {return 0;}
 extern "C" __attribute__((weak,noinline)) void yoga_wifi_sample(uint32_t *) {}
+extern "C" __attribute__((weak,noinline)) void yoga_key_detail(uint32_t *) {}
+extern "C" __attribute__((weak,noinline)) void yoga_wifi_detail(uint32_t *) {}
+extern "C" __attribute__((weak,noinline)) void yoga_bt_detail(uint32_t *) {}
 extern "C" __attribute__((weak,noinline)) void yoga_bluetooth_sample(uint32_t *) {}
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_key_poll_snapshot() { return 0; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_key_sync_snapshot() { return 0; }
@@ -534,6 +543,15 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
     words(" cpu_opp=",cpu);
     words(" wlan=",wifi);
     words(" bt=",bt);
+    uint32_t radio[5]{},uart[5]{},keyWork[8]{},response[12]{};
+    yoga_wifi_detail(radio);
+    yoga_bt_detail(uart);
+    yoga_key_detail(keyWork);
+    uiResponse.read(response);
+    words(" wlan_ctl=",radio);
+    words(" bt_uart=",uart);
+    words(" ykb_work=",keyWork);
+    words(" ui_us=",response);
     uint64_t census = 0;
     const uint64_t masks=yogaMediaCensus();
     const uint64_t failuresByMedia=yogaMediaFailures();

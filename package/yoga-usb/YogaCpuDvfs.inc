@@ -3,6 +3,7 @@
 // channel for the life of this worker. No mailbox work on the timer IRQ,
 // USB bus lock, storage path, display gate or keyboard work loop.
 #include "YogaCpuDvfs.h"
+#include "YogaInteraction.h"
 extern "C" bool yoga_safe_mmio_wr32(volatile uint32_t *,uint32_t,uint64_t *);
 extern "C" bool yoga_halting(void);
 
@@ -115,11 +116,11 @@ void run(void *,wait_result_t) {
         if(!governor.failed()) {
             // An unreadable sensor can only lower existing votes. Stop
             // after that attempt rather than continuing to fault the page.
-            if(governor.tick(bus,input) && !readable) governor.fail(SensorFault);
+            if(governor.tick(bus,input,yoga_ui_event(yoga::ui::Cpu)) && !readable) governor.fail(SensorFault);
         }
         publish(input);
         if(governor.failed() || governor.state==Halted) break;
-        IOSleep(100);
+        IOSleep(50);
     }
     if(yoga_halting() && !governor.failed()) {
         governor.state=Halted;

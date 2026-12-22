@@ -44,7 +44,9 @@ METAL_MILESTONES = ("init_entered publish_marker_passed device_state_ready devic
                     "parallel_partial_x parallel_partial_y blur_parallel_partial_y apple4_suppressed "
                     "air_disk_hit air_seed_hit air_cold_ok air_stored air_store_failed air_no_dir "
                     "sampler_cubic_linear gmem_encoded sysmem_encoded blit_published "
-                    "heap_color_alias deferred_sampler_lod texel_add_preserved").split()
+                    "heap_color_alias deferred_sampler_lod texel_add_preserved "
+                    "fragment_fine_derivatives fragment_inline_transparent_border "
+                    "fragment_inline_opaque_border fragment_inline_lod_clamped mrt0_premultiplied_over").split()
 
 # YogaBootLog.cpp checkpoint. Unknown fields are deliberately discarded.
 SIZES = {
@@ -57,6 +59,7 @@ SIZES = {
     "ykb_recheck": (16, 16, 16, 8, 8), "ykb_cancel_stage": (16,)*3, "ykb_tail": (16,),
     "ykb_arm": (8, 8, 16, 16, 16),
     "ykb_lat": (16,)*4, "fb_blin": (32,)*6, "gpu_opp": (32,)*11,
+    "ykb_work": (32,)*8, "ui_us": (32,)*12, "wlan_ctl": (32,)*5, "bt_uart": (32,)*5,
     "cpu_opp": (32,)*10, "wlan": (32,)*10, "bt": (32,)*6,
     "ykb_tlmm": (32, 32, 16, 16), "ykb_led": (16,)*4,
     "ykb_sync": (16,)*4, "ypoll_us": (24, 24, 16), "ytp_evt": (8, 8, 16, 16, 16),
@@ -184,6 +187,9 @@ def keyboard(row):
                   irq=named(irq, "state wakes reports fallbacks"),
                   poll=named(row.get("ypoll_us"), "max_gap_us max_work_us gaps_over_16ms"),
                   sync=named(row.get("ykb_sync"), "queries held invalid released"))
+    if "ykb_work" in row:
+        result["work"]=named(row["ykb_work"],"irq_frames timer_frames max_poll_frame_us max_hid_us "
+                             "max_irq_publish_us max_timer_publish_us after_empty_wakes max_empty_publish_us")
     if "ykb_lat" in row:
         result["latency"]=named(row["ykb_lat"],"max_wake_us max_publish_us over_2ms samples")
     if "ykb_led" in row:
@@ -606,8 +612,34 @@ def platform_state(row):
             clusters.append(dict(amu_mhz=word&8191,duty_pct=(word>>13)&127,peak_dC=None if dc==2047 else dc,
                                  sensors_valid=bool(word>>31),request=levels[3+i],readback=levels[6+i]))
         cpu=dict(stage=s&255,command=(s>>8)&255,status=(s>>16)-(65536 if s>>31 else 0),clusters=clusters)
-    return dict(cpu=cpu, wifi=named(row.get("wlan"),"stage error firmware pool_mib driver_stage driver_error scans state control interrupts"),
-                bluetooth=named(row.get("bt"),"stage error uart_status patch_segments nvm_segments tty_opens"))
+    wifi=named(row.get("wlan"),"stage error firmware pool_mib driver_stage driver_error scans state control interrupts")
+    bt=named(row.get("bt"),"stage error uart_status patch_segments nvm_segments tty_opens")
+    if bt and "bt_uart" in row:
+        detail=named(row["bt_uart"],"reason version status dma fifo")
+        reasons=("None Pins Protocol Version FifoLayout Readback Gsi Dma TxBusy RxOwner "
+                 "Changing CancelTimeout RxDrain FifoMode Clocks Power").split()
+        reason=detail["reason"]
+        detail["name"]=reasons[reason] if reason<len(reasons) else "Unknown"
+        dma,fifo=detail["dma"],detail["fifo"]
+        detail.update(dma_debug=dma&65535,dma_enabled=bool(dma&(1<<16)),gsi=(dma>>20)&15,
+                      fifo_disabled=bool(dma&(1<<24)),rx_opcode=dma>>27,
+                      tx_depth=fifo>>24,rx_depth=(fifo>>16)&255,tx_used=(fifo>>8)&255,rx_used=fifo&255)
+        bt["uart"]=detail
+    if wifi and "wlan_ctl" in row:
+        ctl=named(row["wlan_ctl"],"flags power_attempts scans_sent status bss_count")
+        for bit,name in enumerate("wanted primary powered info_ok scanning scanned pending".split()):
+            ctl[name]=bool(ctl["flags"]&(1<<bit))
+        for shift,name in enumerate(("info_status","scan_status","done_status")):
+            value=(ctl["status"]>>(8*shift))&255
+            ctl[name]=value-1 if value else None
+        ctl["queue_errno"]=ctl["status"]>>24
+        wifi["station"]=ctl
+    platform=dict(cpu=cpu,wifi=wifi,bluetooth=bt)
+    if "ui_us" in row:
+        platform["interaction"]=named(row["ui_us"],"make_reports superseded_before_ws "
+            "ws_samples max_make_to_ws_us ws_over_33ms ws_expired latch_samples "
+            "max_ws_to_latch_us latch_over_33ms latch_expired gpu_hint_ticks superseded_before_latch")
+    return platform
 
 
 def battery(row):

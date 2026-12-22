@@ -178,7 +178,7 @@ def verify(data, record, audit, plan):
     irq={"_armcpu_yoga_gpio67_"+op for op in ("claim","owned","rearm","quiesce","release")}
     need(report.get("gpio67_imports")==sorted(irq) and irq<=set(report["owner_imports"]),
          "missing GPIO67 owner imports")
-    owner={"_yoga_qup0_bootstrap","_yoga_kbd_snapshot","_yoga_key_irq_snapshot", "_yoga_key_tlmm_snapshot", "_yoga_key_latency_snapshot",
+    owner={"_yoga_qup0_bootstrap","_yoga_kbd_snapshot","_yoga_key_irq_snapshot", "_yoga_key_tlmm_snapshot", "_yoga_key_latency_snapshot", "_yoga_key_detail",
            "_yoga_key_recheck_snapshot","_yoga_key_arm_snapshot"}
     need(report.get("gpio67_owner_entries")==sorted(owner), "missing strong compiled keyboard owner")
     owner_sha=report["owned_provider_compile"]["objects"]["YogaQup0KeyboardOwner.o"]
@@ -189,7 +189,7 @@ def verify(data, record, audit, plan):
                           "_yoga_halting","_yoga_halt_event","_yoga_backlight_properties",
                           "_yoga_battery_start","_yoga_battery_status","_yoga_ss0_start","_yoga_ss0_sample",
                           "_yoga_battery_raw","_yoga_ss0_detail",
-                          "_yoga_cpu_snapshot","_yoga_wifi_start","_yoga_wifi_sample","_yoga_bluetooth_start","_yoga_bluetooth_sample",
+                          "_yoga_ui_event","_yoga_wifi_detail","_yoga_bt_detail","_yoga_cpu_snapshot","_yoga_wifi_start","_yoga_wifi_sample","_yoga_bluetooth_start","_yoga_bluetooth_sample",
                           "_yoga_wireless_import","_yoga_wireless_blob","_yoga_backlight_gated","_yoga_backlight_swap","_yoga_backlight_service",
                           "_yoga_mouse_open","_yoga_mouse_emit","_yoga_mouse_close"}
     producers={"_yoga_adreno_capture","_yoga_adreno_retirement","_yoga_gpu_live_is_active"}

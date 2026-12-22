@@ -276,6 +276,16 @@ assert timed["adreno"]["plugin"]["window_server"]==["blit_published"]
 texture = summary(beat(61,cb1+" "+cp1+" gpu_plugin=58720256/58720256/1"))
 assert texture["adreno"]["plugin"]["window_server"] == [
     "heap_color_alias", "deferred_sampler_lod", "texel_add_preserved"]
+details=summary(beat(61,cb1+" "+cp1+" gpu_plugin=2080374784/2080374784/1 "
+    "bt=4/16/517/0/0/0 bt_uart=7/512/3/65536/0 wlan=6/0/31/128/4/4294967277/0/0/3/98 "
+    "wlan_ctl=47/5/2/65793/6 ui_us=2/0/2/90000/1/0/2/6000/0/0/11/0 ykb_work=60/74/5000/300/5100/4900/30/6100"))
+assert details["adreno"]["plugin"]["window_server"]==["fragment_fine_derivatives","fragment_inline_transparent_border",
+    "fragment_inline_opaque_border","fragment_inline_lod_clamped","mrt0_premultiplied_over"]
+assert details["bluetooth"]["uart"]["name"]=="Dma" and details["wifi"]["station"]["scans_sent"]==2
+assert details["wifi"]["station"]["scanned"] and details["wifi"]["station"]["done_status"]==0
+assert details["bluetooth"]["uart"]["dma_enabled"]
+assert details["interaction"]["max_make_to_ws_us"]==90000 and details["keyboard"]["work"]["timer_frames"]==74
+assert "interaction" not in timed and "work" not in timed["keyboard"]
 halted = summary(beat(60,cb0+" fb_irq=2/555/0/500/1/22000/301/0 batt=8/80/1/0/12") +
                  beat(61,"fb_mdss=21/0/0/0 batt=9/0/0/15/12"))
 assert halted["battery"]["percent"] is None and halted["segment"]["last_running"]["battery"]["percent"]==80
