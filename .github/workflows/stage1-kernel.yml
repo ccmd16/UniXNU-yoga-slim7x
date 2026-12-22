@@ -126,7 +126,7 @@ jobs:
           export PATH="$(brew --prefix gnu-sed)/libexec/gnubin:$(brew --prefix grep)/libexec/gnubin:$(brew --prefix gpatch)/libexec/gnubin:$PATH"
           export YOGA_SQLSEC_ROOT="$RUNNER_TEMP/yoga-radio"
           export YOGA_WLAN_SRC="$YOGA_SQLSEC_ROOT/build/ath12k/src"
-          export CLANG="$(brew --prefix llvm)/bin/clang" NM="$(brew --prefix llvm)/bin/llvm-nm"
+          export CLANG="$(xcrun --sdk iphoneos --find clang)" NM="$(brew --prefix llvm)/bin/llvm-nm"
           python3 -B tools/prepare-yoga-wlan.py "$YOGA_SQLSEC_ROOT"
           python3 -B tests/yoga-wifi-ethernet.py --sql "$YOGA_SQLSEC_ROOT" --fixture ../display-reference/scripts/net-ether-26C5035r.json
           python3 -B tests/yoga-wifi-board.py --sql "$YOGA_SQLSEC_ROOT" --ath "$YOGA_WLAN_SRC"

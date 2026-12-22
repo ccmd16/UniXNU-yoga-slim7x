@@ -59,7 +59,8 @@ def build(root,offline=False):
     if hashlib.sha256(program.encode()).hexdigest()!="1330b36a79959894dca73436b58cf71d94dd0a4e9e72565ec96192a184ac0488":
         raise ValueError("unreviewed Ath12k build recipe")
     program=program.replace("arm64e-apple-ios26.0","arm64e-apple-ios27.0").replace(
-        '"-mkernel",','"-mkernel", "-mgeneral-regs-only",')
+        '"-mkernel",','"-mkernel", "-mgeneral-regs-only", '
+        '"-Daes_encrypt=yoga_nw_aes_encrypt", "-Dsock_release=yoga_nw_sock_release",')
     if offline and sys.platform=="linux":
         # Older host clang can test the build and import list, not PAC.
         probe=subprocess.run([os.environ["CLANG"],"-target","arm64e-apple-ios27.0",
@@ -75,6 +76,16 @@ def build(root,offline=False):
     units=json.loads((objects/"objects.json").read_bytes())
     if len(units)!=128 or len(set(units))!=128 or any(Path(f).parent!=objects or not Path(f).is_file() for f in units):
         raise ValueError("incomplete Ath12k components")
+    # The Linux socket shim and supplicant library export names already
+    # owned by XNU. Compile all definitions and consumers with private names.
+    symbols=subprocess.check_output([os.environ["NM"],"-g",*units],text=True).splitlines()
+    for old in ("aes_encrypt","sock_release"):
+        new="_yoga_nw_"+old
+        defs=[line for line in symbols if line.split()[-2:]==["T",new]]
+        refs=[line for line in symbols if line.split()[-2:]==["U",new]]
+        if len(defs)!=1 or not refs or any(line.split()[-1:]==["_"+old] for line in symbols):
+            raise ValueError("non-private Ath12k symbol "+old)
+        print(f"{new}: {len(defs)} definition and {len(refs)} references")
     imports=set((objects/"undefined.txt").read_text().split())
     required={"_nw_board_bhie","_nw_board_bhie_quiet","_nw_board_debug_mask_sink"}
     permitted=required|set("___stack_chk_fail ___stack_chk_guard _bzero _memcmp _memcpy _memmove _memset _snprintf _sscanf _strchr _strcmp _strlen _strncpy _strtoul _vsnprintf _bcmp _strnlen".split())
