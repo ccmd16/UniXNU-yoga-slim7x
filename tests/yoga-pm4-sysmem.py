@@ -223,10 +223,58 @@ with tempfile.TemporaryDirectory() as temp:
     # after a layered pass, a full single-layer begin, then a fast-chain begin.
     at = src.index('        auto find_reg_in_slice = ')
     clip_fixture = src[at:src.index('        const uint32_t gras_sc_reg = ', at)]
+    # Use the two real SYSMEM draw passes from upstream 1n, without
+    # framebuffer fetch: isolate only the planner's heap alias bit.
+    start = src.index('            const uint64_t as_gen_2p = 987u;')
+    end = src.index('            int draw1 = -1, draw2 = -1;', start)
+    alias = src[start:end]
+    alias = alias[:alias.index('            NmRenderPipelinePayload pso2 =')] + alias[
+        alias.index('            std::vector<NmCommandRecord> cmds;'):]
+    for old, new in (('pso2_off, pso2_sz', 'pso1_off, pso1_sz'),
+                     ('bar.inline_args[2] = 1u;', 'bar.inline_args[2] = hint;'),
+                     ('lim_2p.emit_ib1_preamble = false;', 'lim_2p.emit_ib1_preamble = true;'),
+                     ('lim_2p.chip_id = NM_ADRENO740_CHIP_ID;', 'lim_2p.chip_id = chip;')):
+        assert alias.count(old) == 1
+        alias = alias.replace(old, new)
+    (root/'alias.inc').write_text(alias)
     check = root/'check.cpp'
     check.write_text('#define main upstream_main\n#include "pm4_a740_test.cpp"\n'
                      + '#undef main\n' + case + '\n' + linear + '\n' + route
                      + '\nvoid check_composition() {\n' + composition + '\n}\n'
+                     + r'''
+// The #142 route reference predates the observer. Only the new executable
+// runs this test, which requires the real observer and reads it before use.
+extern "C" bool yoga_pm4_heap_alias_seen() __attribute__((weak));
+static void check_alias(uint32_t chip, unsigned hint) {
+    #include "alias.inc"
+    unsigned draws=0,clean=0,inv=0,idle=0;
+    const auto &words=out_2p.words;
+    for(size_t i=0;i<words.size();) {
+        auto h=words[i++],type=h>>28,op=h>>16&127,n=h&(type==4?127:32767);
+        assert((type==4 || type==7) && n<=words.size()-i);
+        if(type==7 && op==CP_DRAW_INDX_OFFSET) ++draws;
+        if(draws==1 && type==7) {
+            if(op==CP_WAIT_FOR_IDLE) ++idle;
+            if(op==CP_EVENT_WRITE7 && n) {
+                if((words[i]&255)==CCU_CLEAN_COLOR) ++clean;
+                if((words[i]&255)==CCU_INVALIDATE_COLOR) { assert(clean); ++inv; }
+            }
+        }
+        i+=n;
+    }
+    assert(draws==2 && idle);
+    assert(clean==unsigned((hint&8u)!=0) && inv==clean);
+}
+static void check_heap_barriers(unsigned hint) {
+    assert(yoga_pm4_heap_alias_seen && !yoga_pm4_heap_alias_seen());
+    check_alias(NM_ADRENO740_CHIP_ID,hint);
+    check_alias(NM_ADRENO_X185_CHIP_ID,hint & ~8u);
+    check_alias(NM_ADRENO_X185_CHIP_ID,33u);
+    assert(!yoga_pm4_heap_alias_seen());
+    check_alias(NM_ADRENO_X185_CHIP_ID,hint);
+    assert(yoga_pm4_heap_alias_seen());
+}
+'''
                      + 'static void check_clip(uint32_t chip) {\n' + clip_fixture + r'''
     nm::pm4::IbLimits lim{};
     lim.emit_ib1_preamble=false;
@@ -299,6 +347,8 @@ static void check_epilogue(uint32_t chip) {
     assert(actual==expected);
 }
 int main(int argc, char **argv) {
+    if (argc==2 && !std::strcmp(argv[1], "--alias")) {check_heap_barriers(9);return 0;}
+    if (argc==2 && !std::strcmp(argv[1], "--alias-ubwc")) {check_heap_barriers(11);return 0;}
     if (argc==2 && !std::strcmp(argv[1], "--routes")) {
         for (auto chip : {NM_ADRENO_X185_CHIP_ID, NM_ADRENO740_CHIP_ID, NM_ADRENO750_CHIP_ID}) {
             for (unsigned kind=0; kind<=6; ++kind) {
@@ -341,7 +391,9 @@ int main(int argc, char **argv) {
     old_pm = source/'cpp/pm4-a740'
     # Freeze the shared emitter to the output of bd6880e8, so an unrelated
     # emitter change cannot silently alter both sides of the comparison.
-    emitter = pm/'src/emitter.cpp'
+    emitter = root/'emitter143.cpp'
+    shutil.copyfile(baseline, emitter)
+    runpy.run_path(str(Path(__file__).resolve().parents[1] / 'scripts/yoga_render_mode.py'))['patch_emitter'](emitter)
     assert hashlib.sha256(emitter.read_text().encode()).hexdigest() == (
         '6efc5d97b15f55f0a1b2667a69a8414d033787baa54f4f4c92bacd0d540cd831')
     old_sources = [emitter if p == 'src/emitter.cpp' else old_pm/p for p in builder['PM4_SOURCES']]
@@ -352,6 +404,9 @@ int main(int argc, char **argv) {
         subprocess.run([*cxx, emitter, *common, '-pthread', '-o', exe], cwd=root, check=True)
     env = {k:v for k,v in os.environ.items() if not k.startswith('NATIVE_METAL_')}
     run = ([os.environ['YOGA_QEMU']] if os.environ.get('YOGA_QEMU') else []) + [root/'check']
+    for scenario in ('--alias', '--alias-ubwc'):
+        subprocess.run([*run, scenario], cwd=root, env=env, check=True)
+    print('PASS X1-85 heap WAW hints 9/11 clean and invalidate color between draws, non-heap controls unchanged')
 
     def blits(exe, controls):
         data = subprocess.check_output([*run[:-1], root/exe], cwd=root,

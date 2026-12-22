@@ -81,15 +81,18 @@ static void testApple4(){
 }
 static bool ws=false;
 static void airResult(bool primary, bool fallback, bool success, bool haveKey, bool hasDir,
-                      int storeResult, const char *process="WindowServer", uint32_t cacheChipId=NM_ADRENO_X185_CHIP_ID) {
+                      int storeResult, const char *process="WindowServer", uint32_t cacheChipId=NM_ADRENO_X185_CHIP_ID,
+                      bool carried=false) {
     NMV2DeviceState state{77,cacheChipId}, *st=&state;
     constexpr int NM_AIR_OK=0, NM_AIR_CACHE_STORED=2;
     bool cacheHit=primary;
 #include "air-primary.inc"
     cacheHit |= fallback;
     const char *cacheDir=hasDir ? "cache" : nullptr;
-    int ast=success ? NM_AIR_OK : -1, cacheKey=0, compiled=0, stores=0;
-    auto nm_air_cache_store=[&](const char *,int *,int *){++stores;return storeResult;};
+    constexpr unsigned NM_AIR_REFL_YOGA_TXF=1u<<30;
+    struct {struct {unsigned flags;} reflection;} compiled{{carried ? NM_AIR_REFL_YOGA_TXF : 0u}};
+    int ast=success ? NM_AIR_OK : -1, cacheKey=0, stores=0;
+    auto nm_air_cache_store=[&](const char *,int *,auto *){++stores;return storeResult;};
     if (!cacheHit) {
 #include "air-store.inc"
     }
@@ -121,8 +124,17 @@ static void testAir() {
         airResult(false,false,true,true,true,2);
         want|=1u<<16;assert(seen==want);
     }
-    puts("PASS X1-85 WindowServer AIR results 14-19, store errors and deduplication");
+    airResult(false,false,false,true,true,2,"WindowServer",NM_ADRENO_X185_CHIP_ID,true);
+    assert(seen==want);
+    for(bool cached:{true,false}) {
+        airResult(cached,false,true,true,true,2,"WindowServer",NM_ADRENO_X185_CHIP_ID,true);
+        assert(seen==(want|(1u<<25)));
+    }
+    puts("PASS X1-85 WindowServer AIR results 14-19,26, store errors and deduplication");
 }
+static bool aliasSeen=false, lodSeen=false;
+static bool yoga_pm4_heap_alias_seen(){return aliasSeen;}
+static bool yoga_deferred_lod_seen(){return lodSeen;}
 static void passReport(const NmPm4PassEmitStats &ps, const char *process="WindowServer",
                        unsigned chip=NM_ADRENO_X185_CHIP_ID) {
     struct State { struct {unsigned chip_id;} _devInfo; io_service_t _acceleratorPort; };
@@ -145,9 +157,14 @@ static void testPassReport() {
     assert(seen==(prior|(1u<<21)));
     for(unsigned i=1;i<4;++i) passReport({i,i+1,0});
     assert(seen==(prior|(1u<<20)|(1u<<21)));
-    passReport({});
+    aliasSeen=lodSeen=true;
+    passReport({},"other");
+    passReport({},"WindowServer",NM_ADRENO740_CHIP_ID);
     assert(seen==(prior|(1u<<20)|(1u<<21)));
-    puts("PASS WindowServer PM4 encoded markers 21/22, ignores demotions and duplicate observations");
+    passReport({});
+    passReport({});
+    assert(seen==(prior|(1u<<20)|(1u<<21)|(1u<<23)|(1u<<24)));
+    puts("PASS WindowServer PM4 encoded markers 21/22/24/25, ignores demotions and duplicate observations");
 }
 static bool nm_v2_is_window_server_proc(){return ws;}
 static void dispatch(unsigned llx,unsigned lly,bool rewritten,const char *name) {
@@ -160,7 +177,75 @@ static void dispatch(unsigned llx,unsigned lly,bool rewritten,const char *name) 
     unsigned _blockWidth=16,_blockHeight=16;
 #include "dispatch.inc"
 }
+#include "txf.inc"
+// Replay the two actual optimizer lambdas on a scalar f2u32(fadd(ffloor, c))
+// tree. Only the builder and IR storage are simulated.
+namespace txf {
+enum { nir_instr_type_alu, nir_op_f2u32, nir_op_fadd, nir_op_ffloor };
+struct nir_instr { int type=nir_instr_type_alu; };
+struct nir_def { nir_instr *ins; float value; unsigned bit_size=32, num_components=1; };
+struct Input { struct {nir_def *ssa;} src{}; uint8_t swizzle[1]{}; };
+struct nir_alu_instr : nir_instr {int op; Input src[2]{};};
+static nir_instr *nir_def_instr(nir_def *d){return d->ins;}
+static nir_alu_instr *nir_instr_as_alu(nir_instr *i){return static_cast<nir_alu_instr *>(i);}
+static bool nir_alu_instr_is_exact(nir_alu_instr *){return false;}
+static nir_instr *nir_before_instr(nir_instr *i){return i;}
+struct Cursor {nir_instr *cursor=nullptr;};
+static nir_def *nir_channel(Cursor *,nir_def *d,unsigned c){assert(!c);return d;}
+static nir_def *nir_f2u32(Cursor *,nir_def *d){return d;}
+static bool match_const_f32_comp(nir_def *d,uint8_t comp,float &out){
+    if (d->ins || comp) return false;
+    out=d->value;
+    return true;
+}
+static unsigned row(bool patched,unsigned y,float c,unsigned side) {
+    nir_alu_instr fl{{},nir_op_ffloor}, add{{},nir_op_fadd}, cast{{},nir_op_f2u32};
+    nir_def base{&fl,float(y)}, offset{nullptr,c}, sum{&add,float(y)+c}, coord{&cast,sum.value};
+    add.src[side].src.ssa=&offset;
+    add.src[1-side].src.ssa=&base;
+    cast.src[0].src.ssa=&sum;
+    Cursor b;
+    bool impl_progress=false, yoga_txf=false;
+    unsigned txf_floor_folded=0;
+    const unsigned yoga_chip=NM_AIR_CHIP_ADRENO_X185;
+    nir_def *out=nullptr;
+    bool folded;
+    if (patched) {
+#include "post-txf.inc"
+        folded=try_fold_f2u_comp(&coord,0,&cast,out);
+    } else {
+#include "pre-txf.inc"
+        folded=try_fold_f2u_comp(&coord,0,&cast,out);
+    }
+    assert(impl_progress==folded && txf_floor_folded==unsigned(folded));
+    assert(folded!=yoga_txf && bool(out)==folded);
+    return unsigned(folded ? out->value : coord.value);
+}
+}
+static void testTexelRows() {
+    const uint32_t chip=NM_AIR_CHIP_ADRENO_X185;
+    assert(!yoga_keep_txf_add(0.5f,chip));
+    assert(!yoga_keep_txf_add(0.99999f,NM_ADRENO740_CHIP_ID));
+    assert(!yoga_keep_txf_add(0.99999f,0x43051401u));
+    uint32_t rows[16384];
+    for(unsigned i=0;i<16384;++i) rows[i]=(i&1u) ? 0xffffffffu : 0xff888888u;
+    unsigned misses=0;
+    for(unsigned i=0;i<16383;++i) {
+        for(float c:{0.f,0.25f,0.5f,0.75f,0.999f,0.9999f,0.99996f,0.99999f}) {
+            const unsigned original=unsigned(float(i)+c);
+            const unsigned old=txf::row(false,i,c,i&1);
+            const unsigned fixed=txf::row(true,i,c,i&1);
+            assert(rows[original]==rows[fixed]);
+            if(rows[original]!=rows[old]) ++misses;
+            if((i==256 && c==0.99999f)||(i==1024 && c==0.99996f)||(i==2048 && c==0.9999f))
+                assert(original==i+1);
+        }
+    }
+    assert(misses>0);
+    printf("PASS TXF row model, %u previous pixel mismatches, zero with X1-85 guard\n",misses);
+}
 int main(){
+    testTexelRows();
     unsigned total=0,holes=0,full=0;
     for(unsigned n=1;n<=64;++n) {
         assert(after({n,0,7})==n); // dispatchThreadgroups and indirect

@@ -43,7 +43,8 @@ METAL_MILESTONES = ("init_entered publish_marker_passed device_state_ready devic
                     "apple4_reported imageblock_encoded partial_x partial_y parallel_slice "
                     "parallel_partial_x parallel_partial_y blur_parallel_partial_y apple4_suppressed "
                     "air_disk_hit air_seed_hit air_cold_ok air_stored air_store_failed air_no_dir "
-                    "sampler_cubic_linear gmem_encoded sysmem_encoded blit_published").split()
+                    "sampler_cubic_linear gmem_encoded sysmem_encoded blit_published "
+                    "heap_color_alias deferred_sampler_lod texel_add_preserved").split()
 
 # YogaBootLog.cpp checkpoint. Unknown fields are deliberately discarded.
 SIZES = {

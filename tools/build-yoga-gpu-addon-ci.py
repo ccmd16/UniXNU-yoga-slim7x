@@ -234,8 +234,9 @@ def patch_yoga_imageblock(nm: Path) -> None:
     # checkout at the same pin can already contain the #141 adapter.
     cabi = air / 'air_to_nir_cabi.cpp'
     old_rev = '    static const std::string yogaRev = sRev + "-yib1";\n    return yogaRev.c_str();'
-    replace_once(cabi, old_rev if old_rev in cabi.read_text() else '    return sRev.c_str();',
-                 old_rev.replace('-yib1', '-yib2'))
+    versions = (old_rev, old_rev.replace('-yib1', '-yib2'))
+    prior = next((rev for rev in versions if rev in cabi.read_text()), '    return sRev.c_str();')
+    replace_once(cabi, prior, old_rev.replace('-yib1', '-yib3'))
 
     objc = nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm'
     anchor = '        if (r.flags & NM_AIR_REFL_CS_WGS_LOOP) fn->_shaderFlags |= 1u << 8;'
@@ -313,7 +314,7 @@ def patch_yoga_air_progress(objc: Path) -> None:
                     else if (result < 0) yogaStoreMarker = 18u;''')
     anchor = '''#else
         const char *cacheOnlyEnv = getenv("NATIVE_METAL_AIR_CACHE_ONLY");'''
-    replace_once(objc, anchor, '''        if (TARGET_OS_OSX && cacheChipId == NM_ADRENO_X185_CHIP_ID) {
+    legacy = '''        if (TARGET_OS_OSX && cacheChipId == NM_ADRENO_X185_CHIP_ID) {
             const char *prog = getprogname();
             if (prog && strcmp(prog, "WindowServer") == 0) {
                 const auto port = st->_acceleratorPort;
@@ -323,7 +324,12 @@ def patch_yoga_air_progress(objc: Path) -> None:
                 if (yogaStoreMarker) yoga_ws_once(port, yogaStoreMarker);
             }
         }
-''' + anchor)
+''' + anchor
+    marker = '                if (yogaStoreMarker) yoga_ws_once(port, yogaStoreMarker);'
+    extended = legacy.replace(marker, marker + '''
+                if (ast == NM_AIR_OK && (compiled.reflection.flags & NM_AIR_REFL_YOGA_TXF))
+                    yoga_ws_once(port, 26u);''')
+    replace_once(objc, legacy if legacy in objc.read_text() else anchor, extended)
 
 
 def remove_yoga_144_blit(nm: Path) -> None:
@@ -379,14 +385,23 @@ def patch_yoga_plugin_progress(objc: Path) -> None:
     # advance on writer.finish() success. fb.sysmem_demoted is speculative.
     anchor = '''            nm_pm4_a740_get_pass_emit_stats(&ps);
             nm_pm4_a740_get_fb_guard_stats(&fb);'''
-    replace_once(objc, anchor, anchor + '''
+    legacy = anchor + '''
             if (TARGET_OS_OSX && self->_devInfo.chip_id == NM_ADRENO_X185_CHIP_ID) {
                 const char *prog = getprogname();
                 if (prog && strcmp(prog, "WindowServer") == 0) {
                     if (ps.gmem_emitted) yoga_ws_once(self->_acceleratorPort, 21u);
                     if (ps.sysmem_emitted) yoga_ws_once(self->_acceleratorPort, 22u);
                 }
-            }''')
+            }'''
+    marker = '                    if (ps.sysmem_emitted) yoga_ws_once(self->_acceleratorPort, 22u);'
+    extended = legacy.replace(marker, marker + '''
+                    if (yoga_pm4_heap_alias_seen()) yoga_ws_once(self->_acceleratorPort, 24u);
+                    if (yoga_deferred_lod_seen()) yoga_ws_once(self->_acceleratorPort, 25u);''')
+    replace_once(objc, legacy if legacy in objc.read_text() else anchor, extended)
+    include = '#include "YogaMetalOrder.h"'
+    replace_once(objc, include, include + '''
+extern "C" bool yoga_pm4_heap_alias_seen(void);
+static bool yoga_deferred_lod_seen(void);''')
     header = '@implementation NativeAdrenoMetalDevice\n\n'
     method = '- (instancetype)initWithAcceleratorPort:(io_service_t)port {'
     helper = '''static void yoga_plugin_progress(io_service_t port, uint32_t milestone) {
@@ -660,12 +675,17 @@ def patch_nativemetal_for_x185(nm: Path) -> None:
         print(f'Patched {em_count} A740_GEN2 chip_id checks in emitter.cpp', flush=True)
     import runpy
     runpy.run_path(str(Path(__file__).resolve().parents[1] / 'scripts/yoga_render_mode.py'))['patch_emitter'](emitter_path)
+    rules = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'scripts/yoga_texture_rules.py'))
+    rules['patch_emitter_telemetry'](emitter_path)
+    runpy.run_path(str(Path(__file__).resolve().parents[1] / 'scripts/yoga_heap_hints.py'))['patch'](nm)
     patch_yoga_presentation(nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm')
     patch_yoga_planes(nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm')
     patch_yoga_handoff(nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm')
     patch_yoga_plugin_progress(nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm')
     patch_yoga_sampler(nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm')
     patch_yoga_imageblock(nm)
+    rules['patch_txf'](nm)
+    runpy.run_path(str(Path(__file__).resolve().parents[1] / 'scripts/yoga_sampler_lod.py'))['patch'](nm)
     patch_yoga_air_progress(nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm')
     # Keep extended XR disabled: our BGR10A2 compatibility target is UNORM.
     # Select the A8 view only on the second plane of a verified b3a8 surface.
@@ -1043,8 +1063,9 @@ def main():
     (resources / 'gpu-build.json').write_text(json.dumps({
         'driver': 'UniXNU/NativeMetal (NativeAdrenoMetalV2)',
         'nativemetal_commit': NATIVEMETAL_PIN['commit'],
-        'heap_color_policy': 'upstream-gpu-ordered-alias-init',
-        'imageblock': 'x185-active-lane-stride-yib2',
+        'heap_color_policy': 'gpu-ordered-alias-init-and-texture-hints',
+        'texture_markers': {'heap_color_alias': 24, 'deferred_sampler_lod': 25, 'texel_add_preserved': 26},
+        'imageblock': 'x185-active-lane-stride-yib3',
         'windowserver_apple4': 'disabled-on-macos-x185',
         'windowserver_cubic': 'x185-dynamic-linear-fallback-aniso1',
         'windowserver_air_markers': [14, 15, 16, 17, 18, 19],

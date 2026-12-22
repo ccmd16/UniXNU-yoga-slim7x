@@ -28,6 +28,13 @@ ss0_mouse=7/0/0/4/0/0/0/0 ss0_dma=0/10/73/3/2147488800/0/823296/39
 3. 采用 [国光 UART14 FIFO](https://github.com/sqlsec/Snapdragon-Hackintosh/tree/c0d3d987/tools/stage1-kc/native-bt) 及 [QcaBluetooth 的启动接口](https://github.com/UniXNU/QcaBluetooth/tree/a47409377c4f150fa8a92e5c6199a1c9bb376e2b)。经 H4 和 /dev/cu.BLTH 连接原生蓝牙栈。通过仅当前内核选择的只读联合挂载提供签名的 Wireless/BlueTool，不更改系统分区或 Apple 二进制。只有启动与初始化收到真实控制器回执才报告成功。控制器特定命令、系统配对、跨重启重连仍需验证。
 4. 五份 linux-firmware 输入仅在本地合入已校验的 NGPUADD2，内核按名称、大小和 SHA-256 接收。原 CI ZIP、启动管理器和 TrustCache 保持不变。用 `package/yoga-wireless/pack-firmware.py --firmware DIR --input CI_ADDON --output PRIVATE_ADDON` 在仓库外生成部署副本。原始文件和部署副本摘要分别记录。所有无线启动均不增加 boot-args。
 
+## 图形补充验证
+
+- #150 已打通内核和无线组件构建。后续的图形补丁保留 #145 的图标路径、原始 IB 段尾和 90 Hz CB4。黑色胶囊保留。
+- 复用堆纹理时，计划器漏传位 3，两个颜色写入之间可只留等待。通过真实 Rust 资源提示和 PM4 指令检查颜色缓存清理与失效，不改普通纹理和缓冲区。并行编码器的六种绑定改为在录制时保存 LOD 边界和偏移，按顺序回放。
+- 针对 24d15979 的取样坐标折叠，单精度下 256 加 0.99999 会舍入为 257，提前删去加法会取上一行。截取修复前后实际优化器表达式，用模拟的标量 IR 和交替灰白行测试 131,064 个输入，原有 45,821 个差异，修改后为零。该用例刻意覆盖临界值，不能推断 UI 错行概率。切换到 yib3 缓存键。
+- 用 python3 -B tests/yoga-metal-heap.py "$n" --frontend-only、tests/yoga-sampler-lod.py 和 tests/yoga-pm4-sysmem.py 在固定源码上复测。比较同一背景下 Search 聚焦和失焦、顶栏静止和滚动。gpu_plugin 的 WindowServer 掩码从 1 起编号。24 为堆纹理颜色依赖，25 为重放后描述符变化，26 为编译或载入保留加法的着色器。前两项随周期提交上报。命中无法定位具体控件，缺位也不能排除漏报。Hardware: NOT RUN。
+
 ## 实机步骤
 
 快速连续打字、短按与长按，测试双指滚动和打字后点按。拖动亮度滑块并观察面板。连续滚动窗口后静置。打开 Wi-Fi 选网并测试连接，打开蓝牙扫描并尝试配对，再关机。保留新快照，用 `python3 -B tools/yoga-native-io-summary.py --snapshot kernel-boot-log.bin` 查看 `ykb_lat`、`fb_blin`、`fb_bl`、`cpu_opp`、`gpu_opp`、`wlan` 和 `bt`。固件 mask 全部就绪为 31，WLAN 阶段 7 表示站点连接，BT 阶段 9 表示 H4 就绪。两者都要另验实际使用。

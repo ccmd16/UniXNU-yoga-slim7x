@@ -68,6 +68,7 @@ def main():
                 [*queue, "--compare-fixture"],
                 ["env", "CXX=clang++ -static", "RUNNER=qemu-aarch64", "SANITIZE=0", *queue],
                 [*PY, "tests/yoga-metal-abi.py", metal, core/"drivers/Adreno740"],
+                [*PY, "tests/yoga-sampler-lod.py", metal],
                 [*PY, "tests/yoga-metal-heap.py", metal],
                 [*PY, "tests/yoga-pm4-sysmem.py", metal]],
             "board": [

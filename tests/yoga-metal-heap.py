@@ -99,7 +99,18 @@ def exercise_imageblock(root, patched, upstream):
     ir = (root/air/'ir3_pipeline.cpp').read_text()
     assert ir.count('if (yoga_slice) refl.flags |= NM_AIR_REFL_YOGA_SLICE;') == 1
     assert 'chip_id, &used_shfl_deriv, &yoga_slice)' in ir
-    assert 'sRev + "-yib2"' in (root/air/'air_to_nir_cabi.cpp').read_text()
+    assert ir.count('if (yoga_keep_txf_add(c, yoga_chip))') == 1
+    assert ir.count('if (yoga_txf) refl.flags |= NM_AIR_REFL_YOGA_TXF;') == 1
+    for arg, flag in (('nir', 'yoga_txf'), ('fb_nir', 'yoga_fb_txf')):
+        assert ir.count(f'opt_txf_floor_half_and_guarded_inc_select({arg}, chip_id, {flag});') == 1
+    assert ir.count('if (fb_better) {\n                    yoga_txf = yoga_fb_txf;') == 1
+    for name, text in [('pre', (source/air/'ir3_pipeline.cpp').read_text()), ('post', ir)]:
+        begin = text.index('auto try_fold_f2u_comp = ')
+        end = text.index('\n        };', begin) + len('\n        };')
+        (root/(name+'-txf.inc')).write_text(text[begin:end])
+    first = ir.index('static bool yoga_keep_txf_add(')
+    (root/'txf.inc').write_text(ir[first:ir.index('\n}',first)+2])
+    assert 'sRev + "-yib3"' in (root/air/'air_to_nir_cabi.cpp').read_text()
     assert 'put_lstr(buf, nm_air_compiler_revision());' in (source/air/'air_cache.cpp').read_text()
     assert 'fn->_shaderFlags |= 1u << 9;' in patched
     assert 'dpWords[5] = (uint32_t)nonUniformThreads.height;' in patched
@@ -133,7 +144,7 @@ def exercise_imageblock(root, patched, upstream):
     start = patched.index('if (TARGET_OS_OSX && self->_devInfo.chip_id', start)
     (root/'pass-report.inc').write_text(patched[start:patched.index('const uint64_t poolH', start)])
     emitter = (root/'cpp/pm4-a740/src/emitter.cpp').read_text()
-    finish = emitter.index('st = writer.finish(out);\n    if (st == NM_EMIT_OK) {\n        if (batch_gmem_emitted')
+    finish = emitter.index('st = writer.finish(out);\n    if (st == NM_EMIT_OK) {\n        if (yoga_heap_alias)')
     published = emitter[finish:emitter.index('    return st;', finish)]
     for mode in ('gmem', 'sysmem'):
         assert f'g_pm4_{mode}_emitted.fetch_add(batch_{mode}_emitted,' in published
@@ -186,9 +197,10 @@ def check_patches(root):
     begin = patched.index('#if TARGET_OS_OSX', patched.index('if (sWsApple4)'))
     end = patched.index('#endif\n', begin) + len('#endif\n')
     (root/objc).write_text(patched[:begin] + patched[end:])
-    cabi.write_bytes(revision.replace(b'-yib2', b'-yib1'))
-    patch(root)
-    assert (root/objc).read_text() == patched and cabi.read_bytes() == revision
+    for old in (b'-yib1', b'-yib2'):
+        cabi.write_bytes(revision.replace(b'-yib3', old))
+        patch(root)
+        assert (root/objc).read_text() == patched and cabi.read_bytes() == revision
     # Keep the upstream system logger. No per-error file writes on the render thread.
     assert 'nmv2-err.log' not in patched
     assert 'os_log(nm_v2_os_log(), "nmv2-err #' in patched
@@ -231,9 +243,13 @@ int main() {
     exercise_imageblock(root, patched, (source/objc).read_text())
     # Sizing, placement and GPU-ordered alias init must stay on the same upstream
     # implementation. In particular, no return to a blanket heap UBWC override.
-    for rel in ('rust/metal-plan/src/batch_builder.rs', 'rust/metal-plan/src/resource.rs',
-                'rust/backend-xnu-adreno/src/lib.rs'):
+    for rel in ('rust/metal-plan/src/batch_builder.rs', 'rust/backend-xnu-adreno/src/lib.rs'):
         assert (root/rel).read_bytes() == (source/rel).read_bytes()
+    hints = runpy.run_path(str(Path(__file__).resolve().parents[1]/'scripts/yoga_heap_hints.py'))
+    rel = 'rust/metal-plan/src/resource.rs'
+    before = (source/rel).read_text()
+    assert before.count(hints['ANCHOR']) == 1
+    assert (root/rel).read_text() == before.replace(hints['ANCHOR'], hints['PATCHED'])
     assert patched.count('nm_v2_heap_color_layout_for_desc(') == 3
     selector = 'static inline uint16_t nm_v2_heap_color_layout_for_desc('
     end = '- (id<MTLTexture>)_newHeapTextureWithDescriptor:'
@@ -273,6 +289,87 @@ def exercise_x185(root):
     replace(root/transport, 'chip_id: ADRENO740_CHIP_ID,',
             'chip_id: native_metal_schema::ADRENO_X185_CHIP_ID,')
     replace(root/transport, '    ADRENO740_CHIP_ID, ADRENO740_GMEM_BASE,', '    ADRENO740_GMEM_BASE,')
+    # Use upstream's real registry and packet serializer, including the
+    # unlocked lease snapshot that feeds normal production submissions.
+    fixture = root / 'rust/metal-plan/src/batch_builder.rs'
+    anchor = '    #[test]\n    fn v417_lazy_gpu_ubwc_flag_init_for_aliased_heap_textures() {'
+    replace(fixture, anchor, r"""
+    #[test]
+    fn yoga_heap_image_hints_live_and_snapshot() {
+        for snapshot in [false, true] {
+            for expected in [33u64, 9, 11] {
+                let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+                let standalone = reg_rt(&mut reg, 21);
+                let buf = reg_buf(&mut reg, 22, 4096);
+                assert_eq!(RegistryView::Live(&reg).barrier_hints(buf), 4);
+                let mut heap = reg.get_live(standalone).unwrap().descriptor;
+                heap.token.id = 23;
+                heap.token.kind = ResourceKind::Heap as u16;
+                heap.gpu_addr.va = ADRENO740_VA_START + 0x200_0000;
+                heap.gpu_addr.size_bytes = 1024 * 1024;
+                heap.visibility.capability_flags |= visibility_flags::UBWC_APPROVED_BY_BACKEND;
+                heap.width = 0; heap.height = 0; heap.stride_bytes = 0; heap.pixel_format = 0;
+                reg.register_resource(heap, None, None).unwrap();
+                let mut targets = [standalone; 2];
+                if expected != 33 {
+                    let (layout, size, pitch) = if expected == 11 {
+                        let u = crate::layout::compute_ubwc4_layout(
+                            128, 128, PixelFormat::Bgra8Unorm as u16, 1, 1, 1).unwrap();
+                        (ImageLayout::Ubwc4, u.total_bo_bytes, u.pixel_pitch)
+                    } else { (ImageLayout::Linear, 128 * 512, 512) };
+                    for (i, tok) in targets.iter_mut().enumerate() {
+                        tok.id = 24 + i as u64;
+                        reg.create_heap_subresource(heap.token, *tok, 0, size, 4096, layout,
+                            PixelFormat::Bgra8Unorm as u16, 128, 128, pitch).unwrap();
+                        reg.clear_needs_ubwc_flag_init(tok.id);
+                        if i == 0 { assert!(reg.mark_aliasable(*tok).unwrap()); }
+                    }
+                    assert!(reg.resources_alias(targets[0], targets[1]));
+                }
+                let mut plan = CommandPlan::new(901, BackendKind::XnuAdreno, 0,
+                    batch_flags::ALLOW_UBWC | batch_flags::ALLOW_GMEM_BINNING);
+                for texture in targets {
+                    assert_eq!(RegistryView::Live(&reg).barrier_hints(texture), expected);
+                    plan.begin_render_pass_with_desc(RenderPassDescriptor {
+                        color_attachments: vec![RenderPassAttachment {
+                            texture, load_action: LoadAction::Load, store_action: StoreAction::Store,
+                            clear_value: [0; 4], resolve_texture: None,
+                        }],
+                        depth_stencil_attachment: None, render_width: 128, render_height: 128,
+                        sample_count: 1, render_mode: RenderMode::Sysmem,
+                        stencil_clear_value: 0, stencil_flags: 0,
+                    }, true).unwrap();
+                    plan.end_render_pass().unwrap();
+                }
+                let frozen = if snapshot {
+                    let mut scratch = PrepareScratch::default();
+                    let mut vecs = PreparedVecs::default();
+                    scratch.reset(16, 8);
+                    vecs.prepare_for_batch(16, 16);
+                    plan.pin_and_snapshot_with_scratch(&mut reg, &mut scratch, &mut vecs, &mut Vec::new()).unwrap();
+                    assert!(scratch.resolved_meta.can_unlock);
+                    for texture in targets {
+                        assert_eq!(RegistryView::Snap(&scratch.resolved_meta).barrier_hints(texture), expected);
+                    }
+                    plan.prepare_inprocess_unlocked_with_scratch(1, &mut scratch, vecs).unwrap()
+                        .serialize_inprocess().unwrap()
+                } else {
+                    plan.freeze_to_batch_inprocess(&reg, &mut CacheOwnershipTracker::default(), 1).unwrap()
+                };
+                let (commands, _) = decode_batch(&frozen.batch_bytes);
+                let barriers: Vec<_> = commands.iter().filter(|c| c.opcode == CommandOpcode::Barrier as u16).collect();
+                assert_eq!(barriers.len(), 1);
+                let b = barriers[0];
+                assert_eq!(b.pass_id, 0);
+                let flags = command_flags::REQUIRES_CACHE_FLUSH | command_flags::REQUIRES_CACHE_INVALIDATE;
+                assert_eq!(b.flags & flags, flags);
+                let color = u64::from(stage_mask::COLOR_OUTPUT);
+                assert_eq!(b.inline_args, [color, color, expected, 0, 0]);
+            }
+        }
+    }
+
+""" + anchor)
     # Also exercise the live alias / idle reuse checks with the full UI size.
     original = (root/ffi).read_text()
     test = 'heap_ubwc_alloc_inits_flags_when_unaliased_and_preserves_live_overlap'
@@ -362,7 +459,8 @@ fn yoga_device_and_xr_compat() {
 }
 """)
     draw_bundle_abi(root)
-    required = ('yoga_large_heap', 'yoga_device_and_xr_compat', 'yoga_wait_policy_and_poisoned_status',
+    required = ('yoga_heap_image_hints_live_and_snapshot',
+                'yoga_large_heap', 'yoga_device_and_xr_compat', 'yoga_wait_policy_and_poisoned_status',
                 'yoga_draw_bundle_layout', 'wait_spin_budget_timeout_and_status_page_guards',
                 'nm03_opt_nm1_gmem_fb_fetch_and_status_page_view_retire', test,
                 'xr10_is_a_frontend_alias_only_and_fp16_views_share_their_backing',

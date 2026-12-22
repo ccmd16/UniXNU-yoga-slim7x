@@ -273,6 +273,9 @@ assert timed["interval"]["cb4_active"]["last_submit_us"] == 715
 assert "gpu_power" not in timed["interval"].get("adreno",{})
 assert timed["mouse"]["published"]==49 and timed["battery"]["percent"]==84
 assert timed["adreno"]["plugin"]["window_server"]==["blit_published"]
+texture = summary(beat(61,cb1+" "+cp1+" gpu_plugin=58720256/58720256/1"))
+assert texture["adreno"]["plugin"]["window_server"] == [
+    "heap_color_alias", "deferred_sampler_lod", "texel_add_preserved"]
 halted = summary(beat(60,cb0+" fb_irq=2/555/0/500/1/22000/301/0 batt=8/80/1/0/12") +
                  beat(61,"fb_mdss=21/0/0/0 batt=9/0/0/15/12"))
 assert halted["battery"]["percent"] is None and halted["segment"]["last_running"]["battery"]["percent"]==80
