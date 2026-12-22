@@ -349,7 +349,14 @@ def main():
     latency = None
 ''' + script[last:]
     script = replace(script, "'NativeRamBlock.cpp'):", "'NativeRamBlock.cpp', 'YogaKeyEvents.cpp', 'YogaWatchdog.cpp', 'YogaBattery.cpp'):")
-    script = replace(script, '        if source == base:\n', '''        if source.parent == wlan:
+    script = replace(script, '        if source == base:\n', '''        if source.parent == radio and source.name in bsd_sources:
+            # kern_exec.o_CFLAGS_ADD injects the Data-volume UUID header.
+            # It is generated for kern_exec only, after the archive pass.
+            # Keep every other flag, including the SDK targets and -include.
+            for i in range(len(command)-2, -1, -1):
+                if command[i]=='-include' and str(command[i+1]).endswith('/build/xnu/owner-data-volume.h'):
+                    del command[i:i+2]
+        if source.parent == wlan:
             command.extend(['-I',str(wifi),'-I',str(ath/'include'),
                             '-I',str(upstream/'tools/stage1-kc/native-wifi'),
                             '-Wno-unused-function','-Wno-unused-variable','-Wno-deprecated-volatile',
