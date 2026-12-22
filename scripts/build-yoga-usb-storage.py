@@ -326,20 +326,49 @@ def main():
     script = script[:first] + '''    yoga = device / 'package/yoga-usb'
     cdc = device / 'package/yoga-cdc'
     adapted = tree / 'build/yoga-usb-sources'
+    radio = device / 'package/yoga-wireless'
+    wifi = device / 'package/yoga-wifi'
+    upstream = Path(os.environ['YOGA_SQLSEC_ROOT']).resolve()
+    ath = Path(os.environ['YOGA_WLAN_SRC']).resolve()
+    if ath != upstream / 'build/ath12k/src':
+        raise ValueError('Wrong Ath12k source folder')
+    wlan = upstream / 'build/yoga-radio'
+    bsd_sources.add('X1EBtTty.c')
     reference = Path(os.environ['YOGA_STORAGE_REFERENCE']) / 'package'
     includes += ['-I', str(adapted), '-I', str(yoga), '-I', str(ROOT / 'drivers/RamBlock')]
     sources = [base, adapted / 'NativeUfs.cpp', adapted / 'NativeRamBlock.cpp',
                adapted / 'SourceStorage.cpp', adapted / 'SourceRootPolicies.cpp',
                reference / 'SourceRootBinding.cpp', yoga / 'YogaUsbTransport.cpp', yoga / 'YogaBootLog.cpp', yoga / 'YogaKeyEvents.cpp', yoga / 'YogaWatchdog.cpp',
                device / 'package/yoga-power/YogaBattery.cpp', yoga / 'YogaSs0Mouse.cpp', yoga / 'YogaSs0Host.c',
+               radio / 'YogaBluetooth.cpp', radio / 'X1EGeniUart.c', radio / 'X1EQcaBt.c',
+               radio / 'X1EBtTty.c', radio / 'YogaBtH4.c', radio / 'YogaWirelessFirmware.cpp',
+               wifi / 'YogaWifiPci.c', wlan / 'X1EWifi.cpp', wlan / 'X1EApple80211.cpp',
                cdc / 'YogaUsbConsole.cpp', cdc / 'qcom-dwc3.c',
                yoga / 'xhci.c', yoga / 'usb_msc.c', ROOT / 'kits/VerifiedRoot/src/verified_root.c',
                ROOT / 'kits/VerifiedRoot/adapters/xnu_crypto.c', anchor]
     latency = None
 ''' + script[last:]
     script = replace(script, "'NativeRamBlock.cpp'):", "'NativeRamBlock.cpp', 'YogaKeyEvents.cpp', 'YogaWatchdog.cpp', 'YogaBattery.cpp'):")
-    script = replace(script, '        if source == base:\n',
-                     "        if source in (base, adapted / 'NativeUfs.cpp'):\n")
+    script = replace(script, '        if source == base:\n', '''        if source.parent == wlan:
+            command.extend(['-I',str(wifi),'-I',str(ath/'include'),
+                            '-I',str(upstream/'tools/stage1-kc/native-wifi'),
+                            '-Wno-unused-function','-Wno-unused-variable','-Wno-deprecated-volatile',
+                            '-Wno-unused-but-set-variable','-Wno-unused-const-variable'])
+        if source in (base, adapted / 'NativeUfs.cpp'):
+''')
+    script = replace(script, '    archive = out / \'libShengSourceStorage.a\'',
+                     '''    radio_obj = upstream / 'build/ath12k/obj'
+    units = [Path(p) for p in json.loads((radio_obj / 'objects.json').read_bytes())]
+    if len(units)!=128 or len(set(units))!=128:
+        raise ValueError('Incomplete wireless object manifest')
+    for path in units:
+        if path.resolve().parent != radio_obj or path.suffix!='.o' or path.name in {o.name for o in objects}:
+            raise ValueError('Unexpected wireless object: '+path.name)
+        target.check_object(path.read_bytes(),path.name)
+        objects.append(path)
+        inputs[str(path)]=build.sha(path)
+    print('Yoga: 128 Ath12kWifi objects, PCIe4 board, Apple80211, UART14 and Bluetooth transport')
+    archive = out / 'libShengSourceStorage.a' ''')
     script = replace(script, "    (out / 'root-policies.bin').write_bytes(bundle)",
                      f"    if len(bundle) > {POLICY_LIMIT}:\n"
                      "        parser.error('Signed bundle exceeds the Yoga handoff limit')\n"

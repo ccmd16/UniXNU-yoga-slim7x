@@ -1,0 +1,186 @@
+// SPDX-License-Identifier: MIT
+// Stand-ins for IOKit and mbuf ownership. All frames and addresses are synthetic.
+#include <cassert>
+#include <cerrno>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <cstdlib>
+#include <string>
+#include <vector>
+using UInt64=uint64_t;
+using UInt32=uint32_t;
+using SInt32=int32_t;
+using IOOptionBits=unsigned;
+using user_addr_t=uint64_t;
+using IOReturn=int;
+using task_t=void *;
+using ifnet_t=void *;
+using errno_t=int;
+struct Packet {uint8_t bytes[2050]{};size_t offset=0,size=0;};
+using mbuf_t=Packet *;
+#include "X1EWifiEthernet.h"
+#define OSDeclareDefaultStructors(c)
+#define OSDefineMetaClassAndStructors(c,b)
+#define OSSafeReleaseNULL(p) do{if(p)(p)->release();(p)=nullptr;}while(false)
+#define OSTypeAlloc(T) new T
+#define IOLog std::printf
+enum {kIOReturnSuccess,kIOReturnUnsupported,kIOReturnNotReady,kIOReturnNoMemory,kIOReturnError,
+      kIOReturnBadArgument,kIOReturnNotPrivileged,kIOReturnVMError,kIOReturnOutputSuccess,
+      kIONetworkFeatureNoBSDWait,kIOClientPrivilegeAdministrator,kIOMediumIEEE80211Auto,
+      kIONetworkLinkValid=1,kIONetworkLinkActive=2,kIOEthernetAddressSize=6,ETHER_HDR_LEN=14};
+using IOMediumType=int;
+constexpr auto kIOMACAddress="mac";
+static bool admin=false;
+static unsigned sent,received,freed,flushed,subtype;
+static uint8_t mac[6];
+void *current_task(){return &admin;}
+void *IOMallocData(size_t n){return std::malloc(n);}
+void IOFreeData(void *p,size_t){std::free(p);}
+mbuf_t mbuf_next(mbuf_t){return nullptr;}
+size_t mbuf_maxlen(mbuf_t p){return sizeof(p->bytes);}
+size_t mbuf_leadingspace(mbuf_t p){return p->offset;}
+size_t mbuf_pkthdr_len(mbuf_t p){return p->size;}
+void *mbuf_datastart(mbuf_t p){return p->bytes;}
+void *mbuf_data(mbuf_t p){return p->bytes+p->offset;}
+void mbuf_setlen(mbuf_t p,size_t n){p->size=n;}
+int mbuf_setdata(mbuf_t p,uint8_t *q,size_t n){p->offset=q-p->bytes;p->size=n;return 0;}
+void mbuf_pkthdr_setlen(mbuf_t p,size_t n){assert(p->size==n);}
+void ifnet_stat_increment_out(ifnet_t,unsigned,unsigned,unsigned){}
+void ifnet_stat_increment_in(ifnet_t,unsigned,unsigned,unsigned){}
+int ifnet_set_lladdr(ifnet_t,const uint8_t *m,size_t n){assert(n==6);memcpy(mac,m,n);return 0;}
+struct OSObject {virtual ~OSObject()=default;void release(){delete this;}};
+struct IOService:OSObject {
+    bool builtin=false,registered=false;
+    std::string role;
+    bool setProperty(const char *k,bool b){if(!strcmp(k,"IOBuiltin")) builtin=b;return true;}
+    bool setProperty(const char *k,const char *s){if(!strcmp(k,"IO80211InterfaceRole")) role=s;return true;}
+    bool setProperty(const char *,void *,int){return true;}
+    bool attach(IOService *){return true;}
+    void detach(IOService *){}
+    virtual bool start(IOService *){return true;}
+    virtual void stop(IOService *){}
+    void registerService(){assert(builtin && role=="Infrastructure");registered=true;}
+};
+struct OSDictionary:OSObject {static auto withCapacity(int){return new OSDictionary;}};
+struct IONetworkMedium:OSObject {
+    static auto medium(int,UInt64){return new IONetworkMedium;}
+    static bool addMedium(OSDictionary *,IONetworkMedium *){return true;}
+};
+struct IOMemoryDescriptor {
+    uint8_t *bytes;
+    size_t size;
+    bool ready=false;
+    size_t getLength(){return size;}
+    int prepare(){ready=true;return 0;}
+    void complete(){ready=false;}
+    size_t readBytes(size_t,void *p,size_t n){assert(ready && n<=size);memcpy(p,bytes,n);return n;}
+    size_t writeBytes(size_t,const void *p,size_t n){assert(ready && n<=size);memcpy(bytes,p,n);return n;}
+};
+struct IOExternalMethodDispatch {};
+struct IOExternalMethodArguments {
+    void *structureInput{},*structureOutput{};
+    IOMemoryDescriptor *structureInputDescriptor{},*structureOutputDescriptor{};
+    UInt32 structureInputSize{},structureOutputSize{},structureOutputDescriptorSize{};
+};
+struct IOUserClient:IOService {
+    virtual bool initWithTask(task_t,void *,UInt32){return true;}
+    static int clientHasPrivilege(void *,int){return admin?0:kIOReturnNotPrivileged;}
+    virtual int clientClose()=0;
+    void terminate(){}
+    virtual int externalMethod(uint32_t,IOExternalMethodArguments *,IOExternalMethodDispatch *,OSObject *,void *)=0;
+};
+struct IONetworkController:IOService {};
+struct IONetworkInterface:IOService {
+    enum {kInputOptionQueuePacket=1};
+    bool ready=false;
+    bool init(IONetworkController *){return true;}
+    virtual int performCommand(IONetworkController *,unsigned long,void *,void *){return ENOTTY;}
+    virtual int newUserClient(task_t,void *,UInt32,IOUserClient **){return kIOReturnUnsupported;}
+    virtual int attachToDataLinkLayer(IOOptionBits,void *){ready=true;return 0;}
+    unsigned getUnitNumber(){return 0;}
+    ifnet_t getIfnet(){return ready?this:nullptr;}
+    void inputPacket(mbuf_t p,unsigned n,unsigned){assert(p->offset==2 && n==p->size);++received;delete p;}
+    void flushInputQueue(){++flushed;}
+};
+struct IOEthernetInterface:IONetworkInterface {virtual const char *getNamePrefix() const=0;};
+struct IOEthernetAddress {uint8_t bytes[6];};
+struct OSSymbol {bool isEqualTo(const char *s) const{return !strcmp(s,"x1e-wifi-attach");}};
+struct IOEthernetController:IONetworkController {
+    IONetworkInterface *iface{};
+    bool link=false;
+    virtual IOReturn getHardwareAddress(IOEthernetAddress *)=0;
+    virtual IOReturn enable(IONetworkInterface *)=0;
+    virtual IOReturn disable(IONetworkInterface *)=0;
+    virtual UInt32 getFeatures() const=0;
+    virtual IONetworkInterface *createInterface()=0;
+    virtual UInt32 outputPacket(mbuf_t,void *)=0;
+    virtual IOReturn setPromiscuousMode(bool)=0;
+    virtual IOReturn setMulticastMode(bool)=0;
+    virtual IOReturn setMulticastList(IOEthernetAddress *,UInt32)=0;
+    virtual IOReturn callPlatformFunction(const OSSymbol *,bool,void *,void *,void *,void *){return 1;}
+    bool publishMediumDictionary(OSDictionary *){return true;}
+    bool setSelectedMedium(IONetworkMedium *){return true;}
+    bool attachInterface(IONetworkInterface **i,bool){*i=iface=createInterface();return iface;}
+    void detachInterface(IONetworkInterface *){iface=nullptr;}
+    void setLinkStatus(int state,IONetworkMedium *,UInt64){link=state&kIONetworkLinkActive;}
+    auto *getCommandGate(){return this;}
+    template<class F> void runAction(F f,void *v){f(this,v,nullptr,nullptr,nullptr);}
+    mbuf_t allocatePacket(UInt32){return new Packet;}
+    void freePacket(mbuf_t p){delete p;++freed;}
+};
+bool deriveBoardMac(uint8_t *out){out[0]=2;return true;}
+#include "adapter.inc"
+extern "C" void x1e_set_interface_subtype(IONetworkInterface *,uint32_t s){subtype=s;}
+int main(){
+    X1EEthernet net;
+    assert(net.start(nullptr) && net.builtin && net.link && net.iface->registered);
+    IOEthernetAddress a{};
+    assert(!net.getHardwareAddress(&a) && a.bytes[0]==2);
+    IOUserClient *client=nullptr;
+    assert(net.iface->newUserClient(nullptr,nullptr,0,&client)==kIOReturnNotReady);
+    net.outputPacket(new Packet,nullptr);assert(freed==1);
+    OSSymbol fn;
+    X1EWifiEthernetOps ops{};
+    auto attach=[&](){return net.callPlatformFunction(&fn,false,&ops,nullptr,nullptr,nullptr);};
+    assert(attach()==kIOReturnBadArgument);
+    ops.output=[](mbuf_t p){if(!p->size)return EBUSY;delete p;++sent;return 0;};
+    ops.request=[](unsigned long,void *){return 0;};
+    ops.kernelRequest=[](unsigned long,void *,void *p,uint32_t n){assert(n==4);memset(p,42,4);return 0;};
+    assert(!attach() && !net.link);
+    uint8_t radio[]={6,0,0,0,0,1};
+    ops.address(radio);assert(mac[0]==0);
+    assert(!net.iface->attachToDataLinkLayer(0,nullptr) && subtype==3);
+    net.enable(net.iface);ops.link(1);assert(net.link && !memcmp(mac,radio,6));
+    net.outputPacket(new Packet,nullptr);
+    auto *tx=new Packet;tx->size=128;net.outputPacket(tx,nullptr);
+    assert(sent==1 && freed==2);
+    uint8_t rx[128]{};
+    ops.input(rx,13);ops.input(rx,2049);ops.input(rx,sizeof rx);
+    ops.inputPacket(nullptr,64,[](void *,size_t,void *,size_t){return 1;});
+    ops.inputFlush();assert(received==1 && flushed==1 && freed==3);
+    assert(net.iface->performCommand(&net,X1E_SIOCSA80211,nullptr,rx)==EPERM);
+    for(bool privileged:{false,true}){
+        admin=privileged;
+        assert(!net.iface->newUserClient(nullptr,nullptr,0,&client));
+        for(unsigned n:{0x3c30,0x3c030}){
+            std::vector<uint8_t> input(n);
+            IOExternalMethodArguments args{};
+            IOMemoryDescriptor in{input.data(),n};
+            args.structureInputDescriptor=&in;
+            args.structureOutputSize=4;args.structureOutput=rx;
+            auto call=[&](unsigned s){return client->externalMethod(s,&args,nullptr,nullptr,nullptr);};
+            uint32_t code=X1E_SIOCGA80211,len=4;
+            memcpy(input.data(),&code,4);memcpy(input.data()+n-16,&len,4);
+            assert(!call(0) && rx[0]==42 && !in.ready);
+            code=X1E_SIOCSA80211;memcpy(input.data(),&code,4);
+            assert(call(6)==(admin?kIOReturnSuccess:kIOReturnNotPrivileged));
+            assert(call(2)==kIOReturnUnsupported);
+            --in.size;assert(call(0)==kIOReturnBadArgument);
+        }
+        client->clientClose();client->release();
+    }
+    ops.link(0);assert(!net.link);
+    net.stop(nullptr);assert(!gEth && !gWifiOutput);
+    std::puts("PASS en0 boot identity, attach, deferred MAC, link, TX/RX, Apple80211 GET/SET and cleanup");
+}

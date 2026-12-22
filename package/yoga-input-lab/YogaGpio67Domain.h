@@ -49,15 +49,29 @@ struct Gpio67Domain {
     IOService *owner=nullptr;
     IOMemoryMap *page=nullptr;
     bool reserved=false;
+    IOInterruptEventSource *event=nullptr;
+    uint64_t dispatchUs=0; // ISR-private, non-reentrant parent
+    uint64_t pendingUs=0;
 
     static bool dispatch(void *context) {
         auto &domain=*static_cast<Gpio67Domain *>(context);
         uint64_t ns=0;
         absolutetime_to_nanoseconds(mach_absolute_time(),&ns);
-        return domain.core.dispatch(ns/1000u);
+        domain.dispatchUs=ns/1000u;
+        return domain.core.dispatch(domain.dispatchUs);
     }
     static void notify(void *context) {
-        static_cast<IOInterruptEventSource *>(context)->interruptOccurred(nullptr,nullptr,0);
+        auto &domain=*static_cast<Gpio67Domain *>(context);
+        // Only an acknowledged child can contribute a latency sample.
+        // Coalesced notifications retain the oldest outstanding wake.
+        uint64_t empty=0;
+        if(!domain.core.faulted())
+            __atomic_compare_exchange_n(&domain.pendingUs,&empty,domain.dispatchUs,false,
+                                        __ATOMIC_RELEASE,__ATOMIC_RELAXED);
+        domain.event->interruptOccurred(nullptr,nullptr,0);
+    }
+    uint64_t takeWake() {
+        return __atomic_exchange_n(&pendingUs,uint64_t(0),__ATOMIC_ACQUIRE);
     }
     static bool view(IOMemoryMap *m) {
         if(!m || m->getLength()!=4096 || !m->getVirtualAddress() ||
@@ -90,7 +104,8 @@ struct Gpio67Domain {
         page=ResourceClaim::mapPrivate(ResourceClaim::AttentionAddress,ResourceClaim::AttentionSize,
                                        kIOMapAnywhere|kIOMapInhibitCache);
         if(!view(page) || !authorized()) return false;
-        if(core.registerSlot(KbdPin,page->getVirtualAddress(),notify,source)!=0) return false;
+        event=source;
+        if(core.registerSlot(KbdPin,page->getVirtualAddress(),notify,this)!=0) return false;
         // Start the shared GIC exactly once, after the child was masked.
         return authorized() && armcpu_yoga_gpio67_rearm(owner);
     }

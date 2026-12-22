@@ -155,7 +155,7 @@ template<class Read> bool busyCounter(Read read, uint32_t &ticks) {
 
 struct Policy {
     uint64_t lastUs = 0, activeUs = 0, wakeUs = 0;
-    uint32_t lastTicks = 0, down = 0, thermalCap = 11;
+    uint32_t lastTicks = 0, down = 0, thermalCap = 11, filteredKhz = 0;
     bool asleep = true;
 
     // One worker owns all state. Inputs are current readings and the last
@@ -184,6 +184,7 @@ struct Policy {
         if (!dc || !ok || (flags & Frozen)) cap = 1;
         if (cap == 1) {
             down = 0;
+            filteredKhz = 0;
             asleep = true;
             return 1;
         }
@@ -195,20 +196,27 @@ struct Policy {
         } else if (asleep || now - activeUs >= 80000) {
             asleep = true;
             flags |= Idle;
+            filteredKhz = 0;
             down = 0;
             return 1;
         }
-        // 40% target with fast wake, saturation and four-window downshift.
-        // Use XO activity only. A panel latch alone is not GPU work.
+        // A 90 Hz producer crosses the boundaries of the 10 ms windows.
+        // Track work in kHz to avoid interpreting a frequency increase as
+        // a drop in demand. React immediately to bursts and decay slowly.
         uint32_t want = current;
-        const uint64_t need = uint64_t(opp[current].khz) * pct / 40;
+        const uint32_t nowKhz = opp[current].khz * pct / 40;
+        filteredKhz = (3 * filteredKhz + nowKhz) / 4;
+        const uint64_t need = nowKhz > filteredKhz ? nowKhz : filteredKhz;
         if (pct > 85) want = cap;
         else if (need * 11 > uint64_t(opp[current].khz) * 10) {
             while (want < cap && uint64_t(opp[want].khz) * 10 < need * 11) ++want;
         } else if (current > 1 && need * 10 <= uint64_t(opp[current - 1].khz) * 8) {
-            if (++down >= 4) --want;
+            if (++down >= 6) --want;
         } else down = 0;
-        if (now - wakeUs < 50000 && want < 6) want = 6;
+        // One quiet window must not immediately undo a raise. A brief
+        // wake gets the mid tier. Sustained heavy frames can still saturate.
+        if (need * 10 > uint64_t(opp[current].khz) * 8) down = 0;
+        if (now - wakeUs < 70000 && want < 6) want = 6;
         if (want > cap) want = cap;
         if (want != current) down = 0;
         return want;

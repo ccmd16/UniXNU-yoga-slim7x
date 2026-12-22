@@ -47,17 +47,24 @@ void fixture_ptp_verify(unsigned gets,unsigned sets,unsigned mode) {
     CHECK(!KBD.resets && !KBD.outputs && !KBD.power_on);
     CHECK(!M.active && !M.txn && !M.rxn && M.irq_en==0x33c0007e);
 }
-void fixture_contacts(unsigned n,unsigned x,unsigned y,unsigned button,unsigned scan) {
+static void contact_part(unsigned count,unsigned first,unsigned x,unsigned y,unsigned button,unsigned scan) {
     uint8_t b[20]={1};
-    for(unsigned i=0;i<n && i<3;++i) {
-        const unsigned k=i*5+1,h=x+200*i;
+    for(unsigned i=first;i<count && i<first+3;++i) {
+        const unsigned k=(i-first)*5+1,h=x+200*i;
         b[k]=(uint8_t)(3u|(i<<2));
         b[k+1]=(uint8_t)h;b[k+2]=(uint8_t)(h>>8);
         b[k+3]=(uint8_t)y;b[k+4]=(uint8_t)(y>>8);
     }
     b[16]=(uint8_t)scan;b[17]=(uint8_t)(scan>>8);
-    b[18]=(uint8_t)n;b[19]=(uint8_t)button;
+    b[18]=first?0:(uint8_t)count;b[19]=(uint8_t)button;
     dev_push(&TPAD,b,sizeof(b));
+}
+void fixture_contacts(unsigned n,unsigned x,unsigned y,unsigned button,unsigned scan) {
+    contact_part(n,0,x,y,button,scan);
+}
+void fixture_continuation(unsigned n,unsigned x,unsigned y,unsigned scan) {
+    CHECK(n==4 || n==5);
+    contact_part(n,3,x,y,0,scan);
 }
 void fixture_mouse_move(uint8_t dx) {
     const uint8_t mouse[]={0x06,0,dx,0,0};

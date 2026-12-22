@@ -132,6 +132,7 @@ void fixture_compact_keyboard();
 void fixture_ptp(const char *);
 void fixture_ptp_verify(unsigned,unsigned,unsigned);
 void fixture_contacts(unsigned,unsigned,unsigned,unsigned,unsigned);
+void fixture_continuation(unsigned,unsigned,unsigned,unsigned);
 void fixture_controls();
 void fixture_led(unsigned,unsigned);
 void fixture_reset_marker(int);
@@ -635,15 +636,21 @@ int main() {
         using namespace yoga::keylease;
         assert(live.lease.irq_quiesced==live.lease.exclusive);
         InputCadence pace;
-        assert(pace.delayMs(10000,10020,false,false)==2);
-        assert(pace.delayMs(12000,12025,false,true)==1);
-        assert(pace.delayMs(19000,19025,false,false)==1);
-        assert(pace.delayMs(20000,20025,false,false)==2);
-        assert(pace.delayMs(21000,22000,false,false)==1);
-        assert(pace.delayMs(23000,23100,true,false)==1);
-        assert(pace.delayMs(29000,29100,false,true)==1);
-        assert(pace.delayMs(420000,420040,false,false)==1);
-        assert(pace.delayMs(423100,423200,false,false)==2);
+        assert(pace.delayUs(10000,10020,false,false)==1980);
+        assert(pace.delayUs(12000,12025,false,true)==975);
+        assert(pace.delayUs(19000,19025,false,false)==975);
+        assert(pace.delayUs(20000,20025,false,false)==1975);
+        assert(pace.delayUs(21000,22000,false,false)==1000);
+        assert(pace.delayUs(23000,23100,true,false)==900);
+        assert(pace.delayUs(29000,29100,false,true)==900);
+        assert(pace.delayUs(420000,420040,false,false)==960);
+        assert(pace.delayUs(423100,423200,false,false)==1900);
+        assert(pace.delayUs(425000,429398,true,false)==500);
+        KeyLatency latency;
+        assert(latency.observe(100,2100,2500)==((1ull<<48)|(400ull<<16)|2000));
+        assert(latency.observe(10,9,8)==((1ull<<48)|(400ull<<16)|2000));
+        for(unsigned i=0;i<65540;++i) latency.observe(1,90000,180000);
+        assert(latency.observe(0,0,0)==UINT64_MAX);
         // An entirely idle pointer grants two additional keyboard slots.
         for(unsigned i=0;i<6;++i) fixture_queue(!(i&1),0);
         assert(cycle(0)==YOGA_INPUT_FRAME && keys==4 && live.pair.key_published==4);
@@ -953,6 +960,34 @@ int main() {
                 assert(fixedBegin==2 && fixedUpdate>changed && !lastVertical && lastHorizontal>0);
                 point(0,0,0);assert(fixedEnd==2 && !fixedButtons);
                 assert(live.pointer.wheel_events>=fixedBegin+fixedUpdate+fixedEnd);
+                // The real shape fits three contacts. Four and five span
+                // two reports sharing one scan, with zero count on the tail.
+                for(unsigned count=3;count<=5;++count) {
+                    point(count,650,500);
+                    if(count>3) {
+                        assert(live.pointer.gestures.pending_want==count);
+                        assert(live.pointer.max_contacts==count-1);
+                        fixture_continuation(count,650,500,scan);
+                        assert(cycle()==YOGA_INPUT_IDLE && !live.pointer.gestures.pending_want);
+                    }
+                    assert(live.pointer.gestures.fingers==count && live.pointer.max_contacts==count);
+                    point(0,0,0);
+                    assert(!fixedButtons && !live.pointer.gestures.fingers);
+                }
+                // Only a new non-modifier press arms the 300ms tap guard.
+                // A long hold followed by key-up leaves a two-finger tap usable.
+                fixture_queue(1,0);assert(cycle()==YOGA_INPUT_FRAME);
+                const auto make=live.pointer.last_key_us;
+                assert(make && make==live.worker.published_us);
+                point(2,700,600);point(0,0,0);
+                assert(!fixedButtons && live.pointer.gestures.stats.typing_blocked_taps);
+                fixture_delay(HID_PTP_TYPING_US);
+                fixture_queue(0,0);assert(cycle()==YOGA_INPUT_FRAME);
+                assert(live.pointer.last_key_us==make && live.worker.published_us>make);
+                point(2,700,600);point(0,0,0);
+                assert(fixedButtons==2);
+                fixture_delay(16000);assert(cycle()==YOGA_INPUT_IDLE && !fixedButtons);
+                puts("PASS 3/4/5-finger scans, hybrid continuations, typing guard and two-finger tap after release");
                 point(1,770,650,1);assert(fixedButtons==1);
                 fixture_ptp_verify(1,1,3);
                 puts("PASS mode 0->3 readback, physical movement, click/up, two-finger tap/up and scrolling on both axes");
@@ -973,7 +1008,7 @@ int main() {
     else if(!strcmp(argv[1],"mode-alias")) fixture_ptp_verify(0,0,0);
     else fixture_ptp_verify(1,1,!strcmp(argv[1],"mode-ignored")?0:3);
     live.stopSerialized();assert(stops==2 && !liveMaps);
-    if(!strcmp(argv[1],"mode-ok")) assert(live.pointer.secondary_taps==1);
+    if(!strcmp(argv[1],"mode-ok")) assert(live.pointer.secondary_taps==2);
     printf("PASS %s, legacy fallback and keyboard\n",argv[1]);return 0;
  }
 #endif

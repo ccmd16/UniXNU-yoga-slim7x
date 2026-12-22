@@ -34,10 +34,10 @@ struct YogaCoreSample {
         __atomic_store_n(&packed, (us << 20) | (duty << 13) | mhz, __ATOMIC_RELEASE);
     }
 
-    unsigned recent(uint64_t us, unsigned *duty = nullptr) const {
+    unsigned recent(uint64_t us, unsigned *duty = nullptr, unsigned maxAgeUs=2000000) const {
         const uint64_t sample = __atomic_load_n(&packed, __ATOMIC_ACQUIRE);
         const uint64_t stamp = sample >> 20;
-        const bool fresh = us >= stamp && us - stamp <= 2000000;
+        const bool fresh = us >= stamp && us - stamp <= maxAgeUs;
         if (duty) *duty = fresh ? (sample >> 13) & 127 : 0;
         return fresh ? sample & 8191 : 0;
     }

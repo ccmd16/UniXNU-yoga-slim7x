@@ -21,6 +21,7 @@ with tempfile.TemporaryDirectory() as temp:
         (work / name).parent.mkdir(parents=True, exist_ok=True)
         (work / name).touch()
     source = (usb / "YogaUsbTransport.cpp").read_text()
+    source=source.replace('#include "YogaCpuDvfs.inc"', 'static void startCpuGovernor() {} extern "C" uint32_t yoga_cpu_snapshot(unsigned i) {return i ? UINT32_MAX : 3;}')
     start = source.index("    uint64_t ticks;", source.index("uint64_t xhci_now_us(void)"))
     source = source[:start] + "    return mockNowUs;\n" + source[source.index("\n}", start):]
     start = source.index('extern "C" void yoga_clock_sample(void)')
@@ -55,6 +56,7 @@ static struct {
         for(auto &n:s.vblank) n=UINT32_MAX;
         for(auto &n:s.pace) n=UINT32_MAX;
         for(auto &n:s.backlight) n=UINT32_MAX;
+        for(auto &n:s.backlightInput) n=UINT32_MAX;
         for (auto &n:s.cbUs) n=UINT32_MAX;
         s.imports[0]=UINT32_MAX;
         s.imports[1]=5;
@@ -100,6 +102,7 @@ extern "C" bool yoga_gpu_sample(yoga::GpuSample *out) {
     for (auto &n:out->recovery) n=UINT32_MAX;
     for (auto &n:out->hardware) n=UINT32_MAX;
     for (auto &n:out->power) n=UINT32_MAX;
+    for (auto &n:out->oppMs) n=UINT32_MAX;
     for (auto &n:out->dcvs) n=UINT32_MAX;
     for (auto &n:out->tm) n=UINT32_MAX;
     out->registration[2] = 2;
@@ -174,6 +177,9 @@ extern "C" uint64_t yoga_key_edges() {
 extern "C" uint32_t yoga_isc_errors() { return 7; }
 extern "C" uint64_t yoga_key_irq_snapshot() {return 0x10002ffff0004ull;}
 extern "C" uint64_t yoga_key_tlmm_snapshot() {return (72000ull<<32)|69000ull;}
+extern "C" uint64_t yoga_key_latency_snapshot() {return 0x8000700060005ull;}
+extern "C" void yoga_wifi_sample(uint32_t *v) {for(int i=0;i<10;++i)v[i]=UINT32_MAX;}
+extern "C" void yoga_bluetooth_sample(uint32_t *v) {for(int i=0;i<6;++i)v[i]=UINT32_MAX;}
 extern "C" uint64_t yoga_key_poll_snapshot() {return 0x4000300020001ull;}
 extern "C" uint64_t yoga_key_hold_snapshot() {
     if (getenv("YOGA_TEST_BEFORE") || getenv("YOGA_TEST_UP")) return 0;
@@ -199,7 +205,7 @@ extern "C" unsigned test_yoga_bootstrap_count() { return calls; }
     lines = subprocess.check_output([str(with_keyboard), "--budget"], timeout=15,
                                     env={**os.environ, "YOGA_TEST_RETIRED": "1", "YOGA_TEST_GPU_SAMPLE": "1"})
     wide, overflow, recovered = [line for line in lines.splitlines() if line]
-    assert 4096 < len(wide) <= 5120-2 and b"ykb_irq=4/65535/2/1" in wide and b"ykb_up=2 " in wide
+    assert 4096 < len(wide) <= 6144-2 and b"ykb_irq=4/65535/2/1" in wide and b"ykb_up=2 " in wide
     assert b" fb_cb_us=4294967295/" in wide and b" gpu_power=4294967295/" in wide
     assert wide.endswith(b" usb_ss1_ped=16") and recovered.endswith(b" usb_ss1_ped=16")
     assert overflow.endswith(b" tick=61 record_omitted=1") and b"report=" not in overflow
@@ -211,6 +217,10 @@ extern "C" unsigned test_yoga_bootstrap_count() { return calls; }
     assert decoded["battery"]["raw"]["deciK"] == 2**32-1
     assert decoded["mouse"]["dma"]["actual"] == decoded["mouse"]["hub"]["flags"] == 2**32-1
     assert decoded["display"]["vblank"]["irqs"] == 2**32-1
+    assert decoded["display"]["backlight_input"]["gated"]==2**32-1
+    assert decoded["keyboard"]["latency"]["max_wake_us"]==5 and decoded["keyboard"]["latency"]["samples"]==8
+    assert decoded["wifi"]["stage"]==decoded["bluetooth"]["stage"]==2**32-1
+    assert decoded["cpu"]["stage"]==3 and decoded["adreno"]["ack_ms"]["1250"]==2**32-1
     assert decoded["display"]["backlight"]["maximum"] == 2**32-1
     halt = summarize(wide+b"\n"+subprocess.check_output([str(with_keyboard),"--halt"]))["shutdown"]
     assert halt["timeout"] and halt["completed"][0]["us"]==15

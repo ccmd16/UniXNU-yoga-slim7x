@@ -94,7 +94,7 @@ def main():
         for name in ("yoga-dpu-smmu", "yoga-vig-scanout", "yoga-mdss-dma", "yoga-xr10-dense-latency", "yoga-xr10-transfer", "yoga-flush-pool",
                      "yoga-bgra-transfer",
                      "yoga-colour-plane", "yoga-scanout", "yoga-vblank", "yoga-battery",
-                     "yoga-backlight", "yoga-gpu-dcvs", "yoga-ss0"):
+                     "yoga-backlight", "yoga-gpu-dcvs", "yoga-cpu-dvfs", "yoga-ss0"):
             build = ["clang++", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
                      "-Ipackage/yoga-usb", "-Ipackage/yoga-dpu", "-I", sql, "-I", gop,
                      f"tests/{name}.cpp", "-o", d/name]

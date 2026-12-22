@@ -265,6 +265,23 @@ int main() {
     srot[1] = 0;
     runWindow(706); assert(loaded.current == 1 && (history.flags & Disabled));
     srot[1] = enabled;
+    // At mid load, isolated troughs shorter than six samples must not
+    // induce repeated down/up votes. Sustained light work steps down.
+    Governor mid;
+    uint32_t ticks=0;
+    for(unsigned n=1;n<=60;n++) {
+        ticks+=1920*(n%6?3:34);
+        mid.step(n*10000ull,true,ticks,450);
+        if(n>=2) assert(mid.current==6);
+    }
+    assert(mid.changes==1);
+    const auto prior=residency[5];
+    for(unsigned n=61;n<=108;n++) mid.step(n*10000ull,true,ticks+=1920,450);
+    assert(mid.current==1 && residency[5]>prior);
+    mid.step(1090000,true,ticks+=192000,450);
+    assert(mid.current==11);
+    mid.step(1100000,true,ticks+=192000,850);
+    assert(mid.current==1);
     Governor idle;
     idle.step(10000, true, 0, 500);
     idle.step(20000, true, 190000, 500);

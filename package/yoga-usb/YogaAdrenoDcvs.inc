@@ -9,6 +9,7 @@ Limits limits;
 uint32_t maxOpp, sequence;
 uint32_t telemetry[7];
 uint32_t thermal[6];
+uint32_t residency[11]; // ms at the last confirmed HFI request, by OPP
 
 Limits readLimits() {
     uint32_t word = 0;
@@ -57,6 +58,8 @@ struct Governor {
     Policy policy{};
     uint32_t current = 1, peak = 1, changes = 0, failures = 0;
     uint32_t state = 0;
+    uint64_t lastAccounted = 0;
+    uint32_t remainder[11]{};
 
     void publish(uint32_t flags, uint32_t busy, uint32_t dc, uint32_t cap) const {
         const uint32_t sample[] = {flags | state, busy, dc, opp[cap].khz,
@@ -67,6 +70,14 @@ struct Governor {
     }
 
     void step(uint64_t now, bool valid, uint32_t ticks, uint32_t dc) {
+        if (lastAccounted && now > lastAccounted && now-lastAccounted <= 50000 &&
+            current && current <= 11 && !(state & Uncertain)) {
+            const auto i = current-1;
+            const uint32_t elapsed = uint32_t(now-lastAccounted)+remainder[i];
+            __atomic_fetch_add(&residency[i], elapsed/1000, __ATOMIC_RELAXED);
+            remainder[i] = elapsed%1000;
+        }
+        lastAccounted = now;
         if (gpuFault()) state |= Frozen | Fault;
         uint32_t flags = state, busy = 0, cap = 1;
         const uint32_t target = policy.choose(current, maxOpp, now, ticks, valid,

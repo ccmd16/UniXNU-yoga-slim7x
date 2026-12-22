@@ -11,6 +11,8 @@ class IOMemoryDescriptor;
 class OSObject;
 class IOService;
 extern "C" int yoga_backlight_properties(IOService *,OSObject *);
+extern "C" int yoga_backlight_gated(IOService *,int);
+extern "C" void yoga_backlight_swap(IOService *,uint64_t);
 #endif
 class IOService;
 class IOMemoryMap;

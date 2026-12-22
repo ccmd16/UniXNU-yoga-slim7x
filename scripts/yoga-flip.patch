@@ -89,7 +89,13 @@
      }
      // The explicit offline system-client experiment publishes only the real
      // GOP mode. Unknown backend calls retain their stop-with-caller guards.
-@@ -1569,9 +1597,10 @@
+@@ -1559,4 +1587,5 @@
+         unsigned hz=native_legacy_refresh_hz();
++        if(primary) setProperty("external",kOSBooleanFalse);
+         if(primary && hz>60 && hz<=240)native_legacy_set_refresh_properties(this);
+         IOService::registerService(options);native_legacy_registration_observed(this);
+     }
+@@ -1569,9 +1598,10 @@
      bool getRefreshAttributes(uint64_t *words,bool fixed) override {
          if(!IOMobileFramebufferLegacy::getRefreshAttributes(words,fixed) || !words)return false;
 -        unsigned hz=native_legacy_refresh_hz();

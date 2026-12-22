@@ -21,6 +21,9 @@ struct yoga_keyboard_worker {
     struct yoga_input_session input;
     struct yoga_keyboard_publisher publisher;
     void *device;
+    /* Work-loop local only. No key identities or event history. */
+    uint64_t published_us, last_make_us;
+    bool made_key;
 };
 
 enum yoga_snap_result yoga_keyboard_worker_start(

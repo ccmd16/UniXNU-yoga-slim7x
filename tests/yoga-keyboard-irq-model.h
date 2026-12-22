@@ -51,7 +51,10 @@ public:
         t->client=c;t->action=fn;return t;
     }
     int setTimeoutMS(unsigned ms){delay=ms*1000;return fail ? -1 : 0;}
-    int setTimeoutUS(unsigned us){assert(us==100);delay=us;return fail ? -1 : 0;}
+    int setTimeoutUS(unsigned us){
+        assert(us==100 || us==250 || (us>=500 && us<=2000));
+        delay=us;return fail ? -1 : 0;
+    }
     void cancelTimeout(){delay=0;}
     void tick(){assert(delay);fixture_delay(delay);delay=0;action(client,this);}
     void release(){assert(!delay);delete this;}
@@ -149,7 +152,7 @@ static void exerciseGpio67(const IOPlatformDevice &board) {
                ConfigRead, MaskFail, AckFail, ArmFail, IgnoreEnable, Enabled, Pending, Ordinary,
                ColdKey, NoPM, LatePM, Backlog, TimerFirst, Storm, Miss, Revoke, RearmDenied,
                AckFault, StatusFault, RearmFault, EarlyIrq, Sibling, TimerStop, Halt, Restart,
-               RestoreLost, RestoreChanged, Led, Count};
+               RestoreLost, RestoreChanged, Led, ShortWake, ShortTimer, Count};
     for(unsigned what=0;what<Count;++what) {
         fixture_reset();
         keys=stops=pointers=mmioReads=0;
@@ -240,6 +243,26 @@ static void exerciseGpio67(const IOPlatformDevice &board) {
                 if(what!=TimerStop) assert(yoga_key_irq_snapshot()>>48==1);
                 if(what==RearmFault || what==AckFault || what==StatusFault)
                     assert(yoga_key_arm_snapshot()&2);
+            } else if(what==ShortWake || what==ShortTimer) {
+                // A fresh IRQ can arrive before its readable FIFO. A short
+                // low at the next timer tick must still admit the report.
+                const unsigned before=writes;
+                tlmm.signal();
+                if(what==ShortWake) {
+                    fixture_delay(2317);
+                    wl->irq->deliver();
+                    assert(wl->timer->delay==250 && writes==before && !keys);
+                    assert(yoga_key_latency_snapshot()==((1ull<<48)|(1ull<<32)|2317));
+                }
+                fixture_queue(1,0);
+                pulseLimit=8;pulseStart=pulseToCommand=0;
+                tick();
+                assert(keys==1 && pulseToCommand>=8 && !pulseLimit);
+                if(what==ShortTimer) wl->irq->deliver();
+                const auto timing=yoga_key_latency_snapshot();
+                assert((timing>>48)==1 && ((timing>>16)&65535)>0 && !yoga_key_poll_snapshot());
+                fixture_queue(0,0);tlmm.signal();wl->irq->deliver();
+                assert(keys==2 && (yoga_key_latency_snapshot()>>48)==2 && !yoga_key_sync_snapshot());
             } else if(what==Backlog) {
                 for(unsigned n=0;n<4;++n) fixture_queue(1-(n&1),0);
                 tlmm.signal();

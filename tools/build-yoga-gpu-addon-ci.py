@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import runpy
 import shutil
 import struct
 import subprocess
@@ -726,39 +727,83 @@ def verified_cdhash(path: Path) -> str:
     return match[1]
 
 
-def extract_addon_cdhashes(addon_path: Path) -> list[str]:
+def append_helpers(addon_path, files):
+    blob = bytearray(addon_path.read_bytes())
+    magic, count, reserved, total = struct.unpack_from('<8sIIQ', blob)
+    if magic != b'NGPUADD2' or reserved or total != len(blob) or not 0 < count <= 4096 - len(files):
+        raise ValueError('Unexpected addon shape before appending helpers')
+    for name, (mode, body) in files.items():
+        path = name.encode('ascii') + b'\0'
+        packed = zlib.compress(body, 9)
+        if (not 2 <= len(path) <= 160 or not body or mode not in (0o600, 0o644, 0o755)
+                or not name.startswith(('Library/', 'Wireless/')) or '..' in name or '\0' in name
+                or '\\' in name or Path(name).as_posix() != name):
+            raise ValueError(f'Invalid wireless entry: {name!r}')
+        blob += struct.pack('<IIQQ', len(path), mode, len(body), len(packed))
+        blob += path + bytes(-len(path) % 8) + packed + bytes(-len(packed) % 8)
+    struct.pack_into('<IIQ', blob, 8, count + len(files), 0, len(blob))
+    addon_path.write_bytes(blob)
+
+
+def package_helpers(addon_path):
+    src, sql = os.environ.get('YOGA_WLAN_SRC'), os.environ.get('YOGA_SQLSEC_ROOT')
+    if not src and not sql:
+        return {}, {}
+    if not src or not sql:
+        raise SystemExit('Set both YOGA_WLAN_SRC and YOGA_SQLSEC_ROOT for wireless packaging')
+    helper = Path(__file__).resolve().parents[1] / 'package/yoga-wifi/supplicant.py'
+    files, expected = runpy.run_path(str(helper))['build'](
+        Path(sql).resolve(strict=True), Path(src).resolve(strict=True), verified_cdhash)
+    append_helpers(addon_path, files)
+    return files, expected
+
+
+def extract_addon_cdhashes(addon_path: Path, helpers=None, expected=None) -> list[str]:
     data = addon_path.read_bytes()
     if len(data) < 24 or data[:8] != b'NGPUADD2' or struct.unpack_from('<Q', data, 16)[0] != len(data):
         raise SystemExit('Invalid NGPUADD2 GPU addon header')
     count = struct.unpack_from('<I', data, 8)[0]
     at = 24
     executables = []
+    remaining = dict(helpers or {})
+    signed = dict(expected or {})
+    seen = set()
     with tempfile.TemporaryDirectory(prefix='yoga-addon-verify-') as td:
         work = Path(td)
         for _ in range(count):
             name_len, mode, size, packed = struct.unpack_from('<IIQQ', data, at)
             at += 24
             name = data[at:at + name_len - 1].decode()
-            if not 1 < name_len <= 160 or name.startswith('/') or '..' in Path(name).parts:
+            if (not 1 < name_len <= 160 or name.startswith('/') or '..' in name or '\\' in name
+                    or '\0' in name or data[at + name_len - 1] or name.casefold() in seen
+                    or Path(name).as_posix() != name or mode & ~0o777):
                 raise SystemExit(f'Invalid addon entry path: {name!r}')
+            seen.add(name.casefold())
             at += (name_len + 7) & ~7
             body = zlib.decompress(data[at:at + packed])
             at += (packed + 7) & ~7
             if len(body) != size:
                 raise SystemExit(f'Invalid decompressed size for {name}')
+            if not name.startswith('GPUBundles/') and remaining.pop(name, None) != (mode, body):
+                raise SystemExit(f'Unexpected addon record or helper readback mismatch: {name}')
             out = work / name
             out.parent.mkdir(parents=True, exist_ok=True)
             out.write_bytes(body)
             out.chmod(mode & 0o777)
             if body[:4] in (b'\xcf\xfa\xed\xfe', b'\xca\xfe\xba\xbe'):
                 executables.append((name, out))
-        if at != len(data) or not executables:
-            raise SystemExit('Invalid NGPUADD2 length or no Mach-O executables found')
+        plugin = 'GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal'
+        if at != len(data) or remaining or not any(name == plugin for name, _ in executables):
+            raise SystemExit('Invalid NGPUADD2 length, missing helpers or missing Metal executable')
         hashes = []
         for name, exe in executables:
             cdhash = verified_cdhash(exe)
+            if not name.startswith('GPUBundles/') and signed.pop(name, None) != cdhash:
+                raise SystemExit(f'Unexpected helper signature: {name}')
             print(f'Addon Mach-O verified: {name} CDHash={cdhash}', flush=True)
             hashes.append(cdhash)
+        if signed:
+            raise SystemExit('Missing signed wireless executables in addon')
     return sorted(set(hashes))
 
 
@@ -783,6 +828,18 @@ def verify_trust_bundle(data: bytes, expected_modules: int) -> None:
                 raise SystemExit(f'Invalid hash type in module {index} entry {entry}')
             if entry and data[at - 24:at - 4] >= data[at:at + 20]:
                 raise SystemExit(f'Unsorted CDHashes in module {index} entry {entry}')
+
+
+def verify_extension(base, extended, hashes):
+    verify_trust_bundle(base, expected_modules=3)
+    verify_trust_bundle(extended, expected_modules=4)
+    old = struct.unpack_from('<3I', base, 4)
+    new = struct.unpack_from('<4I', extended, 4)
+    if tuple(i + 4 for i in old) != new[:3] or base[old[0]:] != extended[new[0]:new[3]]:
+        raise SystemExit('TrustCache base modules changed')
+    entries = b''.join(bytes.fromhex(h) + b'\x02\0\0\0' for h in sorted(set(hashes)))
+    if not entries or entries != extended[new[3] + 24:]:
+        raise SystemExit('TrustCache owner module does not match verified addon CDHashes')
 
 
 def main():
@@ -1009,19 +1066,20 @@ def main():
         '--identifier', 'org.blu-sharky.NativeAdrenoMetal', bundle)
     verified_cdhash(bundle)
 
-    # 8. Pack NGPUADD2 gpuaddon + 4-module TrustCache (bundle + publish marker only).
+    # 8. The plugin and optional board helpers share one owner module.
     args.gpu_addon.parent.mkdir(parents=True, exist_ok=True)
     args.gpu_addon.unlink(missing_ok=True)
     run(sys.executable, tree / 'scripts/make-gpu-addon.py',
         '--publish', '--no-daemon', '--allow-no-shader-cache', '--prefix', 'GPUBundles', str(args.gpu_addon),
         env=dict(os.environ, ADRENO_PLUGIN_DIR=str(out_dir)))
 
-    hashes = extract_addon_cdhashes(args.gpu_addon)
+    helpers, expected = package_helpers(args.gpu_addon)
+    hashes = extract_addon_cdhashes(args.gpu_addon, helpers, expected)
     args.out_trust.parent.mkdir(parents=True, exist_ok=True)
     run(sys.executable, tree / 'scripts/trust-append-module.py',
         str(args.base_trust), str(args.out_trust), *hashes)
     extended = args.out_trust.read_bytes()
-    verify_trust_bundle(extended, expected_modules=4)
+    verify_extension(base_trust_bytes, extended, hashes)
     print(f'Yoga NativeMetal V2 GPU addon ready: {args.gpu_addon.stat().st_size} bytes, '
           f'extended trustcache: {len(extended)} bytes ({len(hashes)} owner CDHashes), '
           f'SHA256={hashlib.sha256(extended).hexdigest()}', flush=True)

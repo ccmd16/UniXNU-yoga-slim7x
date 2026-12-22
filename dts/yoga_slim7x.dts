@@ -110,6 +110,15 @@
         #size-cells = <2>;
         ranges;
 
+        bluetooth {
+            device_type = "bluetooth";
+            compatible = "qcom,wcn7850-bt";
+            unixnu,adt-name = "bluetooth";
+            transport-encoding = <1>;
+            transport-speed = <3200000>;
+            status = "okay";
+        };
+
         intc: interrupt-controller@17000000 {
             compatible = "arm,gic-v3";
             unixnu,adt-name = "intc";

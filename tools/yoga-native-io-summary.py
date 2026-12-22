@@ -55,6 +55,8 @@ SIZES = {
     "ykb_down": (32,), "ykb_up": (32,), "ykb_irq": (16,)*4, "ykb_hold": (16,)*4,
     "ykb_recheck": (16, 16, 16, 8, 8), "ykb_cancel_stage": (16,)*3, "ykb_tail": (16,),
     "ykb_arm": (8, 8, 16, 16, 16),
+    "ykb_lat": (16,)*4, "fb_blin": (32,)*6, "gpu_opp": (32,)*11,
+    "cpu_opp": (32,)*10, "wlan": (32,)*10, "bt": (32,)*6,
     "ykb_tlmm": (32, 32, 16, 16), "ykb_led": (16,)*4,
     "ykb_sync": (16,)*4, "ypoll_us": (24, 24, 16), "ytp_evt": (8, 8, 16, 16, 16),
     "fb_mdss": (8,)*4, "fb_flip": (32,)*5, "fb_dp3": (32,)*5,
@@ -133,7 +135,7 @@ def latest(payload, rows=None):
             continue
         # The old 2048-byte line reserves both a leading and trailing LF.
         # A saturated old heartbeat can end in a silently truncated decimal.
-        complete_size = (len(line)<5118 if b" fmt=2 " in body else len(line)!=2046 and len(line)<4094)
+        complete_size = (len(line)<6142 if b" fmt=3 " in body else len(line)<5118 if b" fmt=2 " in body else len(line)!=2046 and len(line)<4094)
         row = fields(body[len(WRITER):]) if (full and t is not None and
                 body.startswith(WRITER) and complete_size and
                 b" record_omitted=" not in body) else None
@@ -181,6 +183,8 @@ def keyboard(row):
                   irq=named(irq, "state wakes reports fallbacks"),
                   poll=named(row.get("ypoll_us"), "max_gap_us max_work_us gaps_over_16ms"),
                   sync=named(row.get("ykb_sync"), "queries held invalid released"))
+    if "ykb_lat" in row:
+        result["latency"]=named(row["ykb_lat"],"max_wake_us max_publish_us over_2ms samples")
     if "ykb_led" in row:
         result["led"] = named(row["ykb_led"], "sent rejected faults deferred")
     if tlmm:
@@ -276,6 +280,7 @@ def display(row):
     result = dict(generation=row.get("fb_gen"), mdss=named(mdss, "stage reject dma buffer"),
                   vblank=named(row.get("fb_irq"),"state irqs stray wakes late max_gap_us irq_done watchdogs"),
                   cadence=named(row.get("fb_pace"),"one two three four_or_more last_submit_us"),
+                  backlight_input=named(row.get("fb_blin"),"registered child parent gated swap refused"),
                   backlight=named(row.get("fb_bl"),"state raw maximum applied failed"),
                   dp3=named(dp, "status frames milli_hz samples gaps"),
                   flips=named(flip, "installed queued confirmed gop_restored refused"))
@@ -393,6 +398,7 @@ def gpu(row):
         if tm["age_ms"] == 0xffffffff:
             tm["age_ms"] = None
     return dict(registration=reg, addon=addon, plugin=plugin, hardware=hardware, fences=fences, tm=tm,
+                ack_ms=named(row.get("gpu_opp"),"300 390 550 687 744 800 925 1000 1100 1175 1250"),
                 dcvs=named(row.get("gpu_dcvs"),"flags busy_pct peak_dC cap_khz peak_ack_khz changes failures"),
                 power=named(row.get("gpu_power"), "ack_gx_khz ack_peak_kBps cp_cycles_lo sample_us_lo"),
                 selftest=named(row.get("gpu_selftest"), "stage status fence"),
@@ -589,6 +595,20 @@ def interval(a, b):
     return window if len(window) > 2 else None
 
 
+def platform_state(row):
+    cpu=None
+    if "cpu_opp" in row:
+        s,*levels=row["cpu_opp"]
+        clusters=[]
+        for i,word in enumerate(levels[:3]):
+            dc=(word>>20)&2047
+            clusters.append(dict(amu_mhz=word&8191,duty_pct=(word>>13)&127,peak_dC=None if dc==2047 else dc,
+                                 sensors_valid=bool(word>>31),request=levels[3+i],readback=levels[6+i]))
+        cpu=dict(stage=s&255,command=(s>>8)&255,status=(s>>16)-(65536 if s>>31 else 0),clusters=clusters)
+    return dict(cpu=cpu, wifi=named(row.get("wlan"),"stage error firmware pool_mib driver_stage driver_error scans state control interrupts"),
+                bluetooth=named(row.get("bt"),"stage error uart_status patch_segments nvm_segments tty_opens"))
+
+
 def battery(row):
     result=named(row.get("batt"), "stage percent power_flags error publications")
     if result and (result["stage"]!=8 or result["percent"]>100 or not result["publications"]):
@@ -625,7 +645,7 @@ def segment(rows):
     previous = None
     for row in rows:
         if row.get("fb_mdss",(0,))[0]==18 and "fb_irq" in row:
-            last_running=dict(tick=row.get("tick"),us=row["us"],display=display(row),
+            last_running=dict(**platform_state(row),tick=row.get("tick"),us=row["us"],display=display(row),
                 keyboard=keyboard(row),battery=battery(row),adreno=gpu(row),
                 mouse=mouse(row),ss0_mouse=row.get("ss0_mouse"))
         delta = interval(previous, row)
@@ -686,7 +706,7 @@ def summarize(payload):
         "xr10_total_ticks xr10_map_ticks xr10_flush_ticks xr10_over_budget xr10_unstable"
     ).split() if key in row}
     return dict(us=row.get("us"), tick=row.get("tick"), boundary=boundary,
-                shutdown=shutdown(payload),
+                **platform_state(row),shutdown=shutdown(payload),
                 battery=battery(row),
                 mouse=mouse(row),
                 segment=segment(rows), mdss_log=early, keyboard=keyboard(row), display=display(row), adreno=gpu(row),

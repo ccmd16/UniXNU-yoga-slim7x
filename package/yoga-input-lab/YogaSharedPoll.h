@@ -73,10 +73,10 @@ static inline enum yoga_input_poll yoga_service_keyboard(
     return key;
 }
 
-static inline void yoga_note_typing(struct yoga_pointer_worker *pointer)
+static inline void yoga_note_typing(struct yoga_pointer_worker *pointer,
+                                    const struct yoga_keyboard_worker *keyboard)
 {
-    const struct yoga_snap_lease *l=pointer->input.owner;
-    if(pointer->input.contacts && l && l->micros) pointer->last_key_us=l->micros(l->owner);
+    if(pointer->input.contacts) pointer->last_key_us=keyboard->last_make_us;
 }
 
 static inline enum yoga_input_poll yoga_poll_pair(
@@ -132,7 +132,7 @@ static inline enum yoga_input_poll yoga_poll_pair(
     }
     if (key != YOGA_INPUT_RETIRED) {
         pair->selected = YOGA_SNAP_TOUCHPAD;
-        if(pair->key_published) yoga_note_typing(pointer);
+        if(pair->key_published) yoga_note_typing(pointer,keyboard);
         pointer->precision_packet=false;
         const int ready = yoga_poll_attention(&pointer->input);
         const enum yoga_input_poll touch = ready < 0 ? YOGA_INPUT_RETIRED : ready==0 ? YOGA_INPUT_IDLE :
@@ -146,7 +146,7 @@ static inline enum yoga_input_poll yoga_poll_pair(
                 const enum yoga_input_poll late=yoga_service_keyboard(pair,keyboard,wire,capacity,true);
                 if(late==YOGA_INPUT_RETIRED) goto retire;
                 if(late==YOGA_INPUT_FRAME) {
-                    yoga_note_typing(pointer);
+                    yoga_note_typing(pointer,keyboard);
                     if(pair->key_tail_frames<UINT16_MAX) ++pair->key_tail_frames;
                     key=YOGA_INPUT_FRAME;
                 }

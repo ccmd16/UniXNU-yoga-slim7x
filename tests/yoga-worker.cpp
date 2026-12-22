@@ -155,7 +155,7 @@ void IOSleep(unsigned ms) {
         ++sampled;
         assert(ms == (sampled < 46 ? 4000u : 20000u));
         assert(progress == (uint64_t(sampled) << 8));
-        if (sampled == 46) assert(collecting && maps == 4 && reads == 46 * 33);
+        if (sampled == 46) assert(collecting && maps == 3 && reads == 46 * 30);
         if (sampled == 61) throw Finished{};
         return;
     }
@@ -241,7 +241,7 @@ static int testBoot(const char *which) {
     if(!logging) {
         assert(!maps && !reads && !probeMaps && !gateReads && !probeReads && !censusQueries);
         assert(!displayReports && !powerReports && !pulses && !collecting && !progress);
-    } else assert(collecting && maps==4 && pulses==1);
+    } else assert(collecting && maps==3 && pulses==1);
     if(transfer) IOFree(transfer,kChunkBytes);
     if(captureTail) IOFree(captureTail,kLogBytes-kEarlyBytes);
     return 0;
@@ -279,9 +279,9 @@ static int testLineBudget() {
     assert(!total && checkpointBusy);
     checkpointBusy=0;
     checkpoint(60,UINT32_MAX,UINT64_MAX);
-    assert(total>2048 && total<5120 && !checkpointBusy);
+    assert(total>2048 && total<6144 && !checkpointBusy);
     uint64_t cursor=0;
-    uint8_t snapshot[5120];
+    uint8_t snapshot[6144];
     pendingWriters=1;
     assert(!yoga_bootlog_read(&cursor,snapshot,sizeof(snapshot)) && !cursor);
     assert(!yoga_bootlog_caught_up(total));
@@ -293,7 +293,7 @@ static int testLineBudget() {
     assert(live.arm==yoga_key_arm_snapshot() && live.copies==UINT64_MAX);
     assert(live.globalAlias==UINT32_MAX && live.gate==0x0c082053u && live.confirmed==UINT32_MAX);
     assert(cursor==total); // telemetry never echoes the request into the boot log
-    static char overflow[6000];
+    static char overflow[7000];
     memset(overflow,'x',sizeof(overflow)-1);
     hidProbe.readiness.check=overflow;
     checkpoint(61,0,0);
@@ -445,7 +445,7 @@ int main(int argc, char **argv) {
     if (mode >= 4) yogaInputCensus(61);
     else usbCensusPublished = false;
     censusEnabled = false;
-    assert(ticks == 241 && collecting && maps == 4 && reads == 61 * 33);
+    assert(ticks == 241 && collecting && maps == 3 && reads == 61 * 30);
 #ifdef VERIFY_STRONG_YOGA_KBD_HOOKS
     assert(test_yoga_bootstrap_count() > 0);
 #endif

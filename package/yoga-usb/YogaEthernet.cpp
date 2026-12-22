@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// macOS: minimal IOEthernetController (en0) of IONetworkingFamily, gated by ethernet=1.
+// macOS: built-in en0 of IONetworkingFamily, gated by ethernet=1.
 // IOTimeSyncFamily derives its TimeSync clock identifier from the MAC address of an
 // IOEthernetInterface or IO80211Interface; without one, clocksyncd never gets a clock
 // and WindowServer (QuartzCore's TimeSync clock) stalls indefinitely.
-// Adapted from UniXNU-sheng ShengEthernet.cpp (controller-only, no Wi-Fi radio).
+// Adapted from UniXNU-sheng ShengEthernet.cpp. The WCN7850 transport
+// attaches to this same interface after IOTimeSync can already find it.
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <kern/thread.h>
@@ -18,7 +19,20 @@
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
 #include <IOKit/network/IONetworkMedium.h>
+#ifdef YOGA_EN0_WIFI
+#include <IOKit/network/IOOutputQueue.h>
+#endif
 #pragma clang diagnostic pop
+#ifdef YOGA_EN0_WIFI
+#include <kern/task.h>
+#include <net/ethernet.h>
+#include <IOKit/IOCommandGate.h>
+#include <IOKit/IOUserClient.h>
+#include <IOKit/IOMemoryDescriptor.h>
+#include "X1EWifiEthernet.h"
+static_assert(sizeof(IOEthernetInterface) == YOGA_ETHERNET_INTERFACE_SIZE,
+              "IOEthernetInterface size matches the 26C5035r collection");
+#endif
 
 static_assert(sizeof(IOEthernetController) == YOGA_ETHERNET_CONTROLLER_SIZE,
               "IOEthernetController size matches the 26C5035r collection");
@@ -46,6 +60,54 @@ bool deriveBoardMac(uint8_t m[6])
 
 }  // namespace
 
+#ifdef YOGA_EN0_WIFI
+#include "YogaWifiEthernet.inc"
+using YogaEthernet = X1EEthernet;
+
+bool X1EEthernet::start(IOService *provider)
+{
+    if (!deriveBoardMac(fAddress.bytes) || !IOEthernetController::start(provider)) return false;
+    OSDictionary *media = OSDictionary::withCapacity(1);
+    fMedium = IONetworkMedium::medium(IOMediumType(kIOMediumIEEE80211Auto), kLinkSpeed);
+    const bool ok = media && fMedium && IONetworkMedium::addMedium(media, fMedium) &&
+        publishMediumDictionary(media) && setSelectedMedium(fMedium);
+    OSSafeReleaseNULL(media);
+    if (!ok || !setProperty("IOBuiltin", true) ||
+        !attachInterface(reinterpret_cast<IONetworkInterface **>(&fInterface), false)) {
+        stop(provider);
+        return false;
+    }
+    setProperty("IOModel", "Qualcomm WCN7850 Wi-Fi");
+    setProperty("IOClassNameOverride", "IO80211Controller");
+    if (!fInterface->setProperty("IOBuiltin", true) ||
+        !fInterface->setProperty("IO80211InterfaceRole", "Infrastructure")) {
+        stop(provider);
+        return false;
+    }
+    fInterface->setProperty("IOModel", "Qualcomm WCN7850 Wi-Fi");
+    // Publish once, even if no radio is available. X1EWifi matches the
+    // interface role then calls the provider, not a controller user client.
+    setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, fMedium, kLinkSpeed);
+    gEth = this;
+    fInterface->registerService();
+    return true;
+}
+
+void X1EEthernet::stop(IOService *provider)
+{
+    if (gEth == this) {
+        gEth = nullptr;
+        gWifiOutput = nullptr;
+        gWifiRequest = nullptr;
+        gWifiKernelRequest = nullptr;
+        gWifiAttached = false;
+        gWifiLink = false;
+    }
+    if (fInterface) { detachInterface(fInterface); OSSafeReleaseNULL(fInterface); }
+    OSSafeReleaseNULL(fMedium);
+    IOEthernetController::stop(provider);
+}
+#else
 class YogaEthernet : public IOEthernetController {
     OSDeclareDefaultStructors(YogaEthernet)
     IOEthernetInterface *interface = nullptr;
@@ -80,8 +142,6 @@ public:
 
 OSDefineMetaClassAndStructors(YogaEthernet, IOEthernetController)
 
-static YogaEthernet *volatile gController = nullptr;
-
 bool YogaEthernet::start(IOService *provider)
 {
     if (!deriveBoardMac(address) || !IOEthernetController::start(provider)) return false;
@@ -102,6 +162,9 @@ void YogaEthernet::stop(IOService *provider)
     if (interface) { detachInterface(interface); OSSafeReleaseNULL(interface); }
     IOEthernetController::stop(provider);
 }
+#endif
+
+static YogaEthernet *volatile gController = nullptr;
 
 namespace {
 
@@ -132,11 +195,13 @@ void worker(void *, wait_result_t)
     else if (!(attached = controller->attach(parent))) yoga_ethernet_state = -5;
     else if (!controller->start(parent)) yoga_ethernet_state = -6;
     else {
+#ifndef YOGA_EN0_WIFI
         controller->registerService();
+#endif
         controller->retain();
         gController = controller;
         yoga_ethernet_state = 1;
-        IOLog("Yoga Ethernet: en0 IOEthernetController registered\n");
+        IOLog("Yoga Ethernet: built-in interface registered\n");
     }
     if (yoga_ethernet_state != 1) {
         if (attached) controller->detach(parent);

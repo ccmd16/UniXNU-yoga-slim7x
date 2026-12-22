@@ -84,7 +84,7 @@ reservation. The extra physical aperture already costs two GiB of VA.
  #if XNU_TARGET_OS_WATCH
 --- a/osfmk/arm64/arm_vm_init.c
 +++ b/osfmk/arm64/arm_vm_init.c
-@@ -654,5 +654,158 @@ arm_vm_outside_add(uint64_t base, uint64_t end, const uint8_t *reserved, unsigned int reserved_size, unsigned int from)
+@@ -654,5 +654,214 @@ arm_vm_outside_add(uint64_t base, uint64_t end, const uint8_t *reserved, unsigned int reserved_size, unsigned int from)
  }
 +
 +/*
@@ -96,6 +96,20 @@ reservation. The extra physical aperture already costs two GiB of VA.
 +#define YOGA_MDSS_SLOT_BYTES (11776ULL * 1840)
 +SECURITY_READ_ONLY_LATE(static uint64_t) yoga_mdss_slots[3];
 +
++/* PCIe4 coherent rings need DMA32. This is a separate grant from the
++ * same guarded free runs, made only after all three display slots. */
++SECURITY_READ_ONLY_LATE(static uint64_t) yoga_wlan_range[2];
++bool yoga_wifi_reserved(uint64_t *pa, uint64_t *bytes);
++bool
++yoga_wifi_reserved(uint64_t *pa, uint64_t *bytes)
++{
++	if (!pa || !bytes || !yoga_wlan_range[0]) {
++		return false;
++	}
++	*pa = yoga_wlan_range[0];
++	*bytes = yoga_wlan_range[1];
++	return true;
++}
 +bool yoga_mdss_reserved_slots(uint64_t out[3], uint64_t slot_bytes);
 +bool
 +yoga_mdss_reserved_slots(uint64_t out[3], uint64_t slot_bytes)
@@ -232,9 +246,51 @@ reservation. The extra physical aperture already costs two GiB of VA.
 +				slots[found++] = at;
 +				if (found == 3) {
 +					memcpy(yoga_mdss_slots, slots, sizeof(slots));
-+					return;
++					goto reserve_wifi;
 +				}
 +				at += YOGA_MDSS_SLOT_BYTES;
++			}
++		}
++	}
++	return;
++
++reserve_wifi:
++	/* Never by address alone. Find a naturally aligned 128/64/32 MiB
++	 * range wholly in one offer and outside every reserved interval. */
++	for (uint64_t len = 128ULL << 20; len >= (32ULL << 20); len >>= 1) {
++		for (unsigned int i = 0; arm_vm_outside_pair(pairs, size, i, &base, &end); i++) {
++			if (end <= base || base < gDramBase || end - gDramBase > gDramSize ||
++			    end > gPhysBase || ((base | end) & 0xffffu)) {
++				continue;
++			}
++			for (unsigned int b = 0; b < 2; b++) {
++				const uint64_t top = MIN(end, limits[b][1]);
++				const uint64_t bottom = MAX(base, limits[b][0]);
++				if (top <= bottom || top - bottom < len) {
++					continue;
++				}
++				for (uint64_t at = (top - len) & ~(len - 1); at >= bottom; at -= len) {
++					bool clear = true;
++					for (unsigned int d = 0; d < 3; d++) {
++						uint64_t lo, hi;
++						if (at < slots[d] + YOGA_MDSS_SLOT_BYTES && slots[d] < at + len) {
++							clear = false;
++						}
++						for (unsigned int j = 0; arm_vm_outside_pair(denied[d].data, denied[d].bytes, j, &lo, &hi); j++) {
++							if (hi < lo) {
++								return;
++							}
++							if (lo < hi && hi > at && lo < at + len) {
++								clear = false;
++							}
++						}
++					}
++					if (clear) {
++						yoga_wlan_range[0] = at;
++						yoga_wlan_range[1] = len;
++						return;
++					}
++				}
 +			}
 +		}
 +	}
@@ -244,7 +300,7 @@ reservation. The extra physical aperture already costs two GiB of VA.
  /*
   * Read the loader's runs of free memory outside the span. Only memory below the span and inside the DRAM the
   * device tree names counts: the page numbers of such pages lie between pmap_first_pnum and the page array.
-@@ -679,30 +832,62 @@ arm_vm_outside_init(void)
+@@ -679,30 +888,62 @@ arm_vm_outside_init(void)
 -	for (unsigned int i = 0; arm_vm_outside_pair(pairs, pairs_size, i, &base, &end); i++) {
 -		if (end <= base || base < gDramBase || end > gPhysBase || end - gDramBase > gDramSize) {
 -			continue;

@@ -30,7 +30,7 @@ namespace yoga::dpu::hamoa {
 extern "C" uint64_t yoga_halt_event(const char *,const char *,uint64_t,uint64_t);
 void startPanelEvents(IOService *,IOService *,IOMemoryMap *,uint32_t);
 bool stopPanelEvents();
-void samplePanelEvents(uint32_t *,uint32_t *);
+void samplePanelEvents(uint32_t *,uint32_t *,uint32_t *);
 #endif
 bool firmwareCurrent(uint64_t address);
 enum class Resource : unsigned {
@@ -1040,7 +1040,7 @@ public:
         s.cbFar=__atomic_load_n(&badAddress,__ATOMIC_ACQUIRE);
         s.cbRepeats=__atomic_load_n(&repeats,__ATOMIC_ACQUIRE);
 #ifndef YOGA_DPU_BUFFER_FIXTURE
-        samplePanelEvents(s.vblank,s.backlight);
+        samplePanelEvents(s.vblank,s.backlight,s.backlightInput);
 #endif
         const auto version=__atomic_load_n(&costSeq,__ATOMIC_ACQUIRE);
         for(unsigned i=0;i<5;++i) s.cbUs[i]=__atomic_load_n(&cost[i],__ATOMIC_RELAXED);

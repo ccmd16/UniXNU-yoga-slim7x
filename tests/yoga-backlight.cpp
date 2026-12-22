@@ -36,7 +36,16 @@ struct OSDictionary:OSObject {
 };
 struct IOService:OSObject {
     OSDictionary props;
-    bool valid=true;
+    IOService *provider=nullptr;
+    bool valid=true,registered=false,blocked=false;
+    static inline bool failStart=false;
+    bool init(){return true;}
+    bool attach(IOService *p){provider=p;return true;}
+    bool start(IOService *p){assert(provider==p);return !failStart;}
+    void detach(IOService *p){assert(provider==p);provider=nullptr;}
+    bool terminate(){if(blocked)return false;valid=false;provider=nullptr;return true;}
+    void registerService(){assert(provider && getProperty("backlight-control"));registered=true;}
+    virtual int setProperties(OSObject *){return kIOReturnUnsupported;}
     bool isOpen(IOService *s) {return s && valid;}
     bool isInactive() {return !valid;}
     unsigned getPowerState(){return 1;}
@@ -89,6 +98,26 @@ struct Panel {bool live=true;bool auxAllowed(){return live;}} bootPanel;
 }
 #define YOGA_BACKLIGHT_FIXTURE
 #include "../package/yoga-dpu/YogaBacklight.h"
+#define OSDeclareDefaultStructors(c)
+#define OSDefineMetaClassAndStructors(c,b)
+#define OSTypeAlloc(c) new c
+#include "../package/yoga-display/YogaBacklightService.inc"
+struct IOUserClient {};
+struct IOMFBSwapRec {uint8_t bytes[0x3c6]{};};
+struct IOMobileFramebufferLegacy:IOService {
+    bool primary=true;
+    int result=kIOReturnSuccess;
+    unsigned submissions=0;
+    virtual IOReturn set_brightness_gated(int) {return kIOReturnUnsupported;}
+    virtual IOReturn swap_submit(IOMFBSwapRec *r,IOUserClient *,unsigned *out) {
+        if(out) *out=++submissions;
+        if(r) *r={}; // end borrowed record lifetime
+        return result;
+    }
+};
+struct NativeLegacyDisplay:IOMobileFramebufferLegacy {
+#include "../package/yoga-display/YogaBrightnessMethods.inc"
+};
 using namespace yoga::dpu::hamoa;
 using namespace yoga::dpu::hamoa::backlight;
 struct Bus {
@@ -151,7 +180,8 @@ bool yoga_safe_mmio_wr32(volatile uint32_t *p,uint32_t value,uint64_t *esr) {
     }
     return true;
 }
-IOService display,nub;
+NativeLegacyDisplay display;
+IOService nub;
 void prepare(unsigned bits=11) {
     assert(backlightStop());
     assert(display.refs==1 && nub.refs==1 && !display.props.getCount());
@@ -167,15 +197,63 @@ void start(State expected=Ready) {
     if(ctl.timer) ctl.timer->tick();
     uint32_t sample[5];backlightSample(sample);
     assert(sample[0]==expected && !bus.panelWrites);
-    assert((display.getProperty("backlight-control")!=nullptr)==(expected==Ready));
+    assert(!display.getProperty("backlight-control") && !!ctl.child==(expected==Ready));
+    if(ctl.child) {
+        assert(ctl.child->provider==&display && ctl.child->registered);
+        assert(ctl.child->getProperty("backlight-control")==kOSBooleanTrue);
+        assert(OSDynamicCast(OSNumber,ctl.child->getProperty("LmaxProduct"))->value==high);
+    }
 }
-int request(uint64_t value,const char *key="brightness") {
+int request(uint64_t value,const char *key="brightness",IOService *owner=&display,bool fade=false) {
     OSDictionary d;
     auto *n=OSNumber::withNumber(value,64);
     d.setObject(key,n);n->release();
-    return yoga_backlight_properties(&display,&d);
+    if(fade) assert(Controller::number(&d,"FadePeriod",1200));
+    return owner->setProperties(&d);
+}
+void checkInterface() {
+    prepare();IOService::failStart=true;start(Publication);IOService::failStart=false;
+    prepare();start();
+    assert(!request(32000,"brightness",ctl.child,true));
+    assert(!request(250u<<16,"brightness-nits",ctl.child));
+    assert(!request(1));
+    assert(!display.set_brightness_gated(140u<<16));
+    assert(display.set_brightness_gated(-1)==kIOReturnBadArgument);
+    assert(!bus.panelWrites);ctl.timer->tick();
+    assert(ctl.raw==level(mid,2047));
+    auto swap=[](unsigned mark,uint64_t bits) {
+        IOMFBSwapRec r{};
+        r.bytes[0x3b4]=uint8_t(mark);
+        std::memcpy(r.bytes+0x3be,&bits,sizeof(bits));
+        unsigned out=0;
+        assert(display.swap_submit(&r,nullptr,&out)==display.result && out==display.submissions);
+    };
+    display.result=kIOReturnBadArgument;swap(1,0);
+    display.result=kIOReturnSuccess;swap(0,0);swap(2,0);
+    for(uint64_t bits:{0xbff0000000000000ULL,0x7ff0000000000000ULL,0x7ff8000000000000ULL,
+                       0x407f400000000001ULL}) swap(1,bits);
+    assert(!ctl.timer->delay);
+    swap(1,0x406f400000000000ULL); // 250.0 nits
+    assert(bus.panelWrites==1);ctl.timer->tick();assert(ctl.raw==1024);
+    auto *params=OSDynamicCast(OSDictionary,ctl.child->getProperty("IODisplayParameters"));
+    auto *range=OSDynamicCast(OSDictionary,params->getObject("BrightnessMilliNits"));
+    assert(OSDynamicCast(OSNumber,range->getObject("value"))->value==250122);
+    uint32_t inputs[6];backlightInputSample(inputs);
+    assert(inputs[0]==1 && inputs[1]==2 && inputs[2]==1 && inputs[3]==2 && inputs[4]==5 && inputs[5]==5);
+    const auto reads=bus.reads,writes=bus.writes;
+    swap(1,0x406f400000000000ULL);
+    ctl.timer->tick();
+    assert(bus.reads==reads && bus.writes==writes);
+    auto *old=ctl.child;old->retain();old->blocked=true;
+    assert(!backlightStop() && !old->getProperty("backlight-control"));
+    old->blocked=false;
+    assert(backlightStop() && old->isInactive());
+    prepare();start();
+    assert(request(1,"brightness",old)==kIOReturnNotReady && !ctl.timer->delay);
+    old->release();
 }
 int main() {
+    checkInterface();
     for(unsigned bits=8;bits<=16;++bits) {
         prepare(bits);start();
         assert(ctl.maximum==(1u<<bits)-1);
@@ -214,5 +292,5 @@ int main() {
     ctl.loop->blocked=false;
     assert(backlightStop());
     assert(!bus.panelWrites && !display.props.getCount() && !ctl.timer && !ctl.loop);
-    std::puts("PASS DP3 AUX 8..16 bits, 589833 coalesced slider inputs, floor, readback, faults and drain");
+    std::puts("PASS child, parent, gated and swap brightness, DP3 AUX 8..16 bits, 589833 slider inputs, readback, faults and drain");
 }

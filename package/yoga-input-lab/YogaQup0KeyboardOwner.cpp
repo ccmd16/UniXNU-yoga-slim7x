@@ -54,6 +54,10 @@ extern "C" uint64_t yoga_key_sync_snapshot() {
 static uint32_t keyboardInit,openFrames;
 static uint64_t pairTicks,ledStats;
 static uint64_t pointerActivity,pollTiming;
+static uint64_t keyLatency;
+extern "C" uint64_t yoga_key_latency_snapshot() {
+    return __atomic_load_n(&keyLatency,__ATOMIC_ACQUIRE);
+}
 extern "C" uint64_t yoga_gesture_snapshot() {
     return __atomic_load_n(&pointerActivity,__ATOMIC_ACQUIRE);
 }
@@ -112,9 +116,10 @@ class YogaQup0KeyboardOwner final : public IOService {
     IOTimerEventSource *timer=nullptr;
     bool timerAdded=false,attempted=false,stopping=false;
     yoga::keylease::InputCadence cadence;
+    yoga::keylease::KeyLatency latency;
     yoga::keylease::KeyHold held;
     yoga::keylease::KeyboardIrq irq;
-    uint64_t nextOffer=0, releasedAt=0;
+    uint64_t nextOffer=0, releasedAt=0, wakeAt=0;
     IONotifier *shutdownNotice=nullptr;
     void recordIrq() {
         __atomic_store_n(&keyTlmm,irq.tlmmSnapshot(),__ATOMIC_RELEASE);
@@ -236,8 +241,12 @@ class YogaQup0KeyboardOwner final : public IOService {
             return;
         }
         auto &irq=owner->irq;
+        // The timer may win against a queued interrupt. Measure once, at
+        // the first gate entry following a real child notification.
+        const uint64_t wake=irq.domain.takeWake();
+        const uint64_t entered=owner->device.micros(nullptr);
         if(sender && !irq.begin(sender)) {owner->recordIrq(); return;}
-        unsigned delay=2;
+        unsigned delay=2000;
         if(!owner->attempted) {
             owner->attempted=true;
             const auto status=owner->device.startSerialized(owner->getProvider(),owner);
@@ -300,14 +309,20 @@ class YogaQup0KeyboardOwner final : public IOService {
             // even on firmware without an interrupt domain. Budget this by
             // elapsed time: an idle poll, IRQ or touch must not extend it.
             const bool recent=owner->releasedAt && start>=owner->releasedAt &&
-                              start-owner->releasedAt<32000;
+                              start-owner->releasedAt<128000;
             if(!recent) owner->releasedAt=0;
+            // A narrow low may already be gone at the interrupt action.
+            // Keep the admission checks ahead of the first GPIO sample
+            // on the next few ticks, including a timer winning this race.
+            if(wake) owner->wakeAt=entered;
+            const bool warm=owner->wakeAt && start>=owner->wakeAt &&
+                            start-owner->wakeAt<8000;
 #if defined(YOGA_RELATIVE_EVENT_TRIAL)
             // A new event, loss of the domain, or backlog supersedes any
             // earlier credit. A queued notification alone never grants it.
             if(sender || !irq.domain.reserved || irq.draining) dev.cancelPulseProof();
 #endif
-            auto result=dev.pollSerialized(sender!=nullptr || recent || irq.fastDrain(),
+            auto result=dev.pollSerialized(sender!=nullptr || warm || recent || irq.fastDrain(),
                                             [&irq](){return irq.pulseStillValid();});
 #if defined(YOGA_RELATIVE_EVENT_TRIAL)
             if(result!=YOGA_INPUT_RETIRED && !owner->pumpLeds()) result=YOGA_INPUT_RETIRED;
@@ -343,6 +358,8 @@ class YogaQup0KeyboardOwner final : public IOService {
 #endif
             __atomic_store_n(&gYogaKeyAttention,attention,__ATOMIC_RELEASE);
             owner->recordKeyFrames(frames);
+            const auto timing=owner->latency.observe(wake,entered,frames?dev.worker.published_us:0);
+            __atomic_store_n(&keyLatency,timing,__ATOMIC_RELEASE);
             __atomic_store_n(&keyHold,owner->held.observe(k.route.keys,finish,issue),__ATOMIC_RELEASE);
             if(result==YOGA_INPUT_RETIRED) {
                 owner->stopInterrupts();
@@ -365,12 +382,15 @@ class YogaQup0KeyboardOwner final : public IOService {
             // Polling continues to service the same device after a
             // domain withdrawal and can see new pulses on its own.
             owner->recordIrq();
-            delay=owner->cadence.delayMs(start,finish,frames || pointerReport || dev.initPublished,
-                                          priorWithdrawn!=k.withdrawn || sender);
+            const bool withdrawn=priorWithdrawn!=k.withdrawn;
+            delay=owner->cadence.delayUs(start,finish,frames || pointerReport || dev.initPublished,
+                                         withdrawn || wake);
+            // One early, fully guarded check per empty wake or withdrawn
+            // low. No extra transactions or unbounded retries on a quiet pin.
+            if(!frames && (withdrawn || wake)) delay=250;
         }
         if(owner->stopping) return;
-        const auto scheduled=irq.fastDrain() ? owner->timer->setTimeoutUS(100) :
-                                            owner->timer->setTimeoutMS(delay);
+        const auto scheduled=owner->timer->setTimeoutUS(irq.fastDrain()?100:delay);
         if(scheduled!=kIOReturnSuccess) {
             owner->stopInterrupts();
             owner->device.stopSerialized();

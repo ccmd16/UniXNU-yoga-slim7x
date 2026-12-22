@@ -9,8 +9,11 @@
 #include <libkern/c++/OSDictionary.h>
 #endif
 
+extern "C" IOService *yoga_backlight_service();
+
 namespace yoga::dpu::hamoa {
 namespace backlight {
+enum Source : unsigned { Registered, Child, Parent, Gated, Swap, Rejected, Inputs };
 enum State : uint32_t {
     Off, Probing, Ready, Stopped, NoGrant, Resources, Power, Fault, Busy, Timeout,
     AuxError, Unsupported, Mismatch, Publication, Schedule
@@ -33,13 +36,26 @@ inline uint32_t level(uint32_t q,uint32_t maximum) {
     // Keep a visible ~1% floor. Panel power belongs to the display lifecycle.
     return scale(q<low?low:(q>high?high:q),maximum,high);
 }
+// Positive finite IEEE-754 binary64 nits to Q16.16. No FP/SIMD in kernel.
+// Reject implausible records instead of treating unrelated fields as full scale.
+inline bool swapNits(uint64_t bits,uint32_t &q) {
+    if(bits==(1ULL<<63)) bits=0; // negative zero
+    if(bits>0x407f400000000000ULL) return false; // 500 nits
+    const int e=int(bits>>52)-1023;
+    if(e < -17) {q=0;return true;}
+    const unsigned shift=unsigned(36-e); // 28..53
+    const uint64_t significand=(1ULL<<52)|(bits&((1ULL<<52)-1));
+    q=uint32_t((significand+(1ULL<<(shift-1)))>>shift);
+    return true;
+}
 
 struct Controller {
-    IOService *display{}, *nub{};
+    IOService *display{}, *nub{}, *child{};
     IOWorkLoop *loop{};
     IOTimerEventSource *timer{};
     IOMemoryMap *irq{}, *aux{}, *disp{}, *gcc{};
-    bool attached{}, published{};
+    bool attached{};
+    uint32_t input[Inputs]{};
     uint32_t users{closed}, pending{empty};
     uint32_t state{}, raw{}, maximum{}, applied{}, failed{};
     uint8_t width{};
@@ -59,6 +75,7 @@ struct Controller {
         __atomic_add_fetch(&failed,1u,__ATOMIC_RELAXED);
         store(state,why);
     }
+    void count(Source source) {__atomic_add_fetch(&input[source],1u,__ATOMIC_RELAXED);}
     bool allowed() const {
         uint32_t branch=0;
         // Linux dispcc-x1e80100.c disp_cc_mdss_dptx3_aux_clk, 0x80a0.
@@ -201,46 +218,62 @@ struct Controller {
         const uint32_t q=scale(load(raw),high,load(maximum));
         const bool valid=range(params,"brightness",0,sliderMax,q<=low?0:scale(q-low,sliderMax,high-low)) &&
             range(params,"BrightnessMilliNits",5000,500000,q<=low?5000:scale(q,1000,sliderMax));
-        if(!published && valid) {
-            if(display->getProperty("backlight-control") || display->getProperty("IODisplayParameters") ||
-               display->getProperty("LminProduct") || display->getProperty("LmidProduct") ||
-               display->getProperty("LmaxProduct")) {params->release();return false;}
-            published=true;
+        auto *service=__atomic_load_n(&child,__ATOMIC_ACQUIRE);
+        if(service || !valid) {
+            const bool ok=valid && !service->isInactive() && service->setProperty("IODisplayParameters",params);
+            params->release();
+            return ok;
         }
-        const bool ok=valid && display->setProperty("IODisplayParameters",params) &&
-            (load(state)==Ready || (display->setProperty("LminProduct",low,32) &&
-             display->setProperty("LmidProduct",mid,32) && display->setProperty("LmaxProduct",high,32) &&
-             display->setProperty("backlight-control",kOSBooleanTrue)));
+        // Publish one control beneath the built-in framebuffer. The
+        // framebuffer itself still accepts direct registry writes.
+        service=yoga_backlight_service();
+        bool ok=service && service->init() &&
+            service->setProperty("IODisplayParameters",params) &&
+            service->setProperty("LminProduct",low,32) &&
+            service->setProperty("LmidProduct",mid,32) && service->setProperty("LmaxProduct",high,32) &&
+            service->setProperty("backlight-control",kOSBooleanTrue) && service->attach(display);
         params->release();
-        return ok;
+        if(ok && !service->start(display)) { service->detach(display);ok=false; }
+        if(!ok) {drop(service);return false;}
+        __atomic_store_n(&child,service,__ATOMIC_RELEASE);
+        store(state,Ready); // a matching client can call setProperties immediately
+        service->registerService();
+        store(input[Registered],1);
+        return true;
     }
-    void unpublish() {
-        if(!published) return;
-        display->removeProperty("backlight-control");
-        display->removeProperty("IODisplayParameters");
-        display->removeProperty("LminProduct");
-        display->removeProperty("LmidProduct");
-        display->removeProperty("LmaxProduct");
-        published=false;
+    bool unpublish() {
+        auto *service=__atomic_load_n(&child,__ATOMIC_ACQUIRE);
+        if(!service) return true;
+        store(input[Registered],0);
+        service->removeProperty("backlight-control");
+        if(!service->isInactive() && !service->terminate()) return false;
+        __atomic_store_n(&child,static_cast<IOService *>(nullptr),__ATOMIC_RELEASE);
+        service->release();
+        return true;
     }
     void work() {
         State rc=Stopped;
         if(load(state)==Probing) rc=inspect(true);
         else if(load(state)==Ready) {
             const uint32_t target=exchange(pending,empty);
-            if(target==empty) return;
+            // CoreAnimation can repeat an unchanged target on every frame.
+            // Compare on the serialized worker after any prior write/readback.
+            if(target==empty || target==load(raw)) return;
             rc=apply(target);
         }
         if(closing() || rc==Stopped) return;
         if(rc==Ready && !publish()) rc=Publication;
         if(rc==Ready) store(state,Ready);
-        else {fail(rc);unpublish();}
+        else {fail(rc);if(!unpublish()) fail(Publication);}
     }
     static void fire(OSObject *,IOTimerEventSource *);
-    IOReturn request(IOService *owner,uint32_t q) {
-        if(!enter()) return kIOReturnNotReady;
+    IOReturn request(IOService *owner,uint32_t q,Source source,bool valid=true) {
+        count(source);
+        if(!valid) {count(Rejected);return kIOReturnBadArgument;}
+        if(!enter()) {count(Rejected);return kIOReturnNotReady;}
         IOReturn rc=kIOReturnNotReady;
-        if(owner==display && load(state)==Ready) {
+        if(load(state)==Ready && owner &&
+           (source==Child ? owner==__atomic_load_n(&child,__ATOMIC_ACQUIRE) && !owner->isInactive() : owner==display)) {
             rc=kIOReturnSuccess;
             if(exchange(pending,level(q,load(maximum)))==empty) {
                 rc=timer->setTimeoutMS(33);
@@ -250,6 +283,7 @@ struct Controller {
                 }
             }
         }
+        if(rc!=kIOReturnSuccess) count(Rejected);
         leave();
         return rc;
     }
@@ -283,7 +317,7 @@ struct Controller {
             if(loop->removeEventSource(timer)!=kIOReturnSuccess) return false;
             attached=false;
         }
-        unpublish();
+        if(!unpublish()) return false;
         drop(timer);drop(loop);drop(irq);drop(aux);drop(disp);drop(gcc);drop(nub);drop(display);
         if(load(state)==Ready || load(state)==Probing) store(state,Stopped);
         return true;
@@ -304,6 +338,10 @@ inline void backlightSample(uint32_t *five) {
     five[0]=load(ctl.state);five[1]=load(ctl.raw);five[2]=load(ctl.maximum);
     five[3]=load(ctl.applied);five[4]=load(ctl.failed);
 }
+inline void backlightInputSample(uint32_t *six) {
+    using namespace backlight;
+    for(unsigned i=0;i<Inputs;++i) six[i]=load(ctl.input[i]);
+}
 } // namespace yoga::dpu::hamoa
 
 extern "C" IOReturn yoga_backlight_properties(IOService *owner,OSObject *properties) {
@@ -314,8 +352,22 @@ extern "C" IOReturn yoga_backlight_properties(IOService *owner,OSObject *propert
     auto *slider=d->getObject("brightness");
     if(!nits && !slider) return kIOReturnUnsupported;
     auto *num=OSDynamicCast(OSNumber,nits?nits:slider);
-    if(!num || d->getCount()!=1u) return kIOReturnBadArgument;
-    const uint64_t value=num->unsigned64BitValue();
-    if(value>(nits?high:sliderMax)) return kIOReturnBadArgument;
-    return ctl.request(owner,nits?uint32_t(value):low+scale(uint32_t(value),high-low,sliderMax));
+    const auto source=owner==__atomic_load_n(&ctl.child,__ATOMIC_ACQUIRE)?Child:Parent;
+    // FadePeriod is an optional timing hint. The AUX worker retains its own
+    // write rate limit. Never claim unrelated or ambiguous property batches.
+    auto *fade=OSDynamicCast(OSNumber,d->getObject("FadePeriod"));
+    const uint64_t value=num?num->unsigned64BitValue():UINT64_MAX;
+    if((nits && slider) || d->getCount()!=(fade?2u:1u) || value>(nits?high:sliderMax))
+        return ctl.request(owner,0,source,false);
+    return ctl.request(owner,nits?uint32_t(value):low+scale(uint32_t(value),high-low,sliderMax),source);
+}
+extern "C" IOReturn yoga_backlight_gated(IOService *owner,int value) {
+    using namespace yoga::dpu::hamoa::backlight;
+    return ctl.request(owner,uint32_t(value),Gated,uint32_t(value)<=high);
+}
+extern "C" void yoga_backlight_swap(IOService *owner,uint64_t bits) {
+    using namespace yoga::dpu::hamoa::backlight;
+    uint32_t q=0;
+    const bool valid=swapNits(bits,q);
+    ctl.request(owner,q,Swap,valid);
 }

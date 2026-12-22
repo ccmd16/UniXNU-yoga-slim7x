@@ -48,7 +48,8 @@ def once(source, old, new):
 # host regression and the native archive. Keep the existing profile gates.
 import runpy
 display_scripts = device / "scripts"
-materialize = runpy.run_path(str(display_scripts / "yoga_display_source.py"))["materialize"]
+display_adapter = runpy.run_path(str(display_scripts / "yoga_display_source.py"))
+materialize = display_adapter["materialize"]
 paired = os.environ.get("GITHUB_REF") == "refs/heads/feat/yoga83ed-tlmm-dpu-smmu"
 staged.write_text(materialize(gop.read_text(), retire=paired,
                               provider=paired and os.environ.get("YOGA_OWNED_QUP0_BUILD") == "1"))
@@ -60,10 +61,20 @@ script = once(script, "command += ['-I', str(out)]",
               f"command += ['-I', str(out), '-I', {str(gop.parent)!r}, '-I', {str(probe.parent)!r}]")
 compiler.write_text(script)
 recipe = once(recipe, "ROOT / 'scripts/build-arm-driver.py'", 'yoga_driver')
+recipe = once(recipe, "(OUT / 'OriginalLegacyFramebufferABI.h').write_text(header)",
+              "(OUT / 'OriginalLegacyFramebufferABI.h').write_text(brightness_header(header, abi))")
 # The inherited property handler used to be collected automatically from
 # the unmodified virtual slot. The Yoga override still forwards other keys.
 # Recover its parent binding from that same compiler-selected, verified slot.
 recipe = once(recipe, "        owned.append(i)\n", """        owned.append(i)
+        if i in (284, 397):
+            tail = {284: '11swap_submitEP12IOMFBSwapRecP12IOUserClientPj',
+                    397: '20set_brightness_gatedEi'}[i]
+            require(name == '__ZN19NativeLegacyDisplay' + tail, 'Yoga brightness prototype mismatch')
+            parent = '__ZN25IOMobileFramebufferLegacy' + tail
+            require(i not in pure and slots[i][0] in family and parent not in bindings,
+                    'Unexpected parent brightness binding')
+            bindings[parent] = slots[i][0] + slide
         if name == '__ZN19NativeLegacyDisplay13setPropertiesEP8OSObject':
             parent = '__ZN25IOMobileFramebufferLegacy13setPropertiesEP8OSObject'
             require(i < BASE and i not in pure and slots[i][0], 'invalid parent property handler')
@@ -72,10 +83,12 @@ recipe = once(recipe, "        owned.append(i)\n", """        owned.append(i)
 """)
 sys.path.insert(0, str(tree / 'scripts'))
 ctx = dict(__file__=str(tree / 'scripts/build-yoga-display.py'), yoga_abi=abi_path, yoga_probe=probe, yoga_driver=compiler)
+ctx['brightness_header'] = display_adapter['brightness_header']
 exec(compile(recipe, str(builder), 'exec'), ctx)
 out = ctx['OUT']
 run = ctx['run']
 require = ctx['require']
+require({284, 397} <= set(ctx['owned']), 'Missing Yoga brightness overrides')
 compile_cpp = ctx['compile_cpp']
 macho = ctx['macho']
 BASE = ctx['BASE']
@@ -196,7 +209,8 @@ extra_objects += [aes_late, *aes_bind_objs, aes_out / 'YogaSoftwareAes.o']
 extra_sources += [aes_abi_path, aes_src, tree / 'drivers/SoftwareAES/OriginalAESABI.h', aes_probe]
 print(f'Yoga SoftwareAES: {len(aes_used)} original bindings, {aes_vt} matches {len(aes_slots)} diversities')
 
-# Minimal en0 IOEthernetController for macOS 26C5035r: supplies MAC for IOTimeSyncFamily / clocksyncd / WindowServer.
+# Always supply built-in en0 for IOTimeSync. On the pinned Wi-Fi build the
+# same controller also accepts the WCN7850 data and Apple80211 callbacks.
 eth_out = out / 'ethernet'
 eth_out.mkdir(parents=True, exist_ok=True)
 eth_abi_path = ref / 'net-ether-26C5035r.json'
@@ -212,10 +226,21 @@ ionet_include.mkdir(parents=True, exist_ok=True)
 if not (ionet_include / 'network').exists():
     (ionet_include / 'network').symlink_to(ionet)
 eth_src = device / 'package/yoga-usb/YogaEthernet.cpp'
+sql_root = os.environ.get('YOGA_SQLSEC_ROOT')
+eth_extra = ()
+if sql_root:
+    adapter = device / 'package/yoga-wifi/ethernet.py'
+    wifi = runpy.run_path(str(adapter))
+    wifi['verify_fixture'](eth_abi)
+    include = eth_out / 'include/YogaWifiEthernet.inc'
+    template, ops = wifi['generate'](Path(sql_root).resolve(), include)
+    extra_sources += [adapter, template, ops, include]
+    eth_extra = ('-DYOGA_EN0_WIFI=1', f'-DYOGA_ETHERNET_INTERFACE_SIZE={eth_abi["interface_instance_size"]}',
+                 '-I', str(ops.parent))
 compile_cpp(eth_src, eth_out / 'YogaEthernet.o',
             ('-I', str(eth_out / 'include'),
              '-idirafter', f'{macsdk}/System/Library/Frameworks/Kernel.framework/Headers',
-             f'-DYOGA_ETHERNET_CONTROLLER_SIZE={eth_abi["instance_size"]}'))
+             f'-DYOGA_ETHERNET_CONTROLLER_SIZE={eth_abi["instance_size"]}', *eth_extra))
 eth_raw = (eth_out / 'YogaEthernet.o').read_bytes()
 eth_found = object_symbols(eth_raw)
 eth_pure = int(eth_abi['pure_target'], 16)
@@ -224,30 +249,37 @@ eth_family = tuple(f'{len(c)}{c}' for c in (
     'IONetworkController', 'IOEthernetController', 'IONetworkMedium',
     'IONetworkInterface', 'IOEthernetInterface', 'IOOutputQueue'))
 eth_used = {n for n, _, k in eth_found if k == 1 and any(c in n for c in eth_family)}
-eth_slots = [(int(t, 16), int(d, 16)) for t, d in eth_abi['slots']]
-eth_vt = '__ZTV12YogaEthernet'
-eth_own = ('__ZN12YogaEthernet', '__ZNK12YogaEthernet')
-eth_entries = object_vtable(eth_raw, eth_found, eth_vt, len(eth_slots) + 1)
-require(all(eth_entries[:len(eth_slots)]) and not eth_entries[len(eth_slots)],
-        f'{eth_vt}: exactly the {len(eth_slots)} IOEthernetController entries')
-override_slot = {}
-for i, (name, word) in enumerate(eth_entries[:len(eth_slots)]):
-    require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == eth_slots[i][1],
-            f'{eth_vt} slot {i} ({name}) signed with the original diversity {eth_slots[i][1]:#x}')
-    if name.startswith(eth_own):
-        override_slot[name[len(eth_own[0]) if name.startswith(eth_own[0]) else len(eth_own[1]):]] = i
-    elif any(c in name for c in eth_family):
-        require(eth_slots[i][0] != eth_pure, f'{eth_vt} slot {i}: the abstract original slot is implemented')
-        require(eth_bindings.setdefault(name, eth_slots[i][0] + slide) == eth_slots[i][0] + slide,
-                f'{eth_vt} slot {i} ({name}) is the original entry')
-    else:
-        require(i < BASE, f'{eth_vt} slot {i} ({name}) is a kernel method within the IOService slots')
-for name in sorted(eth_used - set(eth_bindings)):
-    tail = next((name[len(q):] for q in ('__ZN20IOEthernetController', '__ZNK20IOEthernetController')
-                 if name.startswith(q)), None)
-    if tail in override_slot:
-        eth_bindings[name] = eth_slots[override_slot[tail]][0] + slide
-eth_used.update(e[0] for e in eth_entries[:len(eth_slots)] if not e[0].startswith(eth_own) and any(c in e[0] for c in eth_family))
+
+
+def ethernet_table(cls, base, key):
+    slots = [(int(t, 16), int(d, 16)) for t, d in eth_abi[key]]
+    vt = f'__ZTV{len(cls)}{cls}'
+    own = (f'__ZN{len(cls)}{cls}', f'__ZNK{len(cls)}{cls}')
+    entries = object_vtable(eth_raw, eth_found, vt, len(slots) + 1)
+    require(all(entries[:-1]) and not entries[-1], f'{vt}: exactly {len(slots)} {base} entries')
+    for i, (name, word) in enumerate(entries[:-1]):
+        target, diversity = slots[i]
+        require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == diversity,
+                f'{vt} slot {i} ({name}) signed with the original diversity {diversity:#x}')
+        if name.startswith(own):
+            # A qualified call may import the original overridden method.
+            parent = name.replace(f'{len(cls)}{cls}', f'{len(base)}{base}', 1)
+            if parent not in eth_used or parent in eth_bindings:
+                continue
+            name = parent
+        elif not any(c in name for c in eth_family):
+            require(i < BASE, f'{vt} slot {i} ({name}) is a kernel method within the IOService slots')
+            continue
+        require(target != eth_pure, f'{vt} slot {i}: unresolved abstract target')
+        require(eth_bindings.setdefault(name, target + slide) == target + slide,
+                f'{vt} slot {i} ({name}) is the original entry')
+        eth_used.add(name)
+    print(f'Yoga Ethernet: {vt} matches {len(slots)} {base} entries')
+
+
+ethernet_table('X1EEthernet' if sql_root else 'YogaEthernet', 'IOEthernetController', 'slots')
+if sql_root:
+    ethernet_table('X1EWifiInterface', 'IOEthernetInterface', 'interface_slots')
 for name in sorted(eth_used - set(eth_bindings)):
     require(False, f'{name}: bound to the collection')
 eth_bind_objs = emit_collection_bindings(eth_out, 'eth', eth_used, eth_bindings)
@@ -256,7 +288,7 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
      '--globalize-symbol=__GLOBAL__sub_I_YogaEthernet.cpp', eth_out / 'YogaEthernet.o', eth_late])
 extra_objects += [eth_late, *eth_bind_objs]
 extra_sources += [eth_abi_path, eth_src]
-print(f'Yoga Ethernet: {len(eth_used)} original bindings, {eth_vt} matches {len(eth_slots)} diversities')
+print(f'Yoga Ethernet: {len(eth_used)} original bindings')
 
 
 # Disposable isolated-build witness only: link the exact qualified publisher

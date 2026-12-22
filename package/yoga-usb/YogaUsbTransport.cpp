@@ -15,6 +15,8 @@ extern "C" bool yoga_bootlog_ready(void);
 extern "C" __attribute__((weak,noinline)) void yoga_qup0_bootstrap(void) {}
 extern "C" __attribute__((weak,noinline)) void yoga_battery_start(void) {}
 extern "C" __attribute__((weak,noinline)) void yoga_ss0_start(void) {}
+extern "C" __attribute__((weak,noinline)) void yoga_wifi_start(void) {}
+extern "C" __attribute__((weak,noinline)) void yoga_bluetooth_start(void) {}
 extern "C" void yoga_display_report(void) __attribute__((weak));
 extern "C" void yoga_gpu_power_report(void);
 extern "C" void yoga_gpu_cx_probe(void);
@@ -426,7 +428,6 @@ YogaDemand policy[3];
 YogaCoreSample samples[3][4];
 bool collecting;
 IOMemoryMap *sensors[3];
-IOMemoryMap *channel;
 
 IOMemoryMap *mapStatus(IOPhysicalAddress base)
 {
@@ -680,6 +681,8 @@ const YogaHidProbe *yogaHidResult()
     return __atomic_load_n(&hidPublished, __ATOMIC_ACQUIRE) ? &hidProbe : nullptr;
 }
 
+#include "YogaCpuDvfs.inc"
+
 // rtclock_intr runs on the sampled CPU with IRQs masked. Never enable counters
 // here. Absent AMU or frozen firmware counters produce no MHz sample.
 extern "C" void yoga_clock_sample(void)
@@ -716,11 +719,9 @@ void yogaSampleReport()
     if (!reports) {
         yogaProbeGraphics();
         // The sampler runs for the lifetime of the transport. Keep
-        // its four read-only maps across the switch to slow sampling.
+        // its three read-only maps across the switch to slow sampling.
         // X1E80100 TM0..2, CPU top/bottom channels 1..8 and CPUSS 9..10.
-        // Snapintosh run173 LEVEL_GET is a raw level, not a frequency.
         for (unsigned c = 0; c < 3; ++c) sensors[c] = mapStatus(0x0c271000 + 4096 * c);
-        channel = mapStatus(0x17430000);
         __atomic_store_n(&collecting, true, __ATOMIC_RELEASE);
     }
     // Start live Adreno X1-85 bring-up at report=2 (~10s, after IOSurfaceRoot
@@ -739,6 +740,10 @@ void yogaSampleReport()
     if (current >= 3 && !yogaCriticalPending() && yogaBootFlag("ykb")) {
         if(current==3) yoga_battery_start();
         if(current>=4) yoga_ss0_start(); // idempotent, allow late event-service registration
+        // Firmware is published from the checked addon after
+        // the Data mount. The independent workers handle late delivery.
+        if(current>=4) yoga_bluetooth_start();
+        if(current>=5) yoga_wifi_start();
     }
     if ((reports >= 30 || reports % 10 == 0) && yoga_display_report)
         yoga_display_report();
@@ -764,6 +769,7 @@ void yogaSampleReport()
                yogaServiceCount("YogaAdrenoPlatform"), yogaServiceCount("IOGPU"),
                yogaServiceCount("AppleVirtIOEntropy"));
     }
+    if (current >= 3 && !yogaCriticalPending()) startCpuGovernor();
     const uint64_t now = xhci_now_us();
     for (unsigned c = 0; c < 3; ++c) {
         yogaSampleProgress(current, 10 + 2 * c);
@@ -787,7 +793,7 @@ void yogaSampleReport()
             if (mhz > fastest) fastest = mhz;
         }
         const unsigned n = busy >> 32;
-        const unsigned level = channel ? readStatus(channel, 0x118 + c * 8) : UINT32_MAX;
+        const unsigned level = yoga_cpu_snapshot(7+c); // SCMI LEVEL_GET, never CPUCP RX status
         yogaSampleProgress(current, 11 + 2 * c);
         printf("Yoga CPU%u: level=%u max_active_MHz=%u samples=%u peak_dC=%d sensors=%u duty_pct=%u demand=%d busy_avg_MHz=%u busy_n=%u\n",
                c, level,

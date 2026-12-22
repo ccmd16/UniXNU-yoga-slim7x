@@ -57,6 +57,7 @@ struct DisplaySample {
     uint32_t pace[5]; // INTF5 periods per flip (1,2,3,4+), most recent submission us
     uint32_t vblank[8]; // state, IRQ, stray, wakes, late, peak interval us, IRQ completions, watchdogs
     uint32_t backlight[5]; // state, observed raw, maximum, applied, failed
+    uint32_t backlightInput[6]; // registered, child, parent, gated, swap, rejected
     unsigned mdssGate, retry[3]; // retained baseline, retained damage, leading stripe mismatch
     unsigned movement[3]; // writer, global alias epoch, unidentified prefix
     unsigned wakes[4]; // registered, armed, completion work-loop kicks, timer fallbacks

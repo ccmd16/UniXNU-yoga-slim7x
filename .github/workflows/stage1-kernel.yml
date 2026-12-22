@@ -117,6 +117,25 @@ jobs:
         working-directory: UniXNU
         run: python3 scripts/porting-record.py check --device ../UniXNU-yoga-slim7x
 
+      - name: Build pinned Ath12kWifi and WCN7850 board sources without vendor firmware
+        working-directory: UniXNU-yoga-slim7x
+        run: |
+          set -euo pipefail
+          # Ath12kWifi uses GNU sed tab escapes, grep -o and GNU patch.
+          brew install gnu-sed grep gpatch make
+          export PATH="$(brew --prefix gnu-sed)/libexec/gnubin:$(brew --prefix grep)/libexec/gnubin:$(brew --prefix gpatch)/libexec/gnubin:$PATH"
+          export YOGA_SQLSEC_ROOT="$RUNNER_TEMP/yoga-radio"
+          export YOGA_WLAN_SRC="$YOGA_SQLSEC_ROOT/build/ath12k/src"
+          export CLANG="$(brew --prefix llvm)/bin/clang" NM="$(brew --prefix llvm)/bin/llvm-nm"
+          python3 -B tools/prepare-yoga-wlan.py "$YOGA_SQLSEC_ROOT"
+          python3 -B tests/yoga-wifi-ethernet.py --sql "$YOGA_SQLSEC_ROOT" --fixture ../display-reference/scripts/net-ether-26C5035r.json
+          python3 -B tests/yoga-wifi-board.py --sql "$YOGA_SQLSEC_ROOT" --ath "$YOGA_WLAN_SRC"
+          python3 -B tests/yoga-wireless-firmware.py
+          python3 -B tests/yoga-wireless-helpers.py
+          sh package/yoga-wireless/test-bluetooth.sh
+          echo "YOGA_SQLSEC_ROOT=$YOGA_SQLSEC_ROOT" >> "$GITHUB_ENV"
+          echo "YOGA_WLAN_SRC=$YOGA_WLAN_SRC" >> "$GITHUB_ENV"
+
       - name: Test initial Data policy and copied launchd metadata
         run: python3 UniXNU-yoga-slim7x/tests/yoga-launch-policy.py UniXNU
 
@@ -149,7 +168,7 @@ jobs:
         working-directory: UniXNU-yoga-slim7x
         run: |
           set -eu
-          for suite in yoga-dpu-evidence yoga-colour-plane yoga-vblank yoga-gpu-dcvs yoga-battery yoga-backlight yoga-ss0; do
+          for suite in yoga-dpu-evidence yoga-colour-plane yoga-vblank yoga-gpu-dcvs yoga-cpu-dvfs yoga-battery yoga-backlight yoga-ss0; do
             clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Ipackage/yoga-usb "tests/$suite.cpp" -o "$RUNNER_TEMP/$suite"
             "$RUNNER_TEMP/$suite"
           done

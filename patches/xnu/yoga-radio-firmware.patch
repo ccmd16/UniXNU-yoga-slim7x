@@ -1,0 +1,38 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8368,6 +8368,17 @@
+ #endif
+ 		uint8_t *data = kalloc_data(size ? size : 1, Z_WAITOK);
+ 		int error = data ? native_gpu_addon_inflate(addon + at, packed, data, size) : ENOMEM;
++		/* The owner appends pinned radio data locally. Never expose it as
++		 * an executable, mount or file. Bad firmware leaves the GPU intact. */
++		if (!strncmp(name, "YogaFW/", 7)) {
++			extern bool yoga_wireless_import(const char *, const uint8_t *, size_t);
++			if (data && (error || mode != 0400 ||
++			    !yoga_wireless_import(name + 7, data, size))) {
++				kfree_data(data, size ? size : 1);
++			}
++			at += (packed + 7) & ~7ULL;
++			continue;
++		}
+ 		if (!error) {
+ 			error = native_gpu_addon_write(path, data, size, mode, file_ctx);
+ 			if (error == ENOENT && !(error = native_gpu_addon_parents(p, scratch, path))) {
+@@ -9574,6 +9585,16 @@ native_owner_macos_addon_sbin(proc_t p, user_addr_t scratch)
+ {
+-	static const char *const binds[][2] = {{"/private/var/ngpu/lib", "/usr/lib"}, {"/private/var/ngpu/sbin", "/usr/sbin"}};
++	/* Keep the owner's BlueTool implementation in a separate addon
++	 * directory. A fallback kernel never selects this view. Only the
++	 * board helper is present, with its own signed TrustCache entry. */
++	extern uint32_t yoga_wireless_mask(void);
++	static const char *const binds[][2] = {{"/private/var/ngpu/lib", "/usr/lib"},
++	    {"/private/var/ngpu/sbin", "/usr/sbin"}, {"/private/var/ngpu/Wireless", "/usr/sbin"}};
++	int bt = 1;
++	PE_parse_boot_argn("yoga-bt", &bt, sizeof(bt));
+ 	int status = 0;
+ 	for (size_t i = 0; i < sizeof(binds) / sizeof(binds[0]); ++i) {
++		if (i == 2 && (bt != 1 || (yoga_wireless_mask() & 24u) != 24u)) {
++			continue;
++		}
+ 		vnode_t directory = NULLVP;
+ 		int error = vnode_lookup(binds[i][0], 0, &directory, vfs_context_current());

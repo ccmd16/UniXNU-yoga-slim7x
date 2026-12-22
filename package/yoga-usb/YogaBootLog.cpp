@@ -25,6 +25,10 @@ extern "C" __attribute__((weak,noinline)) uint64_t yoga_led_snapshot() { return 
 extern "C" __attribute__((weak,noinline)) uint32_t yoga_keyboard_capabilities() { return 0; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_gesture_snapshot() { return 0; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_poll_timing() { return 0; }
+extern "C" uint32_t yoga_cpu_snapshot(unsigned);
+extern "C" __attribute__((weak,noinline)) uint64_t yoga_key_latency_snapshot() {return 0;}
+extern "C" __attribute__((weak,noinline)) void yoga_wifi_sample(uint32_t *) {}
+extern "C" __attribute__((weak,noinline)) void yoga_bluetooth_sample(uint32_t *) {}
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_key_poll_snapshot() { return 0; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_key_sync_snapshot() { return 0; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_key_irq_snapshot() { return 0; }
@@ -207,7 +211,7 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
     if (__atomic_exchange_n(&checkpointBusy, 1u, __ATOMIC_ACQUIRE)) return;
     // Single reservation. A console producer can interrupt this writer
     // without splitting a heartbeat or disturbing the console timestamp.
-    static char line[5120];
+    static char line[6144];
     unsigned used = 0;
     // Leave room for LF. Saturation discards this record's entire body.
     auto literal = [&](const char *s) { while (*s && used + 1 < sizeof(line)) line[used++] = *s++; };
@@ -240,7 +244,7 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
     const uint64_t fatal = __atomic_load_n(&criticalState, __ATOMIC_ACQUIRE);
     literal(" critical_pid="); decimal(fatal >> 8);
     literal(" critical_stage="); decimal(fatal & 255);
-    literal(" fmt=2");
+    literal(" fmt=3");
     const auto data=yoga_data_health();
     if(data!=UINT64_MAX) {
         literal(" data_pages="); decimal(data & 0xffffff);
@@ -317,6 +321,7 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
         if(display.cbUsValid) words(" fb_pace=",display.pace);
         words(" fb_irq=",display.vblank);
         words(" fb_bl=",display.backlight);
+        words(" fb_blin=",display.backlightInput);
         if(display.nativeCostValid) {
             literal(" fb_native="); decimal(display.nativeCost[0]);
             for(unsigned i=1;i<6;++i) {literal("/"); decimal(display.nativeCost[i]);}
@@ -358,6 +363,7 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
         words(" gpu_power=", gpu.power);
         words(" gpu_dcvs=",gpu.dcvs);
         words(" gpu_tm=",gpu.tm);
+        words(" gpu_opp=",gpu.oppMs);
         if (gpu.publisherSample) {
             words(" gpu_submit=", gpu.submission);
             words(" gpu_fence=", gpu.fence);
@@ -460,6 +466,9 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
         // 32-bit counters and identify the TLMM layout even before the first IRQ.
         literal(" ykb_tlmm="); decimal(uint32_t(tlmm)); literal("/"); decimal(tlmm>>32);
         literal("/"); decimal((recheck>>32)&65535); literal("/"); decimal(recheck>>48);
+        const auto delay=yoga_key_latency_snapshot();
+        literal(" ykb_lat=");decimal(delay&65535);
+        for(unsigned i=1;i<4;i++) {literal("/");decimal((delay>>(16*i))&65535);}
         const auto arm=yoga_key_arm_snapshot();
         if (arm) {
             literal(" ykb_arm="); decimal(arm&255); literal("/"); decimal((arm>>8)&255);
@@ -518,6 +527,13 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
     words(" ss0_mouse=",mouse);
     words(" ss0_dma=",dma);
     words(" ss0_hub=",hub);
+    uint32_t cpu[10]{},wifi[10]{},bt[6]{};
+    for(unsigned i=0;i<10;i++) cpu[i]=yoga_cpu_snapshot(i);
+    yoga_wifi_sample(wifi);
+    yoga_bluetooth_sample(bt);
+    words(" cpu_opp=",cpu);
+    words(" wlan=",wifi);
+    words(" bt=",bt);
     uint64_t census = 0;
     const uint64_t masks=yogaMediaCensus();
     const uint64_t failuresByMedia=yogaMediaFailures();

@@ -224,6 +224,7 @@ CASES = r"""
 static void select_runs(unsigned count) {
     // Model a fresh boot, before the kernel write-protects late constants.
     memset(yoga_mdss_slots,0,sizeof(yoga_mdss_slots));
+    memset(yoga_wlan_range,0,sizeof(yoga_wlan_range));
     arm_vm_outside_count=0;
     arm_vm_outside_base=arm_vm_outside_end=0;
     arm_vm_outside_init();
@@ -265,6 +266,7 @@ static void same_high(void) {
 static void refused(void) {
     same_high();
     expect_slots(0,0,0);
+    assert(!yoga_wlan_range[0]);
 }
 static void mdss_cases(void) {
     memset(outside,0,sizeof(outside));
@@ -275,6 +277,20 @@ static void mdss_cases(void) {
     PE_state.bootArgs=&boot;
     same_high();
     expect_slots(LOW,LOW+SLOT,LOW+2*SLOT);
+    uint64_t pa=0, span=0;
+    assert(yoga_wifi_reserved(&pa,&span) && span==(128ULL<<20) && !(pa&(span-1)));
+    assert(pa>=LOW+3*SLOT && pa+span<=0xd8000000ULL && pa>=0xc0000000ULL+SLOT);
+    kept[0][0]=pa; kept[0][1]=span;
+    same_high();
+    assert(yoga_wifi_reserved(&pa,&span) && pa!=kept[0][0]);
+    excluded[0][0]=0x98000000ULL; excluded[0][1]=0x68000000ULL;
+    same_high();
+    assert(yoga_wifi_reserved(&pa,&span) && pa+span<=excluded[0][0] && pa>=LOW+3*SLOT);
+    excluded[0][0]=LOW+3*SLOT; excluded[0][1]=2*GIB-3*SLOT;
+    same_high();
+    expect_slots(LOW,LOW+SLOT,LOW+2*SLOT);
+    assert(!yoga_wifi_reserved(&pa,&span));
+    memset(kept,0,sizeof(kept)); memset(excluded,0,sizeof(excluded));
     // Neither an old image nor permissive or ambiguous reclaim controls qualify.
     const char *bad[] = {"", "outside-bs=0", "outside-splash-tail=0",
         "outside-bs=00 outside-splash-tail=0","outside-bs=0 outside-splash-tail",

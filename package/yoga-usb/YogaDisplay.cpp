@@ -100,9 +100,10 @@ bool stopPanelEvents() {
     const bool masked=vblankOwner.stop();
     return backlightStop() && masked;
 }
-void samplePanelEvents(uint32_t *irq,uint32_t *bl) {
+void samplePanelEvents(uint32_t *irq,uint32_t *bl,uint32_t *input) {
     vblankOwner.irq.sample(irq);
     backlightSample(bl);
+    backlightInputSample(input);
 }
 bool cb4Pending() {return bootPanel.pendingCB();}
 bool cb4Firmware() {return bootPanel.firmwareCB();}

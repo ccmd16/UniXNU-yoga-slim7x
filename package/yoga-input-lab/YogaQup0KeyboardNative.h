@@ -23,19 +23,37 @@ void armcpu_yoga_kbd_irq_release(void *,IOService *,uint32_t);
 namespace yoga::keylease {
 /* Same policy as SnapI2CHID::armNextStep: hold the active period by
  * elapsed time and account for service cost, without catch-up bursts.
- * Keep the already linked millisecond timer. A cancelled GPIO check
+ * Use the existing microsecond timer. A cancelled GPIO check
  * earns only a short follow-up, not a full contact-activity window. */
 struct InputCadence {
     uint64_t activeAt=0;
     unsigned activeUs=0;
-    unsigned delayMs(uint64_t start,uint64_t end,bool report,bool withdrawn) {
+    unsigned delayUs(uint64_t start,uint64_t end,bool report,bool withdrawn) {
         if(end<start || end<activeAt || end-activeAt>=activeUs) activeUs=0;
         if(report || (withdrawn && (!activeUs || activeUs-(end-activeAt)<8000u))) {
             activeAt=end;
             activeUs=report?400000u:8000u;
         }
-        // A single relative rearm, never an immediate second transfer.
-        return activeUs || end<start || end-start>=1000u ? 1u:2u;
+        // Anchor each period to the current callback's start. Keep a
+        // half-period floor instead of spinning to catch up after long I/O.
+        const unsigned period=activeUs?1000u:2000u;
+        const auto spent=end>=start?end-start:period;
+        return spent>=period/2 ? period/2 : period-unsigned(spent);
+    }
+};
+
+struct KeyLatency {
+    uint16_t wakePeak=0, publishPeak=0, late=0, samples=0;
+    static uint16_t cap(uint64_t t) {return t>65535?65535:uint16_t(t);}
+    uint64_t observe(uint64_t wake,uint64_t start,uint64_t published) {
+        if(wake && start>=wake) {
+            const uint64_t gap=start-wake;
+            if(gap>wakePeak) wakePeak=cap(gap);
+            if(gap>2000 && late<65535) ++late;
+            if(samples<65535) ++samples;
+        }
+        if(published>=start && published-start>publishPeak) publishPeak=cap(published-start);
+        return wakePeak|(uint64_t(publishPeak)<<16)|(uint64_t(late)<<32)|(uint64_t(samples)<<48);
     }
 };
 

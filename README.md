@@ -15,12 +15,12 @@ Native **macOS 27.3 (`26C5035r`, arm64e, EL1 4 KiB XNU)** bring-up repository fo
 
 ## Current evidence
 
-[Run #144](docs/yoga-144-review.md) recorded 4,159 CB4 latches, hardware
-VSync and zero GOP copies. Icons regressed, GPU thermal data was absent,
-SS0 and battery admission failed and the platform restart timed out.
-The next build removes the blit tail, checks TSENS channel validity and
-adds SS0 dock routing, PMIC diagnostics and board PSCI dispatch.
-Post-#144 changes — Hardware: NOT RUN.
+[Run #145](docs/yoga-145-review.md) recorded 6,001 CB4 latches, no GOP
+copies, active thermal feedback and balanced keyboard edges. The owner
+confirmed icons, battery and power-off. The next build targets keyboard
+latency, brightness, CPU/GPU response and WCN7850 Wi-Fi and Bluetooth.
+Wireless firmware is supplied locally after artifact verification.
+Post-#145 changes — Hardware: NOT RUN.
 
 [Yoga #130 review, upstream choices and offline reproduction](docs/yoga-130-review.md)
 covers the external-root desktop, lost keyboard releases, XR10 corruption and the remaining MDSS handoff.

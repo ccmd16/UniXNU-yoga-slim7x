@@ -8,4 +8,5 @@
 *.patch text eol=lf
 # Unified diff context prefixes a tab-indented XNU line with a space.
 /patches/xnu/yoga-halt-timing.patch whitespace=-space-before-tab
+/patches/xnu/yoga-radio-firmware.patch whitespace=-space-before-tab
 /package/yoga-input-lab/YogaArmCpuDomain.h text eol=lf
