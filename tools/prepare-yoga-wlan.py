@@ -61,6 +61,9 @@ def build(root,offline=False):
     program=program.replace("arm64e-apple-ios26.0","arm64e-apple-ios27.0").replace(
         '"-mkernel",','"-mkernel", "-mgeneral-regs-only", '
         '"-Daes_encrypt=yoga_nw_aes_encrypt", "-Dsock_release=yoga_nw_sock_release",')
+    # Preserve the original kernelcache segment boundaries. Optimize the
+    # Linux compat objects for code size without changing native XNU flags.
+    program=program.replace('"-O2"', '"-Os"')
     if offline and sys.platform=="linux":
         # Older host clang can test the build and import list, not PAC.
         probe=subprocess.run([os.environ["CLANG"],"-target","arm64e-apple-ios27.0",

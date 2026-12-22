@@ -110,7 +110,7 @@ inputs = ["Stock Lenovo ARM64 UEFI firmware with GOP 2944x1840 eDP scanout and e
 configuration = ["Boot UniXNU.efi / Payloads/DarwinBoot.efi directly from external USB ESP without modifying internal NVMe."]
 procedure = ["Build DarwinBoot.efi and verify UEFI handoff to EL1 kernel entry."]
 findings = [
-  "Five pinned linux-firmware images enter the private addon only at local staging. Verify names, sizes and SHA-256 before use. Keep the public CI artifact separate.",
+  "Place the verified Adreno firmware bytes in __DATA,__firmware and check their SHA-256 before upload. Five pinned linux-firmware images enter the private addon only at local staging. Verify names, sizes and SHA-256 before use. Keep the public CI artifact separate.",
   "Honor a registered platform halt handler. With no handler and a -1 result, use board PSCI over SMC for an ordinary halt or restart. Leave panic handling intact.",
   "Verify all new strong kernel entry points in the paired packaging receipt. Preserve the external geometry suffix and original System digest.",
   "The RAM profile requires a strong yoga_key_tlmm_snapshot in the paired fileset. The maximum USB suffix yields 1006 bytes or 1004 with optional live CDC. The 1023-byte limit and CDC implementation are unchanged.",
@@ -359,7 +359,7 @@ inputs = ["Yoga right-side USB 1 SS2, the 26C5035r IPSW System and cryptex volum
 configuration = ["Use the right xHCI controller with 512-byte logical USB sectors, the verified System and cryptex windows, and a packed APFS Data seed held in RAM."]
 procedure = ["Build and verify the root windows, confirm the physical external USB sector ranges, and publish the System and Data devices from the native USB transport."]
 findings = [
-  "Exclude only the kern_exec-specific volume header from the three BSD radio source commands. Compile the Bluetooth loader with BSD types in the storage archive and collect errors before archiving. Keep SS1 and SS2 untouched. Wireless firmware uses only the owner addon, with no new storage service. SS0 readback failed in #145 and the dock was not exercised.",
+  "Exclude only the kern_exec-specific volume header from the three BSD radio source commands. Use the framework data section convention for GPU payloads linked by this archive. Compile the Bluetooth loader with BSD types in the storage archive and collect errors before archiving. Keep SS1 and SS2 untouched. Wireless firmware uses only the owner addon, with no new storage service. SS0 readback failed in #145 and the dock was not exercised.",
   "Keep SS1 and SS2 intact. SS0 uses its own rings and an inherited direct stream or a dedicated non-CB4 translation bank. Never change a shared mask or issue global TLB invalidation.",
   "Keep the writer capacity and USB extents unchanged. Add short numeric tuples for per-flip costs and IRQ-sampled GPU power diagnostics. The maximum-field and omission fixtures exercise both.",
   "Run #141 CRC passed at seq 3658. The conditional four-word CB4 diagnostic fits the current writer and adds no external extent, storage policy or boot argument.",
@@ -497,7 +497,7 @@ inputs = ["Qualcomm Adreno X1-85 (chip_id 0x43050c01, A7xx architecture)."]
 configuration = ["Target UniXNU/Adreno740 + UniXNU/AdrenoMetal (ADRENO_7XX_GEN2 lineage) with live EL1 X1E GMU/SMMU/GX bring-up."]
 procedure = ["Keep X1-85 GPUCC/SMMU-CB1/GMU/HFI/OOB GX live from EL1, hand off to Adreno740 SMMU CB0 + NativeAdrenoRing + NativeAdrenoSubmit + native_adreno_publish + AGXAccelerator (IOAccelerator), and pair with macOS 27.3 AdrenoMetal/Turnip bundle."]
 findings = [
-  "Run #145 recovered icons with 6001 CB4 latches and no GOP copies. HFI reported 2095 changes, peak 1250 MHz. Smooth short troughs, keep the thermal caps and record ACK residency by OPP.",
+  "Move only the GMU and SQE payloads out of __TEXT and verify them again at startup. Run #145 recovered icons with 6001 CB4 latches and no GOP copies. HFI reported 2095 changes, peak 1250 MHz. Smooth short troughs, keep the thermal caps and record ACK residency by OPP.",
   "Run #144 missed icons despite matched fences and zero CP errors. Remove the CP_BLIT and UCHE tail and milestone 23 only. Compare full PM4 streams against #143. Check eight TM3 VALID bits with bounded retries and record TRDY separately. Keep stale and thermal limits.",
   "Run #142 still showed Search stripes with Apple4 suppressed. Retain that comparison baseline. Use early SYSMEM on eligible X1-85 backed single-layer 1x passes and match inline linear approximation for dynamic WindowServer cubic axes. Correct A7xx BCM bandwidth vote width, VCD, ACV and X/Y encoding at the existing GX 300 MHz request. Add HFI ACK, CP cycle and AIR cache observations.",
   "Run #141 used WindowServer Apple4, imageblocks and parallel slices without a tail hit. Select the multipass backdrop route only for macOS WindowServer on X1-85. Leave Apple3 and other processes intact. The artifact association and performance cost need a device comparison.",
@@ -614,7 +614,7 @@ inputs = ["Yoga with 34359738368 bytes of installed LPDDR5X. Windows reports 336
 configuration = ["Base memory node in dts/yoga_slim7x.dts updated at boot by DarwinBoot."]
 procedure = ["Verify full physical RAM visibility under EL1 4 KiB XNU."]
 findings = [
-  "Reserve one aligned 32 to 128 MiB PCIe4 pool only after high-bank selection and all three MDSS reservations. Exclude loader inputs, kept pages, fixed carveouts and display slots.",
+  "Run #149 exceeded the __PRELINK_TEXT hole by 120160 bytes. Place the two 158644-byte aggregate firmware inputs in a separate data section. Reserve one aligned 32 to 128 MiB PCIe4 pool only after high-bank selection and all three MDSS reservations. Exclude loader inputs, kept pages, fixed carveouts and display slots.",
   "For translated SS0 expose 64 pinned non-executable 4 KiB pages only. Keep the table pages outside that IOVA window and use bank-local sync. Keep pins on lost ownership or failed halt.",
   "The 90 Hz initial cadence has no memory policy effect. CB4 retains the prepared descriptor through each confirmed dual-VIG latch. The new completion consumes no additional mappings and leaves the scanout pins intact.",
   "Paired CB4 scanout wires the producer descriptor and allocates its translation tables separately from the three private conversion buffers.",
@@ -773,7 +773,7 @@ inputs = ["Qualcomm WCN7850 Wi-Fi 7 (17cb:1107) and Bluetooth."]
 configuration = ["WCN7850 PCIe4 and GENI UART14 over the Yoga USB-root profile."]
 procedure = ["Bring up X1E PCIe + SMMU, then integrate Ath12kWifi and QcaBluetooth."]
 findings = [
-  "Preserve SDK includes but omit the unrelated kern_exec-only volume header. Prefix the private Linux sock_release and supplicant aes_encrypt symbols across the 128 kernel objects. Use BSD compile records for the QCA loader, H4 and TTY to avoid the libsa types conflict. Pin Ath12kWifi 61c3fac and the c0d3d987 X1E overlay, PCIe4 and en0 infrastructure adapter. Connect the WPA service to the privileged native control endpoint. Use the GENI UART14 FIFO and QCA loader with the QcaBluetooth bootstrap protocol and H4 TTY. No AWDL or NVMe.",
+  "Preserve SDK includes but omit the unrelated kern_exec-only volume header. Use size optimization for the Linux compatibility objects. Prefix the private Linux sock_release and supplicant aes_encrypt symbols across the 128 kernel objects. Use BSD compile records for the QCA loader, H4 and TTY to avoid the libsa types conflict. Pin Ath12kWifi 61c3fac and the c0d3d987 X1E overlay, PCIe4 and en0 infrastructure adapter. Connect the WPA service to the privileged native control endpoint. Use the GENI UART14 FIFO and QCA loader with the QcaBluetooth bootstrap protocol and H4 TTY. No AWDL or NVMe.",
   "Check 83ED WCN7850 PCI identity and address bounds against the real Ath12kWifi nw_pci.c interface. Host PCI snapshots show 128-byte MRRS at 61c3fac and 512 at a1f9737. PCI ownership, DMA translation, MSI, firmware and association still need hardware validation.",
   "The QCA UART clock plan is an offline arithmetic check only. No controller access, power transition or Bluetooth attachment.","Upstream UniXNU already ships Ath12kWifi and QcaBluetooth for WCN7850."]
 completion = ["Native macOS Wi-Fi 7 and Bluetooth working."]
@@ -1010,7 +1010,7 @@ inputs = ["UniXNU Format 2 packaging and macos-26 GitHub Actions CI."]
 configuration = ["stage1-kernel.yml validates the porting record, signs and validates the pinned IPSW windows, prelinks the native EL1 4 KiB kernel, and packages it with the EFI loaders, verified policy bundle and Data seed."]
 procedure = ["Run stage1-kernel.yml and porting-record.yml on every push to main."]
 findings = [
-  "Keep owner-data-volume.h on kern_exec only. Reject the whole archive on any driver failure and print all translation unit errors. Use the Xcode kernel compiler for the 128 Ath12k units and verify all references to their two private symbols before archiving. Bind Ethernet and display slots against the pinned 26C5035r profile. Verify signed wireless helpers and the original three TrustCache modules before local firmware staging.",
+  "Keep owner-data-volume.h on kern_exec only. Reject the whole archive on any driver failure and print all translation unit errors. Keep prelink overlap checks intact. Use the Xcode kernel compiler for the 128 Ath12k units and verify all references to their two private symbols before archiving. Bind Ethernet and display slots against the pinned 26C5035r profile. Verify signed wireless helpers and the original three TrustCache modules before local firmware staging.",
   "Require the SS0 detail and battery raw hooks in linked receipts. Exercise the PSCI fixture and reject stale #144 PM4 writer code in reused build trees.",
   "Include the dedicated SS0 and battery units. Bind the inherited display property handler from the signed override slot in the pinned 26C5035r profile. Validate strong peripheral symbols and exercise the new host suites on macOS.",
   "Include the new X1-85 render-pass adapter in the build cache key. Keep the -yib2 AIR key for unchanged shader code. Preserve staged 1000-byte boot arguments with the external extent suffix.",

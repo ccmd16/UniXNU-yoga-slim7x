@@ -5,6 +5,7 @@
 #include "YogaCxVote.h"
 #include "YogaGpuBringup.h"
 #include "YogaGen70500Fw.h"
+#include <libkern/crypto/sha2.h>
 #include <pexpert/pexpert.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
@@ -148,9 +149,26 @@ struct YogaDmaBuf {
     }
 };
 
+// Verify both arrays once, before any live or diagnostic upload. The
+// expected digests remain in the constant segment, outside __firmware.
+static bool yogaFirmwareMatches(const uint8_t *image, size_t bytes, const uint8_t expected[32])
+{
+    SHA256_CTX hash;
+    uint8_t actual[32];
+    SHA256_Init(&hash);
+    SHA256_Update(&hash, image, bytes);
+    SHA256_Final(actual, &hash);
+    return memcmp(actual, expected, sizeof(actual)) == 0;
+}
+
 extern "C" void yoga_gpu_cx_probe(void);
 extern "C" void yoga_gpu_cx_probe(void)
 {
+    if (!yogaFirmwareMatches(kYogaGen70500GmuFw, kYogaGen70500GmuFwLen, kYogaGen70500GmuFwDigest) ||
+        !yogaFirmwareMatches(kYogaGen70500SqeFw, kYogaGen70500SqeFwLen, kYogaGen70500SqeFwDigest)) {
+        IOLog("Yoga GPU: firmware failed SHA-256 before upload\n");
+        return;
+    }
     if (!__atomic_load_n(&yogaGpuReadyForProbe, __ATOMIC_ACQUIRE)) return;
     unsigned live = 0;
     if (PE_parse_boot_argn("yoga-gpu-live", &live, sizeof(live)) && live == 1u) {

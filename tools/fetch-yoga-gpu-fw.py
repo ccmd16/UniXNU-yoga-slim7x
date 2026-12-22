@@ -69,7 +69,12 @@ def verify(rel_path, data, expected_len, expected_sha256, expected_blob):
 
 
 def format_array(symbol, data):
-    lines = [f'static const uint8_t {symbol}[{len(data)}] = {{']
+    # 26C5035r reserves a small contiguous __PRELINK_TEXT window.
+    # Follow UniXNU's source-driver firmware convention for payload bytes.
+    digest = ', '.join(f'0x{v:02x}' for v in hashlib.sha256(data).digest())
+    lines = [f'static const uint8_t {symbol}Digest[32] = {{{digest}}};',
+             f'__attribute__((section("__DATA,__firmware"), aligned(16)))',
+             f'static const uint8_t {symbol}[{len(data)}] = {{']
     for i in range(0, len(data), 16):
         chunk = ', '.join(f'0x{b:02x}' for b in data[i:i + 16])
         lines.append(f'    {chunk},')
