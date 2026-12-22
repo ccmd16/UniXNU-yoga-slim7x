@@ -108,10 +108,9 @@ def exercise_fragment(root, patched):
         pos = text.index(start)
         (root/(name+'.inc')).write_text(text[pos:text.index(end, pos)] + '\n')
 
-    emit('opts', cabi, 'nm::air::LoweringOptions lopts;', '    lopts.allow_fp16')
     emit('deriv', lower, 'const bool derivative_x = starts_with(name,', '        // Workgroup / SIMD barriers:')
     emit('shfl', ir, 'bool lower_fs_deriv_to_shfl_xor(', '    unsigned deriv_cnt = 0;')
-    emit('reflect', ir, 'if (res.meta.yoga_used_fine_fs)', '    if (yoga_txf)')
+    emit('reflect', ir, 'if (chip_id == NM_AIR_CHIP_ADRENO_X185 && res.meta.yoga_used_fine_fs)', '    if (yoga_txf)')
     assert 'res.meta = std::move(built.meta);' in ir and 'out.meta = std::move(meta_);' in lower
     assert 'out_shader->reflection = res.reflection;' in cabi
     assert 'fsFn->_shaderFlags |= 1u << 31' not in patched
@@ -154,7 +153,7 @@ id publish(Device *st,id cacheKey,Pipeline *pso,Function *fsFn,bool synthesizedE
     # blocks above run with a host quad evaluator, without a GPU or Apple SDK.
     app = root/'fragment'
     files = [src/name if (src/name).exists() else source/air/'src'/name for name in builder['AIR_SOURCES']]
-    flags = ['-std=c++20', '-I', root, '-I', root/air/'include', '-I', source/air/'src',
+    flags = ['-std=c++20', '-pthread', '-I', root, '-I', root/air/'include', '-I', source/air/'src',
              '-I', pm/'include', '-I', root/'schema/include', '-I', pm/'third_party/mesa-registers/generated']
     if os.environ.get('SANITIZE'):
         flags += ['-fsanitize=address,undefined', '-fno-sanitize-recover=all']
@@ -181,7 +180,7 @@ def exercise_imageblock(root, patched, upstream):
         (root/(name+'-txf.inc')).write_text(text[begin:end])
     first = ir.index('static bool yoga_keep_txf_add(')
     (root/'txf.inc').write_text(ir[first:ir.index('\n}',first)+2])
-    assert 'sRev + "-yib4"' in (root/air/'air_to_nir_cabi.cpp').read_text()
+    assert 'sRev + "-yib5"' in (root/air/'air_to_nir_cabi.cpp').read_text()
     assert 'put_lstr(buf, nm_air_compiler_revision());' in (source/air/'air_cache.cpp').read_text()
     assert 'fn->_shaderFlags |= 1u << 9;' in patched
     assert 'dpWords[5] = (uint32_t)nonUniformThreads.height;' in patched
@@ -205,7 +204,7 @@ def exercise_imageblock(root, patched, upstream):
     (root/'air-primary.inc').write_text(patched[start:fallback])
     start = patched.index('if (ast == NM_AIR_OK && haveKey && cacheDir)', fallback)
     assert patched.count('nm_air_cache_store(cacheDir, &cacheKey, &compiled)') == 1
-    (root/'air-store.inc').write_text(patched[start:patched.index('                if (ast == NM_AIR_OK)', start)])
+    (root/'air-store.inc').write_text(patched[start:patched.index('                    if (inFlight)', start)])
     start = patched.index('if (TARGET_OS_OSX && cacheChipId == NM_ADRENO_X185_CHIP_ID)', start)
     (root/'air-report.inc').write_text(patched[start:patched.index('#else', start)])
     # Both commit paths invoke the existing periodic observer only on success.
@@ -245,15 +244,11 @@ def check_patches(root):
     patch(root)
     patched = (root/objc).read_text()
     assert 'yoga_pm4_blit_published' not in patched and 'yoga_ws_once(self->_acceleratorPort, 23u)' not in patched
-    # A reused #144 tree may still have the plugin marker after the writer
-    # was restored. It must neither require the old symbol nor emit event 23.
-    include = '#include "YogaMetalOrder.h"'
-    marker = '                    if (ps.sysmem_emitted) yoga_ws_once(self->_acceleratorPort, 22u);'
-    assert patched.count(include) == patched.count(marker) == 1
-    (root/objc).write_text(patched.replace(include, include + '\nextern "C" bool yoga_pm4_blit_published(void);')
-                           .replace(marker, marker + '\n                    if (yoga_pm4_blit_published()) yoga_ws_once(self->_acceleratorPort, 23u);'))
-    patch(root)
-    assert (root/objc).read_text() == patched
+    assert "nm_air_shader_clone(&inFlight->result, &compiled)" in patched
+    assert "yogaCloned = (ast == NM_AIR_OK);" in patched
+    assert "yoga_ws_once(port, yogaCloned ? 32u : 16u);" in patched
+    assert 'Qualcomm Adreno X1-85 (NativeMetal V2)' in patched and '@"AdrenoX185"' in patched
+    assert (root/'schema/resource_contract.schema').read_text().count('"ADRENO_X185_CHIP_ID"')==1
     for rel in ('cpp/pm4-a740/src/ib_writer.cpp', 'cpp/pm4-a740/include/pm4_a740/ib_writer.hpp'):
         assert (root/rel).read_bytes() == (source/rel).read_bytes()
     compiler = (root/'cpp/air-to-nir/src/ir3_pipeline.cpp').read_bytes()
@@ -266,13 +261,9 @@ def check_patches(root):
     assert (root/objc).read_text() == patched
     assert (root/'cpp/air-to-nir/src/ir3_pipeline.cpp').read_bytes() == compiler
     assert cabi.read_bytes() == revision
-    # Reuse a #141 checkout. In particular, do not report Apple4 YES before
-    # entering the device-specific gate or retain the previous cache key.
-    begin = patched.index('#if TARGET_OS_OSX', patched.index('if (sWsApple4)'))
-    end = patched.index('#endif\n', begin) + len('#endif\n')
-    (root/objc).write_text(patched[:begin] + patched[end:])
-    for old in (b'-yib1', b'-yib2', b'-yib3'):
-        cabi.write_bytes(revision.replace(b'-yib4', old))
+    # An incremental build cannot use a pre-#153 compiler key.
+    for old in (b'-yib1', b'-yib2', b'-yib3', b'-yib4'):
+        cabi.write_bytes(revision.replace(b'-yib5', old))
         patch(root)
         assert (root/objc).read_text() == patched and cabi.read_bytes() == revision
         assert all(p.read_bytes() == data for p, data in lowering.items())
@@ -281,8 +272,9 @@ def check_patches(root):
     assert 'os_log(nm_v2_os_log(), "nmv2-err #' in patched
     assert patched.count('nm_v2_init_ca_pacing_from_bootargs(') == 1
     assert '[[maybe_unused]] static void nm_v2_init_ca_pacing_from_bootargs(' in patched
-    assert 'nm_v2_dpu_ubwc_scanout_mode(void) {\n    return 0;' in patched
-    assert 'if (geomUbwcScanoutEligible && nm_v2_dpu_ubwc_scanout_mode() != 0 &&' in patched
+    assert 'nm_v2_device_dpu_ubwc_scanout_mode(dev)' in patched
+    assert 'if (geomUbwcScanoutEligible && st->_devInfo.chip_id != NM_ADRENO_X185_CHIP_ID &&' in patched
+    assert 'if (st->_devInfo.chip_id == NM_ADRENO_X185_CHIP_ID || nm_v2_dpu_ubwc_scanout_mode(st->_dev) < 2)' in patched
     assert patched.count('if (yoga_has_mobile_dpu_layout(iosurface)) return nil;') == 3
     begin = patched.index('static inline bool yoga_has_mobile_dpu_layout(')
     guard = patched[begin:patched.index('\n}', begin)+2]

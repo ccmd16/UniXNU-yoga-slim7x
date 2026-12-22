@@ -138,7 +138,16 @@ int main(){
     IOEthernetAddress a{};
     assert(!net.getHardwareAddress(&a) && a.bytes[0]==2);
     IOUserClient *client=nullptr;
-    assert(net.iface->newUserClient(nullptr,nullptr,0,&client)==kIOReturnNotReady);
+    assert(!net.iface->newUserClient(nullptr,nullptr,0,&client));
+    IOExternalMethodArguments early{};
+    std::vector<uint8_t> raw(0x3c30);
+    uint32_t cmd=X1E_SIOCGA80211, word=4, result=0;
+    memcpy(raw.data(),&cmd,4);memcpy(raw.data()+raw.size()-16,&word,4);
+    early.structureInput=raw.data();early.structureInputSize=raw.size();
+    early.structureOutput=&result;early.structureOutputSize=4;
+    auto query=[&](){return client->externalMethod(0,&early,nullptr,nullptr,nullptr);};
+    assert(query()==kIOReturnNotReady && !result);
+    assert(net.iface->performCommand(&net,cmd,nullptr,&result)==ENXIO);
     net.outputPacket(new Packet,nullptr);assert(freed==1);
     OSSymbol fn;
     X1EWifiEthernetOps ops{};
@@ -148,6 +157,10 @@ int main(){
     ops.request=[](unsigned long,void *){return 0;};
     ops.kernelRequest=[](unsigned long,void *,void *p,uint32_t n){assert(n==4);memset(p,42,4);return 0;};
     assert(!attach() && !net.link);
+    assert(!query() && result==0x2a2a2a2au);
+    cmd=X1E_SIOCSA80211;memcpy(raw.data(),&cmd,4);
+    assert(query()==kIOReturnNotPrivileged);
+    client->clientClose();client->release();
     uint8_t radio[]={6,0,0,0,0,1};
     ops.address(radio);assert(mac[0]==0);
     assert(!net.iface->attachToDataLinkLayer(0,nullptr) && subtype==3);

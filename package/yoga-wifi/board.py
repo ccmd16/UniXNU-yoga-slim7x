@@ -40,6 +40,7 @@ void yoga_wifi_sample(uint32_t *);
 void yoga_wifi_detail(uint32_t *);
 void x1e_a80211_power_changed(void);
 bool yoga_wifi_powered(void);
+bool yoga_wifi_ready(bool);
 void yoga_wifi_set_power(bool);
 }
 ''')
@@ -76,15 +77,17 @@ void xlog(const char *, ...) {}
               '''if (!len || len % sizeof(Ent) || !vecDma || pDmaMap(const_cast<void *>(vec),len,0)!=vecDma) pHalt();
     unsigned n = unsigned(len / sizeof(Ent));''')
     # Never parse a cleartext join file or advertise debug/credential sysctls.
-    s=span(s,'void evScanDone()', '// W5: en0 attachment', 'void evScanDone() { x1e_a80211_scan_done(); }\n')
+    # nw_mainline also calls scan_done for cancellation and 12 s timeout.
+    # Publish from the matched native SCAN_DONE in stationStep instead.
+    s=span(s,'void evScanDone()', '// W5: en0 attachment')
     s=span(s,'volatile bool gScanDoneFlag', '// nw_wifi.c is compiled')
-    s=replace(s,'gEvents.scan_done = evScanDoneFlag;', 'gEvents.scan_done = evScanDone;')
+    s=replace(s,'gEvents.scan_done = evScanDoneFlag;', 'gEvents.scan_done = nullptr;')
     s=span(s,'// The endpoint takes one client', 'struct ControlClient {',
            'uint32_t powerRequests, scanRequests, controlCodes;\n')
     s=replace(s,'struct ControlClient {','''struct ControlClient {
-    uint64_t nextProbe, scanGeneration;
+    uint64_t nextProbe, scanGeneration, expires;
     unsigned probes;
-    bool info, announced, discovered;''')
+    bool info, announced, completed;''')
     s=replace(s,'IOMalloc(sizeof(ControlClient))', 'IOMallocZero(sizeof(ControlClient))')
     s=span(s,'uint32_t gCtlRxLogged', 'errno_t controlError(')
     s=span(s,'    nw_control_header h = {};', '    const int status = nw_wifi_control_receive(')
@@ -166,6 +169,14 @@ extern "C" void yoga_wifi_detail(uint32_t *v) {
 extern "C" bool yoga_wifi_powered(void) {
     return __atomic_load_n(&powerApplied,__ATOMIC_ACQUIRE);
 }
+extern "C" bool yoga_wifi_ready(bool snapshot) {
+    IOLockLock(gControlLock);
+    auto *c = gControlClient;
+    const bool ready = powerApplied && c && c->info &&
+        (!snapshot || (c->expires && (__atomic_load_n(&stationDetail[0],__ATOMIC_ACQUIRE) & 32u)));
+    IOLockUnlock(gControlLock);
+    return ready;
+}
 extern "C" void yoga_wifi_set_power(bool on) { stationPower(on); }
 '''
     return s
@@ -173,14 +184,40 @@ extern "C" void yoga_wifi_set_power(bool on) { stationPower(on); }
 def apple(s):
     s=replace(s,'extern "C" void x1e_wifi_wake(void);','''extern "C" void x1e_wifi_wake(void);
 extern "C" bool yoga_wifi_powered(void);
+extern "C" bool yoga_wifi_ready(bool snapshot = false);
+extern "C" void yoga_wifi_ui(uint32_t *);
+extern "C" void x1e_a80211_driver_available(void);
 extern "C" void yoga_wifi_set_power(bool);
 extern "C" void x1e_a80211_power_changed(void);''')
     s=span(s,'bool gPower = true;', '\n')
-    s=replace(s,'bool gDriverAvailablePosted;', '')
-    s=span(s,'        if (!__atomic_exchange_n(&gDriverAvailablePosted,', '        return answer_bytes(rq, out.raw, kCardCapsBytes);')
+    s=span(s,'        if (!__atomic_exchange_n(&gDriverAvailablePosted,', '        return answer_bytes(rq, out.raw, kCardCapsBytes);',
+           '''        // A listener that arrived after the worker's initial announcement.
+        if (yoga_wifi_ready() && !__atomic_exchange_n(&gDriverAvailablePosted, true, __ATOMIC_ACQ_REL))
+            x1e_a80211_driver_available();
+''')
     s=replace(s,'    __atomic_store_n(&gDriverAvailablePosted, true, __ATOMIC_RELEASE);',
-              '    if (!yoga_wifi_powered()) return;')
-    s=replace(s,'extern "C" void x1e_a80211_init(void)\n{','''extern "C" void x1e_a80211_power_changed(void) {
+              '    if (!yoga_wifi_ready()) return;')
+    s=replace(s,'    post_event(kEvDriverAvailable, &ev, sizeof ev);',
+              '''    // Stock XNU rejects oversized KEVs. Preserve the errno and
+    // notify readers of the applied power without truncating a 27.x payload.
+    if (post_event(kEvDriverAvailable, &ev, sizeof ev) == EMSGSIZE)
+        x1e_a80211_power_changed();''')
+    s=replace(s,'extern "C" void x1e_a80211_init(void)\n{','''extern "C" void yoga_wifi_ui(uint32_t *v) {
+    for (unsigned i=0; i<6; ++i) v[i]=__atomic_load_n(ui+i,__ATOMIC_RELAXED);
+    // errno+1 (0 unseen), counts mod 256, Apple result as received.
+    for (unsigned i=0; i<2; ++i) {
+        uint32_t value = 0;
+        for (unsigned j=0; j<4; ++j)
+            value |= (__atomic_load_n(ui+Available+i*4+j,__ATOMIC_RELAXED)&255u) << (8*j);
+        v[i+6]=value;
+    }
+}
+extern "C" void x1e_a80211_power_changed(void) {
+    if (!yoga_wifi_powered()) {
+        __atomic_store_n(&gDriverAvailablePosted, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
+        resetCursor();
+    }
     post_event(kEvPowerChanged, nullptr, 0);
 }
 extern "C" void x1e_a80211_init(void)
@@ -196,12 +233,68 @@ extern "C" void x1e_a80211_init(void)
     s=replace(s,'        st.state = NW_STA_IDLE;\n        st.ssid_len = 0;',
               '        if (st.state != NW_STA_OFF) st.state = NW_STA_IDLE;\n        st.ssid_len = 0;')
     s=s.replace('gPower ', 'yoga_wifi_powered() ').replace('!gPower)', '!yoga_wifi_powered())')
-    s=span(s,'// The Apple80211 lines','int post_event(','''// Avoid a public ring containing network names and identifiers.
+    s=span(s,'// The Apple80211 lines','int post_event(','''void eventUi(unsigned, int);
+// Avoid a public ring containing network names and identifiers.
 void log(const char *, ...) {}
 ''')
     s=span(s,'// SYSCTL_OID_MANUAL,','extern "C" void x1e_a80211_driver_available')
-    s=span(s,'    gRing = static_cast<char *>','    PE_parse_boot_argn("x1e-wifi-aj"')
-    s=replace(s,'(link == ShengWifiLinkNone) ? x1e_wifi_awdl_coex_flags() : 0u','0u')
+    s=span(s,'    gRing = static_cast<char *>','    PE_parse_boot_argn("x1e-wifi-aj"',
+           '    gCachedScan = thread_call_allocate(cached_scan_done, nullptr);\n')
+    s=replace(s,'    const int error = x1e_kev_post(&msg);',
+              '    const int error = x1e_kev_post(&msg);\n    eventUi(code, error);')
+    s=span(s,'void cached_scan_done(', '// ---- Apple80211 structures')
+    # These accepted compatibility hints were only copied for the donor's
+    # debug ring. Avoid reading or formatting any bytes of their payloads.
+    s=span(s,'        case kAfterJoin450: case kAfterLeave560: {', '        default:',
+           '        case kAfterJoin450: case kAfterLeave560: return 0;\n')
+    s=span(s,'uint32_t gLogged[', 'uint64_t continuous_ms()')
+    s=span(s,'    const uint32_t len = rq.req_len;', '    return e;\n}', '''    const bool set = cmd == X1E_SIOCSA80211;
+    countUi(viaClient ? Client : Ioctl);
+    const int e = apple80211(set, rq);
+    if (set && (rq.req_type == kScanReq || rq.req_type == kScanReqMultiple)) countUi(Scans);
+    if (set && rq.req_type == kAssociate) {
+        countUi(Joins);
+        setUi(JoinError, e+1);
+    }
+    if (!set && rq.req_type == kScanResult) {
+        countUi(Reads);
+        setUi(ReadError, e+1);
+        if (!e) countUi(Records);
+    }
+''')
+    s=replace(s,'    if (pending)\n        post_association_result();\n    if (result == NW_RES_OK)',
+              '''    if (pending) {
+        setUi(JoinResult, gAssocResult);
+        post_association_result();
+    }
+    if (result == NW_RES_OK)''')
+    s=replace(s,'if (current.state < NW_STA_AUTH)', 'if (current.state < NW_STA_AUTH && !nw_wifi_teardown_pending())')
+    s=replace(s,'    gUserActed = true;   // from here the menu owns the radio',
+              '    if (!yoga_wifi_ready()) return ENXIO;\n    gUserActed = true;')
+    s=replace(s,'unsigned gScanCursor, gScanning, gResultsShown;', 'unsigned gScanCursor, gScanning;')
+    s=replace(s,'uint64_t gLastUnassocAirScanMs = 0;', '#include "YogaWifiUI.inc"')
+    s=replace(s,'        memcpy(&scanType, raw + 0x34, 4);',
+              '''        if (rq.req_len < 0x38 || ssidLength > 32) return EINVAL;
+        memcpy(&scanType, raw + 0x34, 4);''')
+    s=span(s,'    if (scanType == kScanTypeCached)', '    // A join under way',
+           '''    if (!yoga_wifi_ready()) return ENXIO;
+    if (scanType == kScanTypeCached) return cachedScan();
+''')
+    s=span(s,'    const uint32_t awdlCoex', '    const int result = nw_wifi_scan_frequencies',
+           '''    if (link == ShengWifiLinkJoining ||
+        (link == ShengWifiLinkUp && now - gLinkUpMs < SHENG_WIFI_LINK_SETTLE_MS) ||
+        !sheng_wifi_scan_on_air(&gAir, link, now - gLinkUpMs, yoga_wifi_ready(true), mhz, frequencies, now))
+        return cachedScan();
+''')
+    s=span(s,'    if (result) {\n        __atomic_store_n(&gScanning,', '    x1e_wifi_wake();',
+           '''    if (result) return result == -100 ? ENETDOWN : EINVAL;
+    sheng_wifi_air_mark(&gAir, mhz, frequencies, now);
+''')
+    s=span(s,'    case kScanResult: {', '    case kCurrentNetwork:',
+           '    case kScanResult: return scanResult(rq, out.res, out.hw_chans);\n')
+    s=replace(s,'    gScanCursor = 0;\n    post_event(kEvScanDone, nullptr, 0);',
+              '''    resetCursor();
+    if (yoga_wifi_ready(true)) post_event(kEvScanDone, nullptr, 0);''')
     return replace(s,'            x1e_wifi_awdl_radio_power(on ? 1 : 0);\n','')
 
 def stage(root,out):

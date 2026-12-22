@@ -18,29 +18,17 @@ def patch(nm: Path):
     abi = hdr.with_name("air_to_nir_cabi.h")
     src = air / "src"
     ir = src / "ir3_pipeline.cpp"
-    # Per compilation. Leave process-wide environment switches for A740/A750
-    # intact even when different devices compile in the same address space.
-    head = "    uint32_t mtlb_function_count = 0; // Functions in the caller's MTLB (diagnostics only)"
-    once(hdr, head, head + "\n    bool yoga_fine_fs = false;")
+    # Observe the upstream choice without forcing a derivative mode.
     head = "    bool uses_simdgroup_matrix = false;"
     once(hdr, head, head + "\n    bool yoga_used_fine_fs = false;")
-    head = "    nm::air::LoweringOptions lopts;"
-    once(src / "air_to_nir_cabi.cpp", head, head + """
-    lopts.yoga_fine_fs = compiler->chip_id == NM_AIR_CHIP_ADRENO_X185;""")
-    once(src / "air_to_nir.cpp",
-         "            const bool fine = s_force_fine_deriv && (entry_.stage == AirStage::Fragment);",
-         """            const bool fine = (s_force_fine_deriv || opts_.yoga_fine_fs) &&
-                              (entry_.stage == AirStage::Fragment);
-            if (fine && opts_.yoga_fine_fs) meta_.yoga_used_fine_fs = true;""")
-    head = "bool lower_fs_deriv_to_shfl_xor(nir_shader *nir, uint32_t chip_id) {"
-    once(ir, head, head + """
-    if (chip_id == NM_AIR_CHIP_ADRENO_X185) return false;""")
+    head = "            const bool fine = s_force_fine_deriv && (entry_.stage == AirStage::Fragment);"
+    once(src / "air_to_nir.cpp", head, head + "\n            if (fine) meta_.yoga_used_fine_fs = true;")
     # Reflection is serialized as uint32_t. Keep the last bit private to
     # the compiler and observer. Never copy it into the hardware FS flags.
     head = "    NM_AIR_REFL_YOGA_TXF           = 1u << 30,"
     once(abi, head, "    NM_AIR_REFL_YOGA_FINE_FS       = 1u << 31,\n" + head)
     head = "    if (yoga_txf) refl.flags |= NM_AIR_REFL_YOGA_TXF;"
-    once(ir, head, "    if (res.meta.yoga_used_fine_fs) refl.flags |= NM_AIR_REFL_YOGA_FINE_FS;\n" + head)
+    once(ir, head, "    if (chip_id == NM_AIR_CHIP_ADRENO_X185 && res.meta.yoga_used_fine_fs) refl.flags |= NM_AIR_REFL_YOGA_FINE_FS;\n" + head)
 
     # Only the winner publishes a pipeline. Inspect its actual packed FS
     # descriptors after the cache lock is released. AIR address 0 represents

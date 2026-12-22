@@ -5,13 +5,16 @@
 #include <IOKit/IOKitLib.h>
 #include <dispatch/dispatch.h>
 #include <errno.h>
+#include <os/log.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 #include <xpc/xpc.h>
+#include "YogaBtBootstrap.h"
 
-static int query(char *build, size_t capacity, int32_t *manufacturer)
+static int registry(struct yoga_bt_state *s)
 {
     CFMutableDictionaryRef match = IOServiceNameMatching("bluetooth");
     if (!match) return ENOMEM;
@@ -26,21 +29,32 @@ static int query(char *build, size_t capacity, int32_t *manufacturer)
     CFRelease(ready);
     io_service_t node = IOServiceGetMatchingService(kIOMainPortDefault, match);
     if (!node) return EAGAIN;
-    CFMutableDictionaryRef properties = NULL;
-    kern_return_t result = IORegistryEntryCreateCFProperties(node, &properties,
-                                                             kCFAllocatorDefault, 0);
+    CFTypeRef fw = IORegistryEntryCreateCFProperty(node, CFSTR("YogaFirmware"), NULL, 0);
+    CFTypeRef mfg = IORegistryEntryCreateCFProperty(node, CFSTR("YogaManufacturer"), NULL, 0);
+    CFTypeRef up = IORegistryEntryCreateCFProperty(node, CFSTR("YogaH4Ready"), NULL, 0);
     IOObjectRelease(node);
-    if (result != KERN_SUCCESS || !properties) return EIO;
-    CFTypeRef up = CFDictionaryGetValue(properties, CFSTR("YogaH4Ready"));
-    CFTypeRef fw = CFDictionaryGetValue(properties, CFSTR("YogaFirmware"));
-    CFTypeRef mfg = CFDictionaryGetValue(properties, CFSTR("YogaManufacturer"));
     bool ok = up == kCFBooleanTrue && fw && CFGetTypeID(fw) == CFStringGetTypeID() &&
-              CFStringGetCString((CFStringRef)fw, build, (CFIndex)capacity, kCFStringEncodingASCII) &&
-              build[0] && mfg && CFGetTypeID(mfg) == CFNumberGetTypeID() &&
-              CFNumberGetValue((CFNumberRef)mfg, kCFNumberSInt32Type, manufacturer);
-    CFRelease(properties);
+              CFStringGetCString((CFStringRef)fw, s->firmware, sizeof(s->firmware), kCFStringEncodingASCII) &&
+              mfg && CFGetTypeID(mfg) == CFNumberGetTypeID() &&
+              CFNumberGetValue((CFNumberRef)mfg, kCFNumberSInt32Type, &s->manufacturer);
+    if (fw) CFRelease(fw);
+    if (mfg) CFRelease(mfg);
+    if (up) CFRelease(up);
     return ok ? 0 : EAGAIN;
 }
+
+static int query(int which, struct yoga_bt_state *s)
+{
+    static const char *const names[] = {
+        [BT_STATE] = "kern.yoga_bt_state", [BT_BOOT] = "kern.yoga_bt_boot",
+        [BT_INIT] = "kern.yoga_bt_init", [BT_UNSUPPORTED] = "kern.yoga_bt_unsupported"
+    };
+    size_t length = sizeof(*s);
+    if (sysctlbyname(names[which], s, &length, NULL, 0)) return errno;
+    return length == sizeof(*s) ? 0 : EPROTO;
+}
+
+static void pause_retry(void) { usleep(100000); }
 
 static void handle(xpc_object_t message)
 {
@@ -48,26 +62,19 @@ static void handle(xpc_object_t message)
     xpc_object_t reply = xpc_dictionary_create_reply(message);
     if (!reply) return;
     const char *id = xpc_dictionary_get_string(message, "kMsgId");
-    int error = ENOTSUP;
-    char build[96] = {0};
-    int32_t mfg = 0;
-    if (id && !strcmp(id, "RunBuiltinScript")) {
-        xpc_object_t args = xpc_dictionary_get_value(message, "kMsgArgs");
-        const char *script = args && xpc_get_type(args) == XPC_TYPE_DICTIONARY ?
-                             xpc_dictionary_get_string(args, "script") : NULL;
-        if (script && (!strcmp(script, "boot") || !strcmp(script, "init"))) {
-            for (unsigned retry = 0; retry < 150; ++retry) {
-                error = query(build, sizeof(build), &mfg);
-                if (error != EAGAIN) break;
-                usleep(100000);
-            }
-        }
-    }
+    xpc_object_t args = xpc_dictionary_get_value(message, "kMsgArgs");
+    const char *script = args && xpc_get_type(args) == XPC_TYPE_DICTIONARY ?
+                         xpc_dictionary_get_string(args, "script") : NULL;
+    int which = yoga_bt_script(id, script);
+    struct yoga_bt_state state;
+    int error = yoga_bt_bootstrap(which, &state, query, registry, pause_retry);
+    os_log(OS_LOG_DEFAULT, "Yoga H4 request %{public}d error %{public}d", which, error);
     xpc_dictionary_set_int64(reply, "result", error ? 1 : 0);
     if (!error) {
-        xpc_dictionary_set_int64(reply, "manufacturer", mfg);
-        xpc_dictionary_set_string(reply, "firmware", build);
-    }
+        xpc_dictionary_set_int64(reply, "manufacturer", state.manufacturer);
+        xpc_dictionary_set_string(reply, "firmware", state.firmware);
+    } else if (id && !strcmp(id, "RunCommand"))
+        xpc_dictionary_set_string(reply, "output", "Unsupported controller command");
     xpc_connection_t remote = xpc_dictionary_get_remote_connection(message);
     if (remote) xpc_connection_send_message(remote, reply);
     xpc_release(reply);
@@ -75,6 +82,10 @@ static void handle(xpc_object_t message)
 
 int main(void)
 {
+    struct yoga_bt_state state;
+    int error = query(BT_STATE, &state);
+    os_log(OS_LOG_DEFAULT, "Yoga H4 initial query error %{public}d",
+           error ? error : (int)state.error);
     dispatch_queue_t queue = dispatch_queue_create("org.unixnu.yoga.bluetool", DISPATCH_QUEUE_SERIAL);
     xpc_connection_t listener = xpc_connection_create_mach_service(
         "com.apple.BlueTool", queue, XPC_CONNECTION_MACH_SERVICE_LISTENER);

@@ -3,6 +3,7 @@
 #include "X1EGeniUart.h"
 #include "X1EQcaBt.h"
 #include "YogaBtH4.h"
+#include "YogaBtBootstrap.h"
 #include <assert.h>
 #include <errno.h>
 #include <stdio.h>
@@ -281,10 +282,116 @@ static int simulate(enum scenario test)
     if (!e) assert(info.rampatch_segs == 2 && info.nvm_segs == 1 && info.manufacturer == 29);
     return e;
 }
+
+static struct yoga_bt_state sample;
+static int query_error, registry_error;
+static unsigned attempts, retries, fallback, pending;
+static int query(int which, struct yoga_bt_state *s)
+{
+    assert(which >= BT_BOOT && which <= BT_UNSUPPORTED);
+    assert(!s->error && !s->manufacturer && !s->firmware[0]);
+    ++attempts;
+    *s = sample;
+    if (attempts <= pending) s->error = EAGAIN;
+    return query_error;
+}
+static int registry(struct yoga_bt_state *s)
+{
+    assert(!s->error && !s->manufacturer && !s->firmware[0]);
+    ++fallback;
+    *s = sample;
+    return registry_error;
+}
+static void pause_retry(void) { ++retries; }
+static int bootstrap(const char *id, const char *script)
+{
+    struct yoga_bt_state s;
+    attempts = retries = fallback = 0;
+    int e = yoga_bt_bootstrap(yoga_bt_script(id, script), &s, query, registry, pause_retry);
+    if (!e) assert(s.manufacturer == 29 && !strcmp(s.firmware, "fixture"));
+    return e;
+}
+static void scripts(void)
+{
+    const char *id = "RunBuiltinScript";
+    assert(yoga_bt_script(id, "init") == BT_INIT && yoga_bt_script(id, "boot") == BT_BOOT);
+    sample = (struct yoga_bt_state){0, 29, "fixture"};
+    pending = 2;
+    assert(!bootstrap(id, "boot") && attempts == 3 && retries == 2 && !fallback);
+    pending = 150;
+    assert(bootstrap(id, "init") == ETIMEDOUT && attempts == 150 && retries == 149);
+    pending = 0;
+    sample.error = EIO;
+    assert(bootstrap(id, "boot") == EIO && attempts == 1 && !fallback);
+    sample.error = 0;
+    query_error = EPERM;
+    assert(!bootstrap(id, "init") && fallback == 1);
+    query_error = ENOENT;
+    registry_error = EAGAIN;
+    assert(bootstrap(id, "boot") == ETIMEDOUT && fallback == 150);
+    assert(bootstrap(id, "deepsleep") == ENOTSUP && !fallback);
+    query_error = registry_error = 0;
+    assert(bootstrap(NULL, NULL) == ENOTSUP && bootstrap(id, NULL) == ENOTSUP);
+    assert(bootstrap("RunCommand", "boot") == ENOTSUP && bootstrap(id, "BOOT") == ENOTSUP);
+    sample.manufacturer = 0;
+    assert(bootstrap(id, "boot") == EPROTO);
+    sample.manufacturer = 29;
+    memset(sample.firmware, 'a', sizeof(sample.firmware));
+    assert(bootstrap(id, "boot") == EPROTO);
+    sample.firmware[1] = '\n';
+    sample.firmware[2] = 0;
+    assert(bootstrap(id, "boot") == EPROTO);
+}
+static int accepted(void *ctx, bool tx, const uint8_t *p, size_t n)
+{
+    yoga_bt_frame(p, n, !tx && ctx != NULL);
+    return 0;
+}
+static void host_trace(void)
+{
+    struct yoga_h4 parser = {0};
+    uint32_t v[9] = {[8]=0x11223344}, previous[8];
+    const uint8_t vendor[] = {1, 0x48, 0xfc, 0};
+    assert(!yoga_h4_feed(&parser, true, vendor, sizeof(vendor), accepted, &parser));
+    yoga_bt_host(v);
+    assert(v[0] == (1u<<14) && v[7] == 0xfc48 && !v[3] && !v[4] && !v[5]);
+    const uint8_t scan[] = {1,1,4,5,0x33,0x8b,0x9e,8,0, 1,0x0c,0x20,2,1,0};
+    const uint8_t result[] = {4,15,4,12,1,1,4, 4,14,4,1,0x0c,0x20,0};
+    assert(!yoga_h4_feed(&parser, true, scan, sizeof(scan), accepted, &parser));
+    assert(!yoga_h4_feed(&parser, false, result, sizeof(result), accepted, NULL));
+    yoga_bt_host(v);
+    assert(v[0] == 0x7000 && v[3] == 0x200c && v[4] == 0x0e00200c && v[5] == 0x0f0c0401 && v[6] == 3);
+    const uint8_t inquiry[18] = {4,2,15,1}, adv[15] = {4,0x3e,12,2,1};
+    const uint8_t connect[17] = {1,5,4,13}, connected[22] = {4,0x3e,19,1,0};
+    const uint8_t auth[6] = {4,6,3}, pairing[9] = {4,0x31,6};
+    const uint8_t encryption[7] = {4,8,4,0,0,0,1}, ssp[10] = {4,0x36,7};
+    const uint8_t denied[10] = {4,0x36,7,5};
+    yoga_bt_frame(inquiry,sizeof(inquiry),0);
+    yoga_bt_frame(adv,sizeof(adv),0);
+    yoga_bt_frame(connect,sizeof(connect),0);
+    yoga_bt_frame(connected,sizeof(connected),0);
+    yoga_bt_frame(pairing,sizeof(pairing),0);
+    yoga_bt_frame(denied,sizeof(denied),0);
+    yoga_bt_host(v);
+    assert(v[5] == 0x36050000 && v[6] == 127);
+    yoga_bt_frame(auth,sizeof(auth),0);
+    yoga_bt_frame(encryption,sizeof(encryption),0);
+    yoga_bt_frame(ssp,sizeof(ssp),0);
+    yoga_bt_host(v);
+    assert(v[6] == 1023 && v[8] == 0x11223344);
+    memcpy(previous, v, sizeof(previous));
+    const uint8_t key[26] = {4,0x18,23,0xaa}, acl[8] = {2,0,0,3,0,1,2,3};
+    yoga_bt_frame(key,sizeof(key),0);
+    yoga_bt_frame(acl,sizeof(acl),0);
+    yoga_bt_host(v);
+    assert(!memcmp(v, previous, sizeof(previous)));
+}
 int main(void)
 {
     engine();
     framing();
+    scripts();
+    host_trace();
     assert(!simulate(Good) && nvm[16] == 0x80 && nvm[31] == 1);
     assert(!simulate(LostSpeed));
     assert(simulate(BadRom) == -ENXIO && !segments);
@@ -293,6 +400,6 @@ int main(void)
     assert(simulate(WrongAddress) == -EIO);
     assert(simulate(NoReply) == -ETIMEDOUT);
     assert(simulate(Missing) == -ENOENT && !segments);
-    puts("Yoga Bluetooth: FIFO admission, H4 framing and QCA boot fixtures PASS");
+    puts("Yoga Bluetooth: FIFO, H4, QCA loader, bootstrap and scan/pairing traces PASS");
     return 0;
 }

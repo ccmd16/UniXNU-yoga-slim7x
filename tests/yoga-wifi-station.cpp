@@ -2,6 +2,8 @@
 // Link both generated units with the real Ath12kWifi wire codec. Simulate
 // only the OS and delayed worker responses, including the run #151 failure.
 #include "X1EWifi.cpp"
+#include "WifiScanResult.h"
+extern "C" void yoga_wifi_ui(uint32_t *);
 
 struct nw_wifi_stats nw_wifi_stats;
 static nw_wifi_status state;
@@ -9,6 +11,13 @@ static bool locked, pending;
 static unsigned enables, disables, probes, available, powerEvents;
 static int scanError, sendError;
 static uint64_t owner;
+static unsigned events, associations, air, joins, links;
+static int availableError, copyError, eventError;
+static bool deferred;
+static void (*callback)(void *,void *);
+static nw_bss_info held[20];
+static int heldCount;
+static uint64_t nowMs;
 
 void IOLockLock(IOLock *p) { assert(p && !locked); locked = true; }
 void IOLockUnlock(IOLock *p) { assert(p && locked); locked = false; }
@@ -34,29 +43,70 @@ errno_t ctl_enqueuedata(kern_ctl_ref, uint32_t, void *, size_t, uint32_t) {
 extern "C" int post(kev_msg *) __asm__("_kev_post_msg");
 extern "C" int post(kev_msg *m) {
     assert(!locked);
-    if (m->event_code == 55) ++available;
+    assert(m->vendor_code==KEV_VENDOR_APPLE && m->kev_class==6 && m->kev_subclass==1);
+    assert(m->dv[0].data_length==16 && !strcmp((char *)m->dv[0].data_ptr,"en0"));
+    if (m->event_code == 55) {
+        assert(m->dv[1].data_length==248 && ((uint32_t *)m->dv[1].data_ptr)[2]==1);
+        ++available;
+        return availableError;
+    }
+    if (m->event_code == 10) {
+        assert(!m->dv[1].data_length);
+        ++events;
+        return eventError;
+    }
+    if (m->event_code == 9) {
+        if (m->dv[1].data_length == 540) return EMSGSIZE;
+        assert(!m->dv[1].data_length);
+        ++associations;
+    }
     if (m->event_code == 1) ++powerEvents;
     return 0;
 }
 void *IOMallocData(size_t n) { return calloc(1,n); }
 void IOFreeData(void *p, size_t) { free(p); }
-uint64_t mach_continuous_time() { return 0; }
+uint64_t mach_continuous_time() { return nowMs*1000000; }
 void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns=t; }
 int copyin(user_addr_t, void *, size_t) { abort(); }
-int copyout(const void *, user_addr_t, size_t) { abort(); }
-int nw_wifi_bss_get(int, nw_bss_info *) { return -1; }
-int nw_wifi_bss_count() { return 0; }
+int copyout(const void *p, user_addr_t addr, size_t n) {
+    if (!copyError) memcpy((void *)addr,p,n);
+    return copyError;
+}
+int nw_wifi_bss_get(int i, nw_bss_info *b) {
+    if (i<0 || i>=heldCount) return -1;
+    *b=held[i];
+    return 0;
+}
+int nw_wifi_bss_count() { return heldCount; }
 int nw_wifi_channels_get(nw_wifi_channel *, int, char *) { return 0; }
-int nw_wifi_scan_frequencies(const uint8_t *, size_t, const uint32_t *, size_t) { abort(); }
-int nw_wifi_connect(const uint8_t *, size_t, const uint8_t *, const char *, size_t) { abort(); }
-void nw_wifi_disconnect() { abort(); }
-thread_call_t thread_call_allocate(void (*)(void *,void *),void *) { abort(); }
-bool thread_call_enter_delayed(thread_call_t, uint64_t) { abort(); }
-void clock_interval_to_deadline(uint32_t, uint32_t, uint64_t *) { abort(); }
+int nw_wifi_scan_frequencies(const uint8_t *, size_t, const uint32_t *f, size_t n) {
+    assert(n==1 && f[0]==2412 && state.state==NW_STA_IDLE);
+    ++air;
+    return 0;
+}
+int nw_wifi_connect(const uint8_t *name, size_t len, const uint8_t *, const char *key, size_t n) {
+    assert(len==1 && name[0]==42 && state.state==NW_STA_IDLE);
+    if (joins==0) assert(!key && !n);
+    else assert(n==64 && key[0]=='a' && key[1]=='b');
+    ++joins;
+    state.state=NW_STA_AUTH;
+    return 0;
+}
+void nw_wifi_disconnect() { state.state=NW_STA_IDLE; }
+bool PE_parse_boot_argn(const char *,void *,int) { return false; }
+thread_call_t thread_call_allocate(void (*f)(void *,void *),void *) { callback=f; return &deferred; }
+bool thread_call_enter_delayed(thread_call_t call, uint64_t delay) {
+    assert(call==&deferred && delay && !deferred);
+    deferred=true;
+    return false;
+}
+void clock_interval_to_deadline(uint32_t n, uint32_t, uint64_t *t) { *t=n; }
+static void deliver() { assert(deferred); deferred=false; callback(nullptr,nullptr); }
 
 static uint32_t detail[5];
 static void step(uint64_t ms) {
     nw_wifi_status snapshot;
+    nowMs=ms;
     stationStep(ms,snapshot);
     yoga_wifi_detail(detail);
 }
@@ -77,10 +127,124 @@ static unsigned power(int set=-1, unsigned len=24) {
     return in[2];
 }
 
-int main() {
+static int request(bool set, int type, void *p, uint32_t n, bool ioctl=false) {
+    struct { char name[16]; int32_t type,val; uint32_t len,kernel; uint64_t data; } r{};
+    r.type=type; r.len=n; r.data=(uintptr_t)p; r.kernel=1;
+    if (ioctl) return x1e_a80211_ioctl(X1E_SIOCGA80211,&r);
+    return x1e_a80211_kernel(set ? X1E_SIOCSA80211 : X1E_SIOCGA80211,&r,p,n);
+}
+
+static void menu() {
+    x1e_a80211_init();
+    gEth.link=[](int up){ if (up) ++links; };
+    state.state=NW_STA_IDLE; state.channels=4; nw_wifi_stats.stage=4;
+    step(1); pending=false;
+    sockaddr_ctl address{1};
+    void *client;
+    assert(!controlConnect(nullptr,&address,&client) && !wire(NW_CONTROL_INFO));
+    step(2);
+    assert(probes==1 && available==1);
+    uint8_t caps[23]{};
+    availableError=EMSGSIZE;
+    assert(!request(false,12,caps,sizeof caps) && (caps[5]&64));
+    assert(!request(false,12,caps,sizeof caps) && available==2 && powerEvents==2);
+    heldCount=20;
+    nw_wifi_stats.bss_seen=20;
+    for (int i=0;i<20;++i) {
+        auto &b=held[i];
+        b.ssid_len=1; b.ssid[0]=i+1;
+        b.signal_dbm=-60; b.freq_mhz=2412;
+        b.age_ms=i==0 ? 60001 : 100;
+        b.ie_len=3; b.ie[1]=1; b.ie[2]=b.ssid[0];
+    }
+    sheng_wifi_scan_result record{};
+    assert(!wire(NW_CONTROL_SCAN_STARTED) && !wire(NW_CONTROL_SCAN_DONE,0,1));
+    step(22000); // timeout alone must not post a result or start a competing sweep
+    assert(!events && probes==1 && request(false,11,&record,sizeof record)==EIO);
+    assert(!wire(NW_CONTROL_SCAN_DONE)); step(23000);
+    assert(events==1 && detail[0]==47 && detail[4]==20);
+    assert(request(false,11,&record,8)==EINVAL);
+    copyError=EFAULT;
+    assert(request(false,11,&record,sizeof record,true)==EFAULT);
+    copyError=0;
+    for (int i=1;i<20;++i) {
+        assert(!request(false,11,&record,sizeof record,i==1));
+        assert(record.version==1 && record.ssid_length==1 && record.ssid[0]==i+1);
+        assert(record.ch.channel==1 && record.timestamp==22900000000ULL && record.age_ms==100);
+        assert(record.elements_length==3 && record.elements[2]==i+1);
+    }
+    assert(request(false,11,&record,sizeof record)==EIO);
+    uint32_t ui[8]; yoga_wifi_ui(ui);
+    assert(ui[0]==2 && ui[1]==23 && !ui[2] && ui[3]==23 && ui[4]==19 && ui[5]==2);
+    assert(ui[6]==0x01000100u+EMSGSIZE+1 && (ui[7]>>24)==EIO+1);
+    uint32_t req[0x214/4]{};
+    req[0x34/4]=req[0x200/4]=3;
+    assert(!request(true,10,req,sizeof req) && !request(true,86,req,sizeof req));
+    assert(!air && events==1); deliver();
+    assert(events==2 && !request(false,11,&record,sizeof record) && record.ssid[0]==2);
+    step(57999); assert(probes==1);
+    step(58000); assert(probes==2 && detail[0]==47);
+    assert(!wire(NW_CONTROL_SCAN_STARTED) && !wire(NW_CONTROL_SCAN_DONE,NW_CONTROL_DRIVER_FAILED));
+    step(59000); assert(events==2 && detail[0]==47);
+    step(83000); assert(detail[0]==15 && request(false,11,&record,sizeof record)==EIO);
+    req[0x34/4]=0; req[0x44/4]=1; req[0x4c/4]=1; req[0x50/4]=8;
+    assert(request(true,10,req,16)==EINVAL && request(true,86,req,16)==EINVAL);
+    assert(!request(true,10,req,sizeof req) && air==1);
+    assert(!wire(NW_CONTROL_SCAN_STARTED) && !wire(NW_CONTROL_SCAN_DONE));
+    eventError=ENOBUFS;
+    step(84000); yoga_wifi_ui(ui);
+    assert(events==3 && ((ui[6]>>8)&255)==ENOBUFS+1 && (ui[6]>>24)==2);
+    eventError=0;
+    uint32_t join[656/4]{1};
+    assert(request(true,20,join,64)==EINVAL && !joins);
+    join[3]=1; join[4]=42;
+    assert(!request(true,20,join,592) && joins==1);
+    evConnectDone(NW_RES_OK); assert(!links && !associations);
+    assert(!request(true,10,req,sizeof req) && air==1); deliver();
+    state.state=NW_STA_IDLE; evConnectDone(NW_RES_BAD_KEY);
+    yoga_wifi_ui(ui);
+    assert(associations==1 && !links && ((ui[7]>>16)&255)==21);
+    memset(join,0,sizeof join);
+    join[0]=1; join[4]=1; join[5]=42;
+    join[4+12]=32; join[4+13]=6; join[4+15]=0xab;
+    assert(!request(true,20,join,sizeof join) && joins==2);
+    state.state=NW_STA_UP; evConnectDone(NW_RES_OK);
+    step(85000);
+    yoga_wifi_ui(ui);
+    assert(links==1 && associations==2 && (ui[7]&0xffffff)==0x010103 && counts[0]==7);
+    assert(!request(true,10,req,sizeof req) && air==1);
+    step(130000); assert(probes==3); // an established link suppresses background sweeps
+    unsigned prior=events;
+    power(0); deliver(); evConnectDone(NW_RES_OK);
+    pending=false; step(330000);
+    assert(request(false,11,&record,sizeof record)==ENETDOWN);
+    assert(request(true,10,req,sizeof req)==ENETDOWN && request(true,20,join,sizeof join)==ENETDOWN);
+    assert(events==prior && links==1 && probes==3 && joins==2 && !power());
+    power(1); step(340000); pending=false; step(340001);
+    assert(probes==4 && request(false,11,&record,sizeof record)==EIO);
+    held[0].age_ms=0;
+    for (unsigned i=0; i<6; ++i) {
+        unsigned t=350000+45000*i;
+        assert(!wire(NW_CONTROL_SCAN_STARTED) && !wire(NW_CONTROL_SCAN_DONE));
+        step(t); assert(events==prior+i+1);
+        for (unsigned j=0;j<20;++j)
+            assert(!request(false,11,&record,sizeof record) && record.ssid[0]==j+1);
+        assert(request(false,11,&record,sizeof record)==EIO);
+        step(t+35000); assert(probes==5+i);
+    }
+    assert(!request(true,86,req,sizeof req) && deferred);
+    assert(!controlDisconnect(nullptr,1,client));
+    deliver(); assert(events==prior+6 && request(true,86,req,sizeof req)==ENXIO);
+    assert(!controlConnect(nullptr,&address,&client) && !wire(NW_CONTROL_INFO));
+    assert(request(false,11,&record,sizeof record)==EIO);
+    assert(!controlDisconnect(nullptr,1,client));
+}
+
+int main(int argc, char **) {
     IOLock lock;
     gControlLock=&lock;
     gEthAttached=true;
+    if (argc>1) { menu(); return 0; }
     gEth.link=[](int up){assert(!up);};
     step(0);
     nw_wifi_stats.stage=4; state.state=NW_STA_IDLE;

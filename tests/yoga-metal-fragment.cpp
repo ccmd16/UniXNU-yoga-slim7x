@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string_view>
+#include <thread>
 #include "air_to_nir/air_to_nir.hpp"
 #include "air_to_nir/air_cache_cabi.h"
 #include "native_metal/command_batch.h"
@@ -61,12 +62,7 @@ static nir_def *nir_ddy(Builder *b,nir_def *d){
     float y=d->v[2]-d->v[0]; return b->make({y,y,y,y});
 }
 static bool starts_with(std::string_view a,std::string_view b){return a.starts_with(b);}
-static LoweringOptions options(uint32_t chip) {
-    struct { uint32_t chip_id; } state{chip}, *compiler=&state;
-#include "opts.inc"
-    return lopts;
-}
-static unsigned reflect(const LoweredReflectionMeta &meta) {
+static unsigned reflect(const LoweredReflectionMeta &meta, uint32_t chip_id=yoga) {
     struct {const LoweredReflectionMeta &meta;} res{meta};
     NmAirReflection refl{};
 #include "reflect.inc"
@@ -80,7 +76,6 @@ constexpr auto MESA_SHADER_FRAGMENT=AirStage::Fragment;
 static Quad derivative(uint32_t chip, AirStage stage, std::string_view name, Quad v, unsigned bits,
                        unsigned expectedFine) {
     Builder b_;
-    const auto opts_=options(chip);
     LoweredReflectionMeta meta_;
     AirEntryPointMeta entry_{};
     entry_.stage=stage;
@@ -91,7 +86,7 @@ static Quad derivative(uint32_t chip, AirStage stage, std::string_view name, Qua
         return false;
     };
     assert(apply() && out.ssa->bit_size==bits && b_.fine==expectedFine);
-    assert(reflect(meta_)==((chip==yoga && expectedFine) ? NM_AIR_REFL_YOGA_FINE_FS : 0u));
+    assert(reflect(meta_,chip)==((chip==yoga && expectedFine) ? NM_AIR_REFL_YOGA_FINE_FS : 0u));
     return out.ssa->v;
 }
 
@@ -100,7 +95,7 @@ static void testPolicy(bool force) {
     for(unsigned chip:{NM_AIR_CHIP_ADRENO_740,yoga,NM_AIR_CHIP_ADRENO_750})
         for(auto stage:{AirStage::Vertex,AirStage::Compute,AirStage::Fragment})
             for(unsigned bits:{16u,32u}){
-                bool fine=(chip==yoga || force) && stage==AirStage::Fragment;
+                bool fine=force && stage==AirStage::Fragment;
                 nir_shader shader{{stage}};
                 assert(lower_fs_deriv_to_shfl_xor(&shader,chip)==(!fine && stage==AirStage::Fragment));
                 auto eval=[&](const char *s, unsigned axes){
@@ -137,7 +132,7 @@ static NmAirInlineSamplerInfo sampler(unsigned s,unsigned t,unsigned border,unsi
                   (lo<<24) | (hi<<40) | (uint64_t(border)<<56));
 }
 static NmAirCompiledShader cacheRoundTrip() {
-    assert(std::string_view(nm_air_compiler_revision()).ends_with("-yib4"));
+    assert(std::string_view(nm_air_compiler_revision()).ends_with("-yib5"));
     uint8_t sample[16]={42}; // synthetic payload, never submitted
     NmAirCompileRequest request{};
     request.function_name="rounded";
@@ -162,7 +157,27 @@ static NmAirCompiledShader cacheRoundTrip() {
     assert(loaded.reflection.flags==r.flags && loaded.reflection.inline_sampler_count==1);
     auto &is=loaded.reflection.inline_samplers[0];
     assert(is.address_s==0 && is.address_t==1 && is.lod_min==0.5f && is.lod_max==3.5f);
-    puts("PASS real AIR yib4 cache miss/store/hit with reflection bit 31 and inline sampler");
+    // Exercise PR #96's actual deep-copy and concurrent cache reader
+    // with one immutable result shared across compiler waiters.
+    std::array<std::thread,8> workers;
+    for (auto &t:workers) t=std::thread([&]{
+        for (unsigned j=0;j<8;++j) {
+            NmAirCompiledShader copy{},hit{};
+            assert(nm_air_shader_clone(&loaded,&copy)==NM_AIR_OK);
+            assert(copy.ir3_bytes!=loaded.ir3_bytes && copy.ir3_byte_count==loaded.ir3_byte_count);
+            assert(!std::memcmp(copy.ir3_bytes,loaded.ir3_bytes,loaded.ir3_byte_count));
+            assert(copy.reflection.flags==r.flags && copy.reflection.chip_id==yoga);
+            assert(copy.reflection.inline_samplers!=loaded.reflection.inline_samplers);
+            copy.reflection.inline_samplers[0].address_s=3;
+            assert(nm_air_cache_load(".",yoga,&key,&hit)==NM_AIR_CACHE_HIT);
+            assert(hit.reflection.inline_samplers[0].address_s==0 && hit.reflection.flags==r.flags);
+            nm_air_shader_free(&hit);
+            nm_air_shader_free(&copy);
+        }
+    });
+    for(auto &t:workers)t.join();
+    assert(is.address_s==0);
+    puts("PASS real AIR yib5 cache miss/store/hit and 64 concurrent #96 deep clones with private reflection");
     return loaded;
 }
 
@@ -290,13 +305,13 @@ static void testPixels(){
         for(int y=0;y<28;y+=2) for(int x=0;x<28;x+=2){
             Quad q{};
             for(int i=0;i<4;++i) q[i]=std::hypot(x+(i&1)+.5f,y+(i>>1)+.5f)-radius;
-            auto widths=derivative(yoga,AirStage::Fragment,"air.fwidth.f32",q,32,2);
+            auto upstream=derivative(yoga,AirStage::Fragment,"air.fwidth.f32",q,32,0);
             auto coarse=derivative(NM_AIR_CHIP_ADRENO_740,AirStage::Fragment,"air.fwidth.f32",q,32,0);
             for(int i=0;i<4;++i){
                 const float w=std::fabs(q[i]-q[i^1])+std::fabs(q[i]-q[i^2]);
-                assert(w>0 && widths[i]==w);
+                assert(w>0 && upstream[i]==coarse[i]);
                 auto coverage=[&](float width){return std::clamp(.5f-q[i]/width,0.f,1.f);};
-                float a=coverage(widths[i]);
+                float a=coverage(w);
                 if(a==0 || a==1) continue;
                 ++partial;
                 differing+=std::fabs(coverage(coarse[i])-a)>1.e-5f;

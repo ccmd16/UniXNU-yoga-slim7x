@@ -19,8 +19,8 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 OBJC = "objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm"
-METAL = "24d15979cf470f90b312c2c5db42f41a80638e0b"
-OBJC_SHA256 = "a2543fc695ee4620f5d3f0b3d8cdb3328cb82e6876c5898c38869e73b060e6d4"
+METAL = "7b8620cbd28a257d87d67d1ce3298dd4ad7f8911"
+OBJC_SHA256 = "52119da26de7bc5cf2cfee0d960fc878ba7197460db1c7a07f358f29175dc2b7"
 
 
 def one(text, expr):
@@ -36,7 +36,7 @@ def predicates(metal, gop, tmp):
         raise ValueError("review ordinary commit semantics against the new NativeMetal pin")
     # Only the source inputs touched by the X1-85 adapter. Stage in
     # isolation so neither checkout needs to be writable.
-    for rel in (OBJC, "schema/rust/src/resource.rs", "schema/include/native_metal/resource_contract.h",
+    for rel in (OBJC, "schema/resource_contract.schema", "schema/rust/src/resource.rs", "schema/include/native_metal/resource_contract.h",
                 "cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h", "cpp/air-to-nir/src/air_to_nir_cabi.cpp",
                 "cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp", "cpp/air-to-nir/src/air_to_nir.cpp",
                 "cpp/air-to-nir/src/ir3_pipeline.cpp", "cpp/pm4-a740/src/emitter.cpp",

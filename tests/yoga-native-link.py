@@ -12,14 +12,14 @@ from runpy import run_path
 REF = "refs/heads/feat/yoga83ed-tlmm-dpu-smmu"
 PROFILE = "macos-27.3-26C5035r"
 ORIGINAL = "d1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9"
-METAL_PIN = "24d15979cf470f90b312c2c5db42f41a80638e0b"
+METAL_PIN = "7b8620cbd28a257d87d67d1ce3298dd4ad7f8911"
 IRQ = {"_armcpu_yoga_gpio67_" + name for name in ("claim", "owned", "rearm", "quiesce", "release")}
 PRODUCERS = {"_yoga_adreno_capture", "_yoga_adreno_retirement", "_yoga_gpu_live_is_active"}
 ENTRIES = IRQ | {
     "_yoga_halting","_yoga_halt_event","_yoga_backlight_properties",
     "_yoga_battery_start","_yoga_battery_status","_yoga_ss0_start","_yoga_ss0_sample",
     "_yoga_battery_raw","_yoga_ss0_detail",
-                          "_yoga_ui_event","_yoga_wifi_detail","_yoga_bt_detail","_yoga_cpu_snapshot","_yoga_wifi_start","_yoga_wifi_sample","_yoga_bluetooth_start","_yoga_bluetooth_sample",
+                          "_yoga_ui_event","_yoga_wifi_ui","_yoga_bt_host","_yoga_wifi_detail","_yoga_bt_detail","_yoga_cpu_snapshot","_yoga_wifi_start","_yoga_wifi_sample","_yoga_bluetooth_start","_yoga_bluetooth_sample",
                           "_yoga_wireless_import","_yoga_wireless_blob","_yoga_backlight_gated","_yoga_backlight_swap","_yoga_backlight_service",
     "_yoga_mouse_open","_yoga_mouse_emit","_yoga_mouse_close",
     "_yoga_cdc_start", "_yoga_live_status", "_qdwc3_poll", "_qdwc3_write",

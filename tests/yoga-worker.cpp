@@ -9,6 +9,7 @@ extern "C" uint32_t yoga_mdss_status(void) { return 17u|(14u<<8)|(8u<<16); }
 #include "display-sample.cpp"
 #ifdef VERIFY_STRONG_YOGA_KBD_HOOKS
 extern "C" unsigned test_yoga_bootstrap_count();
+extern "C" unsigned test_bt_attempts();
 #endif
 
 static unsigned displayReports, powerReports, pulses;
@@ -258,6 +259,7 @@ static int testBoot(const char *which) {
         try { entries[launches-1](nullptr,0); } catch(Finished &) {}
         assert(sampled==4);
     }
+    assert(test_bt_attempts()==((logging && inputFlag==1 && !is("critical"))?4u:0u));
     assert(test_yoga_bootstrap_count()==((inputFlag==1 && !is("critical"))?2u:0u));
     if(!logging) {
         assert(!maps && !reads && !probeMaps && !gateReads && !probeReads && !censusQueries);

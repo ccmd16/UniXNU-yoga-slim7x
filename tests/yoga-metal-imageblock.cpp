@@ -50,39 +50,23 @@ static void yoga_plugin_progress(io_service_t port,uint32_t marker){
 #include "progress.inc"
 struct NMV2DeviceState { io_service_t _acceleratorPort; uint32_t chip; };
 static NMV2DeviceState *nm_v2_state(NMV2DeviceState *self){return self;}
-static uint32_t nm_v2_state_chip_id(NMV2DeviceState *st){return st->chip;}
-constexpr bool NO=false;
-static bool macApple4(NMV2DeviceState *self,bool sWsApple4,const char *process="WindowServer"){
-#define getprogname() process
-#define TARGET_OS_OSX 1
+static bool macApple4(NMV2DeviceState *self,bool sWsApple4){
 #include "apple4.inc"
-#undef TARGET_OS_OSX
-#undef getprogname
-}
-static bool mobileApple4(NMV2DeviceState *self,bool sWsApple4){
-#define TARGET_OS_OSX 0
-#include "apple4.inc"
-#undef TARGET_OS_OSX
 }
 static void testApple4(){
     NMV2DeviceState yoga{77,NM_ADRENO_X185_CHIP_ID}, a740{77,NM_ADRENO740_CHIP_ID},
                     a750{77,NM_ADRENO750_CHIP_ID}, noPort{0,NM_ADRENO_X185_CHIP_ID};
-    const unsigned prior=seen, denied=1u<<(13-1), reported=1u<<(5-1);
-    assert(!macApple4(&yoga,false) && !mobileApple4(&yoga,false));
-    assert(macApple4(nullptr,true) && !macApple4(&noPort,true) && seen==prior);
-    for(int i=0;i<3;++i) assert(!macApple4(&yoga,true));
-    assert(seen==(prior|denied));
-    assert(macApple4(&yoga,true,"backboardd") && macApple4(&yoga,true,nullptr));
-    assert(macApple4(&yoga,true,"WindowServerHelper"));
-    assert(!macApple4(&yoga,false,"Finder"));
+    const unsigned prior=seen, reported=1u<<(5-1);
+    assert(!macApple4(&yoga,false) && macApple4(nullptr,true));
+    assert(macApple4(&noPort,true) && seen==prior);
+    for(int i=0;i<3;++i) assert(macApple4(&yoga,true));
     assert(macApple4(&a740,true) && macApple4(&a750,true));
-    assert(mobileApple4(&yoga,true) && !macApple4(&yoga,true));
-    assert(seen==(prior|denied|reported));
+    assert(seen==(prior|reported));
 }
 static bool ws=false;
 static void airResult(bool primary, bool fallback, bool success, bool haveKey, bool hasDir,
                       int storeResult, const char *process="WindowServer", uint32_t cacheChipId=NM_ADRENO_X185_CHIP_ID,
-                      bool carried=false) {
+                      bool carried=false, bool waiter=false) {
     NMV2DeviceState state{77,cacheChipId}, *st=&state;
     constexpr int NM_AIR_OK=0, NM_AIR_CACHE_STORED=2;
     bool cacheHit=primary;
@@ -93,10 +77,11 @@ static void airResult(bool primary, bool fallback, bool success, bool haveKey, b
     struct {struct {unsigned flags;} reflection;} compiled{{carried ? NM_AIR_REFL_YOGA_TXF : 0u}};
     int ast=success ? NM_AIR_OK : -1, cacheKey=0, stores=0;
     auto nm_air_cache_store=[&](const char *,int *,auto *){++stores;return storeResult;};
-    if (!cacheHit) {
+    yogaCloned=waiter && success;
+    if (!cacheHit && !waiter) {
 #include "air-store.inc"
     }
-    assert(stores==int(!cacheHit && success && hasDir && haveKey));
+    assert(stores==int(!cacheHit && success && !waiter && hasDir && haveKey));
 #define TARGET_OS_OSX 1
 #define getprogname() process
 #include "air-report.inc"
@@ -130,7 +115,9 @@ static void testAir() {
         airResult(cached,false,true,true,true,2,"WindowServer",NM_ADRENO_X185_CHIP_ID,true);
         assert(seen==(want|(1u<<25)));
     }
-    puts("PASS X1-85 WindowServer AIR results 14-19,26, store errors and deduplication");
+    airResult(false,false,true,true,true,2,"WindowServer",NM_ADRENO_X185_CHIP_ID,false,true);
+    assert(seen==(want|(1u<<25)|(1u<<31)));
+    puts("PASS WindowServer AIR cache results and single-flight clone marker");
 }
 static bool aliasSeen=false, lodSeen=false;
 static bool yoga_pm4_heap_alias_seen(){return aliasSeen;}
@@ -276,7 +263,7 @@ int main(){
     testApple4();
     testAir();
     testPassReport();
-    puts("PASS Apple4 suppressed only for macOS X1-85 WindowServer, markers 5/13 deduplicated");
+    puts("PASS Apple4 follows upstream WindowServer policy, marker 5 deduplicated");
     printf("PASS X1-85 imageblock stride model: %u cases, %u full, %u old misses, 0 new. WS markers deduplicated\n",
            total,full,holes);
 }

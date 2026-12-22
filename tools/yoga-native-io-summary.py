@@ -46,7 +46,7 @@ METAL_MILESTONES = ("init_entered publish_marker_passed device_state_ready devic
                     "sampler_cubic_linear gmem_encoded sysmem_encoded blit_published "
                     "heap_color_alias deferred_sampler_lod texel_add_preserved "
                     "fragment_fine_derivatives fragment_inline_transparent_border "
-                    "fragment_inline_opaque_border fragment_inline_lod_clamped mrt0_premultiplied_over").split()
+                    "fragment_inline_opaque_border fragment_inline_lod_clamped mrt0_premultiplied_over air_inflight_clone").split()
 
 # YogaBootLog.cpp checkpoint. Unknown fields are deliberately discarded.
 SIZES = {
@@ -59,6 +59,7 @@ SIZES = {
     "ykb_recheck": (16, 16, 16, 8, 8), "ykb_cancel_stage": (16,)*3, "ykb_tail": (16,),
     "ykb_arm": (8, 8, 16, 16, 16),
     "ykb_lat": (16,)*4, "fb_blin": (32,)*6, "gpu_opp": (32,)*11,
+    "wlan_ui": (32,)*8, "bt_host": (32,)*8,
     "ykb_work": (32,)*8, "ui_us": (32,)*12, "wlan_ctl": (32,)*5, "bt_uart": (32,)*5,
     "cpu_opp": (32,)*10, "wlan": (32,)*10, "bt": (32,)*6,
     "ykb_tlmm": (32, 32, 16, 16), "ykb_led": (16,)*4,
@@ -634,6 +635,32 @@ def platform_state(row):
             ctl[name]=value-1 if value else None
         ctl["queue_errno"]=ctl["status"]>>24
         wifi["station"]=ctl
+    if wifi and "wlan_ui" in row:
+        ui=named(row["wlan_ui"],"ioctls clients scan_sets result_reads records expired events join")
+        def rc(word,shift):
+            code=(word>>shift)&255
+            return code-1 if code else None
+        ui.update(driver_available_errno=rc(ui["events"],0),scan_done_errno=rc(ui["events"],8),
+                  assoc_done_errno=rc(ui["events"],16),scan_posts_mod256=ui["events"]>>24,
+                  joins_mod256=ui["join"]&255,join_errno=rc(ui["join"],8),
+                  assoc_status=(ui["join"]>>16)&255,result_errno=rc(ui["join"],24))
+        wifi["ui"]=ui
+    if bt and "bt_host" in row:
+        host=named(row["bt_host"],"flags last_error failed_ioctl opcode ack radio_error progress rejected_opcode")
+        for word,label,names in [
+            ("flags","observed","registered bootstrap boot init unsupported ready open_attempt open close "
+             "ioctl read write hci_command hci_event vendor_refused"),
+            ("progress","discovery","inquiry le_scan inquiry_result le_report connect connected pairing "
+             "authenticated encrypted ssp_complete")]:
+            host[label]=[name for i,name in enumerate(names.split()) if host[word]&(1<<i)]
+        stage=host["last_error"]>>16
+        host["error_stage"]={0:None,1:"query",2:"open",3:"ioctl",4:"read",5:"write"}.get(stage,"unknown")
+        host["errno"]=host["last_error"]&65535
+        for word in ("ack","radio_error"):
+            w=host[word]
+            if w:
+                host[word+"_fields"]=dict(event=w>>24,status=(w>>16)&255,code=w&65535)
+        bt["host"]=host
     platform=dict(cpu=cpu,wifi=wifi,bluetooth=bt)
     if "ui_us" in row:
         platform["interaction"]=named(row["ui_us"],"make_reports superseded_before_ws "

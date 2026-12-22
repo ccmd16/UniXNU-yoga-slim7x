@@ -23,7 +23,7 @@ BASE_TRUST_SHA256 = '002db2e6ee9000c891bad43247bfa9c55ad6d3b2ee62e6c0b9e1965e789
 # Pinned standalone UniXNU/NativeMetal (zero metal2vulkan, zero Vulkan/Turnip runtime, zero libLLVM).
 NATIVEMETAL_PIN = {
     'repository': 'https://github.com/UniXNU/NativeMetal.git',
-    'commit': '24d15979cf470f90b312c2c5db42f41a80638e0b',
+    'commit': '7b8620cbd28a257d87d67d1ce3298dd4ad7f8911',
 }
 # Includes the A740 overlap flush, descriptor restore after an IB split, and
 # matching CPU/PM4 UBWC 4.0 metadata initialization for eight-byte formats.
@@ -107,24 +107,21 @@ def patch_yoga_presentation(objc: Path) -> None:
                  '[[maybe_unused]] static void nm_v2_init_ca_pacing_from_bootargs(void) {')
     # Yoga VIG and GOP both require linear storage. Never negotiate the mobile
     # board's companion UBWC surfaces.
-    start = 'static inline int nm_v2_dpu_ubwc_scanout_mode(void) {'
-    text = objc.read_text()
-    if text.count(start) != 1:
-        raise SystemExit('Unexpected NativeMetal DPU negotiation function')
-    begin = text.index(start)
-    end = text.index('\n}', begin) + 2
-    replace_once(objc, text[begin:end], start + '''
-    return 0; // Yoga GOP and linear VIG scanout
-}
-
-static inline bool yoga_has_mobile_dpu_layout(IOSurfaceRef surface) {
+    start = 'static inline int nm_v2_dpu_ubwc_scanout_mode(NmV2Device *dev) {'
+    replace_once(objc, start, '''static inline bool yoga_has_mobile_dpu_layout(IOSurfaceRef surface) {
     CFTypeRef tag = IOSurfaceCopyValue(surface, CFSTR("Opd2404UbwcSurfId"));
     if (!tag) tag = IOSurfaceCopyValue(surface, CFSTR("Opd2404Ubwc4"));
     if (!tag) return false;
     CFRelease(tag);
     nm_v2_oslog_err("iosurface_unsupported_mobile_dpu_layout");
     return true;
-}''')
+}
+
+''' + start)
+    # Leave upstream capability discovery intact for other devices. X1-85
+    # uses two linear planes and has no mobile display companion contract.
+    replace_once(objc, '    if (nm_v2_dpu_ubwc_scanout_mode(st->_dev) < 2) return;',
+                 '    if (st->_devInfo.chip_id == NM_ADRENO_X185_CHIP_ID || nm_v2_dpu_ubwc_scanout_mode(st->_dev) < 2) return;')
     # Mode 0 still allows readers to follow old mobile DPU tags and writers
     # to discard them. Reject such surfaces before either import or mapping.
     for anchor in ('    if (!st || !st->_dev || !iosurface) return nil;',
@@ -132,7 +129,7 @@ static inline bool yoga_has_mobile_dpu_layout(IOSurfaceRef surface) {
                    '    if ((planeCount == 0 && plane != 0) || (planeCount > 0 && plane >= planeCount)) return nil;'):
         replace_once(objc, anchor, anchor + '\n    if (yoga_has_mobile_dpu_layout(iosurface)) return nil;')
     replace_once(objc, '        if (geomUbwcScanoutEligible &&\n',
-                 '        if (geomUbwcScanoutEligible && nm_v2_dpu_ubwc_scanout_mode() != 0 &&\n')
+                 '        if (geomUbwcScanoutEligible && st->_devInfo.chip_id != NM_ADRENO_X185_CHIP_ID &&\n')
 
 
 def patch_yoga_sampler(objc: Path) -> None:
@@ -234,9 +231,9 @@ def patch_yoga_imageblock(nm: Path) -> None:
     # checkout at the same pin can already contain the #141 adapter.
     cabi = air / 'air_to_nir_cabi.cpp'
     old_rev = '    static const std::string yogaRev = sRev + "-yib1";\n    return yogaRev.c_str();'
-    versions = tuple(old_rev.replace('-yib1', f'-yib{i}') for i in (1, 2, 3))
+    versions = tuple(old_rev.replace('-yib1', f'-yib{i}') for i in (1, 2, 3, 4))
     prior = next((rev for rev in versions if rev in cabi.read_text()), '    return sRev.c_str();')
-    replace_once(cabi, prior, old_rev.replace('-yib1', '-yib4'))
+    replace_once(cabi, prior, old_rev.replace('-yib1', '-yib5'))
 
     objc = nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm'
     anchor = '        if (r.flags & NM_AIR_REFL_CS_WGS_LOOP) fn->_shaderFlags |= 1u << 8;'
@@ -261,19 +258,7 @@ static void yoga_ws_once(io_service_t port, uint32_t milestone) {
     end = '''                if (st) yoga_ws_once(st->_acceleratorPort, 5u);
             }
             return sWsApple4;'''
-    gate = '''#if TARGET_OS_OSX
-                // sWsApple4 also includes backboardd. Select the multipass
-                // backdrop path only in WindowServer on this specific device.
-                const char *prog = getprogname();
-                if (st && nm_v2_state_chip_id(st) == NM_ADRENO_X185_CHIP_ID &&
-                    prog && strcmp(prog, "WindowServer") == 0) {
-                    yoga_ws_once(st->_acceleratorPort, 13u);
-                    return NO;
-                }
-#endif
-'''
-    anchor = begin + end if 'if (sWsApple4)' in objc.read_text() else '            return sWsApple4;'
-    replace_once(objc, anchor, begin + gate + end)
+    replace_once(objc, '            return sWsApple4;', begin + end)
     anchor = '''        if (needCsBindless) {
             _csBindlessDirty = NO;
             _csDirtyBufMask &= ~(uint32_t)((uint64_t)csReflBufMask << openClShift);'''
@@ -306,12 +291,15 @@ def patch_yoga_air_progress(objc: Path) -> None:
     anchor = '        if (!cacheHit && haveKey && seedPack) {'
     replace_once(objc, anchor, '''        const bool yogaDiskHit = cacheHit;
         uint32_t yogaStoreMarker = 0u;
+        bool yogaCloned = false;
 ''' + anchor)
-    replace_once(objc, '                    (void)nm_air_cache_store(cacheDir, &cacheKey, &compiled);',
-                 '''                    const auto result = nm_air_cache_store(cacheDir, &cacheKey, &compiled);
-                    // HIT on store means a competing temp-file writer, not a validated load.
-                    if (result == NM_AIR_CACHE_STORED) yogaStoreMarker = 17u;
-                    else if (result < 0) yogaStoreMarker = 18u;''')
+    clone = '                        ast = nm_air_shader_clone(&inFlight->result, &compiled);'
+    replace_once(objc, clone, clone + '\n                        yogaCloned = (ast == NM_AIR_OK);')
+    replace_once(objc, '                        (void)nm_air_cache_store(cacheDir, &cacheKey, &compiled);',
+                 '''                        const auto result = nm_air_cache_store(cacheDir, &cacheKey, &compiled);
+                        // Another compiler may have stored the same key.
+                        if (result == NM_AIR_CACHE_STORED) yogaStoreMarker = 17u;
+                        else if (result < 0) yogaStoreMarker = 18u;''')
     anchor = '''#else
         const char *cacheOnlyEnv = getenv("NATIVE_METAL_AIR_CACHE_ONLY");'''
     legacy = '''        if (TARGET_OS_OSX && cacheChipId == NM_ADRENO_X185_CHIP_ID) {
@@ -320,7 +308,7 @@ def patch_yoga_air_progress(objc: Path) -> None:
                 const auto port = st->_acceleratorPort;
                 if (!cacheDir) yoga_ws_once(port, 19u);
                 if (cacheHit) yoga_ws_once(port, yogaDiskHit ? 14u : 15u);
-                else if (ast == NM_AIR_OK) yoga_ws_once(port, 16u);
+                else if (ast == NM_AIR_OK) yoga_ws_once(port, yogaCloned ? 32u : 16u);
                 if (yogaStoreMarker) yoga_ws_once(port, yogaStoreMarker);
             }
         }
@@ -332,51 +320,15 @@ def patch_yoga_air_progress(objc: Path) -> None:
     replace_once(objc, legacy if legacy in objc.read_text() else anchor, extended)
 
 
-def remove_yoga_144_blit(nm: Path) -> None:
-    """Undo only the #144 adapter in a reused NativeMetal 24d15979 cache."""
-    pm = nm / 'cpp/pm4-a740'
-    header = pm / 'include/pm4_a740/ib_writer.hpp'
-    writer = pm / 'src/ib_writer.cpp'
-    objc = nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm'
-    # IbWriter is pristine at #143. Require byte-identical recovery before
-    # writing either file, including for scratch trees without a Git index.
-    restored = {}
-    for path, digest, old in (
-        (header, '638eb9481b15fc858eee61da32e928e8fc39356d3de54eb9d5d8bb06385fba5f',
-                 '398142abba12554862aa25815c4372156d1a7bebd2362f138c45b2a84232691a'),
-        (writer, 'd2d33c38da28db7cb1b2e740b1f8a7fe84a31d61b5b975f179b17f2d15773b52',
-                 '86eea979e4a3acd1c232b50856bc82157e56cfc68519d1f53691b25015a6b379'),
-    ):
-        text = path.read_text()
-        actual = hashlib.sha256(text.encode()).hexdigest()
-        if actual == digest:
-            continue
-        if actual != old:
-            raise SystemExit(f'Unexpected IbWriter changes in {path}, use pristine NativeMetal 24d15979')
-        if path == writer:
-            text = re.sub(r'if \(limits_\.chip_id == NM_ADRENO_X185_CHIP_ID && yoga_segment_cp_blit_ &&\n'
-                          r'.*?} else (?=if \(is_final_segment &&)', '', text, flags=re.S)
-            text = re.sub(r'static std::atomic<bool> yoga_blit_published\{false\};\n'
-                          r'.*?(?=NmEmitStatus IbWriter::finish\()', '', text, flags=re.S)
-            text = text.replace(', bool yoga_blit_tail)', ')').replace(' !yoga_blit_tail &&', '')
-            text = text.replace('(sSplitAllBarriers || yoga_blit_tail)', 'sSplitAllBarriers')
-        else:
-            text = text.replace(',\n                                      bool yoga_blit_tail = false);', ');')
-        text = ''.join(line for line in text.splitlines(keepends=True)
-                       if not any(key in line for key in ('yoga_segment_cp_blit_', 'yoga_batch_published_',
-                                                          'yoga_blit_published.store')))
-        if hashlib.sha256(text.encode()).hexdigest() != digest:
-            raise SystemExit(f'Could not restore #143 IbWriter in {path}')
-        restored[path] = text
-    text = objc.read_text()
-    if 'yoga_pm4_blit_published' in text:
-        text = text.replace('extern "C" bool yoga_pm4_blit_published(void);\n', '')
-        text = text.replace('                    if (yoga_pm4_blit_published()) yoga_ws_once(self->_acceleratorPort, 23u);\n', '')
-        if 'yoga_pm4_blit_published' in text:
-            raise SystemExit(f'Unexpected #144 blit marker in {objc}')
-        restored[objc] = text
-    for path, text in restored.items():
-        path.write_text(text)
+def patch_x185_chip(nm: Path) -> None:
+    """Standalone NativeMetal change, independent of Yoga display and telemetry."""
+    path = Path(__file__).resolve().parents[1] / 'patches/nativemetal/x1-85.patch'
+    cmd = ['git', 'apply', '--no-index', '--whitespace=error']
+    if subprocess.run([*cmd, '--reverse', '--check', str(path)], cwd=nm,
+                      stderr=subprocess.DEVNULL).returncode == 0:
+        return
+    subprocess.run([*cmd, '--check', str(path)], cwd=nm, check=True)
+    subprocess.run([*cmd, str(path)], cwd=nm, check=True)
 
 
 def patch_yoga_plugin_progress(objc: Path) -> None:
@@ -461,7 +413,7 @@ def patch_yoga_handoff(objc: Path) -> None:
             cb->_yogaDirectAtCommit = cb->_hasExternalIosurfaceWrite &&
                 yoga::metal::writesSurface(cb->_curBatchDirectAccesses);''')
 
-    # In 24d15979 the worker can submit several CBs together. Ignore these
+    # Upstream the worker can submit several CBs together. Ignore these
     # groups and use the captured tail before its accesses are released.
     anchor = '''    BOOL needSchedDrainer = NO;
     NMV2_LOCK(self) {
@@ -541,7 +493,7 @@ def patch_yoga_planes(objc: Path) -> None:
     """Use identical bounds and view formats for direct, shadow and sliced b3a8."""
     header = Path(__file__).resolve().parents[1] / "package/yoga-metal/YogaB3A8.h"
     shutil.copyfile(header, objc.with_name(header.name))
-    anchor = 'static inline int nm_v2_dpu_ubwc_scanout_mode(void) {'
+    anchor = 'static inline bool yoga_has_mobile_dpu_layout(IOSurfaceRef surface) {'
     replace_once(objc, anchor, '#include "YogaB3A8.h"\n\n' + anchor)
 
     # Keep NativeMetal's lock, view lifetime and direct/shadow selection. A
@@ -578,7 +530,14 @@ def patch_yoga_planes(objc: Path) -> None:
         original = ('    if (surfBase && planeBase && planeCount > 1) {\n'
                     '        const uintptr_t sAddr = (uintptr_t)surfBase;\n'
                     f'        const uintptr_t {first} = (uintptr_t)planeBase;')
-        replace_once(objc, original, select + original.lstrip())
+        body = select
+        if first == 'p0Addr':
+            # #95 added a width check in the primary import. An implicit
+            # b3a8 layout has full-width planes even when the API reports 0.
+            body = body.replace('        bpr = resolved.pitch;',
+                                '        if (!planeWidth) planeWidth = IOSurfaceGetWidth(iosurface);\n'
+                                '        bpr = resolved.pitch;')
+        replace_once(objc, original, body + original.lstrip())
     slice_fmt = '''    const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
     const uint32_t bpp = nm_v2_bytes_per_pixel(fmt);
     const NSUInteger reqMips = desc.mipmapLevelCount ? desc.mipmapLevelCount : 1;'''
@@ -592,92 +551,14 @@ def patch_yoga_planes(objc: Path) -> None:
 
 
 def patch_nativemetal_for_x185(nm: Path) -> None:
-    """Admit Adreno X1-85 (0x43050c01), which shares the exact A740 (a7xx_gen2) A6xxGPUInfo in Mesa 85fda3b36405."""
-    remove_yoga_144_blit(nm)
-    # 1. Rust schema chip allowlist
-    replace_once(
-        nm / 'schema/rust/src/resource.rs',
-        'pub const ADRENO740_CHIP_ID: u32 = 0x4305_0A01;\n'
-        'pub const ADRENO750_CHIP_ID: u32 = 0x4305_1401;\n\n'
-        '#[inline]\n'
-        'pub const fn is_supported_adreno_chip(chip_id: u32) -> bool {\n'
-        '    chip_id == ADRENO740_CHIP_ID || chip_id == ADRENO750_CHIP_ID\n'
-        '}',
-        'pub const ADRENO740_CHIP_ID: u32 = 0x4305_0A01;\n'
-        'pub const ADRENO750_CHIP_ID: u32 = 0x4305_1401;\n'
-        'pub const ADRENO_X185_CHIP_ID: u32 = 0x4305_0C01;\n\n'
-        '#[inline]\n'
-        'pub const fn is_supported_adreno_chip(chip_id: u32) -> bool {\n'
-        '    chip_id == ADRENO740_CHIP_ID || chip_id == ADRENO750_CHIP_ID || chip_id == ADRENO_X185_CHIP_ID\n'
-        '}',
-    )
-    # 2. C schema header
-    replace_once(
-        nm / 'schema/include/native_metal/resource_contract.h',
-        '#define NM_ADRENO740_CHIP_ID              UINT32_C(0x43050a01)\n'
-        '#define NM_ADRENO750_CHIP_ID              UINT32_C(0x43051401)',
-        '#define NM_ADRENO740_CHIP_ID              UINT32_C(0x43050a01)\n'
-        '#define NM_ADRENO750_CHIP_ID              UINT32_C(0x43051401)\n'
-        '#define NM_ADRENO_X185_CHIP_ID            UINT32_C(0x43050c01)',
-    )
-    # 3. air-to-nir C ABI header
-    replace_once(
-        nm / 'cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h',
-        '#define NM_AIR_CHIP_ADRENO_740      UINT32_C(0x43050a01)\n'
-        '#define NM_AIR_CHIP_ADRENO_750      UINT32_C(0x43051401)',
-        '#define NM_AIR_CHIP_ADRENO_740      UINT32_C(0x43050a01)\n'
-        '#define NM_AIR_CHIP_ADRENO_750      UINT32_C(0x43051401)\n'
-        '#define NM_AIR_CHIP_ADRENO_X185     UINT32_C(0x43050c01)',
-    )
-    # 4. air-to-nir compiler creation: Mesa freedreno_devices.py lists X1-85 as 0xffff43050c01 (a7xx_gen2).
-    replace_once(
-        nm / 'cpp/air-to-nir/src/air_to_nir_cabi.cpp',
-        '    if (chip_id != NM_AIR_CHIP_ADRENO_740 && chip_id != NM_AIR_CHIP_ADRENO_750) {\n'
-        '        return NM_AIR_ERR_UNSUPPORTED_CHIP;\n'
-        '    }',
-        '    const bool is_x185 = (chip_id == NM_AIR_CHIP_ADRENO_X185);\n'
-        '    const bool is_a740_gen2 = (chip_id == NM_AIR_CHIP_ADRENO_740) || is_x185;\n'
-        '    if (!is_a740_gen2 && chip_id != NM_AIR_CHIP_ADRENO_750) {\n'
-        '        return NM_AIR_ERR_UNSUPPORTED_CHIP;\n'
-        '    }',
-    )
-    replace_once(
-        nm / 'cpp/air-to-nir/src/air_to_nir_cabi.cpp',
-        '    ctx->dev_id.chip_id = chip_id;\n'
-        '    const struct fd_dev_info *info = fd_dev_info_raw(&ctx->dev_id);',
-        '    ctx->dev_id.chip_id = is_x185 ? (0xffff00000000ull | uint64_t(chip_id)) : uint64_t(chip_id);\n'
-        '    const struct fd_dev_info *info = fd_dev_info_raw(&ctx->dev_id);',
-    )
-    replace_once(
-        nm / 'cpp/air-to-nir/src/air_to_nir_cabi.cpp',
-        '    } else if (chip_id == NM_AIR_CHIP_ADRENO_740 &&',
-        '    } else if (is_a740_gen2 &&',
-    )
-    replace_once(
-        nm / 'cpp/air-to-nir/src/air_to_nir_cabi.cpp',
-        '    if (!preamble_consts_disabled() &&\n'
-        '        (chip_id == NM_AIR_CHIP_ADRENO_750 ||\n'
-        '         (chip_id == NM_AIR_CHIP_ADRENO_740 && a740_preamble_consts_enabled()))) {',
-        '    if (!preamble_consts_disabled() &&\n'
-        '        (chip_id == NM_AIR_CHIP_ADRENO_750 ||\n'
-        '         (is_a740_gen2 && a740_preamble_consts_enabled()))) {',
-    )
-    # 5. pm4-a740 emitter: treat Adreno X1-85 (a7xx_gen2) identically to A740 for UBWC/SYSMEM/FastSync fast paths.
-    emitter_path = nm / 'cpp/pm4-a740/src/emitter.cpp'
-    em_text = emitter_path.read_text()
-    em_old = 'limits.chip_id == NM_ADRENO740_CHIP_ID'
-    em_new = '(limits.chip_id == NM_ADRENO740_CHIP_ID || limits.chip_id == NM_ADRENO_X185_CHIP_ID)'
-    if em_new not in em_text:
-        em_count = em_text.count(em_old)
-        if em_count != 10:
-            raise SystemExit(f'Expected 10 chip_id checks in {emitter_path}, found {em_count}')
-        emitter_path.write_text(em_text.replace(em_old, em_new))
-        print(f'Patched {em_count} A740_GEN2 chip_id checks in emitter.cpp', flush=True)
+    """Layer the board's display and observation hooks on upstream chip support."""
     import runpy
-    runpy.run_path(str(Path(__file__).resolve().parents[1] / 'scripts/yoga_render_mode.py'))['patch_emitter'](emitter_path)
+    patch_x185_chip(nm)
+    emitter_path = nm / 'cpp/pm4-a740/src/emitter.cpp'
     rules = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'scripts/yoga_texture_rules.py'))
     rules['patch_emitter_telemetry'](emitter_path)
     runpy.run_path(str(Path(__file__).resolve().parents[1] / 'scripts/yoga_heap_hints.py'))['patch'](nm)
+    runpy.run_path(str(Path(__file__).resolve().parents[1] / 'scripts/yoga_import_views.py'))['patch'](nm)
     patch_yoga_presentation(nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm')
     patch_yoga_planes(nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm')
     patch_yoga_handoff(nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm')
@@ -1066,16 +947,16 @@ def main():
         'nativemetal_commit': NATIVEMETAL_PIN['commit'],
         'heap_color_policy': 'gpu-ordered-alias-init-and-texture-hints',
         'texture_markers': {'heap_color_alias': 24, 'deferred_sampler_lod': 25, 'texel_add_preserved': 26},
-        'imageblock': 'x185-active-lane-stride-yib4',
-        'fragment_derivatives': 'x185-fine-no-shfl-xor',
+        'imageblock': 'x185-active-lane-stride-yib5',
+        'fragment_derivatives': 'upstream',
         'windowserver_render_pso_markers': {
             'fragment_fine_derivatives': 27, 'fragment_inline_transparent_border': 28,
             'fragment_inline_opaque_border': 29, 'fragment_inline_lod_clamped': 30,
             'mrt0_premultiplied_over': 31,
         },
-        'windowserver_apple4': 'disabled-on-macos-x185',
+        'windowserver_apple4': 'upstream-windowserver-policy',
         'windowserver_cubic': 'x185-dynamic-linear-fallback-aniso1',
-        'windowserver_air_markers': [14, 15, 16, 17, 18, 19],
+        'windowserver_air_markers': [14, 15, 16, 17, 18, 19, 32],
         'windowserver_pass_markers': {'gmem_encoded': 21, 'sysmem_encoded': 22},
         'presentation': 'yoga-gop-linear-no-ca-hooks',
         'mesa_compiler_commit': pins['mesa']['commit'],

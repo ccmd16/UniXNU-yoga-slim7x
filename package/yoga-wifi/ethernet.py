@@ -54,7 +54,10 @@ def generate(root, output):
                 return EPERM;
 """,
         take((509, 514)), "        if (!handler) return kIOReturnBadArgument;\n",
-        take((515, 523), (525, 533), (537, 549), (561, 571)),
+        # IOTimeSync publishes en0 before WCN7850. A type-0 listener can
+        # remain open across attachment. request() still resolves the live
+        # handler on each call and returns NotReady while it is absent.
+        take((515, 516), (519, 523), (525, 533), (537, 549), (561, 571)),
         "    IOEthernetAddress fAddress{}, fPendingAddress{};\n    bool fAddressPending = false;\n",
         take((574, 577), (579, 583), (589, 589), (594, 603), (605, 622),
              (624, 624), (626, 627), (629, 630)), "}\n",

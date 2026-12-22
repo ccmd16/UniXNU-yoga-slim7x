@@ -3,6 +3,7 @@
 // X1EBtTty: Clean-room /dev/cu.BLTH BSD character device front end for macOS bluetoothd.
 
 #include "X1EBtTty.h"
+#include "YogaBtHost.h"
 
 #include <sys/param.h>
 #include <sys/systm.h>
@@ -11,6 +12,7 @@
 #include <sys/fcntl.h>
 #include <sys/proc.h>
 #include <sys/select.h>
+#include <sys/sysctl.h>
 #include <sys/uio.h>
 #include <kern/locks.h>
 #include <kern/thread.h>
@@ -20,6 +22,50 @@
 #define BT_IO_NDELAY 0x0010
 
 #define BT_TTY_NAME "cu.BLTH"
+
+// The four read-only queries share one snapshot. No hardware control, sysctl
+// writes or TTY opens from the bootstrap service. A read is not proof of the
+// caller's identity or of delivery to the XPC peer.
+static int bt_query(struct sysctl_oid *oid __unused, void *arg __unused,
+                    int which, struct sysctl_req *req)
+{
+    struct yoga_bt_state state = {0};
+    yoga_bt_read_state(&state);
+    if (which == BT_UNSUPPORTED) state.error = ENOTSUP;
+    int error = SYSCTL_OUT(req, &state, sizeof(state));
+    if (req->oldptr) {
+        yoga_bt_mark(which);
+        if (error || (state.error && state.error != EAGAIN))
+            yoga_bt_error(1, error ? error : (int)state.error, 0);
+        else if (!state.error && (which == BT_BOOT || which == BT_INIT))
+            yoga_bt_mark(5);
+    }
+    return error;
+}
+#define BT_QUERY(name, which) \
+    SYSCTL_OID_MANUAL(_kern, OID_AUTO, name, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, \
+                      NULL, which, bt_query, "S,yoga_bt_state", "Yoga H4 bootstrap status")
+BT_QUERY(yoga_bt_state, BT_STATE);
+BT_QUERY(yoga_bt_boot, BT_BOOT);
+BT_QUERY(yoga_bt_init, BT_INIT);
+BT_QUERY(yoga_bt_unsupported, BT_UNSUPPORTED);
+
+void yoga_bt_register(void)
+{
+    struct sysctl_oid *nodes[] = {
+        &sysctl__kern_yoga_bt_state, &sysctl__kern_yoga_bt_boot,
+        &sysctl__kern_yoga_bt_init, &sysctl__kern_yoga_bt_unsupported
+    };
+    for (size_t i = 0; i < sizeof(nodes)/sizeof(nodes[0]); ++i) {
+        sysctl_register_oid(nodes[i]);
+        // XNU writes back the assigned number after accepting the OID ABI.
+        if (nodes[i]->oid_number == OID_AUTO) {
+            yoga_bt_error(1, ENOENT, 0);
+            return;
+        }
+    }
+    yoga_bt_mark(0);
+}
 
 // macOS arm64 64-bit termios ioctl & ABI constants
 #define BT_TIOCGETA    0x40487413u
@@ -182,9 +228,11 @@ static int tty_io_status_locked(void)
 
 static int bt_tty_open(dev_t dev __unused, int flags __unused, int devtype __unused, struct proc *p)
 {
+    yoga_bt_mark(6);
     lck_mtx_lock(&g_tty_lock);
     if (g_tty.open) {
         lck_mtx_unlock(&g_tty_lock);
+        yoga_bt_error(2, EBUSY, 0);
         return EBUSY;
     }
     g_tty.open = true;
@@ -197,22 +245,22 @@ static int bt_tty_open(dev_t dev __unused, int flags __unused, int devtype __unu
 
     int error = 0;
     struct timespec timeout = {30, 0};
-    while (g_tty.boot_state < 0 && !error)
+    if (g_tty.boot_state < 0)
         error = msleep(&g_tty.boot_state, &g_tty_lock, PZERO | PCATCH, "x1ebtopen", &timeout);
 
     int boot = g_tty.boot_state;
-    if (!error && boot > 0)
-        error = EIO;
+    if (error == EWOULDBLOCK) error = ETIMEDOUT;
+    if (!error && boot != 0) error = boot > 0 ? boot : EAGAIN;
     if (error) {
         g_tty.open = false;
         lck_mtx_unlock(&g_tty_lock);
-        if (error == EWOULDBLOCK)
-            error = EIO;
+        yoga_bt_error(2, error, 0);
         tty_log("tty: open failed pid=%d boot=%d err=%d\n", p ? proc_pid(p) : -1, boot, error);
         return error;
     }
 
     uint32_t gen = ++g_tty.open_gen;
+    yoga_bt_mark(7);
     g_tty.opens++;
     lck_mtx_unlock(&g_tty_lock);
 
@@ -225,6 +273,7 @@ static int bt_tty_open(dev_t dev __unused, int flags __unused, int devtype __unu
 
 static int bt_tty_close(dev_t dev __unused, int flags __unused, int devtype __unused, struct proc *p)
 {
+    yoga_bt_mark(8);
     lck_mtx_lock(&g_tty_lock);
     g_tty.closing = true;
     tty_wake_readers_locked();
@@ -245,6 +294,7 @@ static int bt_tty_close(dev_t dev __unused, int flags __unused, int devtype __un
 
 static int bt_tty_read(dev_t dev __unused, struct uio *uio, int ioflag)
 {
+    yoga_bt_mark(10);
     uint8_t chunk[512];
     int error = 0;
 
@@ -263,6 +313,7 @@ static int bt_tty_read(dev_t dev __unused, struct uio *uio, int ioflag)
     }
     if (error) {
         lck_mtx_unlock(&g_tty_lock);
+        if (error != EAGAIN) yoga_bt_error(4, error, 0);
         return error;
     }
 
@@ -283,11 +334,13 @@ static int bt_tty_read(dev_t dev __unused, struct uio *uio, int ioflag)
 
     if (taken)
         tty_kick_worker();
+    yoga_bt_error(4, error, 0);
     return error;
 }
 
 static int bt_tty_write(dev_t dev __unused, struct uio *uio, int ioflag)
 {
+    yoga_bt_mark(11);
     uint8_t chunk[512];
     int error = 0;
 
@@ -324,6 +377,7 @@ static int bt_tty_write(dev_t dev __unused, struct uio *uio, int ioflag)
         if (!error)
             tty_kick_worker();
     }
+    if (error != EAGAIN) yoga_bt_error(5, error, 0);
     return error;
 }
 
@@ -353,6 +407,7 @@ static int bt_tty_select(dev_t dev __unused, int which, void *wql, struct proc *
 
 static int bt_tty_ioctl(dev_t dev __unused, u_long cmd, caddr_t data, int fflag __unused, struct proc *p __unused)
 {
+    yoga_bt_mark(9);
     int error = 0;
     bool unknown = false;
     uint32_t ucmd = (uint32_t)cmd;
@@ -369,6 +424,8 @@ static int bt_tty_ioctl(dev_t dev __unused, u_long cmd, caddr_t data, int fflag 
         struct bt_termios64 settings;
         memcpy(&settings, data, sizeof(settings));
         // UART14 is switched by the loader. A TTY client cannot retune it.
+        // POSIX zero input speed inherits the output rate.
+        if (!settings.c_ispeed) settings.c_ispeed = settings.c_ospeed;
         if (settings.c_ispeed != g_tty.speed || settings.c_ospeed != g_tty.speed)
             error = EINVAL;
         else
@@ -432,6 +489,7 @@ static int bt_tty_ioctl(dev_t dev __unused, u_long cmd, caddr_t data, int fflag 
 
     if (unknown)
         tty_log("tty: unknown ioctl %#x\n", ucmd);
+    yoga_bt_error(3, error, ucmd);
     return error;
 }
 

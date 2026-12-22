@@ -737,12 +737,14 @@ void yogaSampleReport()
         yogaPeripheralUsbPreflight(1);
     }
     serviceInput(current);
-    if (current >= 3 && !yogaCriticalPending() && yogaBootFlag("ykb")) {
+    if (!yogaCriticalPending() && yogaBootFlag("ykb")) {
+        // Let the independent UART worker advertise the transport before
+        // daemon discovery. It waits for verified firmware and starts once.
+        yoga_bluetooth_start();
         if(current==3) yoga_battery_start();
         if(current>=4) yoga_ss0_start(); // idempotent, allow late event-service registration
         // Firmware is published from the checked addon after
         // the Data mount. The independent workers handle late delivery.
-        if(current>=4) yoga_bluetooth_start();
         if(current>=5) yoga_wifi_start();
     }
     if ((reports >= 30 || reports % 10 == 0) && yoga_display_report)

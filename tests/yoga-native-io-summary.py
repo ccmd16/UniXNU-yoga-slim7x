@@ -286,6 +286,16 @@ assert details["wifi"]["station"]["scanned"] and details["wifi"]["station"]["don
 assert details["bluetooth"]["uart"]["dma_enabled"]
 assert details["interaction"]["max_make_to_ws_us"]==90000 and details["keyboard"]["work"]["timer_frames"]==74
 assert "interaction" not in timed and "work" not in timed["keyboard"]
+host = summary(beat(63, cb1+" "+cp1+" gpu_plugin=2147483648/2147483648/1 "
+    "bt=9/0/517/1112/40/1 bt_host=12495/196630/45/3075/234884099/252117123/10/0 "
+    "wlan=6/0/31/128/4/0/1/1/3/1424 wlan_ui=60/1/3/21/20/1/16843009/100729089"))
+assert host["adreno"]["plugin"]["window_server"]==["air_inflight_clone"]
+ui=host["wifi"]["ui"]
+assert ui["scan_posts_mod256"]==ui["joins_mod256"]==1 and ui["scan_done_errno"]==0
+assert ui["records"]==20 and ui["result_errno"]==5 and "ui" not in details["wifi"]
+h=host["bluetooth"]["host"]
+assert h["errno"]==22 and h["error_stage"]=="ioctl" and h["ack_fields"]==dict(event=14,status=0,code=3075)
+assert h["discovery"]==["le_scan","le_report"] and "host" not in details["bluetooth"]
 halted = summary(beat(60,cb0+" fb_irq=2/555/0/500/1/22000/301/0 batt=8/80/1/0/12") +
                  beat(61,"fb_mdss=21/0/0/0 batt=9/0/0/15/12"))
 assert halted["battery"]["percent"] is None and halted["segment"]["last_running"]["battery"]["percent"]==80

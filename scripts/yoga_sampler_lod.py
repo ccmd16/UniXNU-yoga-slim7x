@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Preserve sampler LOD arguments in NativeMetal 24d15979 parallel render replay."""
+"""Preserve sampler LOD arguments in NativeMetal 7b8620cb parallel render replay."""
 from pathlib import Path
 
 

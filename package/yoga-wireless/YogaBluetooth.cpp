@@ -4,6 +4,7 @@
 #include "X1EQcaBt.h"
 #include "X1EBtTty.h"
 #include "YogaBtH4.h"
+#include "YogaBtHost.h"
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
@@ -229,6 +230,9 @@ bool publish()
         dt->release();
     }
     radio = service;
+    // No subsequent setup can fail. Release waiting opens before a registry
+    // match can trigger the first client request.
+    x1e_bt_tty_set_ready(0, speed);
     service->registerService();
     return true;
 }
@@ -252,6 +256,11 @@ int boot()
     if (!patch || !nvm) return -ENOENT;
     if (patchSize != 270120 || nvmSize != 9556 || patch[0] != 1 || nvm[0] != 2)
         return -EINVAL;
+    // Publish the devfs endpoint before the lengthy QCA download. Early
+    // clients wait for the real result and never get a provisional open.
+    record(0, Tty);
+    int e = x1e_bt_tty_init(wake, nullptr, nullptr, nullptr);
+    if (e) return -e;
     chooseAddress();
     record(0, Resources);
     if (!gcc.open(X1E_GCC_PHYS, X1E_GCC_SIZE) ||
@@ -274,7 +283,7 @@ int boot()
     uart.io = io;
     record(0, Clocks);
     record(6, X1E_CLOCK);
-    int e = x1e_geni_uart_enable_clocks(&uart);
+    e = x1e_geni_uart_enable_clocks(&uart);
     if (e) return e;
     clocksReady = true;
     const uint32_t version = qup.read(4);
@@ -321,24 +330,28 @@ int boot()
     record(4, info.nvm_segs);
     if (e || failed() || info.hw_errors || uart.rx_overflows) return e ? e : -EIO;
     record(0, Tty);
-    e = x1e_bt_tty_init(wake, nullptr, nullptr, nullptr);
-    if (e) return -e;
     uint32_t readback = 0;
     uint64_t router = 0;
     auto result = armcpu_spi_attach(X1E_UART14_INTID, false, interrupt, nullptr, &readback, &router);
     irqAttached = result == kIOReturnSuccess;
     if (!irqAttached) printf("[yoga-bt] IRQ 838 unavailable %#x, polling\n", (unsigned)result);
-    x1e_bt_tty_set_ready(0, speed);
     if (!publish()) return -EIO;
     record(0, Ready);
     return 0;
 }
 
-int emit(void *, bool tx, const uint8_t *bytes, size_t length)
+int emit(void *source, bool tx, const uint8_t *bytes, size_t length)
 {
-    if (tx) return sendBytes(nullptr, bytes, length, 150);
-    if (!x1e_bt_tty_is_open()) return 0;
-    return x1e_bt_tty_rx_push(bytes, length) == length ? 0 : -ENOBUFS;
+    if (tx) {
+        int e = sendBytes(nullptr, bytes, length, 150);
+        if (e) return e;
+    } else {
+        if (!x1e_bt_tty_is_open()) return 0;
+        if (x1e_bt_tty_rx_push(bytes, length) != length)
+            return x1e_bt_tty_is_open() ? -ENOBUFS : 0;
+    }
+    yoga_bt_frame(bytes, length, !tx && source == &fromHost);
+    return 0;
 }
 int pump()
 {
@@ -357,7 +370,7 @@ int pump()
         int e = yoga_h4_feed(&fromRadio, false, buf, n, emit, nullptr);
         if (e) return e;
         size_t m = x1e_bt_tty_tx_pop(buf, sizeof(buf));
-        e = yoga_h4_feed(&fromHost, true, buf, m, emit, nullptr);
+        e = yoga_h4_feed(&fromHost, true, buf, m, emit, &fromHost);
         if (e) return e;
         if (m || n) continue;
         if (!irqAttached || !space) { IOSleep(1); continue; }
@@ -375,11 +388,13 @@ int pump()
 
 void worker(void *, wait_result_t)
 {
+    yoga_bt_register();
     int e = boot();
     if (!e) e = pump();
-    record(1, (uint32_t)(e < 0 ? -e : e));
+    const int error = e < 0 ? -e : e;
+    record(1, (uint32_t)error);
     if (radio) radio->setProperty("YogaH4Ready", kOSBooleanFalse);
-    x1e_bt_tty_set_ready(EIO, speed);
+    x1e_bt_tty_set_ready(error ? error : EIO, speed);
     int stop = -EBUSY;
     if (uart.initialized && !failed() && (ownsPins || ownsSe(nullptr))) {
         stop = x1e_geni_uart_stop(&uart);
@@ -407,6 +422,19 @@ void worker(void *, wait_result_t)
     thread_terminate(current_thread());
 }
 } // namespace
+
+extern "C" void yoga_bt_read_state(struct yoga_bt_state *state)
+{
+    // The release store of Ready publishes immutable loader fields.
+    bool ready = __atomic_load_n(&telemetry[0], __ATOMIC_ACQUIRE) == Ready;
+    state->error = __atomic_load_n(&telemetry[1], __ATOMIC_ACQUIRE);
+    if (state->error) return;
+    if (!ready) { state->error = EAGAIN; return; }
+    if (failed()) { state->error = EIO; return; }
+    state->manufacturer = info.manufacturer;
+    strlcpy(state->firmware, info.build_info[0] ? info.build_info : "hmtbtfw20.tlv",
+            sizeof(state->firmware));
+}
 
 extern "C" void yoga_bluetooth_start(void)
 {

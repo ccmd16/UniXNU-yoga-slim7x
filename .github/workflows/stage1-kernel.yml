@@ -446,9 +446,9 @@ jobs:
             ~/.cargo/git
             UniXNU/out/yoga-slim7x/macos-27.3-26C5035r/yoga_slim7x_macos/tree/build/native-metal-v2/target
             UniXNU/out/yoga-slim7x/macos-27.3-26C5035r/yoga_slim7x_macos/tree/build/mesa-tu-macos27
-          key: yoga-nativemetal-v2-macos27-${{ hashFiles('UniXNU-yoga-slim7x/tools/build-yoga-gpu-addon-ci.py', 'UniXNU-yoga-slim7x/scripts/yoga_render_mode.py') }}
+          key: yoga-nativemetal-7b8620cb-macos27-${{ hashFiles('UniXNU-yoga-slim7x/tools/build-yoga-gpu-addon-ci.py', 'UniXNU-yoga-slim7x/patches/nativemetal/*.patch', 'UniXNU-yoga-slim7x/scripts/yoga_*.py', 'UniXNU-yoga-slim7x/package/yoga-metal/**') }}
           restore-keys: |
-            yoga-nativemetal-v2-macos27-
+            yoga-nativemetal-7b8620cb-macos27-
 
       - name: Link the Yoga arm64e NativeMetal plugin without creating an addon
         if: env.YOGA_NATIVE_LINK_ONLY == 'true' && env.YOGA_KEYBOARD_OWNED_LINK == 'true'

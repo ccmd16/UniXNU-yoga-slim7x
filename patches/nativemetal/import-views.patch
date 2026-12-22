@@ -1,0 +1,38 @@
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -509,8 +509,8 @@
+     telemetry: DeviceTelemetry,
+     /// Maps aliased view token id -> owning root BO token (for cache maintenance & non-BO retire).
+     view_to_root: metal_plan::FxHashMap<u64, NmResourceToken>,
+-    /// Subset of `view_to_root` whose owning root BO is an imported/host BO (empty for GPU-private
+-    /// textures/heaps, letting Phase 3 skip 300-500 coherent read-only view probes per submit).
++    /// Phase 3 CPU cache maintenance candidates. Coherent and WC imported texture views
++    /// can be absent here and still need seed collection and GPU write tracking.
+     imported_view_ids: metal_plan::FxHashSet<u64>,
+     /// Tracks explicit MSAA sample count for tiled resources (default 1 when absent).
+     tiled_sample_counts: metal_plan::FxHashMap<u64, u32>,
+@@ -2192,10 +2192,9 @@
+         let Ok(g) = d.inner.lock() else { return u32::MAX; };
+         if !g.backend.has_imported_bos() { return 0; }
+         let Ok(p) = b.plan.lock() else { return u32::MAX; };
+-        let has_imp_views = !g.imported_view_ids.is_empty();
+         let mut n = 0usize;
+         for tok in p.lease_tokens() {
+-            if (tok.id & VIEW_TOKEN_TAG) != 0 && (!has_imp_views || !g.imported_view_ids.contains(&tok.id)) {
++            if (tok.id & VIEW_TOKEN_TAG) != 0 && !d.imported_token_filter.may_contain(tok.id) {
+                 continue;
+             }
+             let r = g.root_bo_token(tok);
+@@ -12315,8 +12314,10 @@
+         scoped_imports.clear();
+         if g.backend.has_imported_bos() && prepared_submit.leases().may_have_imported() {
+             for (tok, access) in prepared_submit.leases().iter() {
++                // Fused pinning can reach the root through a parent read before a child
++                // write. Merge each imported view's own access into the root manifest.
+                 if fast_phase3 && (tok.id & VIEW_TOKEN_TAG) != 0
+-                    && (!has_imported_views || !g.imported_view_ids.contains(&tok.id))
++                    && !d.imported_token_filter.may_contain(tok.id)
+                 {
+                     continue;
+                 }

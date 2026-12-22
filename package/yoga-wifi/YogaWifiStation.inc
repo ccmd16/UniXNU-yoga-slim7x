@@ -13,7 +13,8 @@ void stationPublish(unsigned index, uint32_t value) {
 void resetDiscovery() {
     if (!gControlClient) return;
     gControlClient->scanGeneration = 0;
-    gControlClient->discovered = false;
+    gControlClient->expires = 0;
+    gControlClient->completed = false;
     gControlClient->announced = false;
     gControlClient->probes = 0;
     gControlClient->nextProbe = 0;
@@ -70,7 +71,7 @@ int ctlSend(void *, uint64_t session, const void *bytes, size_t length) {
         case NW_CONTROL_SCAN_DONE:
             shift = 16;
             if (powerApplied && c->info && c->scanGeneration && c->scanGeneration == h.generation) {
-                c->discovered = !h.status;
+                c->completed = !h.status;
                 c->scanGeneration = 0;
             }
             break;
@@ -112,7 +113,17 @@ void stationStep(uint64_t now, nw_wifi_status &st) {
     }
     auto *c = gControlClient;
     bool ready = c && c->info && applied;
-    if (ready && !pending && !c->discovered && st.state == NW_STA_IDLE &&
+    const bool completed = ready && c->completed;
+    if (completed) {
+        // Retain the last good snapshot across failed refreshes. Start the
+        // next sweep before the 60 s Apple age limit, allowing a full band
+        // scan on either side. Only successful completions reset the budget.
+        c->completed = false;
+        c->probes = 0;
+        c->expires = now + 60000;
+        c->nextProbe = now + 35000;
+    }
+    if (ready && !pending && !c->scanGeneration && st.state == NW_STA_IDLE &&
         now >= c->nextProbe && c->probes < 4) {
         // A full scan can outlast the 12 s UI timeout. Do not submit a
         // second request over the first or disturb an in-progress join.
@@ -130,7 +141,8 @@ void stationStep(uint64_t now, nw_wifi_status &st) {
     __atomic_store_n(&powerApplied, applied, __ATOMIC_RELEASE);
     const bool announce = ready && !c->announced;
     if (announce) c->announced = true;
-    const bool scanned = ready && c->discovered;
+    // The authorized network retains age zero in nw_wifi_bss_get().
+    const bool scanned = ready && c->expires && (now < c->expires || st.state == NW_STA_UP);
     stationPublish(0, (powerWanted ? 1u : 0u) | (primary ? 2u : 0u) |
                       (applied ? 4u : 0u) | (c && c->info ? 8u : 0u) |
                       (c && c->scanGeneration ? 16u : 0u) | (scanned ? 32u : 0u) |
@@ -144,4 +156,5 @@ void stationStep(uint64_t now, nw_wifi_status &st) {
     IOLockUnlock(gControlLock);
     if (wasOn != applied && gEthAttached) x1e_a80211_power_changed();
     if (announce) x1e_a80211_driver_available();
+    if (completed) x1e_a80211_scan_done();
 }

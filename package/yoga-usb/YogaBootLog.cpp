@@ -37,6 +37,8 @@ extern "C" __attribute__((weak,noinline)) void yoga_wifi_sample(uint32_t *) {}
 extern "C" __attribute__((weak,noinline)) void yoga_key_detail(uint32_t *) {}
 extern "C" __attribute__((weak,noinline)) void yoga_wifi_detail(uint32_t *) {}
 extern "C" __attribute__((weak,noinline)) void yoga_bt_detail(uint32_t *) {}
+extern "C" __attribute__((weak,noinline)) void yoga_bt_host(uint32_t *) {}
+extern "C" __attribute__((weak,noinline)) void yoga_wifi_ui(uint32_t *) {}
 extern "C" __attribute__((weak,noinline)) void yoga_bluetooth_sample(uint32_t *) {}
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_key_poll_snapshot() { return 0; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_key_sync_snapshot() { return 0; }
@@ -550,6 +552,11 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
     uiResponse.read(response);
     words(" wlan_ctl=",radio);
     words(" bt_uart=",uart);
+    uint32_t wifiUI[8]{},btHost[8]{};
+    yoga_wifi_ui(wifiUI);
+    yoga_bt_host(btHost);
+    words(" wlan_ui=",wifiUI);
+    words(" bt_host=",btHost);
     words(" ykb_work=",keyWork);
     words(" ui_us=",response);
     uint64_t census = 0;

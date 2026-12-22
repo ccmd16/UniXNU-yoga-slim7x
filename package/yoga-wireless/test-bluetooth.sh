@@ -7,5 +7,6 @@ trap 'rm -f "$output"' EXIT
 "${CC:-clang}" -std=c11 -Wall -Wextra -Werror -O2 -I. \
     X1EGeniUart.c X1EQcaBt.c YogaBtH4.c test-bluetooth.c -o "$output"
 "$output"
+python3 -B ../../tests/yoga-bluetooth-host.py
 sh -n build-bluetool.sh
 python3 -B -c 'import plistlib; assert plistlib.load(open("org.unixnu.yoga.bluetool.plist", "rb"))["MachServices"] == {"com.apple.BlueTool":True}'

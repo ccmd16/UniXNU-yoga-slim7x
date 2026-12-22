@@ -20,13 +20,13 @@ with tempfile.TemporaryDirectory() as temp:
     for sub in ('cpp/pm4-a740', 'cpp/air-to-nir/include', 'schema/include'):
         shutil.copytree(source/sub, root/sub)
     for path in ('cpp/air-to-nir/src/air_to_nir_cabi.cpp', 'cpp/air-to-nir/src/ir3_pipeline.cpp',
-                 'cpp/air-to-nir/src/air_to_nir.cpp', 'schema/rust/src/resource.rs',
+                 'cpp/air-to-nir/src/air_to_nir.cpp', 'schema/resource_contract.schema', 'schema/rust/src/resource.rs',
                  'rust/native-metal-v2-ffi/src/lib.rs', 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm'):
         (root/path).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source/path, root/path)
     builder['patch_nativemetal_for_x185'](root)
     pm = root/'cpp/pm4-a740'
-    # Independently recreate the #142 emitter (24d15979 plus chip admission).
+    # Independently reconstruct 7b8620cb with only the X1-85 gen2 predicates.
     pristine = (source/'cpp/pm4-a740/src/emitter.cpp').read_text()
     old_id = 'limits.chip_id == NM_ADRENO740_CHIP_ID'
     assert pristine.count(old_id) == 10
@@ -382,23 +382,19 @@ int main(int argc, char **argv) {
     subprocess.run([*cxx, '-DNDEBUG', '-Werror', '-c', *sources], cwd=root, check=True)
     subprocess.run([*cxx, '-Icpp/pm4-a740/tests', '-c', check], cwd=root, check=True)
     common = [obj for obj in root.glob('*.o') if obj.name != 'emitter.o']
-    # Build #143 with its own pristine IbWriter header AND implementation.
-    # Do not mix object layouts between revisions or substitute #142's SYSMEM policy.
+    # Compare both IBs and routing against the pinned upstream emitter.
+    assert hashlib.sha256(pristine.encode()).hexdigest() == (
+        'b5b619f814b87c1d6e52b5f049f10d866363cb45afffbf30000e4cd0fcd498b8')
+    assert hashlib.sha256((pm/'src/ib_writer.cpp').read_bytes()).hexdigest() == (
+        '98be92cd0142e4be629f8b0637318f753974430e4babb0654e03d9feea964248')
     fixture = Path(__file__).with_name('yoga-metal-blit.cpp').resolve()
     blit = [*cxx, '-O0', '-Icpp/pm4-a740/tests', '-pthread', fixture]
     subprocess.run([*blit, *[p for p in root.glob('*.o') if p.name != 'check.o'],
-                    '-o', 'blit145'], cwd=root, check=True)
+                    '-o', 'blit_board'], cwd=root, check=True)
     old_pm = source/'cpp/pm4-a740'
-    # Freeze the shared emitter to the output of bd6880e8, so an unrelated
-    # emitter change cannot silently alter both sides of the comparison.
-    emitter = root/'emitter143.cpp'
-    shutil.copyfile(baseline, emitter)
-    runpy.run_path(str(Path(__file__).resolve().parents[1] / 'scripts/yoga_render_mode.py'))['patch_emitter'](emitter)
-    assert hashlib.sha256(emitter.read_text().encode()).hexdigest() == (
-        '6efc5d97b15f55f0a1b2667a69a8414d033787baa54f4f4c92bacd0d540cd831')
-    old_sources = [emitter if p == 'src/emitter.cpp' else old_pm/p for p in builder['PM4_SOURCES']]
+    old_sources = [baseline if p == 'src/emitter.cpp' else old_pm/p for p in builder['PM4_SOURCES']]
     subprocess.run([blit[0], '-I'+str(old_pm/'include'), *blit[1:],
-                    *old_sources, '-o', 'blit143'], cwd=root, check=True)
+                    *old_sources, '-o', 'blit_ref'], cwd=root, check=True)
     subprocess.run([*cxx, '-DNDEBUG', '-Werror', '-c', baseline], cwd=root, check=True)
     for emitter, exe in [('baseline.o', 'reference'), ('emitter.o', 'check')]:
         subprocess.run([*cxx, emitter, *common, '-pthread', '-o', exe], cwd=root, check=True)
@@ -417,7 +413,7 @@ int main(int argc, char **argv) {
 
     for controls in ({}, {'NATIVE_METAL_DISABLE_FAST_SYNC':'1'}, {'NATIVE_METAL_SPLIT_ALL_BARRIERS':'1'},
                      {'NATIVE_METAL_DISABLE_FAST_SUBMIT_END':'1'}):
-        before, after = blits('blit143', controls), blits('blit145', controls)
+        before, after = blits('blit_ref', controls), blits('blit_board', controls)
         assert len(before) == 12 and before.keys() == after.keys()
         targets = {k for k, (target, _, _) in before.items() if target == '1'}
         assert targets == {'43050c01-' + label for label in ('read', 'write', 'split', 'final', 'prior')}
@@ -425,7 +421,7 @@ int main(int argc, char **argv) {
             assert before[key] == after[key], (key, controls)
         if not controls:
             assert all(before[key][1] == '0' for key in targets)
-        print('PASS blit', controls or 'default', '5 targets and 7 controls match #143 including all IB tails')
+        print('PASS blit', controls or 'default', '5 targets and 7 controls match 7b8620cb including all IB tails')
 
     def routes(exe, controls):
         data = subprocess.check_output([*run[:-1], root/exe, '--routes'], cwd=root,
@@ -436,17 +432,12 @@ int main(int argc, char **argv) {
     for controls in ({}, {'NATIVE_METAL_DISABLE_FAST_SYNC':'1'}, {'NATIVE_METAL_SPLIT_ALL_BARRIERS':'1'}):
         old, new = routes('reference', controls), routes('check', controls)
         assert len(old) == 24 and old.keys() == new.keys()
-        for key in old:
-            chip, kind, explicit = key
-            if chip == '43050c01' and not explicit:
-                assert old[key][0] == 'G', (key, controls, old[key][0])
-                if kind in (0, 1, 6):  # plain, framebuffer fetch, fullscreen fetch
-                    assert new[key][0] == 'S' and new[key] == old[chip, kind, 1], (key, controls)
-                    continue
-            # Raster order, explicit GMEM, memoryless stencil, 4x MSAA,
-            # all A740/A750 inputs, and already-SYSMEM X1-85 passes.
-            assert new[key] == old[key], (key, controls)
-    print('PASS: 9 X1-85 GMEM to SYSMEM routes match explicit PM4, 63 controls match #142 word for word')
+        assert old == new, controls
+        for kind in range(7):
+            assert new['43050c01',kind,0] == new['43050a01',kind,0], (kind,controls)
+        assert new['43050c01',3,0][0]=='G'
+        assert all(new['43050c01',kind,1][0]=='S' for kind in (0,1,6))
+    print('PASS: 72 upstream route/PM4 comparisons including gen2 parity and A750 controls')
     for controls in ({}, {'NATIVE_METAL_DISABLE_FAST_SYNC':'1'}):
         subprocess.run(run, cwd=root, env={**env, **controls}, check=True)
     # Experimental split is deliberately separate. The original upstream

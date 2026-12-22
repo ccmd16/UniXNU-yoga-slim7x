@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Run the staged NativeMetal 24d15979 deferred sampler methods on host Objective-C++."""
+"""Run the staged NativeMetal 7b8620cb deferred sampler methods on host Objective-C++."""
 from pathlib import Path
 import re
 import runpy

@@ -43,7 +43,9 @@ static Plane upstream(Surface *iosurface, void *surfBase, size_t allocSize, size
     auto *planeBase = iosurface->start[plane];
     auto bpr = iosurface->stride[plane];
     auto planeHeight = iosurface->rows[plane];
+    size_t planeWidth = 0;
 #include "upstream-fallback.inc"
+    assert(planeWidth==iosurface->width);
     return {planeBase, bpr, planeHeight, allocSize};
 }
 
@@ -66,7 +68,9 @@ static bool viaLockedImport(Surface *iosurface, void *surfBase, size_t allocSize
     if constexpr (sliced) {
 #include "slice.inc"
     } else {
+        size_t planeWidth=0;
 #include "primary.inc"
+        assert(planeWidth==iosurface->width);
     }
     IOSurfaceUnlock(iosurface, kIOSurfaceLockReadOnly, nullptr);
     out = {planeBase, bpr, planeHeight, nextPlaneRel};
