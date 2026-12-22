@@ -333,7 +333,7 @@ def main():
     if ath != upstream / 'build/ath12k/src':
         raise ValueError('Wrong Ath12k source folder')
     wlan = upstream / 'build/yoga-radio'
-    bsd_sources.add('X1EBtTty.c')
+    bsd_sources.update(('X1EBtTty.c', 'X1EQcaBt.c', 'YogaBtH4.c'))
     reference = Path(os.environ['YOGA_STORAGE_REFERENCE']) / 'package'
     includes += ['-I', str(adapted), '-I', str(yoga), '-I', str(ROOT / 'drivers/RamBlock')]
     sources = [base, adapted / 'NativeUfs.cpp', adapted / 'NativeRamBlock.cpp',
@@ -356,6 +356,18 @@ def main():
                             '-Wno-unused-but-set-variable','-Wno-unused-const-variable'])
         if source in (base, adapted / 'NativeUfs.cpp'):
 ''')
+    # Compile independent units before failing so CI can report all API
+    # errors together. Never archive partial or stale objects.
+    script = replace(script, "    objects, inputs = [], {}",
+                     "    objects, inputs, failures = [], {}, []")
+    script = replace(script, "            raise SystemExit(result.stdout[-6000:])",
+                     "            failures.append(source.name)\n"
+                     "            print(result.stdout, flush=True)\n"
+                     "            continue")
+    script = replace(script, "    if latency:\n        for name in (",
+                     "    if failures:\n"
+                     "        raise SystemExit('Rejected driver sources: ' + ', '.join(failures))\n"
+                     "    if latency:\n        for name in (")
     script = replace(script, '    archive = out / \'libShengSourceStorage.a\'',
                      '''    radio_obj = upstream / 'build/ath12k/obj'
     units = [Path(p) for p in json.loads((radio_obj / 'objects.json').read_bytes())]

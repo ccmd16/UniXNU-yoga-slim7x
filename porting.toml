@@ -359,7 +359,7 @@ inputs = ["Yoga right-side USB 1 SS2, the 26C5035r IPSW System and cryptex volum
 configuration = ["Use the right xHCI controller with 512-byte logical USB sectors, the verified System and cryptex windows, and a packed APFS Data seed held in RAM."]
 procedure = ["Build and verify the root windows, confirm the physical external USB sector ranges, and publish the System and Data devices from the native USB transport."]
 findings = [
-  "Keep SS1 and SS2 untouched. Wireless firmware uses only the owner addon, with no new storage service. SS0 readback failed in #145 and the dock was not exercised.",
+  "Compile the Bluetooth loader with BSD types in the storage archive and collect errors before archiving. Keep SS1 and SS2 untouched. Wireless firmware uses only the owner addon, with no new storage service. SS0 readback failed in #145 and the dock was not exercised.",
   "Keep SS1 and SS2 intact. SS0 uses its own rings and an inherited direct stream or a dedicated non-CB4 translation bank. Never change a shared mask or issue global TLB invalidation.",
   "Keep the writer capacity and USB extents unchanged. Add short numeric tuples for per-flip costs and IRQ-sampled GPU power diagnostics. The maximum-field and omission fixtures exercise both.",
   "Run #141 CRC passed at seq 3658. The conditional four-word CB4 diagnostic fits the current writer and adds no external extent, storage policy or boot argument.",
@@ -773,7 +773,7 @@ inputs = ["Qualcomm WCN7850 Wi-Fi 7 (17cb:1107) and Bluetooth."]
 configuration = ["WCN7850 PCIe4 and GENI UART14 over the Yoga USB-root profile."]
 procedure = ["Bring up X1E PCIe + SMMU, then integrate Ath12kWifi and QcaBluetooth."]
 findings = [
-  "Pin Ath12kWifi 61c3fac and the c0d3d987 X1E overlay, PCIe4 and en0 infrastructure adapter. Connect the WPA service to the privileged native control endpoint. Use the GENI UART14 FIFO and QCA loader with the QcaBluetooth bootstrap protocol and H4 TTY. No AWDL or NVMe.",
+  "Use BSD compile records for the QCA loader, H4 and TTY to avoid the libsa types conflict. Pin Ath12kWifi 61c3fac and the c0d3d987 X1E overlay, PCIe4 and en0 infrastructure adapter. Connect the WPA service to the privileged native control endpoint. Use the GENI UART14 FIFO and QCA loader with the QcaBluetooth bootstrap protocol and H4 TTY. No AWDL or NVMe.",
   "Check 83ED WCN7850 PCI identity and address bounds against the real Ath12kWifi nw_pci.c interface. Host PCI snapshots show 128-byte MRRS at 61c3fac and 512 at a1f9737. PCI ownership, DMA translation, MSI, firmware and association still need hardware validation.",
   "The QCA UART clock plan is an offline arithmetic check only. No controller access, power transition or Bluetooth attachment.","Upstream UniXNU already ships Ath12kWifi and QcaBluetooth for WCN7850."]
 completion = ["Native macOS Wi-Fi 7 and Bluetooth working."]
@@ -804,7 +804,7 @@ inputs = ["Qualcomm PMIC / ADSP GLINK battery and thermal telemetry."]
 configuration = ["CPU observability only. Temporary CX voting does not establish GPU ownership."]
 procedure = ["Integrate battery telemetry and CPU DVFS/thermal limits."]
 findings = [
-  "Owner confirmed #145 battery and power-off. Keep the 30 s watchdog. Apply per-cluster thermal caps to CPU requests independently from GPU DCVS and preserve the shared WLAN rail.",
+  "Owner confirmed #145 battery and power-off. Keep the 30 s watchdog. Build the QCA loader with the BSD header set. Apply per-cluster thermal caps to CPU requests independently from GPU DCVS and preserve the shared WLAN rail.",
   "Run #144 reported Measurement 13 without a field. Separate optional telemetry from charge state, retry bad replies and record braw rejection codes. No charging control. Root PM returned in 11286 us before the platform restart timeout.",
   "A sleep/wake during either of the two initial DP3 clock measurement intervals now restarts the ownership check and calibration.",
   "Panel sleep and wake are serialized with address restoration and retirement. Wake does not recycle a buffer still referenced by either plane.",
@@ -1010,7 +1010,7 @@ inputs = ["UniXNU Format 2 packaging and macos-26 GitHub Actions CI."]
 configuration = ["stage1-kernel.yml validates the porting record, signs and validates the pinned IPSW windows, prelinks the native EL1 4 KiB kernel, and packages it with the EFI loaders, verified policy bundle and Data seed."]
 procedure = ["Run stage1-kernel.yml and porting-record.yml on every push to main."]
 findings = [
-  "Compile and check 128 Ath12k units separately. Bind Ethernet and display slots against the pinned 26C5035r profile. Verify signed wireless helpers and the original three TrustCache modules before local firmware staging.",
+  "Reject the whole archive on any driver failure and print all translation unit errors. Compile and check 128 Ath12k units separately. Bind Ethernet and display slots against the pinned 26C5035r profile. Verify signed wireless helpers and the original three TrustCache modules before local firmware staging.",
   "Require the SS0 detail and battery raw hooks in linked receipts. Exercise the PSCI fixture and reject stale #144 PM4 writer code in reused build trees.",
   "Include the dedicated SS0 and battery units. Bind the inherited display property handler from the signed override slot in the pinned 26C5035r profile. Validate strong peripheral symbols and exercise the new host suites on macOS.",
   "Include the new X1-85 render-pass adapter in the build cache key. Keep the -yib2 AIR key for unchanged shader code. Preserve staged 1000-byte boot arguments with the external extent suffix.",

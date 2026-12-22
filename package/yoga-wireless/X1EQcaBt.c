@@ -6,11 +6,9 @@
 #include <string.h>
 
 #ifdef KERNEL
-#include <libkern/libkern.h>
 #include <sys/errno.h>
 #else
 #include <errno.h>
-#include <stdio.h>
 #endif
 
 // H4 packet indicators
@@ -55,7 +53,7 @@
 
 static inline uint16_t get_le16(const uint8_t *p)
 {
-    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+    return (uint16_t)(p[0] | ((uint16_t)p[1] << 8));
 }
 
 static inline uint32_t get_le32(const uint8_t *p)
