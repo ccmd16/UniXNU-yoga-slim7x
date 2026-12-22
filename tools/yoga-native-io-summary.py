@@ -59,7 +59,7 @@ SIZES = {
     "ykb_recheck": (16, 16, 16, 8, 8), "ykb_cancel_stage": (16,)*3, "ykb_tail": (16,),
     "ykb_arm": (8, 8, 16, 16, 16),
     "ykb_lat": (16,)*4, "fb_blin": (32,)*6, "gpu_opp": (32,)*11,
-    "wlan_ui": (32,)*8, "bt_host": (32,)*8,
+    "wlan_ui": (32,)*8, "wlan_path": (32,)*4, "gpu_flow": (32,)*7, "bt_host": (32,)*8,
     "ykb_work": (32,)*8, "ui_us": (32,)*12, "wlan_ctl": (32,)*5, "bt_uart": (32,)*5,
     "cpu_opp": (32,)*10, "wlan": (32,)*10, "bt": (32,)*6,
     "ykb_tlmm": (32, 32, 16, 16), "ykb_led": (16,)*4,
@@ -363,7 +363,7 @@ def display(row):
 
 
 def gpu(row):
-    if not any(k in row for k in ("gpu_reg", "gpu_addon", "gpu_power", "gpu_plugin", "gpu_dcvs", "gpu_tm")):
+    if not any(k in row for k in ("gpu_reg", "gpu_addon", "gpu_power", "gpu_plugin", "gpu_flow", "gpu_dcvs", "gpu_tm")):
         return None
     reg = named(row.get("gpu_reg"), "bringup_stage bringup_status service_state accelerator_stage "
                                     "accelerator_status family_status accelerator_state")
@@ -407,6 +407,8 @@ def gpu(row):
             tm["age_ms"] = None
     return dict(registration=reg, addon=addon, plugin=plugin, hardware=hardware, fences=fences, tm=tm,
                 ack_ms=named(row.get("gpu_opp"),"300 390 550 687 744 800 925 1000 1100 1175 1250"),
+                flow=named(row.get("gpu_flow"), "manifest_ok manifest_failed async_retire direct_notify "
+                            "ws_sysmem ws_draw_clear fragment_wide_geometry"),
                 dcvs=named(row.get("gpu_dcvs"),"flags busy_pct peak_dC cap_khz peak_ack_khz changes failures"),
                 power=named(row.get("gpu_power"), "ack_gx_khz ack_peak_kBps cp_cycles_lo sample_us_lo"),
                 selftest=named(row.get("gpu_selftest"), "stage status fence"),
@@ -635,6 +637,10 @@ def platform_state(row):
             ctl[name]=value-1 if value else None
         ctl["queue_errno"]=ctl["status"]>>24
         wifi["station"]=ctl
+    if wifi and "wlan_path" in row:
+        path=named(row["wlan_path"],"power_off power_on caps_reads scan_status")
+        path["scan_errno"]=path["scan_status"]-1 if path["scan_status"] else None
+        wifi["path"]=path
     if wifi and "wlan_ui" in row:
         ui=named(row["wlan_ui"],"ioctls clients scan_sets result_reads records expired events join")
         def rc(word,shift):

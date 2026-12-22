@@ -70,6 +70,9 @@ def main():
                 [*PY, "tests/yoga-metal-abi.py", metal, core/"drivers/Adreno740"],
                 [*PY, "tests/yoga-sampler-lod.py", metal],
                 [*PY, "tests/yoga-import-views.py", metal],
+                [*PY, "tests/yoga-submit-flow.py", metal, core, kits],
+                [*PY, "tests/yoga-render-fix.py", metal],
+                [*PY, "tests/yoga-compositor-clear.py", metal],
                 [*PY, "tests/yoga-metal-heap.py", metal],
                 [*PY, "tests/yoga-pm4-sysmem.py", metal]],
             "board": [

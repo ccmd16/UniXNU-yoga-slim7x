@@ -42,9 +42,9 @@ static unsigned missing(unsigned live,unsigned step,unsigned extent) {
     return holes;
 }
 using io_service_t=unsigned;
-static unsigned seen=0;
+static uint64_t seen=0;
 static void yoga_plugin_progress(io_service_t port,uint32_t marker){
-    const auto bit=1u<<(marker-1u);
+    const auto bit=1ULL<<(marker-1u);
     assert(port==77 && !(seen&bit));seen|=bit;
 }
 #include "progress.inc"
@@ -56,7 +56,7 @@ static bool macApple4(NMV2DeviceState *self,bool sWsApple4){
 static void testApple4(){
     NMV2DeviceState yoga{77,NM_ADRENO_X185_CHIP_ID}, a740{77,NM_ADRENO740_CHIP_ID},
                     a750{77,NM_ADRENO750_CHIP_ID}, noPort{0,NM_ADRENO_X185_CHIP_ID};
-    const unsigned prior=seen, reported=1u<<(5-1);
+    const uint64_t prior=seen, reported=1u<<(5-1);
     assert(!macApple4(&yoga,false) && macApple4(nullptr,true));
     assert(macApple4(&noPort,true) && seen==prior);
     for(int i=0;i<3;++i) assert(macApple4(&yoga,true));
@@ -89,7 +89,7 @@ static void airResult(bool primary, bool fallback, bool success, bool haveKey, b
 #undef TARGET_OS_OSX
 }
 static void testAir() {
-    unsigned want=seen;
+    uint64_t want=seen;
     airResult(true,false,true,true,true,2,"WindowServerHelper");
     airResult(false,true,true,true,false,2,"backboardd");
     airResult(false,false,true,true,true,2,"WindowServer",NM_ADRENO740_CHIP_ID);
@@ -119,6 +119,8 @@ static void testAir() {
     assert(seen==(want|(1u<<25)|(1u<<31)));
     puts("PASS WindowServer AIR cache results and single-flight clone marker");
 }
+static bool directSeen=false;
+static bool nm_pm4_x185_direct_pass_seen(){return directSeen;}
 static bool aliasSeen=false, lodSeen=false;
 static bool yoga_pm4_heap_alias_seen(){return aliasSeen;}
 static bool yoga_deferred_lod_seen(){return lodSeen;}
@@ -133,7 +135,7 @@ static void passReport(const NmPm4PassEmitStats &ps, const char *process="Window
 #undef TARGET_OS_OSX
 }
 static void testPassReport() {
-    const unsigned prior=seen;
+    const uint64_t prior=seen;
     passReport({0,0,42}); // a high-tile routing decision alone proves nothing
     passReport({1,1,0},"WindowServerHelper");
     passReport({1,1,0},"backboardd");
@@ -151,7 +153,14 @@ static void testPassReport() {
     passReport({});
     passReport({});
     assert(seen==(prior|(1u<<20)|(1u<<21)|(1u<<23)|(1u<<24)));
-    puts("PASS WindowServer PM4 encoded markers 21/22/24/25, ignores demotions and duplicate observations");
+    const uint64_t low=seen;
+    directSeen=true;
+    passReport({},"other");
+    assert(seen==low);
+    passReport({});
+    passReport({});
+    assert(seen==(low|(1ULL<<34)));
+    puts("PASS WindowServer PM4 markers 21/22/24/25/35, ignores demotions and duplicate observations");
 }
 static bool nm_v2_is_window_server_proc(){return ws;}
 static void dispatch(unsigned llx,unsigned lly,bool rewritten,const char *name) {

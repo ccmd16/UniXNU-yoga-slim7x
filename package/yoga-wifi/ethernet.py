@@ -54,10 +54,9 @@ def generate(root, output):
                 return EPERM;
 """,
         take((509, 514)), "        if (!handler) return kIOReturnBadArgument;\n",
-        # IOTimeSync publishes en0 before WCN7850. A type-0 listener can
-        # remain open across attachment. request() still resolves the live
-        # handler on each call and returns NotReady while it is absent.
-        take((515, 516), (519, 523), (525, 533), (537, 549), (561, 571)),
+        # IOTimeSync needs en0 before the radio is ready. Advertise a
+        # type-0 connection only after the Apple80211 handlers are usable.
+        take((515, 523), (525, 533), (537, 549), (561, 571)),
         "    IOEthernetAddress fAddress{}, fPendingAddress{};\n    bool fAddressPending = false;\n",
         take((574, 577), (579, 583), (589, 589), (594, 603), (605, 622),
              (624, 624), (626, 627), (629, 630)), "}\n",
@@ -98,6 +97,13 @@ def generate(root, output):
         ("fIsAwdl ? gAwdlKernelRequest : gWifiKernelRequest", "gWifiKernelRequest"),
         ("fIsAwdl ? gAwdlRequest : gWifiRequest", "gWifiRequest"),
         ("!fIsAwdl && name", "name"),
+        # The caller's output capacity can exceed its input. Never turn
+        # zero-filled padding into an instruction to switch off the radio.
+        ("if ((set || code == X1E_SIOCGA80211) && length <= dataMax && sent <= dataMax) {",
+         """int32_t type;
+            memcpy(&type, input + requestAt + 16, sizeof type);
+            const bool shortPower = set && type == 19 && sent < 3 * sizeof(uint32_t);
+            if (!shortPower && (set || code == X1E_SIOCGA80211) && length <= dataMax && sent <= dataMax) {"""),
         ("bool on = up != nullptr;", """if (up && self->fAddressPending)
         gatedAddress(self, self->fPendingAddress.bytes, nullptr, nullptr, nullptr);
     bool on = up != nullptr && self->fEnabled && !self->fAddressPending;"""),

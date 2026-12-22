@@ -132,7 +132,7 @@ static NmAirInlineSamplerInfo sampler(unsigned s,unsigned t,unsigned border,unsi
                   (lo<<24) | (hi<<40) | (uint64_t(border)<<56));
 }
 static NmAirCompiledShader cacheRoundTrip() {
-    assert(std::string_view(nm_air_compiler_revision()).ends_with("-yib5"));
+    assert(std::string_view(nm_air_compiler_revision()).ends_with("-yib6"));
     uint8_t sample[16]={42}; // synthetic payload, never submitted
     NmAirCompileRequest request{};
     request.function_name="rounded";
@@ -177,7 +177,7 @@ static NmAirCompiledShader cacheRoundTrip() {
     });
     for(auto &t:workers)t.join();
     assert(is.address_s==0);
-    puts("PASS real AIR yib5 cache miss/store/hit and 64 concurrent #96 deep clones with private reflection");
+    puts("PASS real AIR yib6 cache miss/store/hit and 64 concurrent #96 deep clones with private reflection");
     return loaded;
 }
 
@@ -217,10 +217,10 @@ static uint32_t packedBlend(Blend state){
 }
 
 using io_service_t=unsigned;
-static unsigned seen;
+static uint64_t seen;
 static void yoga_plugin_progress(io_service_t port,unsigned m){
-    assert(port==42 && m>=27 && m<=31 && !(seen & (1u<<(m-1))));
-    seen|=1u<<(m-1);
+    assert(port==42 && ((m>=27 && m<=31) || m==37) && !(seen & (1ULL<<(m-1))));
+    seen|=1ULL<<(m-1);
 }
 #include "progress.inc"
 struct Pipeline { unsigned _fsInlineSamplerCount; Slot _fsInlineSamplers[2]; };
@@ -267,8 +267,18 @@ static void testPublication() {
     publish(&pso,shader,straight);
     assert(seen==(15u<<26));
     for(int i=0;i<3;++i) assert(publish(&pso,shader,blend())==&pso && seen==(31u<<26));
+    shader.reflection.flags=NM_AIR_REFL_YOGA_SLICE;
+    shader.reflection.stage=NM_AIR_STAGE_COMPUTE;
+    publish(&control,shader,straight);
+    shader.reflection.flags=NM_AIR_REFL_YOGA_FS_NORM;
+    shader.reflection.stage=NM_AIR_STAGE_FRAGMENT;
+    publish(&control,shader,straight,NM_AIR_CHIP_ADRENO_740);
+    publish(&control,shader,straight,yoga,"WindowServerHelper");
+    assert(seen==(31u<<26));
+    for(int i=0;i<3;++i) publish(&control,shader,straight);
+    assert(seen==((31u<<26)|(1ULL<<36)));
     nm_air_shader_free(&shader);
-    puts("PASS published X1-85 WindowServer pipeline markers 27-31, cold controls and deduplication");
+    puts("PASS published X1-85 WindowServer pipeline markers 27-31/37, compute isolation and deduplication");
 }
 
 static void testPixels(){

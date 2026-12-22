@@ -180,7 +180,7 @@ def exercise_imageblock(root, patched, upstream):
         (root/(name+'-txf.inc')).write_text(text[begin:end])
     first = ir.index('static bool yoga_keep_txf_add(')
     (root/'txf.inc').write_text(ir[first:ir.index('\n}',first)+2])
-    assert 'sRev + "-yib5"' in (root/air/'air_to_nir_cabi.cpp').read_text()
+    assert 'sRev + "-yib6"' in (root/air/'air_to_nir_cabi.cpp').read_text()
     assert 'put_lstr(buf, nm_air_compiler_revision());' in (source/air/'air_cache.cpp').read_text()
     assert 'fn->_shaderFlags |= 1u << 9;' in patched
     assert 'dpWords[5] = (uint32_t)nonUniformThreads.height;' in patched
@@ -261,9 +261,9 @@ def check_patches(root):
     assert (root/objc).read_text() == patched
     assert (root/'cpp/air-to-nir/src/ir3_pipeline.cpp').read_bytes() == compiler
     assert cabi.read_bytes() == revision
-    # An incremental build cannot use a pre-#153 compiler key.
-    for old in (b'-yib1', b'-yib2', b'-yib3', b'-yib4'):
-        cabi.write_bytes(revision.replace(b'-yib5', old))
+    # An incremental build cannot use a pre-#154 compiler key.
+    for old in (b'-yib1', b'-yib2', b'-yib3', b'-yib4', b'-yib5'):
+        cabi.write_bytes(revision.replace(b'-yib6', old))
         patch(root)
         assert (root/objc).read_text() == patched and cabi.read_bytes() == revision
         assert all(p.read_bytes() == data for p, data in lowering.items())

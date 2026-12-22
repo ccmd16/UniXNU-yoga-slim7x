@@ -138,7 +138,7 @@ int main(){
     IOEthernetAddress a{};
     assert(!net.getHardwareAddress(&a) && a.bytes[0]==2);
     IOUserClient *client=nullptr;
-    assert(!net.iface->newUserClient(nullptr,nullptr,0,&client));
+    assert(net.iface->newUserClient(nullptr,nullptr,0,&client)==kIOReturnNotReady && !client);
     IOExternalMethodArguments early{};
     std::vector<uint8_t> raw(0x3c30);
     uint32_t cmd=X1E_SIOCGA80211, word=4, result=0;
@@ -146,7 +146,6 @@ int main(){
     early.structureInput=raw.data();early.structureInputSize=raw.size();
     early.structureOutput=&result;early.structureOutputSize=4;
     auto query=[&](){return client->externalMethod(0,&early,nullptr,nullptr,nullptr);};
-    assert(query()==kIOReturnNotReady && !result);
     assert(net.iface->performCommand(&net,cmd,nullptr,&result)==ENXIO);
     net.outputPacket(new Packet,nullptr);assert(freed==1);
     OSSymbol fn;
@@ -155,8 +154,19 @@ int main(){
     assert(attach()==kIOReturnBadArgument);
     ops.output=[](mbuf_t p){if(!p->size)return EBUSY;delete p;++sent;return 0;};
     ops.request=[](unsigned long,void *){return 0;};
-    ops.kernelRequest=[](unsigned long,void *,void *p,uint32_t n){assert(n==4);memset(p,42,4);return 0;};
+    ops.kernelRequest=[](unsigned long code,void *header,void *p,uint32_t n){
+        if(n==0x8e8) {
+            x1e_apple80211req_wire r;
+            memcpy(&r,header,sizeof r);
+            assert(code==X1E_SIOCGA80211 && r.req_type==11 && r.req_len==n);
+            memset(p,0x5a,n);
+            return 0;
+        }
+        if(n==24) { assert(static_cast<uint32_t *>(p)[2]==1); return 0; }
+        assert(n==4);memset(p,42,4);return 0;
+    };
     assert(!attach() && !net.link);
+    assert(!net.iface->newUserClient(nullptr,nullptr,0,&client));
     assert(!query() && result==0x2a2a2a2au);
     cmd=X1E_SIOCSA80211;memcpy(raw.data(),&cmd,4);
     assert(query()==kIOReturnNotPrivileged);
@@ -186,7 +196,26 @@ int main(){
             uint32_t code=X1E_SIOCGA80211,len=4;
             memcpy(input.data(),&code,4);memcpy(input.data()+n-16,&len,4);
             assert(!call(0) && rx[0]==42 && !in.ready);
+            uint32_t type=11, written=8, power=1;
+            len=0; // GET 11 can supply the full record size via the output descriptor.
+            memcpy(input.data()+n-24,&type,4);memcpy(input.data()+n-16,&len,4);
+            std::vector<uint8_t> reply(0x8e8+1);
+            IOMemoryDescriptor out{reply.data(),reply.size()-1};
+            args.structureOutputDescriptor=&out;
+            args.structureOutputDescriptorSize=out.size;
+            assert(!call(6) && !out.ready && !in.ready && args.structureOutputDescriptorSize==0x8e8);
+            assert(reply[0]==0x5a && reply[0x8e7]==0x5a && !reply[0x8e8]);
+            args.structureOutputDescriptor=nullptr;
+            type=0;len=4;
+            memcpy(input.data()+n-24,&type,4);memcpy(input.data()+n-16,&len,4);
             code=X1E_SIOCSA80211;memcpy(input.data(),&code,4);
+            assert(call(6)==(admin?kIOReturnSuccess:kIOReturnNotPrivileged));
+            type=19;len=24;
+            memcpy(input.data()+n-24,&type,4);memcpy(input.data()+n-16,&len,4);
+            memcpy(input.data()+4,&written,4);
+            assert(call(6)==kIOReturnBadArgument);
+            written=12;
+            memcpy(input.data()+4,&written,4);memcpy(input.data()+16,&power,4);
             assert(call(6)==(admin?kIOReturnSuccess:kIOReturnNotPrivileged));
             assert(call(2)==kIOReturnUnsupported);
             --in.size;assert(call(0)==kIOReturnBadArgument);

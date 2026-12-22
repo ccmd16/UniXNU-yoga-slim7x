@@ -91,7 +91,8 @@ def exercise(work):
     plist = wpa['job']()
     job = plistlib.loads(plist)
     assert job['ProgramArguments'] == ['/' + wifi, '-Dsheng', '-ien0', '-c/' + wpa['CONFIG'], '-s', '-q']
-    assert job['UserName'] == 'root' and job['RunAtLoad'] and job['ThrottleInterval'] >= 10
+    assert job['UserName'] == 'root' and job['RunAtLoad'] and job['KeepAlive']
+    assert job['ThrottleInterval'] == 5 and job['ProcessType'] == 'Interactive' and job['Umask'] == 0o077
     assert 'MachServices' not in job and not job['Label'].startswith('com.apple.')
     assert wpa['JOB'] == 'Library/LaunchDaemons/' + job['Label'] + '.plist'
     assert bt == 'Wireless/BlueTool'

@@ -4,6 +4,7 @@
 #include "X1EWifi.cpp"
 #include "WifiScanResult.h"
 extern "C" void yoga_wifi_ui(uint32_t *);
+extern "C" void yoga_wifi_path(uint32_t *);
 
 struct nw_wifi_stats nw_wifi_stats;
 static nw_wifi_status state;
@@ -67,7 +68,11 @@ void *IOMallocData(size_t n) { return calloc(1,n); }
 void IOFreeData(void *p, size_t) { free(p); }
 uint64_t mach_continuous_time() { return nowMs*1000000; }
 void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns=t; }
-int copyin(user_addr_t, void *, size_t) { abort(); }
+int copyin(user_addr_t addr, void *p, size_t n) {
+    if (!addr) return EFAULT;
+    memcpy(p,(const void *)addr,n);
+    return 0;
+}
 int copyout(const void *p, user_addr_t addr, size_t n) {
     if (!copyError) memcpy((void *)addr,p,n);
     return copyError;
@@ -130,8 +135,64 @@ static unsigned power(int set=-1, unsigned len=24) {
 static int request(bool set, int type, void *p, uint32_t n, bool ioctl=false) {
     struct { char name[16]; int32_t type,val; uint32_t len,kernel; uint64_t data; } r{};
     r.type=type; r.len=n; r.data=(uintptr_t)p; r.kernel=1;
-    if (ioctl) return x1e_a80211_ioctl(X1E_SIOCGA80211,&r);
+    if (ioctl) return x1e_a80211_ioctl(set ? X1E_SIOCSA80211 : X1E_SIOCGA80211,&r);
     return x1e_a80211_kernel(set ? X1E_SIOCSA80211 : X1E_SIOCGA80211,&r,p,n);
+}
+
+// Run 153 had ctl 7 -> 2 -> 10 before any UI scan. The station was
+// enabled once, SET 19 disabled it, then the control owner sent INFO.
+// Exercise both entry paths without assuming who changed the power.
+static void startup() {
+    x1e_a80211_init();
+    gEth.link=[](int up){ assert(!up); };
+    state.state=NW_STA_IDLE; state.channels=4; nw_wifi_stats.stage=4;
+    step(1); pending=false;
+    step(23376);
+    assert(detail[0]==7 && available==1 && !probes && power()==1);
+    uint32_t cache[0x214/4]{};
+    cache[0x34/4]=cache[0x200/4]=3;
+    sheng_wifi_scan_result result{};
+    assert(!request(true,10,cache,sizeof cache) && !request(true,86,cache,sizeof cache));
+    assert(!air && !events && !deferred && request(false,11,&result,sizeof result)==EIO);
+    power(0); pending=false; step(33396);
+    assert(detail[0]==2 && !power() && disables==1);
+    uint8_t caps[23]{};
+    assert(!request(false,12,caps,sizeof caps,true) && available==2);
+    assert(!request(false,12,caps,sizeof caps) && available==2 && (caps[5]&64));
+    sockaddr_ctl address{1};
+    void *client;
+    assert(!controlConnect(nullptr,&address,&client) && !wire(NW_CONTROL_INFO));
+    step(63449); step(93491); step(129553); step(220000);
+    assert(detail[0]==10 && detail[1]==1 && detail[3]==1 && !probes && available==3);
+    uint32_t path[4]; yoga_wifi_path(path);
+    assert(path[0]==1 && path[1]==0 && path[2]==2 && path[3]==1);
+    uint32_t on[6]={1,1,1};
+    assert(!request(true,19,on,sizeof on,true));
+    step(220010);
+    assert(enables==2 && pending && !power());
+    power(1); // duplicate command while an actual enable is in flight
+    pending=false; step(220020);
+    assert(enables==2 && detail[0]==15 && probes==1 && power()==1);
+    assert(!wire(NW_CONTROL_SCAN_STARTED));
+    uint32_t scan[0x214/4]{};
+    scan[0x44/4]=1; scan[0x4c/4]=1; scan[0x50/4]=8;
+    assert(!request(true,10,scan,sizeof scan,true));
+    evScanDone(); step(232100); // 12 s timeout, no BSS lease
+    assert(events==1 && request(false,11,&result,sizeof result)==EIO);
+    evScanDone(); step(232110);
+    assert(events==1 && probes==1);
+    assert(!request(true,10,scan,sizeof scan));
+    ++nw_wifi_stats.scans; evScanDone();
+    step(232200); // ack waits for matching, delivered SCAN_DONE
+    assert(events==1);
+    heldCount=1; held[0].freq_mhz=2412; held[0].ssid_len=1;
+    assert(!wire(NW_CONTROL_SCAN_DONE));
+    step(232220);
+    assert(events==2 && detail[0]==47 && !request(false,11,&result,sizeof result));
+    assert(result.ch.channel==1 && request(false,11,&result,sizeof result)==EIO);
+    yoga_wifi_path(path);
+    assert(path[0]==1 && path[1]==2 && path[2]==2 && path[3]==1);
+    assert(!controlDisconnect(nullptr,1,client));
 }
 
 static void menu() {
@@ -180,12 +241,12 @@ static void menu() {
     uint32_t req[0x214/4]{};
     req[0x34/4]=req[0x200/4]=3;
     assert(!request(true,10,req,sizeof req) && !request(true,86,req,sizeof req));
-    assert(!air && events==1); deliver();
-    assert(events==2 && !request(false,11,&record,sizeof record) && record.ssid[0]==2);
+    assert(!air && events==1 && !deferred);
+    assert(!request(false,11,&record,sizeof record) && record.ssid[0]==2);
     step(57999); assert(probes==1);
     step(58000); assert(probes==2 && detail[0]==47);
     assert(!wire(NW_CONTROL_SCAN_STARTED) && !wire(NW_CONTROL_SCAN_DONE,NW_CONTROL_DRIVER_FAILED));
-    step(59000); assert(events==2 && detail[0]==47);
+    step(59000); assert(events==1 && detail[0]==47);
     step(83000); assert(detail[0]==15 && request(false,11,&record,sizeof record)==EIO);
     req[0x34/4]=0; req[0x44/4]=1; req[0x4c/4]=1; req[0x50/4]=8;
     assert(request(true,10,req,16)==EINVAL && request(true,86,req,16)==EINVAL);
@@ -193,7 +254,7 @@ static void menu() {
     assert(!wire(NW_CONTROL_SCAN_STARTED) && !wire(NW_CONTROL_SCAN_DONE));
     eventError=ENOBUFS;
     step(84000); yoga_wifi_ui(ui);
-    assert(events==3 && ((ui[6]>>8)&255)==ENOBUFS+1 && (ui[6]>>24)==2);
+    assert(events==2 && ((ui[6]>>8)&255)==ENOBUFS+1 && (ui[6]>>24)==1);
     eventError=0;
     uint32_t join[656/4]{1};
     assert(request(true,20,join,64)==EINVAL && !joins);
@@ -232,6 +293,8 @@ static void menu() {
         assert(request(false,11,&record,sizeof record)==EIO);
         step(t+35000); assert(probes==5+i);
     }
+    req[0x200/4]=0;
+    state.state=NW_STA_AUTH;
     assert(!request(true,86,req,sizeof req) && deferred);
     assert(!controlDisconnect(nullptr,1,client));
     deliver(); assert(events==prior+6 && request(true,86,req,sizeof req)==ENXIO);
@@ -244,6 +307,7 @@ int main(int argc, char **) {
     IOLock lock;
     gControlLock=&lock;
     gEthAttached=true;
+    if (argc==3) { startup(); return 0; }
     if (argc>1) { menu(); return 0; }
     gEth.link=[](int up){assert(!up);};
     step(0);
@@ -258,16 +322,16 @@ int main(int argc, char **) {
     assert(enables==1 && !power());
     step(1020); assert(enables==2 && !power());
     pending=false; step(1021);
-    assert(power() && powerEvents==1 && !probes && !available);
+    assert(power() && powerEvents==1 && !probes && available==1);
     sockaddr_ctl address{1};
     void *client;
     assert(!controlConnect(nullptr,&address,&client));
     assert(!wire(NW_CONTROL_INFO,NW_CONTROL_NOT_READY));
-    step(1100); assert(!probes && !available && detail[3]==4);
+    step(1100); assert(!probes && available==1 && detail[3]==4);
     sendError=ENOBUFS; assert(wire(NW_CONTROL_INFO)==NW_CONTROL_SEND_AGAIN);
-    step(1200); assert(!probes && !available);
+    step(1200); assert(!probes && available==1);
     sendError=0; assert(!wire(NW_CONTROL_INFO));
-    step(1300); assert(probes==1 && available==1 && counts[0]==5 && detail[2]==0);
+    step(1300); assert(probes==1 && available==2 && counts[0]==5 && detail[2]==0);
     assert(!wire(NW_CONTROL_SCAN_REQUEST) && !wire(NW_CONTROL_SCAN,NW_CONTROL_BUSY));
     step(21299); assert(probes==1 && detail[2]==1 && detail[3]==0x301);
     step(21300); assert(probes==2 && counts[0]==5);

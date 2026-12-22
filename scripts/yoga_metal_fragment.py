@@ -48,6 +48,9 @@ def patch(nm: Path):
             const auto port = st->_acceleratorPort;
             if (fsFn->_hasAirCompiled && (fsFn->_airCompiled.reflection.flags & NM_AIR_REFL_YOGA_FINE_FS))
                 yoga_ws_once(port, 27u);
+            if (fsFn->_hasAirCompiled && fsFn->_airCompiled.reflection.stage == NM_AIR_STAGE_FRAGMENT &&
+                (fsFn->_airCompiled.reflection.flags & NM_AIR_REFL_YOGA_FS_NORM))
+                yoga_ws_once(port, 37u);
             for (uint32_t i = 0; i < pso->_fsInlineSamplerCount; ++i) {
                 const auto *w = pso->_fsInlineSamplers[i].dwords;
                 // A6XX_TEX_SAMP_0 WRAP_S/T, SAMP_2 FASTBORDERCOLOR.

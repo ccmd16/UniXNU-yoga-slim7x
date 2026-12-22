@@ -39,6 +39,8 @@ extern "C" __attribute__((weak,noinline)) void yoga_wifi_detail(uint32_t *) {}
 extern "C" __attribute__((weak,noinline)) void yoga_bt_detail(uint32_t *) {}
 extern "C" __attribute__((weak,noinline)) void yoga_bt_host(uint32_t *) {}
 extern "C" __attribute__((weak,noinline)) void yoga_wifi_ui(uint32_t *) {}
+extern "C" __attribute__((weak,noinline)) void yoga_wifi_path(uint32_t *) {}
+extern "C" __attribute__((weak,noinline)) void yoga_gpu_flow(uint32_t *) {}
 extern "C" __attribute__((weak,noinline)) void yoga_bluetooth_sample(uint32_t *) {}
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_key_poll_snapshot() { return 0; }
 extern "C" __attribute__((weak,noinline)) uint64_t yoga_key_sync_snapshot() { return 0; }
@@ -555,6 +557,11 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
     uint32_t wifiUI[8]{},btHost[8]{};
     yoga_wifi_ui(wifiUI);
     yoga_bt_host(btHost);
+    uint32_t wifiPath[4]{},gpuFlow[7]{};
+    yoga_wifi_path(wifiPath);
+    yoga_gpu_flow(gpuFlow);
+    words(" gpu_flow=",gpuFlow);
+    words(" wlan_path=",wifiPath);
     words(" wlan_ui=",wifiUI);
     words(" bt_host=",btHost);
     words(" ykb_work=",keyWork);

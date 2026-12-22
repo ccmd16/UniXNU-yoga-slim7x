@@ -343,7 +343,7 @@ enum {EACCES=13,EFAULT=14,EINVAL=22,EMSGSIZE=40,ENETDOWN=50,ENOBUFS=55,ENOENT=2,
         return {line.split()[-1] for line in result.splitlines() if line and not line.endswith(":")}
     have = symbols("-gU", objects)
     need = symbols("-u", objects) - have
-    assert {"_yoga_wifi_start","_yoga_wifi_sample","_yoga_wifi_detail","_yoga_wifi_ui","_nw_board_bhie","_nw_board_bhie_quiet",
+    assert {"_yoga_wifi_start","_yoga_wifi_sample","_yoga_wifi_detail","_yoga_wifi_ui","_yoga_wifi_path","_nw_board_bhie","_nw_board_bhie_quiet",
             "_nw_board_debug_mask_sink","_x1e_a80211_kernel","_x1e_a80211_ioctl"} <= have
     assert not any(s.startswith("_x1e_") for s in need), need
     assert not any(s.startswith(("_yoga_wifi_power", "_yoga_wifi_set_power")) for s in need), need
@@ -403,6 +403,8 @@ def main():
         print("PASS generated Apple80211 power, asynchronous station retries and native SCAN protocol")
         subprocess.run([work/"station", "menu"], timeout=10, check=True)
         print("PASS generated KEV, GET11, cached and targeted scans, expiry, association, authorization and OFF")
+        subprocess.run([work/"station", "startup", "153"], timeout=10, check=True)
+        print("PASS #153 OFF-before-INFO, DRIVER_AVAILABLE, explicit ON, timeouts and matching late results")
 
 
 if __name__ == "__main__":

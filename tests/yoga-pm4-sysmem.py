@@ -244,6 +244,8 @@ with tempfile.TemporaryDirectory() as temp:
                      + r'''
 // The #142 route reference predates the observer. Only the new executable
 // runs this test, which requires the real observer and reads it before use.
+extern "C" void nm_pm4_enable_x185_compositor() __attribute__((weak));
+extern "C" bool nm_pm4_x185_direct_pass_seen() __attribute__((weak));
 extern "C" bool yoga_pm4_heap_alias_seen() __attribute__((weak));
 static void check_alias(uint32_t chip, unsigned hint) {
     #include "alias.inc"
@@ -349,7 +351,13 @@ static void check_epilogue(uint32_t chip) {
 int main(int argc, char **argv) {
     if (argc==2 && !std::strcmp(argv[1], "--alias")) {check_heap_barriers(9);return 0;}
     if (argc==2 && !std::strcmp(argv[1], "--alias-ubwc")) {check_heap_barriers(11);return 0;}
-    if (argc==2 && !std::strcmp(argv[1], "--routes")) {
+    if (argc==2 && (!std::strcmp(argv[1], "--routes") || !std::strcmp(argv[1], "--ws"))) {
+        const bool compositor = !std::strcmp(argv[1], "--ws");
+        if (compositor) {
+            assert(nm_pm4_enable_x185_compositor && nm_pm4_x185_direct_pass_seen);
+            assert(!nm_pm4_x185_direct_pass_seen());
+            nm_pm4_enable_x185_compositor();
+        }
         for (auto chip : {NM_ADRENO_X185_CHIP_ID, NM_ADRENO740_CHIP_ID, NM_ADRENO750_CHIP_ID}) {
             for (unsigned kind=0; kind<=6; ++kind) {
                 emit_route(chip,kind,false);
@@ -357,6 +365,8 @@ int main(int argc, char **argv) {
                     emit_route(chip,kind,true);
             }
         }
+        if (compositor && !std::getenv("NATIVE_METAL_PREFER_GMEM_1X"))
+            assert(nm_pm4_x185_direct_pass_seen());
         return 0;
     }
     check_composition();
@@ -423,8 +433,8 @@ int main(int argc, char **argv) {
             assert all(before[key][1] == '0' for key in targets)
         print('PASS blit', controls or 'default', '5 targets and 7 controls match 7b8620cb including all IB tails')
 
-    def routes(exe, controls):
-        data = subprocess.check_output([*run[:-1], root/exe, '--routes'], cwd=root,
+    def routes(exe, controls, flag='--routes'):
+        data = subprocess.check_output([*run[:-1], root/exe, flag], cwd=root,
                                        env={**env, **controls}, text=True)
         return {(chip, int(kind), int(explicit)): (mode, words)
                 for chip, kind, explicit, mode, words in (line.split() for line in data.splitlines())}
@@ -437,7 +447,16 @@ int main(int argc, char **argv) {
             assert new['43050c01',kind,0] == new['43050a01',kind,0], (kind,controls)
         assert new['43050c01',3,0][0]=='G'
         assert all(new['43050c01',kind,1][0]=='S' for kind in (0,1,6))
-    print('PASS: 72 upstream route/PM4 comparisons including gen2 parity and A750 controls')
+        ws = routes('check', controls, '--ws')
+        assert ws.keys()==old.keys()
+        for key, result in old.items():
+            chip,kind,explicit = key
+            expected = old[chip,kind,1] if chip=='43050c01' and kind in (0,1,6) else result
+            assert ws[key]==expected, (key, controls, ws[key][0], expected[0])
+        assert ws['43050c01',1,0][0]=='S' and new['43050c01',1,0][0]=='G'
+        assert routes('check',dict(controls,NATIVE_METAL_PREFER_GMEM_1X='1'),'--ws') == routes(
+            'reference',dict(controls,NATIVE_METAL_PREFER_GMEM_1X='1'))
+    print('PASS: 72 upstream + 72 X1-85 compositor + 72 GMEM preference PM4 comparisons')
     for controls in ({}, {'NATIVE_METAL_DISABLE_FAST_SYNC':'1'}):
         subprocess.run(run, cwd=root, env={**env, **controls}, check=True)
     # Experimental split is deliberately separate. The original upstream

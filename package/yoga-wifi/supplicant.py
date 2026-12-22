@@ -33,8 +33,8 @@ def job():
     # needs a fresh session. Reattaching while off does not request power.
     return plistlib.dumps(dict(
         Label=LABEL, ProgramArguments=['/' + WPA, '-Dsheng', '-ien0', '-c/' + CONFIG, '-s', '-q'],
-        RunAtLoad=True, KeepAlive=True, ThrottleInterval=10,
-        UserName='root', Umask=0o077, ProcessType='Background',
+        RunAtLoad=True, KeepAlive=True, ThrottleInterval=5,
+        UserName='root', Umask=0o077, ProcessType='Interactive',
     ))
 
 

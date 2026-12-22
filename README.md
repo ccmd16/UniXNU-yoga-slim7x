@@ -15,10 +15,10 @@ Native **macOS 27.3 (`26C5035r`, arm64e, EL1 4 KiB XNU)** bring-up repository fo
 
 ## Current evidence
 
-[Run #152 and NativeMetal branch audit](docs/yoga-152-review.md) covers
+[Run #153 and X1-85 comparison](docs/yoga-153-review.md) covers
 the display baseline, scan delivery and Bluetooth transport. The current
 build follows NativeMetal main at 7b8620cb. Wireless firmware is supplied
-locally after artifact verification. Post-#152 changes — Hardware: NOT RUN.
+locally after artifact verification. Post-#153 changes — Hardware: NOT RUN.
 
 [Yoga #130 review, upstream choices and offline reproduction](docs/yoga-130-review.md)
 covers the external-root desktop, lost keyboard releases, XR10 corruption and the remaining MDSS handoff.

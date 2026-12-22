@@ -178,6 +178,8 @@ extern "C" uint32_t yoga_isc_errors() { return 7; }
 extern "C" uint64_t yoga_key_irq_snapshot() {return 0x10002ffff0004ull;}
 extern "C" uint64_t yoga_key_tlmm_snapshot() {return (72000ull<<32)|69000ull;}
 extern "C" uint64_t yoga_key_latency_snapshot() {return 0x8000700060005ull;}
+extern "C" void yoga_gpu_flow(uint32_t *v) {for(int i=0;i<7;++i)v[i]=i<2?UINT32_MAX:1u;}
+extern "C" void yoga_wifi_path(uint32_t *v) {for(int i=0;i<4;++i)v[i]=UINT32_MAX;}
 extern "C" void yoga_wifi_ui(uint32_t *v) {for(int i=0;i<8;++i)v[i]=UINT32_MAX;}
 extern "C" void yoga_bt_host(uint32_t *v) {for(int i=0;i<8;++i)v[i]=UINT32_MAX;}
 static unsigned btAttempts;
@@ -220,6 +222,8 @@ extern "C" unsigned test_yoga_bootstrap_count() { return calls; }
     summarize = runpy.run_path(str(root / "tools/yoga-native-io-summary.py"))["summarize"]
     assert summarize(wide+b"\n")["keyboard"]["up"] == 2
     decoded = summarize(wide+b"\n")
+    assert decoded["adreno"]["flow"]["manifest_ok"]==decoded["wifi"]["path"]["caps_reads"]==2**32-1
+    assert decoded["adreno"]["flow"]["fragment_wide_geometry"]==1
     assert decoded["adreno"]["dcvs"]["changes"] == 2**32-1
     assert decoded["adreno"]["tm"]["rejected"] == 2**32-1
     assert decoded["battery"]["raw"]["deciK"] == 2**32-1

@@ -2,7 +2,8 @@
 // Included inside X1EApple80211.cpp. Numeric observations only, never
 // identifiers, request bodies, signal strength, addresses or key material.
 enum { Ioctl, Client, Scans, Reads, Records, Expired, Available, ScanDone,
-       AssocDone, Posted, Joins, JoinError, JoinResult, ReadError, UiFields };
+       AssocDone, Posted, Joins, JoinError, JoinResult, ReadError,
+       SetOff, SetOn, CapsReads, ScanError, UiFields };
 uint32_t ui[UiFields];
 
 void countUi(unsigned i) { __atomic_fetch_add(ui+i, 1u, __ATOMIC_RELAXED); }
@@ -19,9 +20,9 @@ void eventUi(unsigned code, int error) {
     }
 }
 
-// Cache-only SET10/86 answer immediately and get one deferred KEV for
-// clients that honor capability 46. Ath12k owns on-air coalescing.
-enum : unsigned { Idle, Cached };
+// A type-3 read of held results is synchronous. Only defer an event if
+// a live request is being answered from cache to protect an ongoing join.
+enum : unsigned { Idle, Cached, OnAir };
 void resetCursor() { __atomic_store_n(&gScanCursor, 0u, __ATOMIC_RELEASE); }
 
 void cached_scan_done(thread_call_param_t, thread_call_param_t) {
@@ -38,7 +39,7 @@ int cachedScan() {
     if (__atomic_compare_exchange_n(&gScanning, &idle, Cached, false, __ATOMIC_ACQ_REL,
                                     __ATOMIC_RELAXED)) {
         uint64_t at;
-        clock_interval_to_deadline(1, kMillisecondScale, &at);
+        clock_interval_to_deadline(2000, kMillisecondScale, &at);
         thread_call_enter_delayed(gCachedScan, at);
     }
     return 0;

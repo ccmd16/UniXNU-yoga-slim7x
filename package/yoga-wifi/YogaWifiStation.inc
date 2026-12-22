@@ -2,9 +2,20 @@
 // Inside X1EWifi.cpp. gControlLock serializes framework power commands
 // with worker retries. No socket sends or Apple events under that lock.
 uint32_t stationDetail[5]{};
-bool powerWanted = true, powerApplied, enableQueued;
+bool powerWanted = true, powerApplied, enableQueued, interfaceAnnounced;
 unsigned enableTries;
 uint64_t nextEnable;
+
+// The Ath12k worker calls scan_done both after taking a BSS snapshot and
+// after a cancelled or timed-out request. Only the former increments scans.
+// Never turn an acknowledgement into a fresh 60-second result lease.
+uint32_t observedScans;
+bool scanAck;
+void evScanDone() {
+    uint32_t serial = nw_wifi_stats.scans;
+    if (serial == observedScans) scanAck = true;
+    observedScans = serial;
+}
 
 void stationPublish(unsigned index, uint32_t value) {
     __atomic_store_n(&stationDetail[index], value, __ATOMIC_RELEASE);
@@ -15,7 +26,6 @@ void resetDiscovery() {
     gControlClient->scanGeneration = 0;
     gControlClient->expires = 0;
     gControlClient->completed = false;
-    gControlClient->announced = false;
     gControlClient->probes = 0;
     gControlClient->nextProbe = 0;
 }
@@ -23,7 +33,9 @@ void resetDiscovery() {
 void stationPower(bool on) {
     IOLockLock(gControlLock);
     powerWanted = on;
-    if (!on || !powerApplied) {
+    // An earlier ON may be awaiting the worker. Repeated ONs cannot
+    // discard the receipt for that request and enqueue another one.
+    if (!on || (!powerApplied && !enableQueued)) {
         enableTries = 0;
         enableQueued = false;
         nextEnable = 0;
@@ -52,6 +64,7 @@ int ctlSend(void *, uint64_t session, const void *bytes, size_t length) {
         switch (h.operation) {
         case NW_CONTROL_INFO:
             c->info = !h.status;
+            if (!c->info) c->announced = false;
             shift = 0;
             break;
         case NW_CONTROL_SCAN_REQUEST:
@@ -72,6 +85,7 @@ int ctlSend(void *, uint64_t session, const void *bytes, size_t length) {
             shift = 16;
             if (powerApplied && c->info && c->scanGeneration && c->scanGeneration == h.generation) {
                 c->completed = !h.status;
+                if (h.status) scanAck = true;
                 c->scanGeneration = 0;
             }
             break;
@@ -114,6 +128,8 @@ void stationStep(uint64_t now, nw_wifi_status &st) {
     auto *c = gControlClient;
     bool ready = c && c->info && applied;
     const bool completed = ready && c->completed;
+    const bool ack = scanAck;
+    scanAck = false;
     if (completed) {
         // Retain the last good snapshot across failed refreshes. Start the
         // next sweep before the 60 s Apple age limit, allowing a full band
@@ -139,8 +155,13 @@ void stationStep(uint64_t now, nw_wifi_status &st) {
         }
     }
     __atomic_store_n(&powerApplied, applied, __ATOMIC_RELEASE);
-    const bool announce = ready && !c->announced;
-    if (announce) c->announced = true;
+    // Driver presence and RF power are different states. A new control
+    // owner can come up after airportd's initial OFF. Announce the link
+    // to the station even in that case, without forcing the radio on.
+    const bool first = primary && !pending && gEthAttached && !interfaceAnnounced;
+    const bool newOwner = primary && c && c->info && !c->announced;
+    if (first) interfaceAnnounced = true;
+    if (newOwner) c->announced = true;
     // The authorized network retains age zero in nw_wifi_bss_get().
     const bool scanned = ready && c->expires && (now < c->expires || st.state == NW_STA_UP);
     stationPublish(0, (powerWanted ? 1u : 0u) | (primary ? 2u : 0u) |
@@ -155,6 +176,7 @@ void stationStep(uint64_t now, nw_wifi_status &st) {
     publish(0, ready && st.state == NW_STA_UP ? 7u : scanned ? 6u : 5u);
     IOLockUnlock(gControlLock);
     if (wasOn != applied && gEthAttached) x1e_a80211_power_changed();
-    if (announce) x1e_a80211_driver_available();
+    if (first || newOwner) x1e_a80211_driver_available();
     if (completed) x1e_a80211_scan_done();
+    else if (ack) yoga_wifi_scan_ack();
 }
