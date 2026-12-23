@@ -9,6 +9,7 @@ import argparse
 import os
 from pathlib import Path
 import platform
+import runpy
 import shutil
 import subprocess
 import sys
@@ -344,7 +345,7 @@ enum {EACCES=13,EFAULT=14,EINVAL=22,EMSGSIZE=40,ENETDOWN=50,ENOBUFS=55,ENOENT=2,
     have = symbols("-gU", objects)
     need = symbols("-u", objects) - have
     assert {"_yoga_wifi_start","_yoga_wifi_sample","_yoga_wifi_detail","_yoga_wifi_ui","_yoga_wifi_path","_yoga_wifi_link","_yoga_wifi_power_reject","_nw_board_bhie","_nw_board_bhie_quiet",
-            "_yoga_wifi_failure","_yoga_wifi_errors",
+            "_yoga_wifi_failure","_yoga_wifi_errors","_yoga_wifi_requests",
             "_nw_board_debug_mask_sink","_x1e_a80211_kernel","_x1e_a80211_ioctl"} <= have
     assert not any(s.startswith("_x1e_") for s in need), need
     assert not any(s.startswith(("_yoga_wifi_power", "_yoga_wifi_set_power")) for s in need), need
@@ -355,6 +356,71 @@ enum {EACCES=13,EFAULT=14,EINVAL=22,EMSGSIZE=40,ENETDOWN=50,ENOBUFS=55,ENOENT=2,
             raise SystemExit(f"Ath12kWifi does not export {sorted(missing)}")
         print(f"PASS board Wi-Fi imports resolved against {len(ath_objects)} Ath12k objects")
     print("PASS generated arm64e board and Apple80211 objects with simulated XNU declarations")
+
+
+def rate_cache(work,ath):
+    # Exercise the real adaptation on either a pristine offline fixture or
+    # CI's prepared sources. Never edit a caller's checkout.
+    tree=work/"radio"
+    for rel in ("include/nw_abi.h","src/nw_mainline.h","src/nw_mainline.c","src/nw_wifi.c"):
+        dest=tree/rel
+        dest.parent.mkdir(exist_ok=True,parents=True)
+        shutil.copyfile(ath/rel,dest)
+    runpy.run_path(str(BOARD/"board.py"))["prepare_rate_cache"](tree)
+    shutil.copyfile(tree/"include/nw_abi.h",work/"nw_abi.h")
+    source=(tree/"src/nw_mainline.c").read_text()
+    worker=(tree/"src/nw_wifi.c").read_text()
+    def body(text, start, end):
+        pos=text.index(start)
+        return text[pos:text.index(end,pos)+len(end)]
+    setter=body(source,'void nw_mainline_rate_update_mcs(', '\n}')
+    clear=body(source,'status.tx_rate_100kbps = 0;', 'status.mcs = 0;')
+    sample=body(worker,'const unsigned indexed =', 'info.txrate.mcs : 0);')
+    assert 'char link[128]; nw_wifi_link_state(link, sizeof(link));' in worker
+    fixture=r'''
+#include <assert.h>
+#include <stdint.h>
+#include <string.h>
+#include "nw_abi.h"
+#include "radio/src/nw_mainline.h"
+typedef uint8_t u8;
+static int boundary_lock;
+static struct nw_wifi_status status;
+static void lx_shared_spin_lock(int *p) {assert(!*p); *p=1;}
+static void lx_shared_spin_unlock(int *p) {assert(*p); *p=0;}
+#define ether_addr_equal(a,b) (!memcmp(a,b,6))
+enum { RATE_INFO_FLAGS_MCS=1, RATE_INFO_FLAGS_VHT_MCS=2, RATE_INFO_FLAGS_HE_MCS=16, RATE_INFO_FLAGS_EHT_MCS=128 };
+''' + setter + r'''
+static void sample(unsigned flags, unsigned rate, unsigned mcs, uint8_t peer) {
+    struct nw_wifi_status state={0};
+    state.bssid[0]=peer;
+    struct { struct {unsigned flags,mcs;} txrate; } info={{flags,mcs}};
+''' + sample + r'''
+}
+int main(void) {
+    status.bssid[0]=23;
+    status.state=NW_STA_UP;
+    for (unsigned f=1;f<=128;f*=2) {
+        sample(f,100,9,23);
+        assert(!boundary_lock && status.tx_rate_100kbps==100);
+        assert(status.mcs==((f==1 || f==2 || f==16 || f==128) ? 9 : 0));
+    }
+    sample(1,200,4,18);
+    assert(status.mcs==9 && status.tx_rate_100kbps==100);
+    sample(1,0,9,23);
+    assert(!status.mcs);
+    sample(1,100,4,23);
+    assert(status.mcs==4);
+''' + clear + r'''
+    status.state=NW_STA_IDLE;
+    sample(1,200,8,23);
+    assert(!status.mcs && !status.tx_rate_100kbps && !boundary_lock);
+}
+'''
+    subprocess.run(["clang","-std=c11","-I",work,"-I",ath/"include","-x","c","-",
+                    "-o",work/"rates"],input=fixture,text=True,check=True)
+    subprocess.run([work/"rates"],check=True)
+    print("PASS Ath12k worker cache: indexed rates, non-indexed fallback, stale peer and teardown")
 
 
 def main():
@@ -375,6 +441,7 @@ def main():
             path = work/name
             path.parent.mkdir(exist_ok=True, parents=True)
             path.touch()
+        rate_cache(work,args.ath)
         (work/"host.h").write_text(STUBS)
         (work/"test.cpp").write_text(CASES)
         flags = ["clang++", "-std=gnu++17", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Wno-unused-function",
@@ -409,6 +476,8 @@ def main():
         subprocess.run([work/"station", "errors", "snapshot", "156"], timeout=10, check=True)
         subprocess.run([work/"station", "early", "no", "control", "lock"], timeout=10, check=True)
         print("PASS held results, pre-scan GETs, scalar and byte GET 51, prioritized errors, control close status")
+        subprocess.run([work/"station", "pre", "scan", "gets", "and", "sets"], timeout=10, check=True)
+        print("PASS GET 96/97/115/28/57 replies, isolation of ignored and failed SETs, scan hints")
 
 
 if __name__ == "__main__":

@@ -39,6 +39,89 @@ void eventUi(unsigned code, int error) {
     }
 }
 
+// Apple80211 GETs before SCAN_REQ. The trace describes the handler's
+// input and reply kind. It cannot assert that a user descriptor accepted it.
+enum ReplyKind : unsigned { NoReply, Scalar, RawWord, VersionValue, ParentName, EmptyStats };
+uint32_t preScanGets[5]{};
+uint32_t setCount, scanHints;
+
+void observeSet(int type) {
+    __atomic_fetch_add(&setCount, 1u, __ATOMIC_RELAXED);
+    // Background, clear cache, P2P, offload mode/request, AWDL piggyback,
+    // suppression, scan control and abort. None is an alias for SET 10/86.
+    static constexpr int commands[] = {47, kScanCacheClear, 93, 176, 193, 211, 267, 360, kAbortScan};
+    for (unsigned i=0; i<sizeof(commands)/sizeof(commands[0]); ++i) {
+        if (type == commands[i]) {
+            __atomic_fetch_or(&scanHints, 1u << i, __ATOMIC_RELAXED);
+            break;
+        }
+    }
+}
+
+void observeGet(unsigned index, uint32_t bytes, ReplyKind kind, int error) {
+    const unsigned status = uint8_t(error + 1) | ((bytes < 4095 ? bytes : 4095) << 8) |
+        (unsigned(error ? NoReply : kind) << 20);
+    auto *p = &preScanGets[index];
+    uint32_t old = __atomic_load_n(p, __ATOMIC_RELAXED);
+    while (!__atomic_compare_exchange_n(p, &old, status | ((old + (1u<<24)) & 0xff000000u),
+                                        false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+}
+
+// The radio exposes a regulatory country, not an Apple locale number.
+// Only map unambiguous countries. Never program the regulatory domain.
+unsigned stationLocale() {
+    char cc[3];
+    country(cc);
+    if (cc[0]=='U' && cc[1]=='S') return 1; // FCC
+    if (cc[0]=='J' && cc[1]=='P') return 3; // Japan
+    if (cc[0]=='K' && cc[1]=='R') return 4; // Korea
+    if (cc[0]=='I' && cc[1]=='D') return 7; // Indonesia
+    return 0; // APPLE80211_LOCALE_UNKNOWN
+}
+
+int preScanReply(apple80211req &rq, const nw_wifi_status &st, uint8_t *zeroed, uint32_t capacity) {
+    const unsigned bytes = rq.req_len;
+    const int type = rq.req_type;
+    const uint32_t value = type == kMcs ? (st.state == NW_STA_UP ? st.mcs : 0u) :
+                           type == kLocale ? stationLocale() : 0u;
+    // en0 is the physical station. It has role zero and no parent.
+    // In particular do not report the donor's awdl0 role 6 or parent en0.
+    const unsigned index = type == kVirtualRole ? 0 : type == kVirtualParent ? 1 :
+                           type == kPowerDebug ? 2 : type == kLocale ? 3 : 4;
+    const uint32_t pair[2] = {1, value};
+    ReplyKind kind;
+    int error = 0;
+    if (!bytes) {
+        kind = Scalar;
+        rq.req_val = int32_t(value);
+    } else {
+        const void *src = zeroed;
+        unsigned length;
+        if (type == kVirtualParent) {
+            kind = ParentName;
+            length = 16;
+        } else if (type == kPowerDebug) {
+            // Caller-sized private record (1288 on Ventura, 2600 observed
+            // on 27.3). No Apple debug counters are available from Ath12k.
+            // Send an empty record, never the request bytes or GET 19.
+            kind = EmptyStats;
+            length = capacity;
+        } else if (bytes <= sizeof value) {
+            kind = RawWord;
+            src = &value;
+            length = sizeof value;
+        } else {
+            kind = VersionValue;
+            src = pair;
+            length = sizeof pair;
+        }
+        if (length < rq.req_len) rq.req_len = length;
+        error = copy_out(rq, src, rq.req_len);
+    }
+    observeGet(index, bytes, kind, error);
+    return error;
+}
+
 // A type-3 read of held results is synchronous. Only defer an event if
 // a live request is being answered from cache to protect an ongoing join.
 enum : unsigned { Idle, Cached, OnAir };

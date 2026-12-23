@@ -80,11 +80,11 @@ struct IONetworkMedium:OSObject {
 struct IOMemoryDescriptor {
     uint8_t *bytes;
     size_t size;
-    bool ready=false;
+    bool ready=false, failRead=false;
     size_t getLength(){return size;}
     int prepare(){ready=true;return 0;}
     void complete(){ready=false;}
-    size_t readBytes(size_t,void *p,size_t n){assert(ready && n<=size);memcpy(p,bytes,n);return n;}
+    size_t readBytes(size_t,void *p,size_t n){assert(ready && n<=size);if(failRead)return 0;memcpy(p,bytes,n);return n;}
     size_t writeBytes(size_t,const void *p,size_t n){assert(ready && n<=size);memcpy(bytes,p,n);return n;}
 };
 struct IOExternalMethodDispatch {};
@@ -203,6 +203,13 @@ int main(){
             return 0;
         }
         auto *rq=static_cast<x1e_apple80211req_wire *>(header);
+        if (rq->req_type==12) {
+            uint8_t caps[23]{};
+            caps[2]=caps[5]=0x40;
+            memcpy(p,caps,n<sizeof caps?n:sizeof caps);
+            rq->req_len=sizeof caps;
+            return 0;
+        }
         if (rq->req_type==51) {
             assert(code==X1E_SIOCGA80211 && n==rq->req_len);
             if (!n) memcpy(&rq->req_val,"XX\0",4);
@@ -281,6 +288,28 @@ int main(){
             uint32_t code=X1E_SIOCGA80211,len=4;
             memcpy(input.data(),&code,4);memcpy(input.data()+n-16,&len,4);
             assert(!call(0) && rx[0]==42 && !in.ready);
+            // GET 12 reports the full size, even if the caller asked for
+            // a shorter prefix. Count capabilities only after the final copy.
+            uint32_t caps=12;
+            memcpy(input.data()+n-24,&caps,4);
+            for (unsigned requested:{2,3,6,23}) {
+                memset(rx,0xff,24);
+                memcpy(input.data()+n-16,&requested,4);
+                args.structureOutputSize=23;
+                assert(!call(6) && args.structureOutputSize==requested && rx[requested]==0xff);
+                uint32_t wire[8]{};
+                yoga_wifi_iouc(wire);
+                const unsigned expected=0x80000000u|requested|
+                    (requested>=3 ? 1u<<16 : 0u)|(requested>=6 ? 1u<<17 : 0u);
+                assert(wire[7]==expected);
+            }
+            in.failRead=true;
+            assert(call(6)==kIOReturnBadArgument && !in.ready);
+            in.failRead=false;
+            uint32_t other=0;
+            memcpy(input.data(),&other,4);
+            assert(call(0)==kIOReturnBadArgument);
+            memcpy(input.data(),&code,4);
             // Zero-length GET 51 with <=4 output bytes is a scalar.
             // The transport must return its prefix without touching padding.
             uint32_t type=51, written=8, power=1;
@@ -346,6 +375,11 @@ int main(){
     uint32_t counts[4];
     yoga_wifi_access(counts);
     assert(counts[0]==3 && counts[1]==1 && counts[2]==1 && counts[3]==3);
+    uint32_t trace[8]{};
+    yoga_wifi_iouc(trace);
+    assert(trace[0]==0x1ffu && trace[1]==8 && trace[2]==1);
+    assert(trace[3]==4 && trace[4]==4 && trace[5]==4);
+    assert(trace[6]==15 && trace[7]==0x80030017u);
     ops.link(0);assert(!net.link);
     net.stop(nullptr);assert(!gEth && !gWifiOutput);
     std::puts("PASS en0 boot identity, attach, deferred MAC, link, TX/RX, Apple80211 GET/SET and cleanup");

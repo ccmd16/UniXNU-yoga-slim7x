@@ -39,8 +39,11 @@ extern "C" __attribute__((weak,noinline)) void yoga_wifi_detail(uint32_t *) {}
 extern "C" __attribute__((weak,noinline)) void yoga_bt_detail(uint32_t *) {}
 extern "C" __attribute__((weak,noinline)) void yoga_bt_host(uint32_t *) {}
 extern "C" __attribute__((weak,noinline)) void yoga_bt_launch(uint32_t *) {}
+extern "C" __attribute__((weak,noinline)) void yoga_bt_xpc(uint32_t *) {}
 extern "C" __attribute__((weak,noinline)) void yoga_wifi_errors(uint32_t *) {}
 extern "C" __attribute__((weak,noinline)) void yoga_wifi_country(uint32_t *) {}
+extern "C" __attribute__((weak,noinline)) void yoga_wifi_requests(uint32_t *) {}
+extern "C" __attribute__((weak,noinline)) void yoga_wifi_iouc(uint32_t *) {}
 extern "C" __attribute__((weak,noinline)) void yoga_wifi_ui(uint32_t *) {}
 extern "C" __attribute__((weak,noinline)) void yoga_wifi_path(uint32_t *) {}
 extern "C" __attribute__((weak,noinline)) void yoga_wifi_link(uint32_t *) {}
@@ -580,10 +583,17 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
     uint32_t country[2]{};
     yoga_wifi_country(country);
     words(" wlan_cc=",country);
+    uint32_t requests[12]{},iouc[8]{},xpc[4]{};
+    yoga_wifi_requests(requests);
+    yoga_wifi_iouc(iouc);
+    yoga_bt_xpc(xpc);
+    words(" wlan_req=",requests);
+    words(" wlan_iouc=",iouc);
     words(" gpu_flow=",gpuFlow);
     words(" wlan_path=",wifiPath);
     words(" wlan_ui=",wifiUI);
     words(" bt_host=",btHost);
+    words(" bt_xpc=",xpc);
     words(" ykb_work=",keyWork);
     words(" ui_us=",response);
     uint64_t census = 0;

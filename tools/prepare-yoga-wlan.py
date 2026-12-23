@@ -53,6 +53,8 @@ def build(root,offline=False):
         runpy.run_path(str(src/"tools/fetch-sources.py"))["resolve_archive"](wpa,False)
     run(sys.executable,"-B","tools/fetch-sources.py","--check",cwd=src)
     run("bash","tools/prepare.sh",cwd=src)
+    # Both the 128 Ath12k objects and the board use this same status snapshot.
+    runpy.run_path(str(ROOT/"package/yoga-wifi/board.py"))["prepare_rate_cache"](src)
     # Match the profile deployment and kernel FP policy. Keep function pointer
     # type discrimination on both sides of the C ABI.
     program=donor.read_text()

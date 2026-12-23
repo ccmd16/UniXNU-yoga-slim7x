@@ -471,3 +471,35 @@ assert h["launch"]["bootout_stock"]==dict(kind="exit",code=5)
 assert h["launch"]["enable_board"]==dict(kind="errno",code=13)
 assert h["launch"]["bootstrap_board"]==dict(kind="signal",code=9)
 assert h["launch"]["kickstart_host"] is None
+assert "xpc" not in h and "requests" not in r["wifi"]
+
+# SET compatibility and rejection must remain visible beside a busy GET.
+busy=(96<<16)|(102<<8)|255
+ignored=(1<<31)|(512<<16)|2
+role=(18<<24)|(1<<20)|1
+debug=(2<<24)|(5<<20)|(2600<<8)|1
+listener=(3<<16)|(0b110<<8)|2
+peer=(1<<16)|(1<<13)|6
+set_flags=(1<<23)|(1<<30)|(1<<31)|9
+caps=(1<<31)|(3<<16)|23
+sample=summary(beat(102, f"fmt=5 wlan=5/0/31/128/4/0/16/1/2/17775 wlan_errors={busy}/0/0/{busy}/0/0/0/0 "
+    f"wlan_req={err}/0/0/{ignored}/0/0/{role}/0/{debug}/0/0/{set_flags} wlan_iouc=2147483713/1/2/3/4/5/12/{caps} bt=9/0/517/1112/40/0 "
+    f"bt_host=302743555/458757/0/0/0/0/0/0/65536/65541/65536/65536/0/0/0/0 "
+    f"bt_xpc=65649/65536/{listener}/{peer}"))
+sets=sample["wifi"]["requests"]
+wire=sample["wifi"]["transport"]
+assert wire["selectors"]==[0,6] and wire["selector_ge31"] and wire["wire_sets"]==12
+assert wire["last_caps"]==dict(failed=False,returned=23,named_scan=True,scan_done_event=True)
+assert sets["scan_related_sets"]==[47,360,382]
+assert sets["set_calls"]==9 and sets["set_errors"]==er["recent"]
+assert sets["ignored_sets"]==[dict(is_set=True,req_type=512,errno=0,count=2)]
+assert sets["gets"]=={"96":dict(requested=0,reply="scalar",errno=0,calls_mod256=18),
+                      "115":dict(requested=2600,reply="empty_stats",errno=0,calls_mod256=2)}
+assert sample["wifi"]["errors"]["recent"][0]["req_type"]==96
+assert "kickstart_board" in sample["bluetooth"]["host"]["launch"] and "bootout_board" in h["launch"]
+xpc=sample["bluetooth"]["host"]["xpc"]
+assert xpc["stock_print"]==dict(kind="exit",code=113) and xpc["board_print"]==dict(kind="exit",code=0)
+assert xpc["listener"]==dict(last="connection_invalid", count=3, seen=["connection_invalid","connection_interrupted"])
+assert xpc["peer"]==dict(last="unexpected_object", count=1, seen=["unexpected_object"])
+assert summary(beat(103,"fmt=5 wlan_req=1/2/3"))["tick"] is None
+assert summary(beat(104,"fmt=5 bt_xpc=1/2/3/4294967296"))["tick"] is None

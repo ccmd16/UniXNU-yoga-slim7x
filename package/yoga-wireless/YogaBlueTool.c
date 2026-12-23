@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Bootstrap XPC API from UniXNU/QcaBluetooth a4740937 and sqlsec c0d3d98.
-// The one-shot job hands the Mach service to our signed helper. Only bluetoothd opens the TTY.
+// System launchd registers the resident Mach service. The separate one-shot
+// job covers a missed daemon startup. Only bluetoothd opens the TTY.
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <dispatch/dispatch.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <os/log.h>
 #include <stdbool.h>
 #include <spawn.h>
-#include <sys/stat.h>
 #include <sys/wait.h>
 #include <stdint.h>
 #include <string.h>
@@ -61,6 +62,57 @@ static int query(int which, struct yoga_bt_state *s)
 
 static void pause_retry(void) { usleep(100000); }
 
+static int report(unsigned step, uint32_t result)
+{
+    uint32_t word = (step << 24) | result;
+    return sysctlbyname(YOGA_BT_JOB_OID, NULL, NULL, &word, sizeof(word)) ? errno : 0;
+}
+
+static unsigned xpc_issue(xpc_object_t object)
+{
+    if (!object) return ListenerCreateFailed;
+    if (object == XPC_ERROR_CONNECTION_INVALID) return ConnectionInvalid;
+    if (object == XPC_ERROR_CONNECTION_INTERRUPTED) return ConnectionInterrupted;
+    if (object == XPC_ERROR_TERMINATION_IMMINENT) return TerminationImminent;
+    return xpc_get_type(object) == XPC_TYPE_ERROR ? OtherXpcError : UnexpectedObject;
+}
+
+// Run on a separate serial queue. A launchd job can precede the H4
+// worker's OID registration. Do not stall the listener or lose that first
+// event while the kernel is publishing the read and report OIDs.
+static int observe(int which, struct yoga_bt_state *state)
+{
+    for (unsigned i = 0; ; ++i) {
+        int rc = query(which, state);
+        if (rc != ENOENT && (rc || (state->observations & 1u))) return rc;
+        if (i == 299) return ETIMEDOUT;
+        pause_retry();
+    }
+}
+
+static bool listener_failed(const struct yoga_bt_state *s)
+{
+    const unsigned terminal = (1u << (ListenerCreateFailed - 1)) | (1u << (ConnectionInvalid - 1));
+    return ((s->listener_events >> 8) & terminal) != 0;
+}
+
+// Only the first terminal failure of this listener before any successful
+// peer can trigger KeepAlive recovery. Read the old mask before publishing
+// this event. Never log dictionaries, addresses or XPC error strings.
+static bool record_issue(unsigned step, unsigned reason)
+{
+    struct yoga_bt_state state = {0};
+    int which = step == PeerEvent ? BT_XPC_PEER :
+                reason == ListenerCreateFailed ? BT_STATE : BT_LISTENER;
+    int rc = observe(which, &state);
+    int saved = report(step, reason);
+    os_log(OS_LOG_DEFAULT, "Yoga XPC source=%{public}u reason=%{public}u query=%{public}d report=%{public}d",
+           step, reason, rc, saved);
+    return !rc && !saved && step == ListenerEvent && !listener_failed(&state) &&
+           !(state.observations & ((1u << BT_XPC_PEER) | (1u << 5))) && !state.tty_open &&
+           (reason == ConnectionInvalid || reason == ListenerCreateFailed);
+}
+
 static void handle(xpc_object_t message)
 {
     if (xpc_get_type(message) != XPC_TYPE_DICTIONARY) return;
@@ -85,28 +137,39 @@ static void handle(xpc_object_t message)
     xpc_release(reply);
 }
 
-// Commands have constant targets. Never interpolate launchd arguments from
-// XPC messages. Disable persists in the active Data environment until enable.
-#define BOARD_PLIST "/Library/UniXNUWireless/org.unixnu.yoga.bluetool.plist"
-#define STOCK_PLIST "/System/Library/LaunchDaemons/com.apple.BlueTool.plist"
+// No bootstrap of a second copy. A print exit status only describes
+// whether a job label was observable, not who owns a particular port.
 static int request_service(enum job_action action)
 {
     static char *const commands[][5] = {
-        [DisableStock]   = {"/bin/launchctl", "disable", "system/com.apple.BlueTool"},
-        [ReleaseStock]   = {"/bin/launchctl", "bootout", "system", STOCK_PLIST},
-        [EnableBoard]    = {"/bin/launchctl", "enable", "system/org.unixnu.yoga.bluetool"},
-        [BootstrapBoard] = {"/bin/launchctl", "bootstrap", "system", BOARD_PLIST},
-        [RestartHost]    = {"/bin/launchctl", "kickstart", "-k", "system/com.apple.bluetoothd"},
-        [ReleaseBoard]   = {"/bin/launchctl", "bootout", "system", BOARD_PLIST},
+        [DisableStock] = {"/bin/launchctl", "disable", "system/com.apple.BlueTool"},
+        [ReleaseStock] = {"/bin/launchctl", "bootout", "system/com.apple.BlueTool"},
+        [RestartHost]  = {"/bin/launchctl", "kickstart", "-k", "system/com.apple.bluetoothd"},
+        [KickBoard] = {"/bin/launchctl", "kickstart", "system/org.unixnu.yoga.bluetool"},
+        [ProbeStock]   = {"/bin/launchctl", "print", "system/com.apple.BlueTool"},
+        [ProbeBoard]   = {"/bin/launchctl", "print", "system/org.unixnu.yoga.bluetool"},
     };
     char *const *args = commands[action];
     char *const env[] = {"PATH=/usr/bin:/bin:/usr/sbin:/sbin", NULL};
+    bool probe = action == ProbeStock || action == ProbeBoard;
     pid_t pid = -1;
-    int rc = posix_spawn(&pid, args[0], NULL, NULL, args, env);
+    int rc;
+    if (probe) {
+        posix_spawn_file_actions_t files;
+        rc = posix_spawn_file_actions_init(&files);
+        if (!rc) {
+            rc = posix_spawn_file_actions_addopen(&files, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+            if (!rc) rc = posix_spawn_file_actions_adddup2(&files, STDOUT_FILENO, STDERR_FILENO);
+            if (!rc) rc = posix_spawn(&pid, args[0], &files, NULL, args, env);
+            posix_spawn_file_actions_destroy(&files);
+        }
+    } else {
+        rc = posix_spawn(&pid, args[0], NULL, NULL, args, env);
+    }
     unsigned kind = JobErrno;
     if (!rc) {
         rc = ETIMEDOUT;
-        for (unsigned attempt = 0; attempt < 50; ++attempt) {
+        for (unsigned attempt = 0; attempt < (probe ? 10u : 50u); ++attempt) {
             int status;
             pid_t r = waitpid(pid, &status, WNOHANG);
             if (r == pid) {
@@ -118,75 +181,55 @@ static int request_service(enum job_action action)
             pause_retry();
         }
     }
-    uint32_t report = ((unsigned)action << 24) | (kind << 16) | (uint16_t)rc;
-    int saved = sysctlbyname(YOGA_BT_JOB_OID, NULL, NULL, &report, sizeof(report)) ? errno : 0;
+    int saved = report(action, (kind << 16) | (uint16_t)rc);
     os_log(OS_LOG_DEFAULT, "Yoga launch step=%{public}u kind=%{public}u code=%{public}d report=%{public}d",
            (unsigned)action, kind, rc, saved);
     (void)saved;
     return rc;
 }
 
-static int trusted_path(const char *path, bool directory)
+static bool host_ready(struct yoga_bt_state *state)
 {
-    struct stat s;
-    if (lstat(path, &s)) return errno;
-    if (s.st_uid || (s.st_mode & (S_IWGRP | S_IWOTH))) return EPERM;
-    return (directory ? S_ISDIR(s.st_mode) : S_ISREG(s.st_mode)) ? 0 : EINVAL;
+    if (state->tty_open) {
+        (void)query(BT_TTY_PRESENT, state);
+        return true;
+    }
+    return (state->observations & (1u << 5)) != 0; // boot/init returned a ready controller
 }
 
 static int handoff(void)
 {
-    struct yoga_bt_state s = {0};
-    int rc = trusted_path("/Library/UniXNUWireless", true);
-    if (!rc) rc = trusted_path(BOARD_PLIST, false);
-    if (!rc) rc = trusted_path("/private/var/ngpu", true);
-    if (!rc) rc = trusted_path("/private/var/ngpu/Wireless", true);
-    if (!rc) rc = trusted_path("/private/var/ngpu/Wireless/BlueTool", false);
-    if (rc) {
-        (void)query(BT_SERVICE_INVALID, &s);
-        return rc;
+    // The seed disables the stock job. Check for a surviving label before
+    // trying to release it, without assuming a failed plist bootout means
+    // anyone owns the endpoint.
+    if (!request_service(ProbeStock)) {
+        request_service(DisableStock);
+        int stop = request_service(ReleaseStock);
+        struct yoga_bt_state state;
+        (void)query(stop ? BT_RELEASE_ERROR : BT_RELEASED, &state);
+        request_service(ProbeStock);
     }
-    // launchctl can return a nonzero status when the stock job has
-    // already left the domain. Always try our own job, as on 83ED.
-    request_service(DisableStock);
-    int stop = request_service(ReleaseStock);
-    (void)query(stop ? BT_RELEASE_ERROR : BT_RELEASED, &s);
-    request_service(EnableBoard);
-    const int start = request_service(BootstrapBoard);
-    rc = query(start ? BT_TOOL_FAILED : BT_TOOL_KICKED, &s);
-    if (start) rc = start;
-    // A successful bootstrap accepts a plist, not necessarily the Mach
-    // check-in. Wait for the signed process before restarting bluetoothd.
-    for (unsigned i = 0; !rc; ++i) {
-        if (s.error) { rc = (int)s.error; break; }
-        if (s.tty_open) { (void)query(BT_TTY_PRESENT, &s); return 0; }
-        if (s.observations & (1u << BT_LISTENER_ERROR)) { rc = EIO; break; }
-        if (s.observations & (1u << BT_LISTENER)) break;
-        if (i == 50) {
-            (void)query(BT_LISTENER_TIMEOUT, &s);
-            rc = ETIMEDOUT;
-            break;
+    request_service(ProbeBoard);
+
+    // Match the 83ED watchdog grace period. The normal resident can service
+    // a request immediately while this separate process waits.
+    struct yoga_bt_state s;
+    bool nudged = false;
+    for (unsigned i = 0; i <= 30; ++i) {
+        int rc = query(BT_STATE, &s);
+        if (rc || s.error) return rc ? rc : (int)s.error;
+        if (host_ready(&s)) return 0;
+        if (i == 30) break;
+        if (!nudged && !(s.observations & (1u << BT_XPC_PEER)) &&
+            (listener_failed(&s) || (i == 10 && !(s.observations & (1u << BT_LISTENER))))) {
+            // No -k: never kill a running or already recovered service.
+            request_service(KickBoard);
+            nudged = true;
         }
         pause_retry();
-        rc = query(BT_STATE, &s);
     }
-    // A listener error can arrive just after resume. Check the next
-    // state once, without the former three-second delay.
-    if (!rc) {
-        pause_retry();
-        rc = query(BT_STATE, &s);
-        if (!rc && s.error) rc = (int)s.error;
-        if (!rc && s.tty_open) { (void)query(BT_TTY_PRESENT, &s); return 0; }
-        if (!rc && (s.observations & (1u << BT_LISTENER_ERROR))) rc = EIO;
-    }
-    if (rc) {
-        // The RAM seed selects one owner before launchd starts. Unload a
-        // failed KeepAlive job without giving the same name back to stock.
-        if (!start) request_service(ReleaseBoard);
-        os_log(OS_LOG_DEFAULT, "Yoga BlueTool bootout=%{public}d startup=%{public}d", stop, rc);
-        return rc;
-    }
-    rc = request_service(RestartHost);
+    if (!(s.observations & (1u << BT_LISTENER))) (void)query(BT_LISTENER_TIMEOUT, &s);
+    int rc = request_service(RestartHost);
     (void)query(rc ? BT_DAEMON_FAILED : BT_DAEMON_KICKED, &s);
     os_log(OS_LOG_DEFAULT, "Yoga bluetoothd restart=%{public}d", rc);
     return rc;
@@ -207,11 +250,7 @@ static int start_jobs(void)
     }
     int rc = query(BT_H4_READY, &state);
     if (rc || state.error) return rc ? rc : (int)state.error;
-    if (state.tty_open) {
-        (void)query(BT_TTY_PRESENT, &state);
-        return 0;
-    }
-    return handoff();
+    return host_ready(&state) ? 0 : handoff();
 }
 
 int main(int argc, char **argv)
@@ -222,26 +261,46 @@ int main(int argc, char **argv)
         return rc ? 1 : 0;
     }
     if (argc != 1) return 1;
-    struct yoga_bt_state state = {0};
-    int error = query(BT_STATE, &state);
-    os_log(OS_LOG_DEFAULT, "Yoga H4 initial query error %{public}d",
-           error ? error : (int)state.error);
     dispatch_queue_t queue = dispatch_queue_create("org.unixnu.yoga.bluetool", DISPATCH_QUEUE_SERIAL);
+    dispatch_queue_t audit = dispatch_queue_create("org.unixnu.yoga.bluetool.events", DISPATCH_QUEUE_SERIAL);
     xpc_connection_t listener = xpc_connection_create_mach_service(
         "com.apple.BlueTool", queue, XPC_CONNECTION_MACH_SERVICE_LISTENER);
-    if (!listener) { (void)query(BT_LISTENER_ERROR, &state); return 1; }
+    if (!listener) {
+        if (record_issue(ListenerEvent, ListenerCreateFailed)) return 1;
+        // Repeated failure: the first retry is already recorded. Do not
+        // enter a crash/relaunch loop or transfer the job back to stock.
+        dispatch_main();
+    }
+    static bool accepted;
     xpc_connection_set_event_handler(listener, ^(xpc_object_t peer) {
-        struct yoga_bt_state connected = {0};
         if (xpc_get_type(peer) != XPC_TYPE_CONNECTION) {
-            (void)query(BT_LISTENER_ERROR, &connected);
+            const unsigned reason = xpc_issue(peer);
+            dispatch_async(audit, ^{
+                if (record_issue(ListenerEvent, reason) && !__atomic_load_n(&accepted, __ATOMIC_ACQUIRE))
+                    _exit(1); // one fresh listener via KeepAlive, never a bootout
+            });
             return;
         }
-        (void)query(BT_XPC_PEER, &connected);
+        __atomic_store_n(&accepted, true, __ATOMIC_RELEASE);
+        dispatch_async(audit, ^{
+            struct yoga_bt_state state;
+            (void)observe(BT_XPC_PEER, &state);
+        });
         xpc_connection_set_target_queue(peer, queue);
-        xpc_connection_set_event_handler(peer, ^(xpc_object_t event) { handle(event); });
+        xpc_connection_set_event_handler(peer, ^(xpc_object_t event) {
+            if (xpc_get_type(event) == XPC_TYPE_DICTIONARY) {
+                handle(event);
+            } else {
+                const unsigned reason = xpc_issue(event);
+                dispatch_async(audit, ^{ (void)record_issue(PeerEvent, reason); });
+            }
+        });
         xpc_connection_resume(peer);
     });
     xpc_connection_resume(listener);
-    (void)query(BT_LISTENER, &state);
+    dispatch_async(audit, ^{
+        struct yoga_bt_state state;
+        (void)observe(BT_LISTENER, &state);
+    });
     dispatch_main();
 }

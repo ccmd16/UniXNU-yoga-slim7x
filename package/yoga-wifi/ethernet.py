@@ -49,6 +49,12 @@ constexpr char kYogaWifiClients[] =
     "airportd,sharingd,wifivelocityd,wifip2pd,rapportd,ControlCenter,SystemUIServer,WiFiAgent,System Settings,configd,symptomsd,nesessionmanager,UserEventAgent";
 enum { Opened, AdminOpened, EarlyOpened, ScanDenied, AccessFields };
 uint32_t en0Access[AccessFields];
+// Observe the en0 wire boundary before the Apple80211 handler. Unknown
+// envelopes must never be decoded as a request or expose their contents.
+enum { Selectors, UnsupportedSelector, BeforeAttach, BadInputSize, InputReadFailed,
+       UnknownIoctl, WireSets, LastCaps, WireFields };
+uint32_t en0Wire[WireFields];
+void wireCount(unsigned i) { __atomic_fetch_add(&en0Wire[i], 1u, __ATOMIC_RELAXED); }
 void en0Count(unsigned field) { __atomic_fetch_add(en0Access + field, 1u, __ATOMIC_RELAXED); }
 
 // GET 51 can fail before the radio handler. Observe the original request
@@ -68,6 +74,9 @@ void countryReply(uint32_t requested, uint32_t room, uint32_t returned, unsigned
         if (__atomic_compare_exchange_n(&countryTrace,&old,next,false,__ATOMIC_RELAXED,__ATOMIC_RELAXED)) return;
     }
 }
+}
+extern "C" void yoga_wifi_iouc(uint32_t *out) {
+    for (unsigned i=0; i<WireFields; ++i) out[i]=__atomic_load_n(en0Wire+i,__ATOMIC_RELAXED);
 }
 extern "C" void yoga_wifi_country(uint32_t *out) {
     const uint64_t value = __atomic_load_n(&countryTrace, __ATOMIC_RELAXED);
@@ -159,13 +168,36 @@ extern "C" void yoga_wifi_access(uint32_t *out) {
             const uint32_t bytes = scalar ? 4u : requested < rq->req_len ? requested : rq->req_len;
             countryReply(requested, scalar ? 4u : requested, error ? 0u : bytes, flags, error);
             return error;"""),
+        ("switch (selector) {", """__atomic_fetch_or(&en0Wire[Selectors],
+            1u << (selector < 31 ? selector : 31), __ATOMIC_RELAXED);
+        switch (selector) {"""),
+        ("default: return kIOReturnUnsupported;",
+         "default: wireCount(UnsupportedSelector); return kIOReturnUnsupported;"),
+        ("if (!handler)\n            return kIOReturnNotReady;",
+         "if (!handler) { wireCount(BeforeAttach); return kIOReturnNotReady; }"),
+        ("if (!inputSize)\n            return kIOReturnBadArgument;",
+         "if (!inputSize) { wireCount(BadInputSize); return kIOReturnBadArgument; }"),
+        ("if (have) {", "if (!have) wireCount(InputReadFailed);\n        if (have) {"),
         ("const bool set = code == X1E_SIOCSA80211;", """const bool set = code == X1E_SIOCSA80211;
+            if (set) wireCount(WireSets);
+            else if (code != X1E_SIOCGA80211) wireCount(UnknownIoctl);
             const uint32_t requested = length;"""),
         # answer_bytes reports the full size, including for a short GET.
         # A larger output descriptor must not publish an unwritten suffix.
-        ("const void *from = length ?", """if (type == 51 && requested && length > requested) length = requested;
+        ("const void *from = length ?", """if ((type == 51 || type == 12) && requested && length > requested) length = requested;
                         const void *from = length ?"""),
-        ("        }\n        IOFreeData(input, inputSize);", """            if (code == X1E_SIOCGA80211 && type == 51) {
+        ("        }\n        IOFreeData(input, inputSize);", """            if (code == X1E_SIOCGA80211 && type == 12) {
+                // 26C5035r uses caps 22 and 46 for named scans and completion.
+                // Inspect only bytes copied successfully, including short GETs.
+                const uint32_t n = result ? 0u : args->structureOutputDescriptor ?
+                    args->structureOutputDescriptorSize : args->structureOutput ? args->structureOutputSize : 0u;
+                const uint8_t *caps = input + kDataAt;
+                const uint32_t detail = (1u << 31) | (result ? 1u << 30 : 0u) |
+                    (n > 2 && (caps[2] & 0x40) ? 1u << 16 : 0u) |
+                    (n > 5 && (caps[5] & 0x40) ? 1u << 17 : 0u) | (n & 0xffffu);
+                __atomic_store_n(&en0Wire[LastCaps], detail, __ATOMIC_RELAXED);
+            }
+            if (code == X1E_SIOCGA80211 && type == 51) {
                 const bool oversize = requested > dataMax || sent > dataMax;
                 const bool vm = result == kIOReturnVMError;
                 const unsigned flags = CountryClient | (!requested && room <= 4 ? CountryScalar : 0u) |

@@ -23,9 +23,10 @@
 
 #define BT_TTY_NAME "cu.BLTH"
 
-// The read-only queries share one snapshot. No hardware control, sysctl
-// writes or TTY opens from the bootstrap service. A read is not proof of the
-// caller's identity or of delivery to the XPC peer.
+static uint32_t launch_results[ReportCount];
+
+// The read-only queries share one snapshot. They cannot control hardware
+// or open the TTY. A read proves neither identity nor XPC reply delivery.
 static int bt_query(struct sysctl_oid *oid __unused, void *arg __unused,
                     int which, struct sysctl_req *req)
 {
@@ -34,6 +35,7 @@ static int bt_query(struct sysctl_oid *oid __unused, void *arg __unused,
     uint32_t host[8];
     yoga_bt_host(host);
     state.observations = host[0];
+    state.listener_events = __atomic_load_n(launch_results + ListenerEvent, __ATOMIC_RELAXED);
     if (which == BT_UNSUPPORTED) state.error = ENOTSUP;
     int error = SYSCTL_OUT(req, &state, sizeof(state));
     if (req->oldptr) {
@@ -51,9 +53,13 @@ static int bt_query(struct sysctl_oid *oid __unused, void *arg __unused,
 YOGA_BT_QUERIES(BT_QUERY)
 #undef BT_QUERY
 
-// A single root-only diagnostic word from the signed launchd starter.
-// This only publishes numeric results. It cannot issue a UART or service command.
-static uint32_t launch_results[JobCount];
+// A single root-only numeric report from the signed starter or service.
+// Neither UART nor launchd commands can be issued through this OID.
+void yoga_bt_xpc(uint32_t *out)
+{
+    for (unsigned i=JobCount; i<ReportCount; ++i)
+        out[i-JobCount] = __atomic_load_n(launch_results+i, __ATOMIC_RELAXED);
+}
 void yoga_bt_launch(uint32_t *out)
 {
     for (unsigned i=0; i<JobCount; ++i)
@@ -67,9 +73,23 @@ static int bt_launch_result(struct sysctl_oid *oid __unused, void *arg __unused,
     int rc = SYSCTL_IN(req, &word, sizeof(word));
     if (rc) return rc;
     unsigned step = word >> 24;
-    if (step >= JobCount) return EINVAL;
+    if (step >= ReportCount) return EINVAL;
+    if (step == ListenerEvent || step == PeerEvent) {
+        unsigned event = word & 0xffffffu;
+        if (!event || event > UnexpectedObject) return EINVAL;
+        uint32_t *slot = launch_results + step;
+        uint32_t last = __atomic_load_n(slot, __ATOMIC_RELAXED);
+        uint32_t next;
+        do {
+            uint32_t count = last >> 16;
+            if (count < 65535) ++count;
+            next = (count << 16) | (last & 0xff00u) | (1u << (event + 7)) | event;
+        } while (!__atomic_compare_exchange_n(slot, &last, next, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+        if (step == ListenerEvent) yoga_bt_mark(BT_LISTENER_ERROR);
+        return 0;
+    }
     __atomic_store_n(launch_results+step, word & 0xffffffu, __ATOMIC_RELAXED);
-    if (word & 65535u) yoga_bt_error(6u+step, word & 65535u, 0);
+    if (step < JobCount && (word & 65535u)) yoga_bt_error(6u+step, word & 65535u, 0);
     return 0;
 }
 SYSCTL_OID_MANUAL(_kern, OID_AUTO, yoga_bt_launch_result, CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_LOCKED,

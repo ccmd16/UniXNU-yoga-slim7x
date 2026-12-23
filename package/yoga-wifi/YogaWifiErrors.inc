@@ -24,6 +24,10 @@ void controlFailure(ControlClient *client, ControlEvent event, int error) {
 // worker, so neither updates nor snapshots take its control socket lock.
 // Each slot packs a request ordinal, 16-bit hit count and 24-bit key.
 uint64_t failures[64]{};
+// Separate sets keep both refused requests and the donor's accepted but
+// unimplemented SETs visible even after the GET table has rolled over.
+using SetTable = uint64_t[32];
+SetTable setFailures{}, ignoredSets{};
 uint32_t errorSequence;
 uint32_t failureWord(uint64_t entry) {
     const unsigned hits = (entry >> 24) & 0xffffu;
@@ -61,15 +65,31 @@ void failureSummary(uint32_t *out) {
     out[7] = __atomic_load_n(&transportEvent, __ATOMIC_ACQUIRE);
 }
 
-void recordFailure(bool set, int32_t type, int error) {
+void recentSets(const SetTable &table, uint32_t *out) {
+    uint64_t latest[3]{};
+    for (const auto &slot : table) {
+        uint64_t word = __atomic_load_n(&slot, __ATOMIC_RELAXED);
+        for (auto &entry : latest) {
+            if (word > entry) {
+                const auto previous = entry;
+                entry = word;
+                word = previous;
+            }
+        }
+    }
+    for (unsigned i=0; i<3; ++i) out[i] = failureWord(latest[i]);
+}
+
+template <size_t N>
+void recordOutcome(uint64_t (&table)[N], bool set, int32_t type, int error) {
     // Out-of-range types use a reserved number instead of aliasing a real GET.
     const uint32_t code = uint32_t(type) < 0x7fffu ? uint32_t(type) : 0x7fffu;
     const uint32_t key = (uint32_t(set) << 23) | (code << 8) | uint8_t(error);
     for (;;) {
-        auto *slot = failures;
+        auto *slot = table;
         uint64_t old = UINT64_MAX;
         unsigned hits = 1;
-        for (auto &s : failures) {
+        for (auto &s : table) {
             const auto value = __atomic_load_n(&s, __ATOMIC_RELAXED);
             if (!value || (value & 0xffffffu) == key) {
                 slot = &s;
@@ -84,4 +104,9 @@ void recordFailure(bool set, int32_t type, int error) {
         const auto next = stamp | (uint64_t(hits < 65536 ? hits : 65535) << 24) | key;
         if (__atomic_compare_exchange_n(slot, &old, next, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return;
     }
+}
+
+void recordFailure(bool set, int32_t type, int error) {
+    recordOutcome(failures, set, type, error);
+    if (set) recordOutcome(setFailures, true, type, error);
 }

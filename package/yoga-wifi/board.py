@@ -20,6 +20,43 @@ def span(s,a,b,x=""):
     start=s.index(a)
     return s[:start]+x+s[s.index(b,start):]
 
+def prepare_rate_cache(src):
+    """Backport the worker's TX MCS handoff to pinned Ath12kWifi + sqlsec overlay."""
+    # Byte 59 is padding between mac and channels in the original status ABI.
+    # Keep the original two-argument entry for the Ath12k host fixtures.
+    changes = {
+        "include/nw_abi.h": [
+            ("uint8_t mac[6]; uint32_t channels, tx_rate_100kbps;",
+             "uint8_t mac[6]; uint8_t mcs; uint32_t channels, tx_rate_100kbps;")],
+        "src/nw_mainline.h": [
+            ("void nw_mainline_rate_update(const unsigned char *bssid, unsigned rate);",
+             "void nw_mainline_rate_update_mcs(const unsigned char *bssid, unsigned rate, unsigned char mcs);\n"
+             "static inline void nw_mainline_rate_update(const unsigned char *bssid, unsigned rate) {\n"
+             "  nw_mainline_rate_update_mcs(bssid, rate, 0);\n}")],
+        "src/nw_mainline.c": [
+            ("  status.tx_rate_100kbps = 0;", "  status.tx_rate_100kbps = 0; status.mcs = 0;"),
+            ("void nw_mainline_rate_update(const u8 *bssid, unsigned rate) {",
+             "void nw_mainline_rate_update_mcs(const u8 *bssid, unsigned rate, u8 mcs) {"),
+            ("if (status.state == NW_STA_UP && ether_addr_equal(status.bssid, bssid)) status.tx_rate_100kbps = rate;",
+             "if (status.state == NW_STA_UP && ether_addr_equal(status.bssid, bssid)) {\n"
+             "    status.tx_rate_100kbps = rate; status.mcs = mcs;\n  }")],
+        "src/nw_wifi.c": [
+            ("  nw_mainline_rate_update(state.bssid, rate);",
+             "  const unsigned indexed = RATE_INFO_FLAGS_MCS | RATE_INFO_FLAGS_VHT_MCS |\n"
+             "                           RATE_INFO_FLAGS_HE_MCS | RATE_INFO_FLAGS_EHT_MCS;\n"
+             "  nw_mainline_rate_update_mcs(state.bssid, rate,\n"
+             "      rate && (info.txrate.flags & indexed) ? info.txrate.mcs : 0);")],
+    }
+    for rel, edits in changes.items():
+        path = src/rel
+        original = text = path.read_text(encoding="utf-8")
+        for old, new in edits:
+            if new not in text:
+                text = replace(text, old, new)
+        if text != original:
+            path.write_text(text, encoding="utf-8", newline="\n")
+
+
 def board(s):
     # Keep the donor buddy allocator, cfg80211 control protocol, Ethernet
     # callbacks, GIC MSI handler and worker. No second IOService constructor.
@@ -40,6 +77,8 @@ void yoga_wifi_sample(uint32_t *);
 void yoga_wifi_detail(uint32_t *);
 void yoga_wifi_failure(bool, int32_t, int);
 void yoga_wifi_errors(uint32_t *);
+void yoga_wifi_set_summary(uint32_t *);
+void yoga_wifi_ignored_set(int32_t);
 void x1e_a80211_power_changed(void);
 bool yoga_wifi_powered(void);
 bool yoga_wifi_ready(bool);
@@ -201,6 +240,13 @@ extern "C" void yoga_wifi_failure(bool set, int32_t type, int error) {
 extern "C" void yoga_wifi_errors(uint32_t *out) {
     failureSummary(out);
 }
+extern "C" void yoga_wifi_set_summary(uint32_t *out) {
+    recentSets(setFailures, out);
+    recentSets(ignoredSets, out+3);
+}
+extern "C" void yoga_wifi_ignored_set(int32_t type) {
+    recordOutcome(ignoredSets, true, type, 0);
+}
 extern "C" bool yoga_wifi_powered(void) {
     return __atomic_load_n(&powerApplied,__ATOMIC_ACQUIRE);
 }
@@ -223,13 +269,22 @@ extern "C" bool yoga_wifi_ready(bool snapshot = false);
 extern "C" void yoga_wifi_ui(uint32_t *);
 extern "C" void yoga_wifi_path(uint32_t *);
 extern "C" void yoga_wifi_link(uint32_t *);
+extern "C" void yoga_wifi_set_summary(uint32_t *);
+extern "C" void yoga_wifi_ignored_set(int32_t);
+extern "C" void yoga_wifi_requests(uint32_t *);
 extern "C" void yoga_wifi_failure(bool, int32_t, int);
 extern "C" void yoga_wifi_power_reject(bool, uint32_t, int, bool);
 extern "C" void yoga_wifi_scan_ack(void);
 extern "C" void x1e_a80211_driver_available(void);
 extern "C" void yoga_wifi_set_power(bool);
 extern "C" void x1e_a80211_power_changed(void);''')
-    s=span(s,'bool gPower = true;', '\n')
+    s=replace(s, 'kRadioInfo = 54, kScanReqMultiple = 86,', 'kRadioInfo = 54, kMcs = 57, kScanReqMultiple = 86,')
+    s=replace(s, 'kCurrentNetwork = 103, kChannelsInfo = 207,',
+              'kVirtualRole = 96, kVirtualParent = 97, kCurrentNetwork = 103, kPowerDebug = 115, kChannelsInfo = 207,')
+    s=span(s,'bool gPower = true;', '\n', '''// Use the alignment byte before channels in the pinned status ABI.
+static_assert(sizeof(nw_wifi_status)==68 && __builtin_offsetof(nw_wifi_status,mcs)==59,
+              "unexpected Ath12k rate snapshot");
+''')
     s=span(s,'        if (!__atomic_exchange_n(&gDriverAvailablePosted,', '        return answer_bytes(rq, out.raw, kCardCapsBytes);',
            '''        // The handler exists as soon as en0 has attached. CoreWiFi
         // needs driver presence before it can request radio power.
@@ -249,6 +304,13 @@ extern "C" void x1e_a80211_power_changed(void);''')
 extern "C" void yoga_wifi_link(uint32_t *v) {
     for (unsigned i=0; i<8; ++i) v[i]=__atomic_load_n(ui+PowerBsd+i,__ATOMIC_RELAXED);
     v[7]=(v[7]&255u) | (__atomic_load_n(ui+PowerEvents,__ATOMIC_RELAXED)<<8);
+}
+extern "C" void yoga_wifi_requests(uint32_t *v) {
+    yoga_wifi_set_summary(v);
+    for (unsigned i=0; i<5; ++i)
+        v[6+i]=__atomic_load_n(preScanGets+i,__ATOMIC_RELAXED);
+    v[11]=(__atomic_load_n(&setCount,__ATOMIC_RELAXED) & 0x7fffffu) |
+        (__atomic_load_n(&scanHints,__ATOMIC_RELAXED) << 23);
 }
 extern "C" void yoga_wifi_path(uint32_t *v) {
     for (unsigned i=0; i<4; ++i) v[i]=__atomic_load_n(ui+SetOff+i,__ATOMIC_RELAXED);
@@ -347,8 +409,21 @@ void log(const char *, ...) {}
     s=span(s,'void cached_scan_done(', '// ---- Apple80211 structures')
     # These accepted compatibility hints were only copied for the donor's
     # debug ring. Avoid reading or formatting any bytes of their payloads.
-    s=span(s,'        case kAfterJoin450: case kAfterLeave560: {', '        default:',
-           '        case kAfterJoin450: case kAfterLeave560: return 0;\n')
+    # The donor accepts unknown SETs for compatibility around association.
+    # Preserve its return value, but make ignored commands visible independently.
+    s=span(s,'        case kAfterJoin450: case kAfterLeave560: {', '    switch (type) {\n    case kPower:',
+           '''        case kAfterJoin450: case kAfterLeave560: return 0;
+        default:
+            yoga_wifi_ignored_set(type);
+            return 0;
+        }
+    }
+''')
+    s=replace(s, '    switch (type) {\n    case kPower: {',
+              '''    switch (type) {
+    case kVirtualRole: case kVirtualParent: case kPowerDebug: case kLocale: case kMcs:
+        return preScanReply(rq, st, out.raw, sizeof out.raw);
+    case kPower: {''')
     s=span(s,'uint32_t gLogged[', 'uint64_t continuous_ms()')
     # Use the very same visible state to answer the request and classify
     # "not associated". A later poll can race a join or a disconnect.
@@ -360,6 +435,7 @@ void log(const char *, ...) {}
     countUi(viaClient ? Client : Ioctl);
     nw_wifi_status st;
     visible_status(st);
+    if (set) observeSet(rq.req_type);
     const int e = apple80211(set, rq, st);
     const bool unassociated = !set && e == ENOENT && st.state < NW_STA_ASSOC &&
         (rq.req_type == kSsid || rq.req_type == kChannel || rq.req_type == kCurrentNetwork);

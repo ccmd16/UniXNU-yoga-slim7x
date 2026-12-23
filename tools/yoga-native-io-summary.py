@@ -60,7 +60,7 @@ SIZES = {
     "ykb_arm": (8, 8, 16, 16, 16),
     "ykb_lat": (16,)*4, "fb_blin": (32,)*6, "gpu_opp": (32,)*11,
     "wlan_link": (32,)*8, "gpu_ws": (32,)*13, "wlan_access": (32,)*4, "wlan_errors": (32,)*8,
-    "wlan_cc": (32,)*2,
+    "wlan_cc": (32,)*2, "wlan_req": (32,)*12, "wlan_iouc": (32,)*8, "bt_xpc": (32,)*4,
     "wlan_ui": (32,)*8, "wlan_path": (32,)*4, "gpu_flow": (32,)*7, "bt_host": (32,)*8,
     "ykb_work": (32,)*8, "ui_us": (32,)*12, "wlan_ctl": (32,)*5, "bt_uart": (32,)*5,
     "cpu_opp": (32,)*10, "wlan": (32,)*10, "bt": (32,)*6,
@@ -637,6 +637,53 @@ def interval(a, b):
     return window if len(window) > 2 else None
 
 
+def request_records(words):
+    return [dict(is_set=bool(w >> 31), req_type=(w >> 16) & 32767, errno=(w >> 8) & 255,
+                 count=w & 255) for w in words if w]
+
+
+def wifi_requests(words):
+    # Two disjoint SET views. An accepted compatibility hint did not
+    # perform an operation and must not appear among failed requests.
+    gets = {}
+    replies = ("none", "scalar", "raw4", "version_value8", "parent16", "empty_stats")
+    for key, status in zip((96, 97, 115, 28, 57), words[6:11]):
+        code = status & 255
+        if code:
+            gets[str(key)] = dict(requested=(status >> 8) & 4095,
+                                  reply=label(replies, (status >> 20) & 15),
+                                  errno=code - 1, calls_mod256=status >> 24)
+    # Presence bits distinguish scan-related hints from actual SET 10/86.
+    scan_types = (47, 90, 93, 176, 193, 211, 267, 360, 382)
+    return dict(set_errors=request_records(words[:3]), ignored_sets=request_records(words[3:6]),
+                gets=gets, set_calls=words[11] & 0x7fffff,
+                scan_related_sets=[t for i, t in enumerate(scan_types, 23) if words[11] & (1 << i)])
+
+
+def wifi_transport(words):
+    values = named(words[1:7], "unsupported_selectors before_attach bad_input_size "
+                               "input_read_failed unknown_ioctl wire_sets")
+    values["selectors"] = [i for i in range(31) if words[0] & (1 << i)]
+    values["selector_ge31"] = bool(words[0] >> 31)
+    caps = words[7]
+    values["last_caps"] = (dict(failed=bool(caps & (1 << 30)), returned=caps & 65535,
+                                named_scan=bool(caps & (1 << 16)),
+                                scan_done_event=bool(caps & (1 << 17))) if caps >> 31 else None)
+    return values
+
+
+def job_status(word):
+    return dict(kind=label((None, "exit", "errno", "signal"), word >> 16),
+                code=word & 65535) if word else None
+
+
+def xpc_events(word):
+    kinds = (None, "create_failed", "connection_invalid", "connection_interrupted",
+             "termination_imminent", "other_error", "unexpected_object")
+    return dict(last=label(kinds, word & 255), count=word >> 16,
+                seen=[name for i, name in enumerate(kinds[1:]) if word & (1 << (8 + i))])
+
+
 def platform_state(row):
     cpu=None
     if "cpu_opp" in row:
@@ -673,15 +720,16 @@ def platform_state(row):
         wifi["access"]=named(row["wlan_access"],"client_opens admin_opens early_opens scan_denied")
     if wifi and "wlan_errors" in row:
         failures = row["wlan_errors"]
-        def request_errors(words):
-            return [dict(is_set=bool(w>>31),req_type=(w>>16)&32767,errno=(w>>8)&255,count=w&255)
-                    for w in words if w]
         evt=failures[7]
         kinds=(None,"attach","receive","send","close","close_failed_attach","stale_owner")
-        wifi["errors"]=dict(recent=request_errors(failures[:3]),frequent=request_errors(failures[3:6]),
+        wifi["errors"]=dict(recent=request_records(failures[:3]),frequent=request_records(failures[3:6]),
                             disconnects=failures[6],control=label(kinds,evt>>24),
                             station_flags=(evt>>16)&255,prior_error=label(kinds,(evt>>8)&255),
                             control_errno=(evt&255) or None)
+    if wifi and "wlan_iouc" in row:
+        wifi["transport"] = wifi_transport(row["wlan_iouc"])
+    if wifi and "wlan_req" in row:
+        wifi["requests"] = wifi_requests(row["wlan_req"])
     if wifi and "wlan_cc" in row:
         sizes, status = row["wlan_cc"]
         code = status & 255
@@ -731,9 +779,9 @@ def platform_state(row):
         host["errno"]=host["last_error"]&65535
         if len(row["bt_host"])==16:
             steps="disable_stock bootout_stock enable_board bootstrap_board kickstart_host bootout_board enable_stock bootstrap_stock".split()
-            kinds=(None,"exit","errno","signal")
-            host["launch"]={key:dict(kind=label(kinds,w>>16),code=w&65535) if w else None
-                            for key,w in zip(steps,row["bt_host"][8:])}
+            if "bt_xpc" in row:
+                steps[5] = "kickstart_board"  # formerly bootout_board
+            host["launch"] = {key: job_status(w) for key, w in zip(steps, row["bt_host"][8:])}
             if 6 <= stage < 6+len(steps):
                 step=steps[stage-6]
                 host["error_stage"]=step
@@ -743,6 +791,10 @@ def platform_state(row):
             w=host[word]
             if w:
                 host[word+"_fields"]=dict(event=w>>24,status=(w>>16)&255,code=w&65535)
+        if "bt_xpc" in row:
+            stock, board, listener, peer = row["bt_xpc"]
+            host["xpc"] = dict(stock_print=job_status(stock), board_print=job_status(board),
+                               listener=xpc_events(listener), peer=xpc_events(peer))
         bt["host"]=host
     platform=dict(cpu=cpu,wifi=wifi,bluetooth=bt)
     if "ui_us" in row:

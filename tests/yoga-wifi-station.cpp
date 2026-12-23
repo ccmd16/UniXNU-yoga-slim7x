@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: MIT
 // Link both generated units with the real Ath12kWifi wire codec. Simulate
 // only the OS and delayed worker responses, including the run #151 failure.
+#include <utility>
+#include <initializer_list>
 #include "X1EWifi.cpp"
 #include "WifiScanResult.h"
 extern "C" void yoga_wifi_ui(uint32_t *);
 extern "C" void yoga_wifi_path(uint32_t *);
 extern "C" void yoga_wifi_link(uint32_t *);
+extern "C" void yoga_wifi_requests(uint32_t *);
 extern "C" void yoga_wifi_power_reject(bool, uint32_t, int, bool);
 
 struct nw_wifi_stats nw_wifi_stats;
@@ -93,7 +96,11 @@ int nw_wifi_bss_get(int i, nw_bss_info *b) {
     return 0;
 }
 int nw_wifi_bss_count() { return heldCount; }
-int nw_wifi_channels_get(nw_wifi_channel *, int, char *) { return 0; }
+static const char *domain;
+int nw_wifi_channels_get(nw_wifi_channel *, int, char *country) {
+    if (domain && country) memcpy(country,domain,3);
+    return 0;
+}
 int nw_wifi_scan_frequencies(const uint8_t *, size_t, const uint32_t *f, size_t n) {
     assert(n==1 && f[0]==2412 && state.state==NW_STA_IDLE);
     ++air;
@@ -393,11 +400,7 @@ static void diagnostics() {
     yoga_wifi_errors(v);
     assert(v[0]==((103u<<16)|(ENOENT<<8)|1));
     state.state=NW_STA_IDLE;
-    assert(request(false,28,nullptr,0)==EOPNOTSUPP);
     assert(request(false,207,nullptr,0)==EOPNOTSUPP);
-    assert(request(false,96,nullptr,0)==EOPNOTSUPP);
-    assert(request(false,115,nullptr,0)==EOPNOTSUPP);
-    assert(request(false,57,nullptr,0)==EOPNOTSUPP);
     assert(request(false,51,nullptr,3,true)==EINVAL);
     uint8_t caps[23]{};
     constexpr uint8_t expected[23]={0x4e,0xf6,0x4a,0,0,0x40,3,0,0,0x18};
@@ -457,6 +460,99 @@ static void diagnostics() {
     assert(v[6]==2 && (v[7]>>24)==SocketClosed && (v[7]&65535)==0);
 }
 
+static void preScan() {
+    static_assert(sizeof(Request)==40);
+    static_assert(sizeof(nw_wifi_status)==68 && offsetof(nw_wifi_status,state)==0 &&
+                  offsetof(nw_wifi_status,result)==4 && offsetof(nw_wifi_status,bssid)==8 &&
+                  offsetof(nw_wifi_status,ssid_len)==14 && offsetof(nw_wifi_status,ssid)==15 &&
+                  offsetof(nw_wifi_status,freq_mhz)==48 && offsetof(nw_wifi_status,signal_dbm)==52 &&
+                  offsetof(nw_wifi_status,mac)==53 && offsetof(nw_wifi_status,mcs)==59 &&
+                  offsetof(nw_wifi_status,channels)==60 && offsetof(nw_wifi_status,tx_rate_100kbps)==64);
+    uint32_t trace[12]{};
+    yoga_wifi_requests(trace);
+    for (auto v:trace) assert(!v);
+    state.state=NW_STA_IDLE;
+    const int gets[]={96,97,115,28,57};
+    for (int ioctl=0; ioctl<2; ++ioctl) {
+        for (int type:gets) {
+            Request r{};
+            r.type=type;
+            r.val=-1;
+            assert(!(ioctl ? x1e_a80211_ioctl(X1E_SIOCGA80211,&r) :
+                            x1e_a80211_kernel(X1E_SIOCGA80211,&r,nullptr,0)));
+            assert(!r.len && r.val==0);
+        }
+        yoga_wifi_requests(trace);
+        for (unsigned i=6;i<11;++i) assert((trace[i]&0xffffff)==0x100001);
+        const unsigned widths[]={1,3,4,8,16,1288,2600,5121};
+        for (int type:gets) {
+            for (unsigned n:widths) {
+                uint8_t bytes[5122];
+                memset(bytes,0xfe,sizeof bytes);
+                Request r{};
+                r.type=type; r.len=n; r.data=uintptr_t(bytes);
+                assert(!(ioctl ? x1e_a80211_ioctl(X1E_SIOCGA80211,&r) :
+                                x1e_a80211_kernel(X1E_SIOCGA80211,&r,bytes,n)));
+                const unsigned cap=type==115 ? 5120 : type==97 ? 16 : 8;
+                const unsigned wrote=n<cap ? n : cap;
+                assert(r.len==wrote && bytes[wrote]==0xfe);
+                for (unsigned i=0;i<wrote;i++)
+                    assert(bytes[i]==(i==0 && n>4 && cap==8 ? 1 : 0));
+            }
+        }
+        // Actual country only, disconnected MCS is zero, no virtual parent.
+        for (const auto &pair : {std::pair<const char *,unsigned>{"US",1},{"JP",3},{"KR",4},{"ID",7},{"XX",0}}) {
+            domain=pair.first;
+            uint32_t answer[2]={9,9};
+            assert(!request(false,28,answer,8,ioctl) && answer[0]==1 && answer[1]==pair.second);
+            assert(!request(false,28,answer,4,ioctl) && answer[0]==pair.second);
+        }
+        domain=nullptr;
+        state.state=NW_STA_UP;
+        state.mcs=11;
+        uint32_t data[2]{};
+        powerApplied=false;
+        assert(!request(false,57,data,8,ioctl) && !data[1]);
+        powerApplied=true;
+        assert(!request(false,57,data,8,ioctl) && data[0]==1 && data[1]==11);
+        assert(!request(false,57,data,4,ioctl) && data[0]==11);
+        state.state=NW_STA_IDLE;
+        assert(!request(false,57,data,8,ioctl) && !data[1]);
+        state.mcs=0;
+    }
+    uint8_t stats[2601]{};
+    assert(!request(false,115,stats,2600));
+    assert(!request(false,97,stats,16));
+    assert(!request(false,96,stats,4));
+    yoga_wifi_requests(trace);
+    assert((trace[6]&0xffffff)==((2u<<20)|(4u<<8)|1));
+    assert((trace[7]&0xffffff)==((4u<<20)|(16u<<8)|1));
+    assert((trace[8]&0xffffff)==((5u<<20)|(2600u<<8)|1));
+    assert((trace[9]&0xffffff)==((2u<<20)|(4u<<8)|1));
+    assert((trace[10]&0xffffff)==((3u<<20)|(8u<<8)|1));
+    copyError=EFAULT;
+    assert(request(false,115,stats,2600,true)==EFAULT);
+    copyError=0;
+    yoga_wifi_requests(trace);
+    assert((trace[8]&0xffffff)==((2600u<<8)|unsigned(EFAULT+1)));
+    assert(!trace[11]);
+    // Keep the donor's return 0 for unknown SETs, with a separate trail.
+    for (int type:{47,90,93,176,193,211,267,360,382}) assert(!request(true,type,nullptr,0));
+    for (int n=0;n<3;++n) assert(!request(true,575,nullptr,0));
+    assert(request(true,19,nullptr,0)==EINVAL);
+    yoga_wifi_failure(true,601,EPERM);
+    for (int n=0;n<400;++n) assert(!request(false,96,nullptr,0));
+    for (int n=1000;n<1100;++n) assert(request(false,n,nullptr,0)==EOPNOTSUPP);
+    yoga_wifi_requests(trace);
+    assert(trace[0]==(0x80000001u|(601<<16)|(EPERM<<8)));
+    assert(trace[1]==(0x80130001u|(EINVAL<<8)) && !trace[2]);
+    assert(trace[3]==(0x80000003u|(575<<16)));
+    assert(trace[4]==(0x80000001u|(360<<16)));
+    assert(trace[5]==(0x80000001u|(267<<16)));
+    assert(trace[11]==((0x1ffu<<23)|13u));
+    assert(!air && !probes && !events);
+}
+
 int main(int argc, char **) {
     if (argc==5) {
         // Exercise the early en0 refusal reporter before PCIe, the
@@ -470,11 +566,15 @@ int main(int argc, char **) {
         assert(trace[0]==(0x800a0002u|(EPERM<<8)) && trace[3]==trace[0]);
         assert(trace[1]==(0x80130001u|(EINVAL<<8)) && trace[4]==trace[1]);
         assert(!trace[2] && !trace[5] && !trace[6] && !trace[7] && !locked);
+        uint32_t early[12]{};
+        yoga_wifi_requests(early);
+        assert(early[0]==trace[0] && early[1]==trace[1] && !early[3] && !early[11]);
         return 0;
     }
     IOLock lock;
     gControlLock=&lock;
     gEthAttached=true;
+    if (argc==6) { preScan(); return 0; }
     if (argc==4) { diagnostics(); return 0; }
     if (argc==3) { startup(); return 0; }
     if (argc>1) { menu(); return 0; }

@@ -25,9 +25,10 @@ NOTICE = DIRECTORY + '/wpa_supplicant.LICENSE'
 JOB = 'Library/LaunchDaemons/' + LABEL + '.plist'
 BT = 'Wireless/BlueTool'
 BT_LABEL = 'org.unixnu.yoga.bluetool'
-# Reuse the old filename in LaunchDaemons, so Data never has two starters.
-BT_JOB = 'Library/LaunchDaemons/' + BT_LABEL + '.plist'
-BT_SERVICE = DIRECTORY + '/' + BT_LABEL + '.plist'
+# Let system launchd register the resident Mach service during initial
+# discovery. The separate watchdog never declares a second endpoint.
+BT_SERVICE = 'Library/LaunchDaemons/' + BT_LABEL + '.plist'
+BT_JOB = 'Library/LaunchDaemons/' + BT_LABEL + '.start.plist'
 SOURCE_SHA = '08e23937e16d0155e55cab2b51f51fbe10d80a1aa91c4e15442645059b737ef6'
 
 
@@ -43,8 +44,6 @@ def job():
 
 
 def bt_job(path, *, starter=False):
-    # Only the starter goes in the automatic launchd search path. Bootstrap
-    # the signed implementation after H4, with exclusive Mach service ownership.
     data = path.read_bytes()
     expected = dict(Label=BT_LABEL, ProgramArguments=['/private/var/ngpu/' + BT],
                     RunAtLoad=True, UserName='root', ProcessType='Background', Umask=0o077)

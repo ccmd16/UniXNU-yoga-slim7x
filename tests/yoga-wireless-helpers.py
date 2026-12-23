@@ -89,7 +89,7 @@ def fixture_build(work):
     path = wpa['BT_JOB']
     mode, starter = files[path]
     desc = plistlib.loads(starter)
-    assert path == 'Library/LaunchDaemons/org.unixnu.yoga.bluetool.plist' and mode == 0o644
+    assert path == 'Library/LaunchDaemons/org.unixnu.yoga.bluetool.start.plist' and mode == 0o644
     assert desc['Label'] == 'org.unixnu.yoga.bluetool.start'
     assert desc['ProgramArguments'] == ['/private/var/ngpu/' + bt, '--start']
     assert desc['RunAtLoad'] and not desc.get('KeepAlive') and 'MachServices' not in desc
@@ -105,8 +105,11 @@ def fixture_build(work):
     assert owner['KeepAlive'] and owner['RunAtLoad']
     assert owner['MachServices'] == {'com.apple.BlueTool': True}
     helper=(ROOT/'package/yoga-wireless/YogaBlueTool.c').read_text()
-    assert '#define BOARD_PLIST "/' + wpa['BT_SERVICE'] + '"' in helper
-    assert wpa['BT_SERVICE'].startswith('Library/UniXNUWireless/')
+    assert wpa['BT_SERVICE'] == 'Library/LaunchDaemons/' + owner['Label'] + '.plist'
+    assert path == 'Library/LaunchDaemons/' + desc['Label'] + '.plist'
+    assert [p for p, (_, data) in files.items() if p.startswith('Library/LaunchDaemons/') and
+            'com.apple.BlueTool' in plistlib.loads(data).get('MachServices', {})] == [wpa['BT_SERVICE']]
+    assert '"bootstrap"' not in helper and '"/usr/sbin/BlueTool"' not in helper
     for bad in ({'MachServices': {}}, {'KeepAlive':False}, {'UserName':'nobody'},
                 {'ProgramArguments':desc['ProgramArguments']}, {'Label':'com.apple.BlueTool'}):
         invalid.write_bytes(plistlib.dumps({**owner, **bad}))

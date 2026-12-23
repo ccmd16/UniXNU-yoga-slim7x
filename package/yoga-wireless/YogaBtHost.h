@@ -7,7 +7,7 @@
 struct yoga_bt_state {
     uint32_t error, manufacturer;
     char firmware[96];
-    uint32_t tty_open, observations;
+    uint32_t tty_open, observations, listener_events;
 };
 // One source of truth for the read-only OIDs, their flags and the helper.
 // The flags are observations only and never grant access or drive hardware.
@@ -40,8 +40,13 @@ enum yoga_bt_query {
 
 // bt_host words 8..15 follow these launchctl steps. Each result is
 // kind:16 + exit status, errno or signal:16. Zero means not attempted.
-enum job_action { DisableStock, ReleaseStock, EnableBoard, BootstrapBoard,
-                  RestartHost, ReleaseBoard, JobCount = 8 }; // 6/7 reserved for old rollback logs
+// Preserve historical step numbers. Slot 5 now requests board startup without -k.
+enum job_action { DisableStock, ReleaseStock, RestartHost = 4, KickBoard, JobCount = 8,
+                  ProbeStock = JobCount, ProbeBoard, ListenerEvent, PeerEvent, ReportCount };
+// bt_xpc[0..1] are launchctl print results, separate from operational errors.
+// [2..3] pack a saturated 16-bit count, seen mask and most recent event.
+enum bt_xpc_event { ListenerCreateFailed = 1, ConnectionInvalid, ConnectionInterrupted,
+                    TerminationImminent, OtherXpcError, UnexpectedObject };
 enum job_result { JobExit = 1, JobErrno, JobSignal };
 #define YOGA_BT_JOB_OID "kern.yoga_bt_launch_result"
 
@@ -65,6 +70,7 @@ void yoga_bt_read_state(struct yoga_bt_state *);
 void yoga_bt_register(void);
 void yoga_bt_host(uint32_t *);
 void yoga_bt_launch(uint32_t *);
+void yoga_bt_xpc(uint32_t *);
 void yoga_bt_mark(unsigned bit);
 void yoga_bt_error(unsigned stage, int error, uint32_t ioctl);
 void yoga_bt_frame(const uint8_t *p, size_t n, int local);
