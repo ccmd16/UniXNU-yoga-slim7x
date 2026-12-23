@@ -823,6 +823,7 @@ inputs = ["Qualcomm WCN7850 Wi-Fi 7 (17cb:1107) and Bluetooth."]
 configuration = ["WCN7850 PCIe4 and GENI UART14 over the Yoga USB-root profile."]
 procedure = ["Bring up X1E PCIe + SMMU, then integrate Ath12kWifi and QcaBluetooth."]
 findings = [
+  "Run 159 compiled 128 Ath12k units. The macOS 26 SDK already defines FREAD and FWRITE. Supply them only when absent in the Bluetooth host fixture and retain -Werror.",
   "Run 158 had no UI scan despite 16 station scans. Add bounded replies for GET 96, 97, 115, 28 and 57. Carry TX MCS in the existing status padding. Track ignored SETs separately. Register one resident board Mach service before the H4 watchdog. Remove listener-triggered bootout.",
   "Run 157 powered off during use. The station returned 21 BSS but no UI scan or GET 11 reached the handler. Return scalar GET 51 in req_val and keep three-byte data responses. Seed stock BlueTool disabled before launchd starts on each RAM boot. Never undo disable after a listener error.",
   "Run 156 had 25 BSS but no UI scan or result request. Restore the 13 en0 clients, synchronous registration and independent held-result reads. Use plist bootout and continue to board bootstrap on release failure. Report exit, errno and signals separately.",

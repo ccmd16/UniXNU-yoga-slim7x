@@ -51,8 +51,12 @@ typedef int lck_grp_t, lck_mtx_t;
 #define proc_pid(p) 0
 #define wakeup(p) ((void)(p))
 #define selwakeup(p) ((void)(p))
+#ifndef FREAD
 #define FREAD 1
+#endif
+#ifndef FWRITE
 #define FWRITE 2
+#endif
 #define PZERO 0
 #define PCATCH 1
 static void lck_mtx_lock(int *v) { assert(!*v); *v = 1; }
