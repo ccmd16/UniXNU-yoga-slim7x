@@ -38,6 +38,8 @@ const uint8_t *yoga_wireless_blob(const char *,size_t *);
 void yoga_wifi_start(void);
 void yoga_wifi_sample(uint32_t *);
 void yoga_wifi_detail(uint32_t *);
+void yoga_wifi_failure(bool, int32_t, int);
+void yoga_wifi_errors(uint32_t *);
 void x1e_a80211_power_changed(void);
 bool yoga_wifi_powered(void);
 bool yoga_wifi_ready(bool);
@@ -87,12 +89,38 @@ void xlog(const char *, ...) {}
            'uint32_t powerRequests, scanRequests, controlCodes;\n')
     s=replace(s,'struct ControlClient {','''struct ControlClient {
     uint64_t nextProbe, scanGeneration, scanDeadline, expires;
-    unsigned probes;
+    unsigned probes, lastFailure;
     bool info, announced, completed;''')
     s=replace(s,'IOMalloc(sizeof(ControlClient))', 'IOMallocZero(sizeof(ControlClient))')
-    s=span(s,'uint32_t gCtlRxLogged', 'errno_t controlError(')
+    s=span(s,'uint32_t gCtlRxLogged', 'errno_t controlError(', '#include "YogaWifiErrors.inc"\n')
+    s=replace(s,'    if (!owner)\n        return ENOMEM;', '''    if (!owner) {
+        controlEvent(AttachError, ENOMEM);
+        return ENOMEM;
+    }''')
+    s=replace(s,'        IOFree(owner, sizeof(*owner));',
+              '        controlEvent(AttachError, controlError(status));\n        IOFree(owner, sizeof(*owner));')
+    s=replace(s,'    if (!information)\n        return 0;', '''    if (!information) {
+        const unsigned prior = __atomic_load_n(&transportEvent, __ATOMIC_ACQUIRE);
+        const bool attach = (prior >> 24) == AttachError;
+        controlEvent(FailedConnectClose, attach ? prior & 255u : 0u, attach ? unsigned(AttachError) : 0u);
+        return 0;
+    }''')
+    s=replace(s,'    nw_wifi_control_detach(owner->session);', '''    const unsigned last = __atomic_load_n(&owner->lastFailure, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&closeCount, 1u, __ATOMIC_RELAXED);
+    controlEvent(SocketClosed, last & 255u, last >> 8);
+    nw_wifi_control_detach(owner->session);''')
+    s=replace(s,'    if (!active)\n        return NW_CONTROL_SEND_CLOSED;', '''    if (!active) {
+        controlEvent(StaleOwner);
+        return NW_CONTROL_SEND_CLOSED;
+    }''')
+    s=replace(s,'    if (result == ENOBUFS || result == EWOULDBLOCK)', '''    IOLockLock(gControlLock);
+    if (gControlClient && gControlClient->session == session)
+        controlFailure(gControlClient, SendError, result);
+    IOLockUnlock(gControlLock);
+    if (result == ENOBUFS || result == EWOULDBLOCK)''')
     s=span(s,'    nw_control_header h = {};', '    const int status = nw_wifi_control_receive(')
-    s=span(s,'    if (gCtlRxLogged <', '    wifiWake();')
+    s=span(s,'    if (gCtlRxLogged <', '    wifiWake();',
+           '    if (status) controlFailure(owner, ReceiveError, controlError(status));\n')
     s=span(s,'// --- transport (board self-client', 'void ctlWake(', '#include "YogaWifiStation.inc"\n')
     s=span(s,'// ---------------------------------------------------------------- W5: unattended join','// ---------------------------------------------------------------- worker\n')
     s=span(s,'    gStatsLock = IOSimpleLockAlloc();','    nw_wifi_set_platform', '''    if (!gControlLock) { publish(1,11);return; }
@@ -167,6 +195,12 @@ extern "C" void yoga_wifi_sample(uint32_t *v) {
 extern "C" void yoga_wifi_detail(uint32_t *v) {
     for(unsigned i=0;i<5;i++) v[i]=__atomic_load_n(&stationDetail[i],__ATOMIC_ACQUIRE);
 }
+extern "C" void yoga_wifi_failure(bool set, int32_t type, int error) {
+    recordFailure(set,type,error);
+}
+extern "C" void yoga_wifi_errors(uint32_t *out) {
+    failureSummary(out);
+}
 extern "C" bool yoga_wifi_powered(void) {
     return __atomic_load_n(&powerApplied,__ATOMIC_ACQUIRE);
 }
@@ -189,6 +223,7 @@ extern "C" bool yoga_wifi_ready(bool snapshot = false);
 extern "C" void yoga_wifi_ui(uint32_t *);
 extern "C" void yoga_wifi_path(uint32_t *);
 extern "C" void yoga_wifi_link(uint32_t *);
+extern "C" void yoga_wifi_failure(bool, int32_t, int);
 extern "C" void yoga_wifi_power_reject(bool, uint32_t, int, bool);
 extern "C" void yoga_wifi_scan_ack(void);
 extern "C" void x1e_a80211_driver_available(void);
@@ -305,6 +340,7 @@ void log(const char *, ...) {}
     s=span(s,'    const uint32_t len = rq.req_len;', '    return e;\n}', '''    const bool set = cmd == X1E_SIOCSA80211;
     countUi(viaClient ? Client : Ioctl);
     const int e = apple80211(set, rq);
+    if (e) yoga_wifi_failure(set,rq.req_type,e);
     if (set && rq.req_type == kPower) powerResult(viaClient, rq.req_len, e, false);
     if (!set && rq.req_type == kCardCaps) countUi(CapsReads);
     if (set && (rq.req_type == kScanReq || rq.req_type == kScanReqMultiple)) {

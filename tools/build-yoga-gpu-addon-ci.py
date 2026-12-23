@@ -240,9 +240,9 @@ def patch_yoga_imageblock(nm: Path) -> None:
     # checkout at the same pin can already contain the #141 adapter.
     cabi = air / 'air_to_nir_cabi.cpp'
     old_rev = '    static const std::string yogaRev = sRev + "-yib1";\n    return yogaRev.c_str();'
-    versions = tuple(old_rev.replace('-yib1', f'-yib{i}') for i in range(1, 8))
+    versions = tuple(old_rev.replace('-yib1', f'-yib{i}') for i in range(1, 9))
     prior = next((rev for rev in versions if rev in cabi.read_text()), '    return sRev.c_str();')
-    replace_once(cabi, prior, old_rev.replace('-yib1', '-yib8'))
+    replace_once(cabi, prior, old_rev.replace('-yib1', '-yib9'))
 
     objc = nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm'
     replace_once(objc, '        if (r.flags & NM_AIR_REFL_CS_WGS_IDIV) fn->_shaderFlags |= 1u << 7;',
@@ -603,6 +603,7 @@ def patch_nativemetal_for_x185(nm: Path) -> None:
     patch_yoga_handoff(nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm')
     runpy.run_path(str(Path(__file__).resolve().parents[1] / 'scripts/yoga_submit_flow.py'))['patch'](nm)
     patch_yoga_plugin_progress(nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm')
+    runpy.run_path(str(Path(__file__).resolve().parents[1] / 'scripts/yoga_route_probe.py'))['patch'](nm)
     patch_yoga_sampler(nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm')
     patch_yoga_imageblock(nm)
     rules['patch_txf'](nm)
@@ -990,18 +991,20 @@ def main():
         'nativemetal_commit': NATIVEMETAL_PIN['commit'],
         'heap_color_policy': 'gpu-ordered-alias-init-and-texture-hints',
         'texture_markers': {'heap_color_alias': 24, 'deferred_sampler_lod': 25, 'texel_add_preserved': 26},
-        'imageblock': 'x185-active-lane-stride-yib8',
+        'imageblock': 'x185-active-lane-stride-yib9',
         'fragment_derivatives': 'upstream',
         'windowserver_render_pso_markers': {
             'fragment_fine_derivatives': 27, 'fragment_inline_transparent_border': 28,
             'fragment_inline_opaque_border': 29, 'fragment_inline_lod_clamped': 30,
-            'mrt0_premultiplied_over': 31, 'fs_round_away': 38,
+            'mrt0_premultiplied_over': 31,
         },
         'windowserver_apple4': 'upstream-windowserver-policy',
         'windowserver_cubic': 'x185-dynamic-linear-fallback-aniso1',
         'windowserver_air_markers': [14, 15, 16, 17, 18, 19, 32],
         'windowserver_pass_markers': {'gmem_encoded': 21, 'sysmem_encoded': 22},
         'windowserver_bgr10a2_draw': 57,
+        'windowserver_route_markers': {'sysmem_request': 58, 'gmem_request': 59,
+                                       'sysmem_emit': 60, 'gmem_emit': 61},
         'surface_retirement': 'x185-windowserver-ordered',
         'presentation': 'yoga-gop-linear-no-ca-hooks',
         'mesa_compiler_commit': pins['mesa']['commit'],

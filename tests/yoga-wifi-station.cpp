@@ -12,7 +12,7 @@ struct nw_wifi_stats nw_wifi_stats;
 static nw_wifi_status state;
 static bool locked, pending;
 static unsigned enables, disables, probes, available, powerEvents;
-static int scanError, sendError;
+static int scanError, sendError, attachError, receiveError;
 static uint64_t owner;
 static unsigned events, associations, air, joins, links;
 static int availableError, copyError, eventError;
@@ -37,8 +37,15 @@ int nw_wifi_scan(const uint8_t *ssid, size_t n) {
     ++probes;
     return scanError;
 }
-int nw_wifi_control_attach(uint64_t *id) { *id = ++owner; return 0; }
+int nw_wifi_control_attach(uint64_t *id) { if(attachError) return attachError; *id = ++owner; return 0; }
 void nw_wifi_control_detach(uint64_t id) { assert(id == owner); }
+int nw_wifi_control_receive(uint64_t id, size_t, int (*)(void *,void *,size_t), void *) {
+    assert(id==owner);
+    return receiveError;
+}
+size_t mbuf_pkthdr_len(mbuf_t) { return 0; }
+errno_t mbuf_copydata(mbuf_t, size_t, size_t, void *) { return EINVAL; }
+void mbuf_freem(mbuf_t) {}
 errno_t ctl_enqueuedata(kern_ctl_ref, uint32_t, void *, size_t, uint32_t) {
     assert(!locked);
     return sendError;
@@ -244,7 +251,7 @@ static void menu() {
     availableError=EMSGSIZE;
     assert(!request(false,12,caps,sizeof caps) && (caps[5]&64));
     assert(!request(false,12,caps,sizeof caps) && available==2 && powerEvents==2);
-    heldCount=20;
+    heldCount=0;
     nw_wifi_stats.bss_seen=20;
     for (int i=0;i<20;++i) {
         auto &b=held[i];
@@ -257,9 +264,10 @@ static void menu() {
     assert(!wire(NW_CONTROL_SCAN_STARTED) && !wire(NW_CONTROL_SCAN_DONE,0,1));
     step(22000); // timeout alone must not post a result or start a competing sweep
     assert(!events && probes==1 && request(false,11,&record,sizeof record)==EIO);
+    heldCount=20;
     assert(!wire(NW_CONTROL_SCAN_DONE)); step(23000);
     assert(events==1 && detail[0]==47 && detail[4]==20);
-    assert(request(false,11,&record,8)==EINVAL);
+    assert(request(false,11,&record,0)==EINVAL);
     copyError=EFAULT;
     assert(request(false,11,&record,sizeof record,true)==EFAULT);
     copyError=0;
@@ -271,7 +279,8 @@ static void menu() {
     }
     assert(request(false,11,&record,sizeof record)==EIO);
     uint32_t ui[8]; yoga_wifi_ui(ui);
-    assert(ui[0]==2 && ui[1]==23 && !ui[2] && ui[3]==23 && ui[4]==19 && ui[5]==2);
+    // Zero capacity, failed copyout and successful retry each skip the stale row.
+    assert(ui[0]==2 && ui[1]==23 && !ui[2] && ui[3]==23 && ui[4]==19 && ui[5]==3);
     assert(ui[6]==0x01000100u+EMSGSIZE+1 && (ui[7]>>24)==EIO+1);
     uint32_t req[0x214/4]{};
     req[0x34/4]=req[0x200/4]=3;
@@ -282,7 +291,9 @@ static void menu() {
     step(58000); assert(probes==2 && detail[0]==47);
     assert(!wire(NW_CONTROL_SCAN_STARTED) && !wire(NW_CONTROL_SCAN_DONE,NW_CONTROL_DRIVER_FAILED));
     step(59000); assert(events==1 && detail[0]==47);
+    for (auto &b : held) b.age_ms=60001;
     step(83000); assert(detail[0]==15 && request(false,11,&record,sizeof record)==EIO);
+    for (int i=1; i<20; ++i) held[i].age_ms=100;
     req[0x34/4]=0; req[0x44/4]=1; req[0x4c/4]=1; req[0x50/4]=8;
     assert(request(true,10,req,16)==EINVAL && request(true,86,req,16)==EINVAL);
     assert(!request(true,10,req,sizeof req) && air==1);
@@ -317,7 +328,7 @@ static void menu() {
     assert(request(true,10,req,sizeof req)==ENETDOWN && request(true,20,join,sizeof join)==ENETDOWN);
     assert(events==prior && links==1 && probes==3 && joins==2 && !power());
     power(1); step(340000); pending=false; step(340001);
-    assert(probes==4 && request(false,11,&record,sizeof record)==EIO);
+    assert(probes==4 && !request(false,11,&record,sizeof record) && record.ssid[0]==2);
     held[0].age_ms=0;
     for (unsigned i=0; i<6; ++i) {
         unsigned t=350000+45000*i;
@@ -334,14 +345,91 @@ static void menu() {
     assert(!controlDisconnect(nullptr,1,client));
     deliver(); assert(events==prior+6 && request(true,86,req,sizeof req)==ENXIO);
     assert(!controlConnect(nullptr,&address,&client) && !wire(NW_CONTROL_INFO));
-    assert(request(false,11,&record,sizeof record)==EIO);
+    assert(!request(false,11,&record,sizeof record));
     assert(!controlDisconnect(nullptr,1,client));
 }
 
+static void diagnostics() {
+    x1e_a80211_init();
+    state.state=NW_STA_IDLE; state.channels=4; nw_wifi_stats.stage=4;
+    step(1); pending=false; step(2);
+    uint32_t v[8]{};
+    yoga_wifi_errors(v);
+    for (auto word:v) assert(!word);
+    uint8_t caps[23]{};
+    constexpr uint8_t expected[23]={0x4e,0xf6,0x4a,0,0,0x40,3,0,0,0x18};
+    for (int ioctl=0; ioctl<2; ++ioctl) {
+        memset(caps,0xff,sizeof caps);
+        assert(!request(false,12,caps,sizeof caps,ioctl));
+        assert(!memcmp(caps,expected,sizeof caps));
+    }
+    // Zero data yields no record, then the held cache survives a socket
+    // close. A short caller receives exactly its prefix. Independent age
+    // filtering must discard 60001 ms and accept 60000 ms.
+    sockaddr_ctl address{1};
+    void *client=nullptr;
+    assert(!controlConnect(nullptr,&address,&client));
+    assert(!wire(NW_CONTROL_INFO));
+    step(3);
+    receiveError=NW_CONTROL_STALE;
+    assert(controlReceive(nullptr,1,client,nullptr,0)==ESTALE);
+    yoga_wifi_errors(v);
+    assert((v[7]>>24)==ReceiveError && (v[7]&255)==ESTALE);
+    sendError=ENOBUFS;
+    assert(wire(NW_CONTROL_INFO)==NW_CONTROL_SEND_AGAIN);
+    assert(!controlDisconnect(nullptr,1,client));
+    yoga_wifi_errors(v);
+    assert(v[6]==1 && v[7]==((SocketClosed<<24)|(detail[0]<<16)|(SendError<<8)|ENOBUFS));
+    step(4);
+    heldCount=2;
+    held[0].age_ms=60001; held[1].age_ms=60000; held[1].freq_mhz=2412;
+    uint32_t prefix[3]={0,0,0xabcdef};
+    assert(!request(false,11,prefix,8) && prefix[0]==1 && prefix[1]==1 && prefix[2]==0xabcdef);
+    assert(request(false,11,prefix,8)==EIO);
+    auto code=[](bool set,unsigned type,unsigned e,unsigned hits) {
+        return (uint32_t(set)<<31)|(type<<16)|(e<<8)|hits;
+    };
+    for (int i=0;i<300;i++) assert(request(false,777,prefix,8)==EOPNOTSUPP);
+    for (int i=0;i<6;i++) assert(request(false,778,prefix,8,true)==EOPNOTSUPP);
+    for (int i=0;i<3;i++) assert(request(true,19,prefix,8)==EINVAL);
+    assert(request(false,779,prefix,8)==EOPNOTSUPP);
+    assert(request(false,780,prefix,8)==EOPNOTSUPP);
+    yoga_wifi_errors(v);
+    assert(v[0]==code(false,780,EOPNOTSUPP,1) && v[1]==code(false,779,EOPNOTSUPP,1));
+    assert(v[2]==code(true,19,EINVAL,3) && v[5]==v[2]);
+    assert(v[3]==code(false,777,EOPNOTSUPP,255) && v[4]==code(false,778,EOPNOTSUPP,6));
+    assert(!locked && v[6]==1);
+    attachError=NW_CONTROL_BUSY;
+    assert(controlConnect(nullptr,&address,&client)==EWOULDBLOCK);
+    assert(!controlDisconnect(nullptr,1,nullptr));
+    yoga_wifi_errors(v);
+    assert(v[6]==1 && (v[7]>>24)==FailedConnectClose && (v[7]&65535)==((AttachError<<8)|EWOULDBLOCK));
+    attachError=0;
+    assert(!controlConnect(nullptr,&address,&client));
+    assert(!controlDisconnect(nullptr,1,client));
+    yoga_wifi_errors(v);
+    assert(v[6]==2 && (v[7]>>24)==SocketClosed && (v[7]&65535)==0);
+}
+
 int main(int argc, char **) {
+    if (argc==5) {
+        // Exercise the early en0 refusal reporter before PCIe, the
+        // station or the control socket have initialized any locks.
+        assert(!gControlLock);
+        yoga_wifi_failure(true,10,EPERM);
+        yoga_wifi_failure(true,19,EINVAL);
+        yoga_wifi_failure(true,10,EPERM);
+        uint32_t trace[8]{};
+        yoga_wifi_errors(trace);
+        assert(trace[0]==(0x800a0002u|(EPERM<<8)) && trace[3]==trace[0]);
+        assert(trace[1]==(0x80130001u|(EINVAL<<8)) && trace[4]==trace[1]);
+        assert(!trace[2] && !trace[5] && !trace[6] && !trace[7] && !locked);
+        return 0;
+    }
     IOLock lock;
     gControlLock=&lock;
     gEthAttached=true;
+    if (argc==4) { diagnostics(); return 0; }
     if (argc==3) { startup(); return 0; }
     if (argc>1) { menu(); return 0; }
     gEth.link=[](int up){assert(!up);};

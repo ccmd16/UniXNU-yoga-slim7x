@@ -15,11 +15,10 @@ Native **macOS 27.3 (`26C5035r`, arm64e, EL1 4 KiB XNU)** bring-up repository fo
 
 ## Current evidence
 
-[Run #155 evidence and retest plan](docs/yoga-155-review.md) covers the
-remaining blank app surfaces, WindowServer pacing, scan delivery and
-Bluetooth launch. NativeMetal remains pinned to 7b8620cb. Wireless firmware
-is supplied locally after artifact verification. Hardware for the updated
-build: NOT RUN.
+[Run #156 and the proposed #157 changes](docs/yoga-156-review.md)
+documents recovered icons, the compositor wait, wireless handoff and a
+temporary routing comparison. NativeMetal stays on 7b8620cb. Use #156
+for rollback after review. Hardware for the proposed changes: NOT RUN.
 
 [Yoga #130 review, upstream choices and offline reproduction](docs/yoga-130-review.md)
 covers the external-root desktop, lost keyboard releases, XR10 corruption and the remaining MDSS handoff.

@@ -59,7 +59,7 @@ SIZES = {
     "ykb_recheck": (16, 16, 16, 8, 8), "ykb_cancel_stage": (16,)*3, "ykb_tail": (16,),
     "ykb_arm": (8, 8, 16, 16, 16),
     "ykb_lat": (16,)*4, "fb_blin": (32,)*6, "gpu_opp": (32,)*11,
-    "wlan_link": (32,)*8, "gpu_ws": (32,)*13, "wlan_access": (32,)*4,
+    "wlan_link": (32,)*8, "gpu_ws": (32,)*13, "wlan_access": (32,)*4, "wlan_errors": (32,)*8,
     "wlan_ui": (32,)*8, "wlan_path": (32,)*4, "gpu_flow": (32,)*7, "bt_host": (32,)*8,
     "ykb_work": (32,)*8, "ui_us": (32,)*12, "wlan_ctl": (32,)*5, "bt_uart": (32,)*5,
     "cpu_opp": (32,)*10, "wlan": (32,)*10, "bt": (32,)*6,
@@ -100,10 +100,12 @@ def fields(body):
         if name not in SIZES:
             continue
         items = value.split(b"/")
-        if not sep or name in result or len(items) != len(SIZES[name]):
+        # #157 appends the eight launchctl outcomes after the original HCI fields.
+        sizes = (32,)*16 if name=="bt_host" and len(items)==16 else SIZES[name]
+        if not sep or name in result or len(items) != len(sizes):
             return None
         if any(not item.isdigit() or len(item) > 20 or int(item) >= 1 << bits
-               for item, bits in zip(items, SIZES[name])):
+               for item, bits in zip(items, sizes)):
             return None
         result[name] = int(value) if len(items) == 1 else tuple(map(int, items))
     return result if result else None
@@ -419,11 +421,17 @@ def gpu(row):
             if ws["sample_mask"]&(1<<i)]
         ws["routes"]=[name for i,name in enumerate(("capture_wait drawable_b3a8 present segments "
             "deferred_ubo event_wait shadow coalesced overlap_wait async_shadow async_after_wait "
-            "inline_submit bgr10a2_draw").split(),13) if ws["sample_mask"]&(1<<i)]
+            "inline_submit bgr10a2_draw sysmem_requested gmem_requested sysmem_1x_emitted "
+            "gmem_1x_emitted capture_b3a8 capture_other").split(),13) if ws["sample_mask"]&(1<<i)]
         # #155 used bit 6 for expanded norms and recorded the axes on
         # those draws. #156 removed norm rewriting and scopes axes to MRT0.
         if "wlan_access" in row or ws["sample_mask"]>>13:
-            ws["fs_round_away"]=bool(ws["sample_mask"]&(1<<6))
+            if "wlan_errors" in row:
+                if ws["sample_mask"] & (1<<7):
+                    ws["routes"].append("route_config_denied")
+                ws["routes"]=["scanout_b3a8" if v=="drawable_b3a8" else v for v in ws["routes"]]
+            else:
+                ws["fs_round_away"]=bool(ws["sample_mask"]&(1<<6))
             ws["bgr10a2_samplers"]=[v for v in ws.pop("geometry")
                                     if v not in ("split_norm_pipeline","norm_draw")]
     return dict(registration=reg, addon=addon, plugin=plugin, hardware=hardware, fences=fences, tm=tm,
@@ -661,6 +669,17 @@ def platform_state(row):
         wifi["station"]=ctl
     if wifi and "wlan_access" in row:
         wifi["access"]=named(row["wlan_access"],"client_opens admin_opens early_opens scan_denied")
+    if wifi and "wlan_errors" in row:
+        failures = row["wlan_errors"]
+        def request_errors(words):
+            return [dict(is_set=bool(w>>31),req_type=(w>>16)&32767,errno=(w>>8)&255,count=w&255)
+                    for w in words if w]
+        evt=failures[7]
+        kinds=(None,"attach","receive","send","close","close_failed_attach","stale_owner")
+        wifi["errors"]=dict(recent=request_errors(failures[:3]),frequent=request_errors(failures[3:6]),
+                            disconnects=failures[6],control=label(kinds,evt>>24),
+                            station_flags=(evt>>16)&255,prior_error=label(kinds,(evt>>8)&255),
+                            control_errno=(evt&255) or None)
     if wifi and "wlan_link" in row:
         link=named(row["wlan_link"], "bsd_set19 client_set19 denied invalid get19_reads get_last set_last power_event")
         for key in ("get_last","set_last","power_event"):
@@ -687,18 +706,28 @@ def platform_state(row):
                   assoc_status=(ui["join"]>>16)&255,result_errno=rc(ui["join"],24))
         wifi["ui"]=ui
     if bt and "bt_host" in row:
-        host=named(row["bt_host"],"flags last_error failed_ioctl opcode ack radio_error progress rejected_opcode")
-        for word,label,names in [
+        host=named(row["bt_host"][:8],"flags last_error failed_ioctl opcode ack radio_error progress rejected_opcode")
+        for word,category,names in [
             ("flags","observed","registered bootstrap boot init unsupported ready open_attempt open close "
              "ioctl read write hci_command hci_event vendor_refused "
              "launcher h4_ready tool_kicked tool_failed listener xpc_peer daemon_kicked daemon_failed tty_present "
              "stock_released release_failed stock_restored restore_failed listener_error listener_timeout invalid_job"),
             ("progress","discovery","inquiry le_scan inquiry_result le_report connect connected pairing "
              "authenticated encrypted ssp_complete")]:
-            host[label]=[name for i,name in enumerate(names.split()) if host[word]&(1<<i)]
+            host[category]=[name for i,name in enumerate(names.split()) if host[word]&(1<<i)]
         stage=host["last_error"]>>16
         host["error_stage"]={0:None,1:"query",2:"open",3:"ioctl",4:"read",5:"write"}.get(stage,"unknown")
         host["errno"]=host["last_error"]&65535
+        if len(row["bt_host"])==16:
+            steps="disable_stock bootout_stock enable_board bootstrap_board kickstart_host bootout_board enable_stock bootstrap_stock".split()
+            kinds=(None,"exit","errno","signal")
+            host["launch"]={key:dict(kind=label(kinds,w>>16),code=w&65535) if w else None
+                            for key,w in zip(steps,row["bt_host"][8:])}
+            if 6 <= stage < 6+len(steps):
+                step=steps[stage-6]
+                host["error_stage"]=step
+                host["last_launch_code"]=host["errno"]
+                host["errno"]=None
         for word in ("ack","radio_error"):
             w=host[word]
             if w:

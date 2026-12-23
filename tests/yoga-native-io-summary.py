@@ -440,3 +440,24 @@ for mask,scope in ((2239,"geometry"),((1<<25)|(1<<14)|2048|63,"bgr10a2_samplers"
 
 round_only=summary(beat(72,"fmt=4 gpu_ws=1/0/127/0/0/0/0/0/0/0/0/0/0 wlan_access=0/0/0/0"))["adreno"]["compositor"]
 assert round_only["fs_round_away"] and not round_only["bgr10a2_samplers"]
+
+# Distinguish an absent job from exit(0), exit(5), errno and a signal.
+err=(1<<31)|(86<<16)|(1<<8)|7
+control=(4<<24)|(3<<16)|(2<<8)|32
+mask=(1<<31)|(1<<30)|(1<<29)|(1<<26)|(1<<14)|(1<<7)|63
+r=summary(beat(100,f"fmt=4 gpu_ws=1/0/{mask}/1/1/1/0/0/0/0/0/0/0 "
+    f"wlan=5/0/31/128/4/0/5/1/2/6809 wlan_errors={err}/0/0/{err}/0/0/2/{control} "
+    "bt=9/0/517/1112/40/0 bt_host=1/458757/0/0/0/0/0/0/65536/65541/131085/196617/0/0/0/0"))
+ws=r["adreno"]["compositor"]
+assert "fs_round_away" not in ws and set(ws["routes"])=={
+    "capture_other","capture_b3a8","gmem_1x_emitted","sysmem_requested","scanout_b3a8","route_config_denied"}
+er=r["wifi"]["errors"]
+assert er["recent"]==er["frequent"]==[dict(is_set=True,req_type=86,errno=1,count=7)]
+assert er["disconnects"]==2 and er["prior_error"]=="receive" and er["control"]=="close" and er["control_errno"]==32
+h=r["bluetooth"]["host"]
+assert h["error_stage"]=="bootout_stock" and h["last_launch_code"]==5 and h["errno"] is None
+assert h["launch"]["disable_stock"]==dict(kind="exit",code=0)
+assert h["launch"]["bootout_stock"]==dict(kind="exit",code=5)
+assert h["launch"]["enable_board"]==dict(kind="errno",code=13)
+assert h["launch"]["bootstrap_board"]==dict(kind="signal",code=9)
+assert h["launch"]["kickstart_host"] is None

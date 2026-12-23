@@ -38,13 +38,20 @@ enum yoga_bt_query {
 #undef YOGA_BT_ENUM
 };
 
-// Eight-word cumulative log ABI. Only protocol fields, never peer identity.
+// bt_host words 8..15 follow these launchctl steps. Each result is
+// kind:16 + exit status, errno or signal:16. Zero means not attempted.
+enum job_action { DisableStock, ReleaseStock, EnableBoard, BootstrapBoard,
+                  RestartHost, ReleaseBoard, EnableStock, RestoreStock, JobCount };
+enum job_result { JobExit = 1, JobErrno, JobSignal };
+#define YOGA_BT_JOB_OID "kern.yoga_bt_launch_result"
+
+// First eight words of the cumulative log ABI. Only protocol fields, never peer identity.
 // 0: bits 0..5 sysctl registration, state/boot/init/unsupported reads, ready
 //    boot/init read. 6..11 TTY open attempt, open, close, ioctl, read, write.
 //    12..14 accepted HCI command, delivered radio event, refused vendor command.
 //    15..30 as above. 17/18 track custom service bootstrap as of run 156.
 //    Distinguish publication from peer, boot/init, actual TTY open and HCI traffic.
-// 1: last error, stage (query/open/ioctl/read/write = 1..5) << 16 | errno.
+// 1: last error, stage (query/open/ioctl/read/write = 1..5, launchctl = 6..13) << 16 | errno.
 // 2: last failed ioctl. 3: last command accepted by UART.
 // 4/5: last command acknowledgement / last radio error, event:8 status:8
 //      opcode:16 (LE subevent for LE Meta, zero for other non-command events).
@@ -57,6 +64,7 @@ extern "C" {
 void yoga_bt_read_state(struct yoga_bt_state *);
 void yoga_bt_register(void);
 void yoga_bt_host(uint32_t *);
+void yoga_bt_launch(uint32_t *);
 void yoga_bt_mark(unsigned bit);
 void yoga_bt_error(unsigned stage, int error, uint32_t ioctl);
 void yoga_bt_frame(const uint8_t *p, size_t n, int local);

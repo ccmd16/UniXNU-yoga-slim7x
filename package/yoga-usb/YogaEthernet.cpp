@@ -92,7 +92,7 @@ bool X1EEthernet::start(IOService *provider)
     // interface role then calls the provider, not a controller user client.
     setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, fMedium, kLinkSpeed);
     gEth = this;
-    fInterface->registerService();
+    fInterface->registerService(kIOServiceSynchronous);
     return true;
 }
 
@@ -101,7 +101,7 @@ void X1EEthernet::stop(IOService *provider)
     if (gEth == this) {
         gEth = nullptr;
         gWifiOutput = nullptr;
-        gWifiRequest = nullptr;
+        __atomic_store_n(&gWifiRequest,nullptr,__ATOMIC_RELEASE);
         __atomic_store_n(&gWifiKernelRequest,nullptr,__ATOMIC_RELEASE);
         gWifiAttached = false;
         gWifiLink = false;

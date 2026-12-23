@@ -33,7 +33,7 @@ def main():
     for dep in ("framework", "snapintosh", "sql_display", "gop", "metal"):
         cli.add_argument(dep, type=Path)
     cli.add_argument("--layout-git", default="git", help="git.exe for a Windows worktree viewed from WSL")
-    cli.add_argument("--mesa", type=Path, help="Pinned 85fda3b Mesa source for IR3 concurrency, rollback and NIR rounding checks")
+    cli.add_argument("--mesa", type=Path, help="Pinned 85fda3b Mesa source for IR3 concurrency, rollback and IR3 device identity checks")
     cli.add_argument("--kits", type=Path, help="Pinned AdrenoPM4 and ArmSmmu4K checkout parent")
     cli.add_argument("--owned-armcpu", type=Path, help="ArmCpu.cpp after Hamoa + QUP lease, before GPIO67")
     cli.add_argument("--arm-vm-init", type=Path, help="Pristine xnu-12377.121.6 arm_vm_init.c")
@@ -70,6 +70,7 @@ def main():
                 ["env", "CXX=clang++ -static", "RUNNER=qemu-aarch64", "SANITIZE=0", *queue],
                 [*PY, "tests/yoga-metal-abi.py", metal, core/"drivers/Adreno740"],
                 [*PY, "tests/yoga-sampler-lod.py", metal],
+                [*PY, "tests/yoga-route-probe.py", metal],
                 [*PY, "tests/yoga-import-views.py", metal],
                 [*PY, "tests/yoga-submit-flow.py", metal, core, kits],
                 [*PY, "tests/yoga-gpu-observers.py", core],
@@ -90,7 +91,7 @@ def main():
             mesa = args.mesa.resolve(strict=True)
             suites["gpu"].extend([
                 [*PY, "tests/yoga-mesa-ir3.py", mesa],
-                [*PY, "tests/yoga-air-round.py", metal, mesa],
+                [*PY, "tests/yoga-ir3-device.py", mesa],
             ])
         if args.owned_armcpu:
             suites["keyboard"].append([*PY, "tests/yoga-tlmm-pinned.py",

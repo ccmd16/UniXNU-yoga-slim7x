@@ -39,7 +39,7 @@ extern "C" void yoga_gpu_ws(uint32_t *out) {
     }
 """)
     source = insert(source, '        if (owningTask != kernel_task && value >= 0x5901u', """
-        if (owningTask != kernel_task && value >= 0x5921u && value <= 0x5939u) {
+        if (owningTask != kernel_task && value >= 0x5921u && value <= 0x593fu) {
             char caller[20] = {};
             proc_selfname(caller,sizeof caller);
             if(isRenderServer(caller,sizeof caller)) {

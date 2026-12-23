@@ -51,6 +51,30 @@ static int bt_query(struct sysctl_oid *oid __unused, void *arg __unused,
 YOGA_BT_QUERIES(BT_QUERY)
 #undef BT_QUERY
 
+// A single root-only diagnostic word from the signed launchd starter.
+// This only publishes numeric results. It cannot issue a UART or service command.
+static uint32_t launch_results[JobCount];
+void yoga_bt_launch(uint32_t *out)
+{
+    for (unsigned i=0; i<JobCount; ++i)
+        out[i] = __atomic_load_n(launch_results+i, __ATOMIC_RELAXED);
+}
+static int bt_launch_result(struct sysctl_oid *oid __unused, void *arg __unused,
+                           int which __unused, struct sysctl_req *req)
+{
+    uint32_t word;
+    if (req->newlen != sizeof(word)) return EINVAL;
+    int rc = SYSCTL_IN(req, &word, sizeof(word));
+    if (rc) return rc;
+    unsigned step = word >> 24;
+    if (step >= JobCount) return EINVAL;
+    __atomic_store_n(launch_results+step, word & 0xffffffu, __ATOMIC_RELAXED);
+    if (word & 65535u) yoga_bt_error(6u+step, word & 65535u, 0);
+    return 0;
+}
+SYSCTL_OID_MANUAL(_kern, OID_AUTO, yoga_bt_launch_result, CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_LOCKED,
+                  NULL, 0, bt_launch_result, "I", "Yoga Bluetooth job outcome");
+
 void yoga_bt_register(void)
 {
     struct sysctl_oid *nodes[] = {
@@ -66,6 +90,7 @@ void yoga_bt_register(void)
             return;
         }
     }
+    sysctl_register_oid(&sysctl__kern_yoga_bt_launch_result);
     yoga_bt_mark(0);
 }
 

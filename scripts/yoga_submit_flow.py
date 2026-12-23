@@ -66,11 +66,6 @@ inline bool async_tail(bool ws, bool issued, bool segmentsOk, bool capture,
 inline bool compositor(const char *name) {
     return name && !std::strcmp(name, "WindowServer");
 }
-inline bool drawable(bool ws, bool x185, uint32_t format, size_t w, size_t h,
-                     size_t planes, bool presented) {
-    return ws && x185 && presented && format == 0x62336138u &&
-           w == 2944 && h == 1840 && planes == 2;
-}
 inline bool submit_only(bool ws, bool direct, bool capture, bool present,
                         bool shadow, bool waits, bool segments, bool custom,
                         bool reentry) {
@@ -480,41 +475,51 @@ def patch(nm):
             _deviceState->_devInfo.chip_id == NM_ADRENO_X185_CHIP_ID && _yogaDirectAtCommit);
         [self _ensureSubmittedIfOnSubmitQueue];""")
 
-    # Limit capture exemptions to an already-presented root, never a shape
-    # heuristic alone. Both views share this retained root, not a recycled ID.
-    marker = "    uint64_t _vmObjectOffset; // #510 F8: byte offset of _pageAlignedBase"
-    source = once(source, marker, "    std::atomic<bool> _yogaPresented;\n" + marker)
-    marker = """                    [p->_drawable present];
-                }
-            }
-        }
-    }
-    if (_countedDeferredPresent)"""
-    source = once(source, marker, marker.replace("            }\n        }\n    }\n    if", """                if (p->_texture && st && st->_devInfo.chip_id == NM_ADRENO_X185_CHIP_ID &&
-                    wrc == NM_V2_OK && fenceRetired && nm_surface::compositor(getprogname())) {
-                    NMV2Texture *base = p->_texture;
-                    while (base->_parentTexture) base = base->_parentTexture;
-                    if (base->_iosurfaceRoot && base->_iosurfaceRoot->_iosurface == base->_iosurface)
-                        base->_iosurfaceRoot->_yogaPresented.store(true, std::memory_order_release);
-                }
-            }
-        }
-    }
-    if"""))
+    # The Yoga display consumes color and resolve attachments via IOMFB.
+    # No CAMetalDrawable is presented. Pass the role of this *write* from
+    # the encoder, including a later change to the color store action.
+    # A texture's declared usage alone does not identify a blit destination.
+    marker = "nm_v2_is_ws_linear_iosurface_write(__unsafe_unretained NMV2Texture *tex)"
+    source = once(source, marker, marker[:-1] + ", BOOL colorTarget)")
+    marker = """static inline void nm_v2_append_texture_accesses(std::vector<NMV2CmdPhysAccess> &out,
+                                                 __unsafe_unretained NMV2Texture *tex,
+                                                 BOOL isWrite)"""
+    source = once(source, marker, marker[:-1] + ", BOOL colorTarget = NO)")
+    source = once(source, "isWrite && nm_v2_is_ws_linear_iosurface_write(tex);",
+                  "isWrite && nm_v2_is_ws_linear_iosurface_write(tex, colorTarget);")
+    for args in ("passAccesses, colorTextures[i], writesColor",
+                 "passAccesses, resolveTextures[i], YES", "acc, rtex, YES", "acc, ctex, YES"):
+        call = "nm_v2_append_texture_accesses(" + args
+        source = source.replace(call + ");", call + ", YES);")
+
+    # Keep upstream's capture handling for replayd, non-display writes
+    # and all non-Yoga formats. Inspect the surface, not per-plane pitch
+    # or base addresses (which can be implicit on macOS).
     marker = "    if (isWs && IOSurfaceIsInUse(base->_iosurface)) return NO;"
     source = once(source, marker, marker + """
-    if (isWs && fourcc == 0x62336138u &&
-        base->_iosurfaceRoot->_iosurface == base->_iosurface &&
-        base->_iosurfaceRoot->_yogaPresented.load(std::memory_order_acquire)) {
+    if (isWs && nm_surface::compositor(getprogname())) {
         NMV2DeviceState *st = nm_v2_state(base->_device);
-        if (nm_surface::drawable(nm_surface::compositor(getprogname()),
-                st && st->_devInfo.chip_id == NM_ADRENO_X185_CHIP_ID, fourcc,
-                IOSurfaceGetWidth(base->_iosurface), IOSurfaceGetHeight(base->_iosurface),
-                IOSurfaceGetPlaneCount(base->_iosurface), true)) {
-            yoga_ws_once(st->_acceleratorPort, 46u);
-            return NO;
+        if (st && st->_devInfo.chip_id == NM_ADRENO_X185_CHIP_ID) {
+            const bool b3a8 = fourcc == 0x62336138u;
+            if (b3a8 && colorTarget && base->_layout == NM_LAYOUT_LINEAR &&
+                !tex->_gpuReadOnly && !tex->_isImmutableGpuRo &&
+                IOSurfaceGetWidth(base->_iosurface) == 2944 &&
+                IOSurfaceGetHeight(base->_iosurface) == 1840 &&
+                IOSurfaceGetPlaneCount(base->_iosurface) == 2) {
+                yoga_ws_once(st->_acceleratorPort, 46u);
+                return NO;
+            }
+            yoga_ws_once(st->_acceleratorPort, b3a8 ? 62u : 63u);
         }
     }""")
+
+    # 7b8620cb already selects 96 MiB total on 20+ GiB UMA machines.
+    # WindowServer can allocate and recycle up to 16 MiB per BO but the
+    # pop path still hard-codes 4 MiB. Leave ordinary app reuse unchanged.
+    marker = "    if (alignedBytes == 0ULL || alignedBytes > kNMV2TransientPoolMaxBoBytes) return nil;"
+    source = once(source, marker, """    const uint64_t popLimit = nm_v2_is_window_server_proc()
+        ? nm_v2_transient_pool_max_bo_bytes() : kNMV2TransientPoolMaxBoBytes;
+    if (alignedBytes == 0ULL || alignedBytes > popLimit) return nil;""")
 
     # 155 timed only post-commit callbacks, missing fence waits on the
     # submitter itself and the shadow/UBO handoff path.

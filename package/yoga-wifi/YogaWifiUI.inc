@@ -66,8 +66,8 @@ int cachedScan() {
 
 int scanResult(apple80211req &rq, scan_result &out, nw_wifi_channel *channels) {
     if (!yoga_wifi_powered()) return ENETDOWN;
-    if (!yoga_wifi_ready(true)) return EIO;
-    if (!rq.req_data || rq.req_len < SHENG_WIFI_SCAN_ELEMENTS) return EINVAL;
+    // Ath12k owns the snapshot independently of the control socket.
+    // The donor ABI accepts short prefixes. copy_out bounds the write.
     nw_bss_info b;
     const int count = nw_wifi_bss_count();
     unsigned cursor = __atomic_load_n(&gScanCursor, __ATOMIC_ACQUIRE);

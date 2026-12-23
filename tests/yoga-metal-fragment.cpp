@@ -132,7 +132,7 @@ static NmAirInlineSamplerInfo sampler(unsigned s,unsigned t,unsigned border,unsi
                   (lo<<24) | (hi<<40) | (uint64_t(border)<<56));
 }
 static NmAirCompiledShader cacheRoundTrip() {
-    assert(std::string_view(nm_air_compiler_revision()).ends_with("-yib8"));
+    assert(std::string_view(nm_air_compiler_revision()).ends_with("-yib9"));
     uint8_t sample[16]={42}; // synthetic payload, never submitted
     NmAirCompileRequest request{};
     request.function_name="rounded";
@@ -177,7 +177,7 @@ static NmAirCompiledShader cacheRoundTrip() {
     });
     for(auto &t:workers)t.join();
     assert(is.address_s==0);
-    puts("PASS real AIR yib8 cache miss/store/hit and 64 concurrent #96 deep clones with private reflection");
+    puts("PASS real AIR yib9 cache miss/store/hit and 64 concurrent #96 deep clones with private reflection");
     return loaded;
 }
 
@@ -219,7 +219,7 @@ static uint32_t packedBlend(Blend state){
 using io_service_t=unsigned;
 static uint64_t seen;
 static void yoga_plugin_progress(io_service_t port,unsigned m){
-    assert(port==42 && ((m>=27 && m<=31) || m==38 || (m>=40 && m<=44) || m==57) && !(seen & (1ULL<<(m-1))));
+    assert(port==42 && ((m>=27 && m<=31) || (m>=40 && m<=44) || m==57) && !(seen & (1ULL<<(m-1))));
     seen|=1ULL<<(m-1);
 }
 #include "progress.inc"
@@ -267,15 +267,8 @@ static void testPublication() {
     publish(&pso,shader,straight);
     assert(seen==(15u<<26));
     for(int i=0;i<3;++i) assert(publish(&pso,shader,blend())==&pso && seen==(31u<<26));
-    shader.reflection.flags|=NM_AIR_REFL_YOGA_FS_ROUND;
-    shader.reflection.stage=NM_AIR_STAGE_COMPUTE;
-    publish(&pso,shader,blend());
-    assert(seen==(31u<<26)); // compute WGS_IDIV must not report fragment round
-    shader.reflection.stage=NM_AIR_STAGE_FRAGMENT;
-    publish(&pso,shader,blend());
-    assert(seen==((31ULL<<26)|(1ULL<<37)));
     nm_air_shader_free(&shader);
-    puts("PASS published X1-85 WindowServer pipeline markers 27-31/38, stage isolation and deduplication");
+    puts("PASS published X1-85 WindowServer pipeline markers 27-31, process isolation and deduplication");
 }
 
 static void testAxes(){

@@ -185,6 +185,8 @@ extern "C" void yoga_wifi_access(uint32_t *v) {for(int i=0;i<4;++i)v[i]=UINT32_M
 extern "C" void yoga_wifi_path(uint32_t *v) {for(int i=0;i<4;++i)v[i]=UINT32_MAX;}
 extern "C" void yoga_wifi_ui(uint32_t *v) {for(int i=0;i<8;++i)v[i]=UINT32_MAX;}
 extern "C" void yoga_bt_host(uint32_t *v) {for(int i=0;i<8;++i)v[i]=UINT32_MAX;}
+extern "C" void yoga_bt_launch(uint32_t *v) {for(int i=0;i<8;++i)v[i]=UINT32_MAX;}
+extern "C" void yoga_wifi_errors(uint32_t *v) {for(int i=0;i<8;++i)v[i]=UINT32_MAX;}
 static unsigned btAttempts;
 extern "C" void yoga_bluetooth_start(void) {++btAttempts;}
 extern "C" unsigned test_bt_attempts(void) {return btAttempts;}
@@ -228,6 +230,8 @@ extern "C" unsigned test_yoga_bootstrap_count() { return calls; }
     assert decoded["adreno"]["compositor"]["dock_last_error"]==2**32-1
     assert decoded["wifi"]["link"]["power_events"]==0xffffff
     assert decoded["wifi"]["access"]["scan_denied"]==2**32-1
+    assert decoded["wifi"]["errors"]["disconnects"]==2**32-1
+    assert decoded["bluetooth"]["host"]["launch"]["bootstrap_stock"]["code"]==65535
     assert decoded["adreno"]["flow"]["manifest_ok"]==decoded["wifi"]["path"]["caps_reads"]==2**32-1
     assert decoded["adreno"]["flow"]["fragment_wide_geometry"]==1
     assert decoded["adreno"]["dcvs"]["changes"] == 2**32-1

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Inside X1EWifi.cpp. gControlLock serializes framework power commands
 // with worker retries. No socket sends or Apple events under that lock.
-uint32_t stationDetail[5]{};
 bool powerWanted = true, powerApplied, enableQueued, interfaceAnnounced;
 unsigned enableTries;
 uint64_t nextEnable;

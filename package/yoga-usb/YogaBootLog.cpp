@@ -38,6 +38,8 @@ extern "C" __attribute__((weak,noinline)) void yoga_key_detail(uint32_t *) {}
 extern "C" __attribute__((weak,noinline)) void yoga_wifi_detail(uint32_t *) {}
 extern "C" __attribute__((weak,noinline)) void yoga_bt_detail(uint32_t *) {}
 extern "C" __attribute__((weak,noinline)) void yoga_bt_host(uint32_t *) {}
+extern "C" __attribute__((weak,noinline)) void yoga_bt_launch(uint32_t *) {}
+extern "C" __attribute__((weak,noinline)) void yoga_wifi_errors(uint32_t *) {}
 extern "C" __attribute__((weak,noinline)) void yoga_wifi_ui(uint32_t *) {}
 extern "C" __attribute__((weak,noinline)) void yoga_wifi_path(uint32_t *) {}
 extern "C" __attribute__((weak,noinline)) void yoga_wifi_link(uint32_t *) {}
@@ -557,9 +559,11 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
     uiResponse.read(response);
     words(" wlan_ctl=",radio);
     words(" bt_uart=",uart);
-    uint32_t wifiUI[8]{},btHost[8]{};
+    uint32_t wifiUI[8]{},btHost[16]{},wifiErrors[8]{};
     yoga_wifi_ui(wifiUI);
     yoga_bt_host(btHost);
+    yoga_bt_launch(btHost+8);
+    yoga_wifi_errors(wifiErrors);
     uint32_t wifiPath[4]{},gpuFlow[7]{};
     yoga_wifi_path(wifiPath);
     yoga_gpu_flow(gpuFlow);
@@ -571,6 +575,7 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
     uint32_t access[4]{};
     yoga_wifi_access(access);
     words(" wlan_access=",access);
+    words(" wlan_errors=",wifiErrors);
     words(" gpu_flow=",gpuFlow);
     words(" wlan_path=",wifiPath);
     words(" wlan_ui=",wifiUI);

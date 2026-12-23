@@ -27,7 +27,7 @@ using mbuf_t=Packet *;
 #define IOLog std::printf
 enum {kIOReturnSuccess,kIOReturnUnsupported,kIOReturnNotReady,kIOReturnNoMemory,kIOReturnError,
       kIOReturnBadArgument,kIOReturnNotPrivileged,kIOReturnVMError,kIOReturnOutputSuccess,
-      kIONetworkFeatureNoBSDWait,kIOClientPrivilegeAdministrator,kIOMediumIEEE80211Auto,
+      kIONetworkFeatureNoBSDWait,kIOClientPrivilegeAdministrator,kIOMediumIEEE80211Auto,kIOServiceSynchronous,
       kIONetworkLinkValid=1,kIONetworkLinkActive=2,kIOEthernetAddressSize=6,ETHER_HDR_LEN=14};
 using IOMediumType=int;
 constexpr auto kIOMACAddress="mac";
@@ -52,11 +52,13 @@ int ifnet_set_lladdr(ifnet_t,const uint8_t *m,size_t n){assert(n==6);memcpy(mac,
 struct OSObject {virtual ~OSObject()=default;void release(){delete this;}};
 struct IOService:OSObject {
     bool builtin=false,registered=false;
-    std::string role, grants;
+    std::string role, grants, name, overrideClass;
     bool setProperty(const char *k,bool b){if(!strcmp(k,"IOBuiltin")) builtin=b;return true;}
     bool setProperty(const char *k,const char *s){
         if(!strcmp(k,"IO80211InterfaceRole")) role=s;
         if(!strcmp(k,"NativeSandboxGrantProcess")) grants=s;
+        if(!strcmp(k,"IOInterfaceName")) name=s;
+        if(!strcmp(k,"IOClassNameOverride")) overrideClass=s;
         return true;
     }
     bool setProperty(const char *,void *,int){return true;}
@@ -64,9 +66,9 @@ struct IOService:OSObject {
     void detach(IOService *){}
     virtual bool start(IOService *){return true;}
     virtual void stop(IOService *){}
-    void registerService(){
-        assert(builtin && role=="Infrastructure");
-        assert(grants=="airportd,wifivelocityd,ControlCenter,SystemUIServer,WiFiAgent,System Settings,configd");
+    void registerService(IOOptionBits options){
+        assert(options==kIOServiceSynchronous && builtin && role=="Infrastructure");
+        assert(grants=="airportd,sharingd,wifivelocityd,wifip2pd,rapportd,ControlCenter,SystemUIServer,WiFiAgent,System Settings,configd,symptomsd,nesessionmanager,UserEventAgent");
         registered=true;
     }
 };
@@ -140,6 +142,12 @@ struct IOEthernetController:IONetworkController {
 bool deriveBoardMac(uint8_t *out){out[0]=2;return true;}
 #include "adapter.inc"
 static unsigned refused, badPower, ioctlDenied, readPower, powerWritten;
+static unsigned rejectedScan, rejectedPower;
+extern "C" void yoga_wifi_failure(bool set, int32_t type, int error) {
+    assert(set && (error==EPERM || error==EINVAL));
+    if (type==86 || type==10) ++rejectedScan;
+    if (type==19) ++rejectedPower;
+}
 extern "C" void yoga_wifi_power_reject(bool via, uint32_t n, int err, bool denied) {
     if (denied) {
         assert(err==EPERM);
@@ -156,7 +164,7 @@ int main(){
     IOEthernetAddress a{};
     assert(!net.getHardwareAddress(&a) && a.bytes[0]==2);
     IOUserClient *client=nullptr;
-    assert(net.grants.empty());
+    assert(net.grants.empty() && net.overrideClass=="IO80211Controller");
     assert(net.iface->newUserClient(nullptr,nullptr,1,&client)==kIOReturnUnsupported && !client);
     assert(!net.iface->newUserClient(nullptr,nullptr,0,&client) && client);
     IOExternalMethodArguments early{};
@@ -202,12 +210,20 @@ int main(){
     assert(!attach() && !net.link);
     // Same client after DRIVER_AVAILABLE, no close/reopen required.
     assert(!query() && result==0x2a2a2a2au);
+    for (unsigned selector:{2,3,4,8})
+        assert(client->externalMethod(selector,&early,nullptr,nullptr,nullptr)==kIOReturnUnsupported);
+    for (unsigned selector:{1,5,7}) {
+        result=0;
+        early.structureOutputSize=4;
+        assert(!client->externalMethod(selector,&early,nullptr,nullptr,nullptr));
+        assert(result==(selector==1) && early.structureOutputSize==1);
+    }
     cmd=X1E_SIOCSA80211;memcpy(raw.data(),&cmd,4);
     assert(query()==kIOReturnNotPrivileged);
     client->clientClose();client->release();
     uint8_t radio[]={6,0,0,0,0,1};
     ops.address(radio);assert(mac[0]==0);
-    assert(!net.iface->attachToDataLinkLayer(0,nullptr) && subtype==3);
+    assert(!net.iface->attachToDataLinkLayer(0,nullptr) && subtype==3 && net.iface->name=="en0");
     net.enable(net.iface);ops.link(1);assert(net.link && !memcmp(mac,radio,6));
     net.outputPacket(new Packet,nullptr);
     auto *tx=new Packet;tx->size=128;net.outputPacket(tx,nullptr);
@@ -271,6 +287,7 @@ int main(){
         client->clientClose();client->release();
     }
     assert(badPower==4 && readPower==4 && refused==2 && powerWritten==2);
+    assert(rejectedScan==3 && rejectedPower==7);
     uint32_t counts[4];
     yoga_wifi_access(counts);
     assert(counts[0]==3 && counts[1]==1 && counts[2]==1 && counts[3]==3);

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""X1-85 fragment lowering and WindowServer render pipeline diagnostics."""
+"""X1-85 fragment and WindowServer render pipeline diagnostics."""
 from pathlib import Path
 
 
@@ -10,47 +10,6 @@ def once(path, old, new):
     if text.count(old) != 1:
         raise ValueError(f"Review NativeMetal input {path.name}: {old}")
     path.write_text(text.replace(old, new), encoding="utf-8")
-
-
-def patch_round(air: Path):
-    """MSL Table 6.4 distinguishes round (ties away) from rint (ties even)."""
-    hdr = air / "include/air_to_nir/air_to_nir.hpp"
-    abi = hdr.with_name("air_to_nir_cabi.h")
-    lower = air / "src/air_to_nir.cpp"
-    ir = air / "src/ir3_pipeline.cpp"
-    head = "    bool uses_simdgroup_matrix = false;"
-    once(hdr, head, "    bool yoga_round_away = false;\n" + head)
-    head = '        if ((starts_with(op, "air.rint.") || starts_with(op, "air.round.") ||'
-    once(lower, head, '''        if ((starts_with(op, "air.round.") || starts_with(op, "llvm.round.")) &&
-            a0() && entry_.stage == AirStage::Fragment && compiler_ && compiler_->dev_id &&
-            static_cast<uint32_t>(compiler_->dev_id->chip_id) == NM_AIR_CHIP_ADRENO_X185 &&
-            (a0()->bit_size == 16 || a0()->bit_size == 32)) {
-            // Metal round is not rint. At pixel centers, nearest-even
-            // duplicates alternate rows. Adding 0.5 before floor is also
-            // wrong near 0.5 and above the mantissa's integer boundary.
-            const auto ctrl = b_.fp_math_ctrl;
-            b_.fp_math_ctrl = nir_fp_no_fast_math;
-            nir_def *x = a0();
-            const unsigned bits = x->bit_size;
-            nir_def *mag = nir_fabs(&b_, x);
-            nir_def *whole = nir_ffloor(&b_, mag);
-            nir_def *up = nir_fge(&b_, nir_fsub(&b_, mag, whole), nir_imm_floatN_t(&b_, 0.5, bits));
-            nir_def *rounded = nir_bcsel(&b_, up, nir_fadd(&b_, whole, nir_imm_floatN_t(&b_, 1.0, bits)), whole);
-            nir_def *mask = nir_imm_intN_t(&b_, UINT64_C(1) << (bits - 1), bits);
-            out.ssa = nir_ior(&b_, rounded, nir_iand(&b_, x, mask));
-            b_.fp_math_ctrl = ctrl;
-            meta_.yoga_round_away = true;
-            return true;
-        }
-''' + head)
-    # This slot is compute-only upstream. patch_yoga_imageblock explicitly
-    # guards the compute consumer by stage. The FS observer checks it too.
-    head = "    NM_AIR_REFL_CS_WGS_IDIV        = 1u << 27,"
-    once(abi, head, "    NM_AIR_REFL_YOGA_FS_ROUND       = 1u << 27,\n" + head)
-    head = "    if (res.meta.uses_simdgroup_matrix) refl.flags |= NM_AIR_REFL_USES_SIMDGROUP_MATRIX;"
-    once(ir, head, head + """
-    if (entry.stage == AirStage::Fragment && chip_id == NM_AIR_CHIP_ADRENO_X185 && res.meta.yoga_round_away)
-        refl.flags |= NM_AIR_REFL_YOGA_FS_ROUND;""")
 
 
 def patch(nm: Path):
@@ -70,7 +29,6 @@ def patch(nm: Path):
     once(abi, head, "    NM_AIR_REFL_YOGA_FINE_FS       = 1u << 31,\n" + head)
     head = "    if (yoga_txf) refl.flags |= NM_AIR_REFL_YOGA_TXF;"
     once(ir, head, "    if (chip_id == NM_AIR_CHIP_ADRENO_X185 && res.meta.yoga_used_fine_fs) refl.flags |= NM_AIR_REFL_YOGA_FINE_FS;\n" + head)
-    patch_round(air)
 
     # Only the winner publishes a pipeline. Inspect its actual packed FS
     # descriptors after the cache lock is released. AIR address 0 represents
@@ -90,9 +48,6 @@ def patch(nm: Path):
             const auto port = st->_acceleratorPort;
             if (fsFn->_hasAirCompiled && (fsFn->_airCompiled.reflection.flags & NM_AIR_REFL_YOGA_FINE_FS))
                 yoga_ws_once(port, 27u);
-            if (fsFn->_hasAirCompiled && fsFn->_airCompiled.reflection.stage == NM_AIR_STAGE_FRAGMENT &&
-                (fsFn->_airCompiled.reflection.flags & NM_AIR_REFL_YOGA_FS_ROUND))
-                yoga_ws_once(port, 38u);
             for (uint32_t i = 0; i < pso->_fsInlineSamplerCount; ++i) {
                 const auto *w = pso->_fsInlineSamplers[i].dwords;
                 // A6XX_TEX_SAMP_0 WRAP_S/T, SAMP_2 FASTBORDERCOLOR.

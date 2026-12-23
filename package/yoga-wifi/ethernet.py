@@ -35,7 +35,7 @@ def generate(root, output):
 
     # Inclusive source ranges, valid only for the digest above. Select only en0.
     # The en0 grant belongs on the published infrastructure interface only.
-    # Omit the donor's AirDrop/P2P clients. Keep admin checks on both SET paths.
+    # Use the pinned list on en0. The donor's optional AWDL interface stays absent.
     def take(*ranges):
         return "".join("".join(lines[a-1:b]) for a, b in ranges)
 
@@ -43,9 +43,10 @@ def generate(root, output):
         take((1, 21)), "// (native-wifi/X1EApple80211.cpp).\n",
         take((56, 58), (69, 79), (83, 85)), "}\n", take((97, 99)),
         'extern "C" void yoga_wifi_power_reject(bool, uint32_t, int, bool);\n',
+        'extern "C" void yoga_wifi_failure(bool, int32_t, int);\n',
         '''namespace {
 constexpr char kYogaWifiClients[] =
-    "airportd,wifivelocityd,ControlCenter,SystemUIServer,WiFiAgent,System Settings,configd";
+    "airportd,sharingd,wifivelocityd,wifip2pd,rapportd,ControlCenter,SystemUIServer,WiFiAgent,System Settings,configd,symptomsd,nesessionmanager,UserEventAgent";
 enum { Opened, AdminOpened, EarlyOpened, ScanDenied, AccessFields };
 uint32_t en0Access[AccessFields];
 void en0Count(unsigned field) { __atomic_fetch_add(en0Access + field, 1u, __ATOMIC_RELAXED); }
@@ -66,6 +67,7 @@ extern "C" void yoga_wifi_access(uint32_t *out) {
                 const auto *rq = static_cast<const x1e_apple80211req_wire *>(arg1);
                 if (rq->req_type == 19) yoga_wifi_power_reject(false, rq->req_len, EPERM, true);
                 if (rq->req_type == 10 || rq->req_type == 86) en0Count(ScanDenied);
+                yoga_wifi_failure(true, rq->req_type, EPERM);
                 return EPERM;
             }
 """,
@@ -120,8 +122,10 @@ extern "C" void yoga_wifi_access(uint32_t *out) {
         ("gWifiKernelRequest = ops->kernelRequest;", "__atomic_store_n(&gWifiKernelRequest,ops->kernelRequest,__ATOMIC_RELEASE);"),
         ("    bool initWithTask(task_t", "    bool isAdministrator() const { return fAdministrator; }\n    bool initWithTask(task_t"),
         ("if (set && !fAdministrator) {", """if (set && !fAdministrator) {
+                    yoga_wifi_failure(true, type, EPERM);
                     if (type == 10 || type == 86) en0Count(ScanDenied);"""),
-        ("fIsAwdl ? gAwdlRequest : gWifiRequest", "gWifiRequest"),
+        ("fIsAwdl ? gAwdlRequest : gWifiRequest", "__atomic_load_n(&gWifiRequest,__ATOMIC_ACQUIRE)"),
+        ("gWifiRequest = ops->request;", "__atomic_store_n(&gWifiRequest,ops->request,__ATOMIC_RELEASE);"),
         ("!fIsAwdl && name", "name"),
         # The caller's output capacity can exceed its input. Never turn
         # zero-filled padding into an instruction to switch off the radio.
@@ -133,7 +137,10 @@ extern "C" void yoga_wifi_access(uint32_t *out) {
             // Deliver the actual radio record only, never its zero padding.
             if (setPower && (sent < 12 || length < 12 || sent > dataMax || length > dataMax)) {
                 yoga_wifi_power_reject(true, sent, EINVAL, false);
-            } else if ((set || code == X1E_SIOCGA80211) && length <= dataMax && sent <= dataMax) {
+                yoga_wifi_failure(true, type, EINVAL);
+            } else if ((set || code == X1E_SIOCGA80211) && (length > dataMax || sent > dataMax)) {
+                yoga_wifi_failure(set, type, EINVAL);
+            } else if (set || code == X1E_SIOCGA80211) {
                 if (setPower) {
                     if (length > sent) length = sent;
                     memcpy(input + requestAt + 24, &length, sizeof length);

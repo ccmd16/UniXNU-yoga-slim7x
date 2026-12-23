@@ -186,9 +186,10 @@ def exercise_imageblock(root, patched, upstream):
     (root/'txf.inc').write_text(ir[first:ir.index('\n}',first)+2])
     assert 'widen_half_vector_norm' not in ir and 'native_frag_sqrt' not in ir
     assert 'NM_AIR_REFL_YOGA_FS_NORM' not in patched
+    assert 'yoga_round_away' not in (root/air/'air_to_nir.cpp').read_text()
     for var in ('nir', 'fb_nir'):
         assert sum(line.strip() == f'fold_sqrt_with_rsq({var});' for line in ir.splitlines()) == 1
-    assert 'sRev + "-yib8"' in (root/air/'air_to_nir_cabi.cpp').read_text()
+    assert 'sRev + "-yib9"' in (root/air/'air_to_nir_cabi.cpp').read_text()
     assert 'put_lstr(buf, nm_air_compiler_revision());' in (source/air/'air_cache.cpp').read_text()
     assert 'fn->_shaderFlags |= 1u << 9;' in patched
     assert 'dpWords[5] = (uint32_t)nonUniformThreads.height;' in patched
@@ -271,9 +272,9 @@ def check_patches(root):
     assert (root/objc).read_text() == patched
     assert (root/'cpp/air-to-nir/src/ir3_pipeline.cpp').read_bytes() == compiler
     assert cabi.read_bytes() == revision
-    # An incremental build cannot use a pre-#156 compiler key.
-    for old in (b'-yib1', b'-yib2', b'-yib3', b'-yib4', b'-yib5', b'-yib6', b'-yib7'):
-        cabi.write_bytes(revision.replace(b'-yib8', old))
+    # An incremental build cannot use a pre-#157 compiler key.
+    for old in (b'-yib1', b'-yib2', b'-yib3', b'-yib4', b'-yib5', b'-yib6', b'-yib7', b'-yib8'):
+        cabi.write_bytes(revision.replace(b'-yib9', old))
         patch(root)
         assert (root/objc).read_text() == patched and cabi.read_bytes() == revision
         assert all(p.read_bytes() == data for p, data in lowering.items())

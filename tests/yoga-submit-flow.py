@@ -95,6 +95,36 @@ def frontend(nm, tmp):
     start = text.index("static inline BOOL nm_v2_phys_range_is_unverified_host")
     end = text.index("\n}", text.index("static inline BOOL nm_v2_phys_ranges_may_overlap"))+2
     (tmp / "flow.inc").write_text(ranges + "\n" + text[start:end] + "\n" + flow["HELPERS"])
+    # Run the full upstream and staged decisions on the same IOSurfaces.
+    # A deferred color store can re-record a write. All five sites need
+    # the attachment role, but blit/compute and depth/stencil keep defaults.
+    upstream = (nm / path).read_text()
+    assert "_yogaPresented" not in text
+    for name, src in (("baseline", upstream), ("capture", text)):
+        pos = src.index("static inline BOOL nm_v2_is_ws_linear_iosurface_write(")
+        code = src[pos:src.index("\n}", pos)+2]
+        (tmp / (name+".inc")).write_text(code.replace("nm_v2_is_ws_linear_iosurface_write(", name+"("))
+    start = text.index("    const BOOL syncDirect = isWrite && ")
+    (tmp/"sync.inc").write_text(text[start:text.index("\n",start)].replace(
+        "nm_v2_is_ws_linear_iosurface_write(", "capture("))
+    assert "BOOL isWrite, BOOL colorTarget = NO)" in text
+    calls = [line.strip() for line in text.splitlines() if line.lstrip().startswith("nm_v2_append_texture_accesses(")]
+    before = [line.strip() for line in upstream.splitlines() if line.lstrip().startswith("nm_v2_append_texture_accesses(")]
+    changes = [b for a,b in zip(before,calls) if a != b]
+    assert len(before) == len(calls) and changes == [
+        "nm_v2_append_texture_accesses(passAccesses, colorTextures[i], writesColor, YES);",
+        "nm_v2_append_texture_accesses(passAccesses, resolveTextures[i], YES, YES);",
+        "nm_v2_append_texture_accesses(acc, rtex, YES, YES);",
+        "nm_v2_append_texture_accesses(acc, ctex, YES, YES);",
+        "nm_v2_append_texture_accesses(acc, ctex, YES, YES);",
+    ]
+    start = text.index("static inline uint64_t nm_v2_transient_pool_max_bo_bytes(")
+    end = text.index("static inline size_t nm_v2_pending_shared_transient_max",start)
+    limits = "".join(line+"\n" for line in text.splitlines()
+                     if line.startswith("static constexpr uint64_t kNMV2TransientPoolMax"))
+    (tmp/"pool.inc").write_text(limits + text[start:end])
+    start = text.index("    const uint64_t popLimit = ")
+    (tmp/"pop.inc").write_text(text[start:text.index("    if (_hasPendingSharedTransientBos",start)])
     begin = text.index(flow["ROUTE"])
     retire = text[begin:text.index("    if (needSyncRetire) {", begin)]
     assert retire.index("nm_v2_wait_fence(") < retire.index("_retireOrDeferDirectLease:") < retire.index(

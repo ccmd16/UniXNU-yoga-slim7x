@@ -1,0 +1,80 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Included by X1EWifi.cpp. Store direction, request number and errno only.
+// Never pass an Apple80211 buffer or an address into the recorder.
+uint32_t stationDetail[5]{};
+uint32_t closeCount, transportEvent;
+enum ControlEvent : unsigned {
+    AttachError=1, ReceiveError, SendError, SocketClosed, FailedConnectClose, StaleOwner
+};
+
+// The disconnect callback supplies no exit status. Preserve the preceding
+// transport failure for this owner, without attributing the close to it.
+void controlEvent(ControlEvent event, int error=0, unsigned preceding=0) {
+    const unsigned flags = __atomic_load_n(stationDetail, __ATOMIC_ACQUIRE);
+    const unsigned word = (event << 24) | (flags << 16) | (preceding << 8) | unsigned(error);
+    __atomic_store_n(&transportEvent, word, __ATOMIC_RELEASE);
+}
+
+void controlFailure(ControlClient *client, ControlEvent event, int error) {
+    __atomic_store_n(&client->lastFailure, (event << 8) | unsigned(error), __ATOMIC_RELAXED);
+    controlEvent(event, error);
+}
+
+// Keep the 64 most recent distinct errors. en0 may precede the station
+// worker, so neither updates nor snapshots take its control socket lock.
+// Each slot packs a request ordinal, 16-bit hit count and 24-bit key.
+uint64_t failures[64]{};
+uint32_t errorSequence;
+uint32_t failureWord(uint64_t entry) {
+    const unsigned hits = (entry >> 24) & 0xffffu;
+    return (uint32_t(entry) << 8) | (hits > 255 ? 255 : hits);
+}
+
+void failureSummary(uint32_t *out) {
+    uint64_t latest[3]{}, common[3]{};
+    for (auto &slot : failures) {
+        const auto value = __atomic_load_n(&slot, __ATOMIC_RELAXED);
+        if (!value) continue;
+        uint64_t recent = value, frequent = value;
+        for (int i=0; i<3; i++) {
+            if (recent > latest[i]) {
+                auto old = latest[i]; latest[i] = recent; recent = old;
+            }
+            const unsigned a = (frequent >> 24) & 0xffffu;
+            const unsigned b = (common[i] >> 24) & 0xffffu;
+            if (a > b || (a == b && frequent > common[i])) {
+                auto old = common[i]; common[i] = frequent; frequent = old;
+            }
+        }
+    }
+    for (unsigned i=0; i<3; i++) {
+        out[i] = failureWord(latest[i]);
+        out[i+3] = failureWord(common[i]);
+    }
+    out[6] = __atomic_load_n(&closeCount, __ATOMIC_RELAXED);
+    out[7] = __atomic_load_n(&transportEvent, __ATOMIC_ACQUIRE);
+}
+
+void recordFailure(bool set, int32_t type, int error) {
+    // Out-of-range types use a reserved number instead of aliasing a real GET.
+    const uint32_t code = uint32_t(type) < 0x7fffu ? uint32_t(type) : 0x7fffu;
+    const uint32_t key = (uint32_t(set) << 23) | (code << 8) | uint8_t(error);
+    for (;;) {
+        auto *slot = failures;
+        uint64_t old = UINT64_MAX;
+        unsigned hits = 1;
+        for (auto &s : failures) {
+            const auto value = __atomic_load_n(&s, __ATOMIC_RELAXED);
+            if (!value || (value & 0xffffffu) == key) {
+                slot = &s;
+                old = value;
+                hits += (value >> 24) & 0xffffu;
+                break;
+            }
+            if (value < old) { slot = &s; old = value; }
+        }
+        const auto stamp = uint64_t(__atomic_add_fetch(&errorSequence, 1u, __ATOMIC_RELAXED)) << 40;
+        const auto next = stamp | (uint64_t(hits < 65536 ? hits : 65535) << 24) | key;
+        if (__atomic_compare_exchange_n(slot, &old, next, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return;
+    }
+}

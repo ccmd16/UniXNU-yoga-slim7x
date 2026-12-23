@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Bootstrap XPC API from UniXNU/QcaBluetooth a4740937 and sqlsec c0d3d98.
-// The one-shot job coordinates launchd for this boot. Only bluetoothd opens the TTY.
+// The one-shot job hands the Mach service to our signed helper. Only bluetoothd opens the TTY.
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <dispatch/dispatch.h>
@@ -86,36 +86,46 @@ static void handle(xpc_object_t message)
 }
 
 // Commands have constant targets. Never interpolate launchd arguments from
-// XPC messages. No persistent launchctl disable or change to the system volume.
+// XPC messages. Disable persists in the active Data environment until enable.
 #define BOARD_PLIST "/Library/UniXNUWireless/org.unixnu.yoga.bluetool.plist"
 #define STOCK_PLIST "/System/Library/LaunchDaemons/com.apple.BlueTool.plist"
-enum job_action { ReleaseStock, BootstrapBoard, RestartHost, ReleaseBoard, RestoreStock };
 static int request_service(enum job_action action)
 {
-    static char *const commands[][5] = {
-        [ReleaseStock]   = {"/bin/launchctl", "bootout", "system/com.apple.BlueTool"},
+    static char *const commands[JobCount][5] = {
+        [DisableStock]   = {"/bin/launchctl", "disable", "system/com.apple.BlueTool"},
+        [ReleaseStock]   = {"/bin/launchctl", "bootout", "system", STOCK_PLIST},
+        [EnableBoard]    = {"/bin/launchctl", "enable", "system/org.unixnu.yoga.bluetool"},
         [BootstrapBoard] = {"/bin/launchctl", "bootstrap", "system", BOARD_PLIST},
         [RestartHost]    = {"/bin/launchctl", "kickstart", "-k", "system/com.apple.bluetoothd"},
-        [ReleaseBoard]   = {"/bin/launchctl", "bootout", "system/org.unixnu.yoga.bluetool"},
+        [ReleaseBoard]   = {"/bin/launchctl", "bootout", "system", BOARD_PLIST},
+        [EnableStock]    = {"/bin/launchctl", "enable", "system/com.apple.BlueTool"},
         [RestoreStock]   = {"/bin/launchctl", "bootstrap", "system", STOCK_PLIST},
     };
-    if ((unsigned)action >= sizeof(commands)/sizeof(commands[0])) return EINVAL;
     char *const *args = commands[action];
     char *const env[] = {"PATH=/usr/bin:/bin:/usr/sbin:/sbin", NULL};
     pid_t pid = -1;
     int rc = posix_spawn(&pid, args[0], NULL, NULL, args, env);
-    if (rc) return rc;
-    if (pid <= 0) return ECHILD;
-    // Bounded wait in a dedicated one-shot job, never on the listener.
-    for (unsigned attempt = 0; attempt < 50; ++attempt) {
-        int status = 0;
-        pid_t r = waitpid(pid, &status, WNOHANG);
-        if (r == pid)
-            return WIFEXITED(status) ? WEXITSTATUS(status) : EINTR;
-        if (r < 0 && errno != EINTR) return errno;
-        pause_retry();
+    unsigned kind = JobErrno;
+    if (!rc) {
+        rc = ETIMEDOUT;
+        for (unsigned attempt = 0; attempt < 50; ++attempt) {
+            int status;
+            pid_t r = waitpid(pid, &status, WNOHANG);
+            if (r == pid) {
+                kind = WIFEXITED(status) ? JobExit : JobSignal;
+                rc = WIFEXITED(status) ? WEXITSTATUS(status) : WTERMSIG(status);
+                break;
+            }
+            if (r < 0 && errno != EINTR) { rc = errno; break; }
+            pause_retry();
+        }
     }
-    return ETIMEDOUT;
+    uint32_t report = ((unsigned)action << 24) | (kind << 16) | (uint16_t)rc;
+    int saved = sysctlbyname(YOGA_BT_JOB_OID, NULL, NULL, &report, sizeof(report)) ? errno : 0;
+    os_log(OS_LOG_DEFAULT, "Yoga launch step=%{public}u kind=%{public}u code=%{public}d report=%{public}d",
+           (unsigned)action, kind, rc, saved);
+    (void)saved;
+    return rc;
 }
 
 static int trusted_path(const char *path, bool directory)
@@ -138,16 +148,13 @@ static int handoff(void)
         (void)query(BT_SERVICE_INVALID, &s);
         return rc;
     }
-    const int stop = request_service(ReleaseStock);
-    os_log(OS_LOG_DEFAULT, "Yoga stock BlueTool bootout=%{public}d", stop);
-    // A job which launchd hasn't loaded has no Mach name to relinquish.
-    if (stop && stop != ESRCH && stop != 113) {
-        (void)query(BT_RELEASE_ERROR, &s);
-        return stop;
-    }
-    if (!stop) (void)query(BT_RELEASED, &s);
+    // launchctl can return a nonzero status when the stock job has
+    // already left the domain. Always try our own job, as on 83ED.
+    request_service(DisableStock);
+    int stop = request_service(ReleaseStock);
+    (void)query(stop ? BT_RELEASE_ERROR : BT_RELEASED, &s);
+    request_service(EnableBoard);
     const int start = request_service(BootstrapBoard);
-    os_log(OS_LOG_DEFAULT, "Yoga board BlueTool bootstrap=%{public}d", start);
     rc = query(start ? BT_TOOL_FAILED : BT_TOOL_KICKED, &s);
     if (start) rc = start;
     // A successful bootstrap accepts a plist, not necessarily the Mach
@@ -165,22 +172,21 @@ static int handoff(void)
         pause_retry();
         rc = query(BT_STATE, &s);
     }
-    // A daemon already running can miss the H4 publication. Give an
-    // in-progress boot script first chance, then reattach the host once.
-    for (unsigned i = 0; !rc && i < 30; ++i) {
+    // A listener error can arrive just after resume. Check the next
+    // state once, without the former three-second delay.
+    if (!rc) {
         pause_retry();
         rc = query(BT_STATE, &s);
-        if (rc || s.error) { if (!rc) rc = (int)s.error; break; }
-        if (s.tty_open) { (void)query(BT_TTY_PRESENT, &s); return 0; }
-        // A Mach check-in error can follow xpc_connection_resume.
-        if (s.observations & (1u << BT_LISTENER_ERROR)) { rc = EIO; break; }
-        if (s.observations & (1u << 5)) return 0;
+        if (!rc && s.error) rc = (int)s.error;
+        if (!rc && s.tty_open) { (void)query(BT_TTY_PRESENT, &s); return 0; }
+        if (!rc && (s.observations & (1u << BT_LISTENER_ERROR))) rc = EIO;
     }
     if (rc) {
-        int restore = 0;
-        if (!start) restore = request_service(ReleaseBoard);
-        if (!stop && !restore) restore = request_service(RestoreStock);
-        if (!stop || restore) (void)query(restore ? BT_RESTORE_ERROR : BT_RESTORED, &s);
+        if (!start) request_service(ReleaseBoard);
+        int restore = request_service(EnableStock);
+        int reload = request_service(RestoreStock);
+        if (!restore) restore = reload;
+        (void)query(restore ? BT_RESTORE_ERROR : BT_RESTORED, &s);
         os_log(OS_LOG_DEFAULT, "Yoga BlueTool startup=%{public}d rollback=%{public}d", rc, restore);
         return rc;
     }

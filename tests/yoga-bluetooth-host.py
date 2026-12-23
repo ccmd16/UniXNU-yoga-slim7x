@@ -31,16 +31,17 @@ source = r"""
 #define __unused __attribute__((unused))
 #endif
 struct sysctl_oid { const char *name; int which, oid_number; };
-struct sysctl_req { void *oldptr; };
+struct sysctl_req { void *oldptr, *newptr; size_t newlen; };
+#define SYSCTL_IN(req,p,n) (memcpy(p,(req)->newptr,n),0)
 #define OID_AUTO (-1)
 #define SYSCTL_OID_MANUAL(p,no,key,kind,arg,which,fn,fmt,desc) \
     static struct sysctl_oid sysctl__kern_##key = {"kern." #key, which, no}
 #define SYSCTL_OUT(req,p,n) (memcpy((req)->oldptr,p,n),0)
-static struct sysctl_oid *nodes[20];
+static struct sysctl_oid *nodes[21];
 static unsigned registered;
 static int boot_error,controller_open;
 static void sysctl_register_oid(struct sysctl_oid *oid)
-{ assert(registered < 20); oid->oid_number = 100 + registered; nodes[registered++] = oid; }
+{ assert(registered < 21); oid->oid_number = 100 + registered; nodes[registered++] = oid; }
 void yoga_bt_read_state(struct yoga_bt_state *s)
 { *s = (struct yoga_bt_state){boot_error, 29, "fixture",controller_open,0}; }
 struct selinfo { int unused; };
@@ -70,10 +71,15 @@ static int msleep(void *channel, int *lock, int flags, const char *name, struct 
 static int early,denied,simulate,listener_wait,script_done,late_error;
 static int sysctlbyname(const char *name, void *out, size_t *len, void *input, size_t bytes)
 {
+    if (!strcmp(name,YOGA_BT_JOB_OID)) {
+        assert(!out && !len && input && bytes == 4);
+        struct sysctl_req payload = { NULL, input, bytes };
+        return bt_launch_result(NULL,NULL,0,&payload);
+    }
     assert(!input && !bytes && *len == sizeof(struct yoga_bt_state));
     if (early > 0) { --early; errno=ENOENT; return -1; }
     if (denied) { errno=EPERM; return -1; }
-    struct sysctl_req req = {out};
+    struct sysctl_req req = {.oldptr=out};
     for (unsigned i=0; i<registered; i++)
         if (!strcmp(nodes[i]->name, name)) {
             int rc=bt_query(nodes[i], NULL, nodes[i]->which, &req);
@@ -93,7 +99,7 @@ static int sysctlbyname(const char *name, void *out, size_t *len, void *input, s
     return -1;
 }
 static int registry(struct yoga_bt_state *s) { (void)s; assert(0); return EIO; }
-static int pauses,kicks,waits,spawn_error,exits[5],stall,actions[5],uid,unsafe;
+static int pauses,kicks,waits,spawn_error,exits[JobCount],stall,actions[JobCount],uid,unsafe;
 #define getuid() uid
 #define geteuid() uid
 #define lstat fake_lstat
@@ -109,18 +115,27 @@ static void usleep(int n) { assert(n == 100000); ++pauses; }
 static int posix_spawn(pid_t *child,const char *path,void *a,void *b,char *const argv[],char *const env[])
 {
     assert(!a && !b && !strcmp(path,"/bin/launchctl") && !strcmp(argv[0],path));
-    assert(kicks<5 && env[0] && !env[1]);
-    if(!strcmp(argv[1],"kickstart")){
+    assert(kicks<JobCount && env[0] && !env[1]);
+    const char *stock="system/com.apple.BlueTool";
+    const char *board="system/org.unixnu.yoga.bluetool";
+    if (!strcmp(argv[1],"kickstart")) {
         assert(!strcmp(argv[2],"-k") && !strcmp(argv[3],"system/com.apple.bluetoothd") && !argv[4]);
-        actions[kicks]=2;
-    } else if(!strcmp(argv[1],"bootout")){
-        assert(!argv[3]);
-        if(!strcmp(argv[2],"system/com.apple.BlueTool")) actions[kicks]=0;
-        else {assert(!strcmp(argv[2],"system/org.unixnu.yoga.bluetool"));actions[kicks]=3;}
+        actions[kicks]=RestartHost;
+    } else if (!strcmp(argv[1],"disable")) {
+        assert(!strcmp(argv[2],stock) && !argv[3]);
+        actions[kicks]=DisableStock;
+    } else if (!strcmp(argv[1],"enable")) {
+        assert((!strcmp(argv[2],board) || !strcmp(argv[2],stock)) && !argv[3]);
+        actions[kicks]=!strcmp(argv[2],board) ? EnableBoard : EnableStock;
     } else {
-        assert(!strcmp(argv[1],"bootstrap") && !strcmp(argv[2],"system") && !argv[4]);
-        if(!strcmp(argv[3],"/Library/UniXNUWireless/org.unixnu.yoga.bluetool.plist")) actions[kicks]=1;
-        else {assert(!strcmp(argv[3],"/System/Library/LaunchDaemons/com.apple.BlueTool.plist"));actions[kicks]=4;}
+        int release=!strcmp(argv[1],"bootout");
+        assert((release || !strcmp(argv[1],"bootstrap")) && !strcmp(argv[2],"system") && !argv[4]);
+        if(!strcmp(argv[3],"/Library/UniXNUWireless/org.unixnu.yoga.bluetool.plist"))
+            actions[kicks]=release ? ReleaseBoard : BootstrapBoard;
+        else {
+            assert(!strcmp(argv[3],"/System/Library/LaunchDaemons/com.apple.BlueTool.plist"));
+            actions[kicks]=release ? ReleaseStock : RestoreStock;
+        }
     }
     *child=300+kicks++;
     return spawn_error;
@@ -128,10 +143,10 @@ static int posix_spawn(pid_t *child,const char *path,void *a,void *b,char *const
 #include <sys/wait.h>
 static pid_t fake_wait(pid_t pid,int *status,int options)
 {
-    assert(options==WNOHANG && pid>=300 && pid<305);
+    assert(options==WNOHANG && pid>=300 && pid<300+JobCount);
     ++waits;
     if(stall)return 0;
-    *status=exits[pid-300]<<8;
+    *status=exits[pid-300]<0 ? -exits[pid-300] : exits[pid-300]<<8;
     return pid;
 }
 #define waitpid fake_wait
@@ -183,7 +198,7 @@ int main(void)
     struct yoga_bt_state state;
     uint32_t v[8];
     yoga_bt_register();
-    assert(registered == 20 && !query(BT_STATE, &state));
+    assert(registered == 21 && !query(BT_STATE, &state));
     assert(query(-1,&state)==EINVAL && query(11,&state)==EINVAL);
     boot_error = EAGAIN;
     request(id,"boot",1);
@@ -235,32 +250,53 @@ int main(void)
     uid=0;unsafe=1;
     assert(start_jobs()==EPERM && !kicks);
     unsafe=0;early=3;listener_wait=5;
-    assert(!start_jobs() && kicks==3 && pauses==35 && waits==3);
-    assert(actions[0]==ReleaseStock && actions[1]==BootstrapBoard && actions[2]==RestartHost);
-    kicks=waits=0;exits[0]=113;script_done=1;
-    assert(!start_jobs() && kicks==2 && waits==2 && actions[1]==BootstrapBoard);
-    kicks=waits=script_done=0;exits[0]=EPERM;
-    assert(start_jobs()==EPERM && kicks==1 && waits==1);
-    kicks=waits=0;exits[0]=0;exits[1]=3;
-    assert(start_jobs()==3 && kicks==3 && waits==3 && actions[2]==RestoreStock);
-    kicks=waits=0;exits[1]=0;exits[2]=3;
-    assert(start_jobs()==3 && kicks==3 && waits==3 && actions[2]==RestartHost);
-    kicks=waits=0;exits[2]=0;late_error=8;
-    assert(start_jobs()==EIO && kicks==4 && waits==4);
-    assert(actions[2]==ReleaseBoard && actions[3]==RestoreStock);
+    assert(!start_jobs() && kicks==5 && waits==5);
+    const int sequence[]={DisableStock,ReleaseStock,EnableBoard,BootstrapBoard,RestartHost};
+    uint32_t results[JobCount];
+    yoga_bt_launch(results);
+    for(unsigned i=0;i<5;++i)assert(actions[i]==sequence[i] && results[i]==(JobExit<<16));
+    int codes[]={1,5,113};
+    for (unsigned n=0; n<sizeof codes/sizeof codes[0]; ++n) {
+        kicks=waits=0;exits[1]=codes[n];
+        assert(!start_jobs() && kicks==5 && waits==5);
+        assert(!memcmp(actions,sequence,sizeof sequence));
+        yoga_bt_launch(results);
+        assert(results[ReleaseStock]==((JobExit<<16)|(unsigned)codes[n]));
+        assert(results[BootstrapBoard]==(JobExit<<16));
+    }
+    kicks=waits=0;exits[1]=0;exits[3]=3;
+    assert(start_jobs()==3 && kicks==6 && waits==6);
+    assert(actions[4]==EnableStock && actions[5]==RestoreStock);
+    kicks=waits=0;exits[3]=0;exits[4]=3;
+    assert(start_jobs()==3 && kicks==5 && waits==5 && actions[4]==RestartHost);
+    kicks=waits=0;exits[4]=0;late_error=5;
+    assert(start_jobs()==EIO && kicks==7 && waits==7);
+    assert(actions[4]==ReleaseBoard && actions[5]==EnableStock && actions[6]==RestoreStock);
     kicks=waits=0;listener_wait=-1;
-    assert(start_jobs()==ETIMEDOUT && kicks==4 && waits==4);
-    assert(actions[2]==ReleaseBoard && actions[3]==RestoreStock);
-    kicks=waits=0;exits[1]=3;exits[2]=5;
-    assert(start_jobs()==3 && kicks==3 && actions[2]==RestoreStock);
+    assert(start_jobs()==ETIMEDOUT && kicks==7 && waits==7);
+    assert(actions[4]==ReleaseBoard && actions[5]==EnableStock && actions[6]==RestoreStock);
+    kicks=waits=0;exits[3]=3;exits[5]=5;
+    assert(start_jobs()==3 && kicks==6 && actions[5]==RestoreStock);
     kicks=waits=0;spawn_error=EACCES;
-    assert(start_jobs()==EACCES && kicks==1 && !waits);
+    assert(start_jobs()==EACCES && kicks==6 && !waits);
+    yoga_bt_launch(results);
+    assert(results[BootstrapBoard]==(JobErrno<<16|EACCES));
     kicks=pauses=waits=spawn_error=0;stall=1;
-    assert(start_jobs()==ETIMEDOUT && kicks==1 && pauses==50 && waits==50);
+    assert(request_service(EnableBoard)==ETIMEDOUT && kicks==1 && pauses==50 && waits==50);
+    kicks=stall=0;exits[0]=-9;
+    assert(request_service(ReleaseStock)==9);
+    yoga_bt_launch(results);
+    assert(results[ReleaseStock]==(JobSignal<<16|9));
+    uint32_t invalid=JobCount<<24;
+    struct sysctl_req bad={NULL,&invalid,4};
+    assert(bt_launch_result(NULL,NULL,0,&bad)==EINVAL);
+    bad.newlen=3;
+    assert(bt_launch_result(NULL,NULL,0,&bad)==EINVAL);
     assert(!query(BT_LISTENER,&state) && !query(BT_XPC_PEER,&state));
     yoga_bt_host(v);
     assert(v[0] == (1023u|(8191u<<15)|(1u<<29)|(1u<<30)));
-    puts("PASS Yoga H4-gated launchd handoff, TTY skip, rollback and post-listener bluetoothd restart");
+    assert(v[1] == (7u<<16 | 9));
+    puts("PASS launchctl sequence, bootout 1/5/113, listener delay, rollback and exact exit/errno/signal records");
 }
 """
 with tempfile.TemporaryDirectory() as work:
