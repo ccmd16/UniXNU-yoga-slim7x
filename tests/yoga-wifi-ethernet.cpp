@@ -144,6 +144,7 @@ bool deriveBoardMac(uint8_t *out){out[0]=2;return true;}
 static unsigned refused, badPower, ioctlDenied, readPower, powerWritten;
 static unsigned rejectedScan, rejectedPower;
 extern "C" void yoga_wifi_failure(bool set, int32_t type, int error) {
+    if (!set) { assert(type==51 && error==EINVAL); return; }
     assert(set && (error==EPERM || error==EINVAL));
     if (type==86 || type==10) ++rejectedScan;
     if (type==19) ++rejectedPower;
@@ -184,7 +185,10 @@ int main(){
     auto attach=[&](){return net.callPlatformFunction(&fn,false,&ops,nullptr,nullptr,nullptr);};
     assert(attach()==kIOReturnBadArgument);
     ops.output=[](mbuf_t p){if(!p->size)return EBUSY;delete p;++sent;return 0;};
-    ops.request=[](unsigned long,void *){return 0;};
+    ops.request=[](unsigned long,void *header){
+        auto *rq=static_cast<x1e_apple80211req_wire *>(header);
+        return rq->req_type==51 && rq->req_len && !rq->req_data ? EINVAL : 0;
+    };
     ops.kernelRequest=[](unsigned long code,void *header,void *p,uint32_t n){
         if(n==0x8e8) {
             x1e_apple80211req_wire r;
@@ -198,7 +202,16 @@ int main(){
             ++powerWritten;
             return 0;
         }
-        const auto *rq=static_cast<x1e_apple80211req_wire *>(header);
+        auto *rq=static_cast<x1e_apple80211req_wire *>(header);
+        if (rq->req_type==51) {
+            assert(code==X1E_SIOCGA80211 && n==rq->req_len);
+            if (!n) memcpy(&rq->req_val,"XX\0",4);
+            else {
+                memcpy(p,"XX",n<3?n:3);
+                rq->req_len=3;
+            }
+            return 0;
+        }
         if(rq->req_type==19) {
             assert(code==X1E_SIOCGA80211 && n==4);
             ++readPower;
@@ -208,6 +221,23 @@ int main(){
         assert(n==4);memset(p,42,4);return 0;
     };
     assert(!attach() && !net.link);
+    uint32_t cc[2]{}, calls=0, scalars=0;
+    yoga_wifi_country(cc);
+    assert(!cc[0] && !cc[1]);
+    auto checkCountry=[&](unsigned requested,unsigned room,unsigned written,unsigned flags,unsigned error) {
+        yoga_wifi_country(cc);
+        ++calls;
+        if ((flags & CountryScalar) && written && !error) ++scalars;
+        assert(cc[0]==((room<<16)|requested));
+        assert(cc[1]==((scalars<<24)|(calls<<16)|flags|(written<<8)|(error+1)));
+    };
+    x1e_apple80211req_wire country{};
+    country.req_type=51;
+    assert(!net.iface->performCommand(&net,cmd,nullptr,&country));
+    checkCountry(0,4,4,CountryScalar,0);
+    country.req_len=3;
+    assert(net.iface->performCommand(&net,cmd,nullptr,&country)==EINVAL);
+    checkCountry(3,3,0,CountryNull,EINVAL);
     // Same client after DRIVER_AVAILABLE, no close/reopen required.
     assert(!query() && result==0x2a2a2a2au);
     for (unsigned selector:{2,3,4,8})
@@ -251,7 +281,32 @@ int main(){
             uint32_t code=X1E_SIOCGA80211,len=4;
             memcpy(input.data(),&code,4);memcpy(input.data()+n-16,&len,4);
             assert(!call(0) && rx[0]==42 && !in.ready);
-            uint32_t type=11, written=8, power=1;
+            // Zero-length GET 51 with <=4 output bytes is a scalar.
+            // The transport must return its prefix without touching padding.
+            uint32_t type=51, written=8, power=1;
+            len=0;
+            memcpy(input.data()+n-24,&type,4);memcpy(input.data()+n-16,&len,4);
+            for (unsigned room:{2,3,4}) {
+                memset(rx,0xff,5);
+                args.structureOutputSize=room;
+                assert(!call(0) && args.structureOutputSize==room);
+                assert(!memcmp(rx,"XX\0",room) && rx[room]==0xff);
+                checkCountry(0,room,room,CountryClient|CountryScalar,0);
+            }
+            len=2;
+            memcpy(input.data()+n-16,&len,4);
+            memset(rx,0xff,5);
+            IOMemoryDescriptor countryOutput{rx,5};
+            args.structureOutputDescriptor=&countryOutput;
+            args.structureOutputDescriptorSize=5;
+            assert(!call(6) && args.structureOutputDescriptorSize==2 && !memcmp(rx,"XX",2) && rx[2]==0xff);
+            checkCountry(2,5,2,CountryClient,0);
+            args.structureOutputDescriptor=nullptr;
+            len=0xffffffff;
+            memcpy(input.data()+n-16,&len,4);
+            assert(call(6)==kIOReturnBadArgument);
+            checkCountry(65535,4,0,CountryClient|CountryOversize,EINVAL);
+            type=11;
             len=0; // GET 11 can supply the full record size via the output descriptor.
             memcpy(input.data()+n-24,&type,4);memcpy(input.data()+n-16,&len,4);
             std::vector<uint8_t> reply(0x8e8+1);

@@ -142,8 +142,9 @@ static unsigned power(int set=-1, unsigned len=24) {
     return in[2];
 }
 
+struct Request { char name[16]; int32_t type,val; uint32_t len,kernel; uint64_t data; };
 static int request(bool set, int type, void *p, uint32_t n, bool ioctl=false) {
-    struct { char name[16]; int32_t type,val; uint32_t len,kernel; uint64_t data; } r{};
+    Request r{};
     r.type=type; r.len=n; r.data=(uintptr_t)p; r.kernel=1;
     if (ioctl) return x1e_a80211_ioctl(set ? X1E_SIOCSA80211 : X1E_SIOCGA80211,&r);
     return x1e_a80211_kernel(set ? X1E_SIOCSA80211 : X1E_SIOCGA80211,&r,p,n);
@@ -356,6 +357,48 @@ static void diagnostics() {
     uint32_t v[8]{};
     yoga_wifi_errors(v);
     for (auto word:v) assert(!word);
+    for (int ioctl=0; ioctl<2; ++ioctl) {
+        // The IOUC returns req_val, not the data area, for zero-length GETs.
+        // Verify both paths with the real generated 40-byte request handler.
+        Request r{};
+        r.type=51;
+        r.val=-1;
+        uint8_t bytes[5]={1,2,3,4,5};
+        int e=ioctl ? x1e_a80211_ioctl(X1E_SIOCGA80211,&r) :
+                      x1e_a80211_kernel(X1E_SIOCGA80211,&r,bytes,0);
+        assert(!e && !r.len && !memcmp(&r.val,"XX\0",4) && bytes[0]==1);
+        for (unsigned n=1;n<=4;++n) {
+            memset(bytes,0xff,sizeof bytes);
+            r.len=n; r.data=uintptr_t(bytes);
+            assert(!(ioctl ? x1e_a80211_ioctl(X1E_SIOCGA80211,&r) :
+                             x1e_a80211_kernel(X1E_SIOCGA80211,&r,bytes,n)));
+            const unsigned copied=n<3?n:3;
+            assert(r.len==3 && !memcmp(bytes,"XX",copied) && bytes[copied]==0xff);
+        }
+        uint32_t result[6]{};
+        assert(!request(false,19,result,24,ioctl) && result[0]==1 && result[1]==1 && result[2]==1);
+        assert(!request(false,13,result,8,ioctl) && result[1]==0);
+        assert(!request(false,14,result,12,ioctl) && result[1]==0x19f && !result[2]);
+        assert(!request(false,15,result,8,ioctl) && result[1]==1);
+        assert(!request(false,27,result,8,ioctl) && result[0]==1 && result[1]>0);
+        assert(!request(false,254,result,8,ioctl) && result[0]==1 && result[1]>0);
+        assert(request(false,1,result,8,ioctl)==ENOENT);
+        assert(request(false,4,result,8,ioctl)==ENOENT);
+        assert(request(false,103,result,8,ioctl)==ENOENT);
+    }
+    yoga_wifi_errors(v);
+    for (auto word:v) assert(!word);
+    state.state=NW_STA_UP;
+    assert(request(false,103,nullptr,0)==ENOENT);
+    yoga_wifi_errors(v);
+    assert(v[0]==((103u<<16)|(ENOENT<<8)|1));
+    state.state=NW_STA_IDLE;
+    assert(request(false,28,nullptr,0)==EOPNOTSUPP);
+    assert(request(false,207,nullptr,0)==EOPNOTSUPP);
+    assert(request(false,96,nullptr,0)==EOPNOTSUPP);
+    assert(request(false,115,nullptr,0)==EOPNOTSUPP);
+    assert(request(false,57,nullptr,0)==EOPNOTSUPP);
+    assert(request(false,51,nullptr,3,true)==EINVAL);
     uint8_t caps[23]{};
     constexpr uint8_t expected[23]={0x4e,0xf6,0x4a,0,0,0x40,3,0,0,0x18};
     for (int ioctl=0; ioctl<2; ++ioctl) {
@@ -394,6 +437,9 @@ static void diagnostics() {
     for (int i=0;i<3;i++) assert(request(true,19,prefix,8)==EINVAL);
     assert(request(false,779,prefix,8)==EOPNOTSUPP);
     assert(request(false,780,prefix,8)==EOPNOTSUPP);
+    // Even more frequent, newer ENOENTs cannot displace real failures.
+    for (unsigned i=0;i<400;i++) yoga_wifi_failure(false,9,ENOENT);
+    for (unsigned i=1000;i<1080;i++) yoga_wifi_failure(false,i,ENOENT);
     yoga_wifi_errors(v);
     assert(v[0]==code(false,780,EOPNOTSUPP,1) && v[1]==code(false,779,EOPNOTSUPP,1));
     assert(v[2]==code(true,19,EINVAL,3) && v[5]==v[2]);

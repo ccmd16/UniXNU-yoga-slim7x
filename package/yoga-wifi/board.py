@@ -298,6 +298,19 @@ extern "C" void x1e_a80211_init(void)
               '            if (!on || yoga_wifi_powered()) x1e_a80211_power_changed();')
     s=replace(s,'        st.state = NW_STA_IDLE;\n        st.ssid_len = 0;',
               '        if (st.state != NW_STA_OFF) st.state = NW_STA_IDLE;\n        st.ssid_len = 0;')
+    s=replace(s,'    case kCountryCode: { char cc[3]; country(cc); return answer_bytes(rq, cc, 3); }',
+              '''    case kCountryCode: {
+        char cc[3];
+        country(cc);
+        // A zero-length GET uses req_val. The IOUC copies this word up
+        // to the caller's output size. Keep the byte ABI for data GETs.
+        if (!rq.req_len && !rq.req_data) {
+            rq.req_val = 0;
+            memcpy(&rq.req_val, cc, sizeof cc);
+            return 0;
+        }
+        return answer_bytes(rq, cc, sizeof cc);
+    }''')
     s=span(s, '    case kPower: w[0]', '    case kState:', '''    case kPower: {
         // GET can request a scalar, a version/value pair or a power_data.
         // A four-byte copy of the power_data header always reads as ON.
@@ -337,10 +350,20 @@ void log(const char *, ...) {}
     s=span(s,'        case kAfterJoin450: case kAfterLeave560: {', '        default:',
            '        case kAfterJoin450: case kAfterLeave560: return 0;\n')
     s=span(s,'uint32_t gLogged[', 'uint64_t continuous_ms()')
+    # Use the very same visible state to answer the request and classify
+    # "not associated". A later poll can race a join or a disconnect.
+    s=span(s,'int apple80211(bool set, apple80211req &rq)', '    const int type = rq.req_type;',
+           '''int apple80211(bool set, apple80211req &rq, const nw_wifi_status &st)
+{
+''')
     s=span(s,'    const uint32_t len = rq.req_len;', '    return e;\n}', '''    const bool set = cmd == X1E_SIOCSA80211;
     countUi(viaClient ? Client : Ioctl);
-    const int e = apple80211(set, rq);
-    if (e) yoga_wifi_failure(set,rq.req_type,e);
+    nw_wifi_status st;
+    visible_status(st);
+    const int e = apple80211(set, rq, st);
+    const bool unassociated = !set && e == ENOENT && st.state < NW_STA_ASSOC &&
+        (rq.req_type == kSsid || rq.req_type == kChannel || rq.req_type == kCurrentNetwork);
+    if (e && !unassociated) yoga_wifi_failure(set,rq.req_type,e);
     if (set && rq.req_type == kPower) powerResult(viaClient, rq.req_len, e, false);
     if (!set && rq.req_type == kCardCaps) countUi(CapsReads);
     if (set && (rq.req_type == kScanReq || rq.req_type == kScanReqMultiple)) {

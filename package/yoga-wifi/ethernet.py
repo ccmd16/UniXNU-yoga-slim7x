@@ -50,6 +50,29 @@ constexpr char kYogaWifiClients[] =
 enum { Opened, AdminOpened, EarlyOpened, ScanDenied, AccessFields };
 uint32_t en0Access[AccessFields];
 void en0Count(unsigned field) { __atomic_fetch_add(en0Access + field, 1u, __ATOMIC_RELAXED); }
+
+// GET 51 can fail before the radio handler. Observe the original request
+// and the final copy at the en0 boundary, never the country or pointer.
+enum : unsigned { CountryClient=1u<<11, CountryScalar=1u<<12, CountryOversize=1u<<13,
+                  CountryNull=1u<<14, CountryDescriptorError=1u<<15 };
+uint64_t countryTrace;
+void countryReply(uint32_t requested, uint32_t room, uint32_t returned, unsigned flags, int error) {
+    const auto clipped=[](uint32_t n) { return n < 65535u ? n : 65535u; };
+    const uint32_t sizes = clipped(requested) | (clipped(room) << 16);
+    const uint32_t status = flags | ((returned & 7u) << 8) | uint8_t(error+1);
+    uint64_t old = __atomic_load_n(&countryTrace, __ATOMIC_RELAXED);
+    for (;;) {
+        const uint32_t calls = uint8_t((old >> 48) + 1);
+        const uint32_t scalars = uint8_t((old >> 56) + (!error && returned && (flags & CountryScalar)));
+        const uint64_t next = sizes | (uint64_t(status | (calls << 16) | (scalars << 24)) << 32);
+        if (__atomic_compare_exchange_n(&countryTrace,&old,next,false,__ATOMIC_RELAXED,__ATOMIC_RELAXED)) return;
+    }
+}
+}
+extern "C" void yoga_wifi_country(uint32_t *out) {
+    const uint64_t value = __atomic_load_n(&countryTrace, __ATOMIC_RELAXED);
+    out[0]=uint32_t(value);
+    out[1]=uint32_t(value >> 32);
 }
 extern "C" void yoga_wifi_access(uint32_t *out) {
     for (unsigned i=0; i<AccessFields; ++i) out[i]=__atomic_load_n(en0Access+i,__ATOMIC_RELAXED);
@@ -127,6 +150,32 @@ extern "C" void yoga_wifi_access(uint32_t *out) {
         ("fIsAwdl ? gAwdlRequest : gWifiRequest", "__atomic_load_n(&gWifiRequest,__ATOMIC_ACQUIRE)"),
         ("gWifiRequest = ops->request;", "__atomic_store_n(&gWifiRequest,ops->request,__ATOMIC_RELEASE);"),
         ("!fIsAwdl && name", "name"),
+        ("return request(cmd, arg1);", """const auto *rq = static_cast<const x1e_apple80211req_wire *>(arg1);
+            if (cmd != X1E_SIOCGA80211 || rq->req_type != 51) return request(cmd, arg1);
+            const uint32_t requested = rq->req_len;
+            const bool scalar = !requested && !rq->req_data;
+            const unsigned flags = scalar ? CountryScalar : !rq->req_data ? CountryNull : 0u;
+            const int error = request(cmd, arg1);
+            const uint32_t bytes = scalar ? 4u : requested < rq->req_len ? requested : rq->req_len;
+            countryReply(requested, scalar ? 4u : requested, error ? 0u : bytes, flags, error);
+            return error;"""),
+        ("const bool set = code == X1E_SIOCSA80211;", """const bool set = code == X1E_SIOCSA80211;
+            const uint32_t requested = length;"""),
+        # answer_bytes reports the full size, including for a short GET.
+        # A larger output descriptor must not publish an unwritten suffix.
+        ("const void *from = length ?", """if (type == 51 && requested && length > requested) length = requested;
+                        const void *from = length ?"""),
+        ("        }\n        IOFreeData(input, inputSize);", """            if (code == X1E_SIOCGA80211 && type == 51) {
+                const bool oversize = requested > dataMax || sent > dataMax;
+                const bool vm = result == kIOReturnVMError;
+                const unsigned flags = CountryClient | (!requested && room <= 4 ? CountryScalar : 0u) |
+                    (oversize ? CountryOversize : 0u) | (vm ? CountryDescriptorError : 0u);
+                const uint32_t returned = args->structureOutputDescriptor ? args->structureOutputDescriptorSize :
+                    args->structureOutput ? args->structureOutputSize : 0;
+                countryReply(requested, room, result ? 0u : returned, flags, oversize ? EINVAL : vm ? EFAULT : result);
+            }
+        }
+        IOFreeData(input, inputSize);"""),
         # The caller's output capacity can exceed its input. Never turn
         # zero-filled padding into an instruction to switch off the radio.
         ("if ((set || code == X1E_SIOCGA80211) && length <= dataMax && sent <= dataMax) {",

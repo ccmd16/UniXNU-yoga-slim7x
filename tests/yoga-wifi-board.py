@@ -322,7 +322,7 @@ int snprintf(char *,size_t,const char *,...);
 }
 #define assert(x) do{if(!(x)) __builtin_trap();}while(0)
 enum {EACCES=13,EFAULT=14,EINVAL=22,EMSGSIZE=40,ENETDOWN=50,ENOBUFS=55,ENOENT=2,ENOMEM=12,
-      ENOPROTOOPT=42,ENXIO=6,EOPNOTSUPP=45,ESTALE=70,ETIMEDOUT=60,EWOULDBLOCK=35,EBUSY=16,EIO=5};
+      ENOPROTOOPT=42,ENXIO=6,EOPNOTSUPP=102,ESTALE=70,ETIMEDOUT=60,EWOULDBLOCK=35,EBUSY=16,EIO=5};
 ''')
     objects = []
     for name in ("X1EWifi", "X1EApple80211"):
@@ -408,7 +408,7 @@ def main():
         print("PASS #153 OFF-before-INFO, DRIVER_AVAILABLE, explicit ON, timeouts and matching late results")
         subprocess.run([work/"station", "errors", "snapshot", "156"], timeout=10, check=True)
         subprocess.run([work/"station", "early", "no", "control", "lock"], timeout=10, check=True)
-        print("PASS #156 held results, 23-byte caps, recent and frequent request errors, and control close status")
+        print("PASS held results, pre-scan GETs, scalar and byte GET 51, prioritized errors, control close status")
 
 
 if __name__ == "__main__":

@@ -91,15 +91,13 @@ static void handle(xpc_object_t message)
 #define STOCK_PLIST "/System/Library/LaunchDaemons/com.apple.BlueTool.plist"
 static int request_service(enum job_action action)
 {
-    static char *const commands[JobCount][5] = {
+    static char *const commands[][5] = {
         [DisableStock]   = {"/bin/launchctl", "disable", "system/com.apple.BlueTool"},
         [ReleaseStock]   = {"/bin/launchctl", "bootout", "system", STOCK_PLIST},
         [EnableBoard]    = {"/bin/launchctl", "enable", "system/org.unixnu.yoga.bluetool"},
         [BootstrapBoard] = {"/bin/launchctl", "bootstrap", "system", BOARD_PLIST},
         [RestartHost]    = {"/bin/launchctl", "kickstart", "-k", "system/com.apple.bluetoothd"},
         [ReleaseBoard]   = {"/bin/launchctl", "bootout", "system", BOARD_PLIST},
-        [EnableStock]    = {"/bin/launchctl", "enable", "system/com.apple.BlueTool"},
-        [RestoreStock]   = {"/bin/launchctl", "bootstrap", "system", STOCK_PLIST},
     };
     char *const *args = commands[action];
     char *const env[] = {"PATH=/usr/bin:/bin:/usr/sbin:/sbin", NULL};
@@ -182,12 +180,10 @@ static int handoff(void)
         if (!rc && (s.observations & (1u << BT_LISTENER_ERROR))) rc = EIO;
     }
     if (rc) {
+        // The RAM seed selects one owner before launchd starts. Unload a
+        // failed KeepAlive job without giving the same name back to stock.
         if (!start) request_service(ReleaseBoard);
-        int restore = request_service(EnableStock);
-        int reload = request_service(RestoreStock);
-        if (!restore) restore = reload;
-        (void)query(restore ? BT_RESTORE_ERROR : BT_RESTORED, &s);
-        os_log(OS_LOG_DEFAULT, "Yoga BlueTool startup=%{public}d rollback=%{public}d", rc, restore);
+        os_log(OS_LOG_DEFAULT, "Yoga BlueTool bootout=%{public}d startup=%{public}d", stop, rc);
         return rc;
     }
     rc = request_service(RestartHost);

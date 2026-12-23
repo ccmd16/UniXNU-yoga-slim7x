@@ -41,7 +41,7 @@ enum yoga_bt_query {
 // bt_host words 8..15 follow these launchctl steps. Each result is
 // kind:16 + exit status, errno or signal:16. Zero means not attempted.
 enum job_action { DisableStock, ReleaseStock, EnableBoard, BootstrapBoard,
-                  RestartHost, ReleaseBoard, EnableStock, RestoreStock, JobCount };
+                  RestartHost, ReleaseBoard, JobCount = 8 }; // 6/7 reserved for old rollback logs
 enum job_result { JobExit = 1, JobErrno, JobSignal };
 #define YOGA_BT_JOB_OID "kern.yoga_bt_launch_result"
 

@@ -125,8 +125,8 @@ static int posix_spawn(pid_t *child,const char *path,void *a,void *b,char *const
         assert(!strcmp(argv[2],stock) && !argv[3]);
         actions[kicks]=DisableStock;
     } else if (!strcmp(argv[1],"enable")) {
-        assert((!strcmp(argv[2],board) || !strcmp(argv[2],stock)) && !argv[3]);
-        actions[kicks]=!strcmp(argv[2],board) ? EnableBoard : EnableStock;
+        assert(!strcmp(argv[2],board) && !argv[3]);
+        actions[kicks]=EnableBoard;
     } else {
         int release=!strcmp(argv[1],"bootout");
         assert((release || !strcmp(argv[1],"bootstrap")) && !strcmp(argv[2],"system") && !argv[4]);
@@ -134,7 +134,8 @@ static int posix_spawn(pid_t *child,const char *path,void *a,void *b,char *const
             actions[kicks]=release ? ReleaseBoard : BootstrapBoard;
         else {
             assert(!strcmp(argv[3],"/System/Library/LaunchDaemons/com.apple.BlueTool.plist"));
-            actions[kicks]=release ? ReleaseStock : RestoreStock;
+            assert(release);
+            actions[kicks]=ReleaseStock;
         }
     }
     *child=300+kicks++;
@@ -265,20 +266,21 @@ int main(void)
         assert(results[BootstrapBoard]==(JobExit<<16));
     }
     kicks=waits=0;exits[1]=0;exits[3]=3;
-    assert(start_jobs()==3 && kicks==6 && waits==6);
-    assert(actions[4]==EnableStock && actions[5]==RestoreStock);
+    assert(start_jobs()==3 && kicks==4 && waits==4);
     kicks=waits=0;exits[3]=0;exits[4]=3;
     assert(start_jobs()==3 && kicks==5 && waits==5 && actions[4]==RestartHost);
-    kicks=waits=0;exits[4]=0;late_error=5;
-    assert(start_jobs()==EIO && kicks==7 && waits==7);
-    assert(actions[4]==ReleaseBoard && actions[5]==EnableStock && actions[6]==RestoreStock);
+    // Snapshot 4633: bootout exited 5, bootstrap succeeded, listener
+    // failed just after resume. The seed must retain the board selection.
+    kicks=waits=0;exits[1]=5;exits[4]=0;late_error=5;
+    assert(start_jobs()==EIO && kicks==5 && waits==5 && actions[4]==ReleaseBoard);
+    yoga_bt_launch(results);
+    assert(results[ReleaseStock]==(JobExit<<16|5) && !results[6] && !results[7]);
+    kicks=waits=0;
+    assert(!start_jobs() && kicks==5 && !memcmp(actions,sequence,sizeof sequence));
     kicks=waits=0;listener_wait=-1;
-    assert(start_jobs()==ETIMEDOUT && kicks==7 && waits==7);
-    assert(actions[4]==ReleaseBoard && actions[5]==EnableStock && actions[6]==RestoreStock);
-    kicks=waits=0;exits[3]=3;exits[5]=5;
-    assert(start_jobs()==3 && kicks==6 && actions[5]==RestoreStock);
+    assert(start_jobs()==ETIMEDOUT && kicks==5 && waits==5 && actions[4]==ReleaseBoard);
     kicks=waits=0;spawn_error=EACCES;
-    assert(start_jobs()==EACCES && kicks==6 && !waits);
+    assert(start_jobs()==EACCES && kicks==4 && !waits);
     yoga_bt_launch(results);
     assert(results[BootstrapBoard]==(JobErrno<<16|EACCES));
     kicks=pauses=waits=spawn_error=0;stall=1;
@@ -294,9 +296,9 @@ int main(void)
     assert(bt_launch_result(NULL,NULL,0,&bad)==EINVAL);
     assert(!query(BT_LISTENER,&state) && !query(BT_XPC_PEER,&state));
     yoga_bt_host(v);
-    assert(v[0] == (1023u|(8191u<<15)|(1u<<29)|(1u<<30)));
+    assert(v[0] == (1023u|(2047u<<15)|(1u<<29)|(1u<<30)));
     assert(v[1] == (7u<<16 | 9));
-    puts("PASS launchctl sequence, bootout 1/5/113, listener delay, rollback and exact exit/errno/signal records");
+    puts("PASS launchctl sequence, bootout 1/5/113, listener delay, retained stock disable and exact exit/errno/signal records");
 }
 """
 with tempfile.TemporaryDirectory() as work:

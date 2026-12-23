@@ -7,6 +7,7 @@ from pathlib import Path
 import plistlib
 import runpy
 import shutil
+import subprocess
 import sys
 import tempfile
 import tomllib
@@ -31,13 +32,15 @@ def exercise(directory):
     shutil.copyfile(upstream, source)
     generated = Path(builder()).read_text()
     for volume, verify in [('scratch', False), ('mount', True)]:
-        assert generated.count(f'yoga_watchdog_policy({volume}, {verify})') == 1
+        assert generated.count(f'yoga_seed_policy({volume}, {verify}, args.user and args.skip_setup and args.auto_login)') == 1
     module = ast.parse(generated)
     module.body = [n for n in module.body if isinstance(n, ast.FunctionDef)
-                   and n.name in ('yoga_watchdog_policy', 'write_root')]
+                   and n.name in ('yoga_seed_policy', 'write_root')]
     ctx = dict(os=os, plistlib=plistlib)
     exec(compile(module, str(source), 'exec'), ctx)
-    check = ctx['yoga_watchdog_policy']
+    policy = ctx['yoga_seed_policy']
+    def check(volume, verify):
+        policy(volume, verify, False)
     scratch = directory / 'scratch'
     mount = directory / 'mount'
     relative = Path('private/var/db/com.apple.xpc.launchd')
@@ -49,6 +52,7 @@ def exercise(directory):
     check(mount, True)
     path = mount / relative / 'disabled.plist'
     assert plistlib.loads(path.read_bytes()) == {'test.preserved': False}
+    assert not (mount / 'private/var/ab').exists()
     marker = path.with_name('disabled.migrated')
     assert marker.read_bytes() == b''
     marker.chmod(0o600)
@@ -69,6 +73,33 @@ def exercise(directory):
     marker.chmod(0o644)
     path.write_bytes(plistlib.dumps({'com.apple.watchdogd': False}))
     must_fail(check, mount)
+
+    # Only the paired desktop needs the Mach name before launchd starts.
+    # Model an old override for both board jobs and an unrelated job.
+    desktop = directory / 'desktop'
+    old = scratch / relative / 'disabled.plist'
+    selected = {'com.apple.BlueTool': True, 'org.unixnu.yoga.bluetool': False,
+                'org.unixnu.yoga.bluetool.start': False}
+    old.write_bytes(plistlib.dumps({'test.preserved': True, **{k: not v for k, v in selected.items()}}))
+    policy(scratch, False, True)
+    shutil.copytree(scratch, desktop)
+    policy(desktop, True, True)
+    copied = desktop / relative / 'disabled.plist'
+    assert plistlib.loads(copied.read_bytes()) == {'test.preserved': True, **selected}
+    copied.write_bytes(plistlib.dumps({**selected, 'com.apple.BlueTool': False}))
+    must_fail(lambda volume, verify: policy(volume, verify, True), desktop)
+    wrapper = desktop / 'private/var/ab'
+    source = wrapper.read_text()
+    assert source == (root / 'tools/yoga-route.sh').read_text()
+    target = directory / 'route'
+    ref = '/Library/Preferences/org.unixnu.yoga.ws-route'
+    assert source.count(ref) == 1 and ref in (root / 'scripts/yoga_route_probe.py').read_text()
+    local = source.replace(ref, './route')
+    for arg, expected in [('s', 'sysmem'), ('g', 'gmem'), ('typo', 'gmem')]:
+        attempt = subprocess.run(['/bin/sh', '-c', local, 'ab', arg], cwd=directory, capture_output=True)
+        assert attempt.returncode == (2 if arg == 'typo' else 0)
+        assert target.read_text() == expected + '\n' and target.stat().st_mode & 0o777 == 0o644
+        assert not list(directory.glob('route.*'))
 
 
 def check_seal_boot_args():
@@ -93,8 +124,8 @@ if __name__ == '__main__':
                 return os.stat_result((*result[:4], 0, 0, *result[6:]))
             with patch('os.chown') as owner, patch.object(Path, 'stat', as_root):
                 exercise(Path(tmp))
-                assert len(owner.call_args_list) == 2
+                assert len(owner.call_args_list) == 4
                 assert all(call.args[1:] == (0, 0) for call in owner.call_args_list)
         finally:
             os.chdir(previous)
-    print('PASS: scratch, copied Data, migration, unrelated jobs and invalid policy inputs')
+    print('PASS: scratch and copied Data, launchd ownership, unrelated jobs, invalid policy and route A/B')

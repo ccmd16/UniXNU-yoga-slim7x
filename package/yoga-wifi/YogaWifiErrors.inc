@@ -20,7 +20,7 @@ void controlFailure(ControlClient *client, ControlEvent event, int error) {
     controlEvent(event, error);
 }
 
-// Keep the 64 most recent distinct errors. en0 may precede the station
+// Keep up to 64 distinct errors. en0 may precede the station
 // worker, so neither updates nor snapshots take its control socket lock.
 // Each slot packs a request ordinal, 16-bit hit count and 24-bit key.
 uint64_t failures[64]{};
@@ -30,6 +30,14 @@ uint32_t failureWord(uint64_t entry) {
     return (uint32_t(entry) << 8) | (hits > 255 ? 255 : hits);
 }
 
+// Real errors outrank ENOENT in both views and when choosing an eviction.
+// Within each group prefer recent events, or hit count then recency.
+uint64_t failureRank(uint64_t entry, bool byHits=false) {
+    const uint64_t priority = entry && uint8_t(entry) != ENOENT;
+    const uint64_t hits = byHits ? (entry >> 24) & 0xffffu : 0;
+    return (priority << 40) | (hits << 24) | (entry >> 40);
+}
+
 void failureSummary(uint32_t *out) {
     uint64_t latest[3]{}, common[3]{};
     for (auto &slot : failures) {
@@ -37,12 +45,10 @@ void failureSummary(uint32_t *out) {
         if (!value) continue;
         uint64_t recent = value, frequent = value;
         for (int i=0; i<3; i++) {
-            if (recent > latest[i]) {
+            if (failureRank(recent) > failureRank(latest[i])) {
                 auto old = latest[i]; latest[i] = recent; recent = old;
             }
-            const unsigned a = (frequent >> 24) & 0xffffu;
-            const unsigned b = (common[i] >> 24) & 0xffffu;
-            if (a > b || (a == b && frequent > common[i])) {
+            if (failureRank(frequent,true) > failureRank(common[i],true)) {
                 auto old = common[i]; common[i] = frequent; frequent = old;
             }
         }
@@ -71,8 +77,9 @@ void recordFailure(bool set, int32_t type, int error) {
                 hits += (value >> 24) & 0xffffu;
                 break;
             }
-            if (value < old) { slot = &s; old = value; }
+            if (failureRank(value) < failureRank(old)) { slot = &s; old = value; }
         }
+        if (error == ENOENT && old && uint8_t(old) != ENOENT) return;
         const auto stamp = uint64_t(__atomic_add_fetch(&errorSequence, 1u, __ATOMIC_RELAXED)) << 40;
         const auto next = stamp | (uint64_t(hits < 65536 ? hits : 65535) << 24) | key;
         if (__atomic_compare_exchange_n(slot, &old, next, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return;

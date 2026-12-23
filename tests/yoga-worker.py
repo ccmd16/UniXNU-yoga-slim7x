@@ -181,6 +181,7 @@ extern "C" uint64_t yoga_key_latency_snapshot() {return 0x8000700060005ull;}
 extern "C" void yoga_gpu_flow(uint32_t *v) {for(int i=0;i<7;++i)v[i]=i<2?UINT32_MAX:1u;}
 extern "C" void yoga_gpu_ws(uint32_t *v) {for(int i=0;i<13;++i)v[i]=UINT32_MAX;}
 extern "C" void yoga_wifi_link(uint32_t *v) {for(int i=0;i<8;++i)v[i]=UINT32_MAX;}
+extern "C" void yoga_wifi_country(uint32_t *v) {v[0]=v[1]=UINT32_MAX;}
 extern "C" void yoga_wifi_access(uint32_t *v) {for(int i=0;i<4;++i)v[i]=UINT32_MAX;}
 extern "C" void yoga_wifi_path(uint32_t *v) {for(int i=0;i<4;++i)v[i]=UINT32_MAX;}
 extern "C" void yoga_wifi_ui(uint32_t *v) {for(int i=0;i<8;++i)v[i]=UINT32_MAX;}
@@ -220,8 +221,10 @@ extern "C" unsigned test_yoga_bootstrap_count() { return calls; }
     lines = subprocess.check_output([str(with_keyboard), "--budget"], timeout=15,
                                     env={**os.environ, "YOGA_TEST_RETIRED": "1", "YOGA_TEST_GPU_SAMPLE": "1"})
     wide, overflow, recovered = [line for line in lines.splitlines() if line]
-    assert 4096 < len(wide) <= 6656-2 and b"ykb_irq=4/65535/2/1" in wide and b"ykb_up=2 " in wide
+    assert 4096 < len(wide) < 7168-2 and b"ykb_irq=4/65535/2/1" in wide and b"ykb_up=2 " in wide
     assert b" fb_cb_us=4294967295/" in wide and b" gpu_power=4294967295/" in wide
+    assert b" tick=18446744073709551615 " in wide and b" fmt=5 " in wide
+    assert b" wlan_cc=4294967295/4294967295 " in wide
     assert wide.endswith(b" usb_ss1_ped=16") and recovered.endswith(b" usb_ss1_ped=16")
     assert overflow.endswith(b" tick=61 record_omitted=1") and b"report=" not in overflow
     summarize = runpy.run_path(str(root / "tools/yoga-native-io-summary.py"))["summarize"]

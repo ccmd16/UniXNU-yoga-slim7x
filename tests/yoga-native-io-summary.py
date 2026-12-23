@@ -415,8 +415,8 @@ with TemporaryDirectory() as tmp:
     assert run("--decoded", source) == run(stdin=decoded)
 print("PASS native IO evidence, edge balance, TLMM IRQ, CB4/VIG, timing/flip/GOP, resets, redaction and CRC")
 
-# Format 4 extends the bounded line without accepting older truncated records.
-for fmt,limit in ((2,5118),(3,6142),(4,6654)):
+# An extended line budget must not admit truncated records from older boots.
+for fmt,limit in ((2,5118),(3,6142),(4,6654),(5,7166)):
     prefix=beat(60,f"fmt={fmt} gpu_plugin=1/1/1 filler=")[:-1]
     assert summary(prefix.ljust(limit-1,b"x")+b"\n")["tick"]==60
     assert summary(prefix.ljust(limit,b"x")+b"\n")["tick"] is None
@@ -451,6 +451,16 @@ r=summary(beat(100,f"fmt=4 gpu_ws=1/0/{mask}/1/1/1/0/0/0/0/0/0/0 "
 ws=r["adreno"]["compositor"]
 assert "fs_round_away" not in ws and set(ws["routes"])=={
     "capture_other","capture_b3a8","gmem_1x_emitted","sysmem_requested","scanout_b3a8","route_config_denied"}
+assert "country" not in r["wifi"]  # 157 and earlier
+def country(sizes, status):
+    return summary(beat(101, f"fmt=5 wlan=5/0/31/128/4/0/5/1/2/6809 wlan_cc={sizes}/{status}"))["wifi"]["country"]
+
+assert country(0, 0)["errno"] is None
+assert country(3 << 16, (2 << 24) | (11 << 16) | (3 << 11) | (3 << 8) | 1) == dict(
+    requested=0, room=3, returned=3, errno=0, via_client=True, scalar=True, oversize=False,
+    null_data=False, descriptor_error=False, calls_mod256=11, scalar_ok_mod256=2)
+short = country((4 << 16) | 65535, (1 << 16) | (1 << 13) | (1 << 11) | 23)
+assert short["errno"] == 22 and short["oversize"] and not short["returned"] and short["requested"] == 65535
 er=r["wifi"]["errors"]
 assert er["recent"]==er["frequent"]==[dict(is_set=True,req_type=86,errno=1,count=7)]
 assert er["disconnects"]==2 and er["prior_error"]=="receive" and er["control"]=="close" and er["control_errno"]==32

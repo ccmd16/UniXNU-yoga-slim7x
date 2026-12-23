@@ -7,7 +7,6 @@ from pathlib import Path
 import re
 import runpy
 import struct
-import secrets
 import shutil
 import subprocess
 import sys
@@ -113,11 +112,11 @@ def audit_boot_signatures(system, index, stock_hid=None, system_pin=None, stock_
 
 
 def yoga_seed_builder():
-    """Use stock watchdogd launch policy on new Data volumes."""
+    """Prepare first-install policy and the paired desktop's disposable RAM Data."""
     source = Path('scripts/make-macos-data-seed.py')
     script = source.read_text()
     helper = """
-def yoga_watchdog_policy(volume, verify):
+def yoga_seed_policy(volume, verify, desktop):
     path = volume / 'private/var/db/com.apple.xpc.launchd/disabled.plist'
     # Same first-install layout as sheng 00ba909 BootWatchdogPolicy.c.
     # Leave watchdogd to the OS now that a status provider exists.
@@ -125,7 +124,8 @@ def yoga_watchdog_policy(volume, verify):
     for parent in path.relative_to(volume).parents:
         if (volume / parent).is_symlink():
             raise SystemExit('Unexpected Data policy directory symlink')
-    for item in (path, marker):
+    route = volume / 'private/var/ab'
+    for item in ((path, marker, route) if desktop else (path, marker)):
         if item.is_symlink() or (item.exists() and (not item.is_file() or item.stat().st_nlink != 1)):
             raise SystemExit('Unexpected Data policy target')
     if marker.exists() and marker.stat().st_size:
@@ -133,8 +133,16 @@ def yoga_watchdog_policy(volume, verify):
     policy = plistlib.loads(path.read_bytes()) if path.exists() else {}
     if not isinstance(policy, dict):
         raise SystemExit('Expected a launchd disabled dictionary')
+    # Runtime launchctl state disappears on every RAM boot. Select the
+    # board before system launchd can publish the stock Mach service.
+    board = {'com.apple.BlueTool': True, 'org.unixnu.yoga.bluetool': False,
+             'org.unixnu.yoga.bluetool.start': False} if desktop else {}
+    wrapper = YOGA_ROUTE_SCRIPT
     if not verify:
         policy.pop('com.apple.watchdogd', None)
+        policy.update(board)
+        if desktop:
+            write_root(route, wrapper, 0o755)
         write_root(path, plistlib.dumps(policy, fmt=plistlib.FMT_XML), 0o644)
         if not marker.exists():
             write_root(marker, b'', 0o644)
@@ -144,16 +152,25 @@ def yoga_watchdog_policy(volume, verify):
         info = item.stat()
         if info.st_uid or info.st_gid or info.st_mode & 0o7777 != 0o644 or info.st_nlink != 1:
             raise SystemExit('Wrong launchd policy metadata: ' + item.name)
-    if marker.stat().st_size or 'com.apple.watchdogd' in plistlib.loads(path.read_bytes()):
+    actual = plistlib.loads(path.read_bytes())
+    if marker.stat().st_size or 'com.apple.watchdogd' in actual or any(
+            actual.get(label) is not value for label, value in board.items()):
         raise SystemExit('Development launch policy readback failed')
-    print('Yoga development Data: stock watchdogd policy and migration marker checked', verify)
+    if desktop:
+        info = route.stat()
+        if info.st_uid or info.st_gid or info.st_mode & 0o7777 != 0o755 or route.read_bytes() != wrapper:
+            raise SystemExit('Route helper readback failed')
+    print('Yoga development Data: launch policy and migration marker checked', verify)
 """
+    wrapper = Path(__file__).with_name('yoga-route.sh').read_text(encoding='utf-8').encode()
+    helper = helper.replace('YOGA_ROUTE_SCRIPT', repr(wrapper))
+    desktop = 'args.user and args.skip_setup and args.auto_login'
     for volume, indent, verify in [('scratch', 12, False), ('mount', 16, True)]:
         anchor = ' ' * indent + f'remove_volume_logs({volume})'
         if script.count(anchor) != 1:
             raise SystemExit('Unexpected seed builder layout')
-        script = script.replace(anchor, ' ' * indent + f'yoga_watchdog_policy({volume}, {verify})\n' + anchor)
-    anchor = '                yoga_watchdog_policy(mount, True)'
+        script = script.replace(anchor, ' ' * indent + f'yoga_seed_policy({volume}, {verify}, {desktop})\n' + anchor)
+    anchor = f'                yoga_seed_policy(mount, True, {desktop})'
     proof = """
                 if args.user and args.skip_setup and args.auto_login:
                     name, pwd = args.user.split(':', 1)
@@ -280,7 +297,9 @@ def main(tree, work, *, policies_only=False):
                 raise SystemExit('Test login requires paired Actions build')
             # Disposable RAM Data only. Use the pinned upstream account API.
             cmd.extend(['--skip-setup', '--user-stdin', '--auto-login'])
-            account = json.dumps(dict(name='yogatest', password=secrets.token_urlsafe(18))).encode()
+            # Public test default for the throwaway desktop, never a personal
+            # credential. Keep it off the command line and out of build logs.
+            account = json.dumps(dict(name='yogatest', password='666666')).encode()
         subprocess.run(cmd, input=account, check=True)
 
 

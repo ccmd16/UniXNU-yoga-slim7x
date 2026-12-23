@@ -60,6 +60,7 @@ SIZES = {
     "ykb_arm": (8, 8, 16, 16, 16),
     "ykb_lat": (16,)*4, "fb_blin": (32,)*6, "gpu_opp": (32,)*11,
     "wlan_link": (32,)*8, "gpu_ws": (32,)*13, "wlan_access": (32,)*4, "wlan_errors": (32,)*8,
+    "wlan_cc": (32,)*2,
     "wlan_ui": (32,)*8, "wlan_path": (32,)*4, "gpu_flow": (32,)*7, "bt_host": (32,)*8,
     "ykb_work": (32,)*8, "ui_us": (32,)*12, "wlan_ctl": (32,)*5, "bt_uart": (32,)*5,
     "cpu_opp": (32,)*10, "wlan": (32,)*10, "bt": (32,)*6,
@@ -143,7 +144,8 @@ def latest(payload, rows=None):
             continue
         # The old 2048-byte line reserves both a leading and trailing LF.
         # A saturated old heartbeat can end in a silently truncated decimal.
-        complete_size = (len(line)<6654 if b" fmt=4 " in body else
+        complete_size = (len(line)<7166 if b" fmt=5 " in body else
+                         len(line)<6654 if b" fmt=4 " in body else
                          len(line)<6142 if b" fmt=3 " in body else
                          len(line)<5118 if b" fmt=2 " in body else
                          len(line)!=2046 and len(line)<4094)
@@ -680,6 +682,15 @@ def platform_state(row):
                             disconnects=failures[6],control=label(kinds,evt>>24),
                             station_flags=(evt>>16)&255,prior_error=label(kinds,(evt>>8)&255),
                             control_errno=(evt&255) or None)
+    if wifi and "wlan_cc" in row:
+        sizes, status = row["wlan_cc"]
+        code = status & 255
+        wifi["country"] = dict(requested=sizes & 65535, room=sizes >> 16,
+                               returned=(status >> 8) & 7, errno=code-1 if code else None,
+                               via_client=bool(status & (1 << 11)), scalar=bool(status & (1 << 12)),
+                               oversize=bool(status & (1 << 13)), null_data=bool(status & (1 << 14)),
+                               descriptor_error=bool(status & (1 << 15)),
+                               calls_mod256=(status >> 16) & 255, scalar_ok_mod256=status >> 24)
     if wifi and "wlan_link" in row:
         link=named(row["wlan_link"], "bsd_set19 client_set19 denied invalid get19_reads get_last set_last power_event")
         for key in ("get_last","set_last","power_event"):

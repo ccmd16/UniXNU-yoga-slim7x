@@ -40,6 +40,7 @@ extern "C" __attribute__((weak,noinline)) void yoga_bt_detail(uint32_t *) {}
 extern "C" __attribute__((weak,noinline)) void yoga_bt_host(uint32_t *) {}
 extern "C" __attribute__((weak,noinline)) void yoga_bt_launch(uint32_t *) {}
 extern "C" __attribute__((weak,noinline)) void yoga_wifi_errors(uint32_t *) {}
+extern "C" __attribute__((weak,noinline)) void yoga_wifi_country(uint32_t *) {}
 extern "C" __attribute__((weak,noinline)) void yoga_wifi_ui(uint32_t *) {}
 extern "C" __attribute__((weak,noinline)) void yoga_wifi_path(uint32_t *) {}
 extern "C" __attribute__((weak,noinline)) void yoga_wifi_link(uint32_t *) {}
@@ -229,7 +230,7 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
     if (__atomic_exchange_n(&checkpointBusy, 1u, __ATOMIC_ACQUIRE)) return;
     // Single reservation. A console producer can interrupt this writer
     // without splitting a heartbeat or disturbing the console timestamp.
-    static char line[6656];
+    static char line[7168];
     unsigned used = 0;
     // Leave room for LF. Saturation discards this record's entire body.
     auto literal = [&](const char *s) { while (*s && used + 1 < sizeof(line)) line[used++] = *s++; };
@@ -262,7 +263,7 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
     const uint64_t fatal = __atomic_load_n(&criticalState, __ATOMIC_ACQUIRE);
     literal(" critical_pid="); decimal(fatal >> 8);
     literal(" critical_stage="); decimal(fatal & 255);
-    literal(" fmt=4");
+    literal(" fmt=5");
     const auto data=yoga_data_health();
     if(data!=UINT64_MAX) {
         literal(" data_pages="); decimal(data & 0xffffff);
@@ -576,6 +577,9 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
     yoga_wifi_access(access);
     words(" wlan_access=",access);
     words(" wlan_errors=",wifiErrors);
+    uint32_t country[2]{};
+    yoga_wifi_country(country);
+    words(" wlan_cc=",country);
     words(" gpu_flow=",gpuFlow);
     words(" wlan_path=",wifiPath);
     words(" wlan_ui=",wifiUI);
