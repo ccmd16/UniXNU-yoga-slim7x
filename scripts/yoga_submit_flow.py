@@ -12,6 +12,63 @@ from textwrap import indent
 # notification, shadow retirement and completion. See package/yoga-metal/LICENSE.sqlsec.
 HELPERS = r"""
 namespace nm_surface {
+// Process-wide metrics. Wait duration excludes encoding and inline
+// submission. Keep diagnostic opens off the submit and completion FIFOs.
+enum Lane : unsigned { Candidates, AsyncDirect, Notifications, Waits, WaitUs, PeakUs, LaneCount };
+struct Stats {
+    std::atomic<uint32_t> totals[LaneCount]{};
+    std::atomic<uint32_t> committed{0};
+    void count(Lane lane) { totals[lane].fetch_add(1, std::memory_order_relaxed); }
+    void wait_us(uint32_t us) {
+        count(Waits);
+        totals[WaitUs].fetch_add(us, std::memory_order_relaxed);
+        auto peak = totals[PeakUs].load(std::memory_order_relaxed);
+        while (us > peak && !totals[PeakUs].compare_exchange_weak(peak, us, std::memory_order_relaxed)) {}
+    }
+    bool due() {
+        const auto n = committed.fetch_add(1, std::memory_order_relaxed) + 1u;
+        return n == 1 || !(n % 64u);
+    }
+    template<class Send> void read(Send send) const {
+        // Sample the consumer before the producer. No submit locks are
+        // needed and the six counter loads precede any diagnostic IPC.
+        uint32_t values[LaneCount];
+        for (unsigned i=LaneCount; i; --i)
+            values[i-1] = totals[i-1].load(std::memory_order_relaxed);
+        for (unsigned i=0; i<LaneCount; ++i) send(i, values[i]);
+    }
+};
+inline Stats stats;
+struct SubmitDelay {
+    using Clock = std::chrono::steady_clock;
+    bool active;
+    Clock::time_point begin;
+    explicit SubmitDelay(bool wait) : active(wait), begin(wait ? Clock::now() : Clock::time_point{}) {}
+    ~SubmitDelay() {
+        if (active) {
+            using namespace std::chrono;
+            const auto us = duration_cast<microseconds>(Clock::now() - begin).count();
+            stats.wait_us(static_cast<uint32_t>(std::min<uint64_t>(us, UINT32_MAX)));
+        }
+    }
+};
+
+// Direct GPU writes need no shadow encoder or MTLSharedEvent. Keep the
+// original synchronous path for explicit present/capture, unretired
+// segments, or work which may depend on the caller's own callback.
+inline bool direct_tail(bool candidate, bool currentFence, bool completedSegments,
+                        bool presentation, bool capture, bool segmented,
+                        bool coalesced, bool cpuCopy, bool waits, bool shadow) {
+    return candidate && currentFence && completedSegments && !presentation &&
+           !capture && !segmented && !coalesced && !cpuCopy && !waits && !shadow;
+}
+inline bool submit_only(bool ws, bool direct, bool capture, bool present,
+                        bool shadow, bool waits, bool segments, bool custom,
+                        bool reentry) {
+    return ws && direct && !capture && !present && !shadow && !waits &&
+           !segments && !custom && !reentry;
+}
+
 // Private to one submitted CB. The completion worker and scheduled handler
 // can share a successful observation of exactly the same hardware fence.
 // An error or missing identity always leaves an independent wait available.
@@ -75,6 +132,13 @@ struct Pending {
         ranges.push_back(r);
     }
 
+    // Writes with CPU-side effects must drain before an event or empty
+    // notification. A direct-only FIFO has its own GPU and completion order.
+    bool drain_notification(bool empty, bool signal, bool direct) const {
+        return unknown || ((signal || empty) && !ranges.empty()) ||
+               (signal && !direct);
+    }
+
     bool intersects(const NMV2PhysRange &r) const {
         if (unknown || !r.byteExtent) return true;
         for (const auto &written : ranges)
@@ -95,7 +159,7 @@ GUARD = r"""    // Never hold a CB or reservation lock while draining. A submit 
             bool drain = deps.unknown || hasExistingError || segs.count ||
                          tailDeferredUboCopies.count || hasAnyPresent ||
                          hasDirectCaptureWrite || coalescedFollowers.count ||
-                         _hasTailSignalsAtCommit || !_hasGpuCommands;
+                         deps.drain_notification(!_hasGpuCommands, _hasTailSignalsAtCommit, _yogaDirectAtCommit);
             for (const auto &direct : tailDirectAccesses) {
                 if (drain || deps.intersects(direct.range)) { drain = true; break; }
             }
@@ -135,7 +199,8 @@ ARM = r"""        if (st && st->_dev && st->_devInfo.chip_id == NM_ADRENO_X185_C
             submittedFence && submittedFence == _fenceValue && _deviceState == st &&
             !tailReservationsHeld && !mergedTailShadowSyncs.count && !tailExplicitShadowSyncs.count &&
             !hasShadowedPresent && !hasDirectCaptureWrite && allSubmittedFencesRetired &&
-            !segs.count && !_hasEventWaits && !waits.count && !pendingRetire) {
+            !segs.count && !_hasEventWaits && !waits.count &&
+            (!pendingRetire || _queue->_nmRetireRanges.ranges.empty())) {
             for (NMV2PendingEventOp *op in _pendingEventSignals) {
                 if (op && [op->_event isKindOfClass:[NMV2SharedEvent class]]) {
                     _nmNotification = std::make_shared<nm_surface::Observation>(submittedFence);
@@ -151,37 +216,103 @@ NOTIFY = r"""        if (self->_nmNotification) {
                     [&](uint64_t timeout) {
                         return nm_v2_wait_fence(device->_dev, self->_fenceValue, timeout);
                     }) : NM_V2_ERR_BACKEND;
-            if (status != NM_V2_OK)
+            if (status != NM_V2_OK) {
+                NMV2_LOCK(self) {
+                    if (!self->_finished) {
+                        self->_status = MTLCommandBufferStatusError;
+                        if (!self->_error) self->_error = nm_make_error(status, @"surface notification failed");
+                    }
+                }
                 nm_v2_oslog_err("surface_notification_wait rc=%d", (int)status);
+            }
         }
 """
-ASYNC = r"""        if (tailCommitOk && submittedFence && st && st->_dev && st->_completionQueue &&
-            st->_devInfo.chip_id == NM_ADRENO_X185_CHIP_ID && _queue &&
-            allSubmittedFencesRetired && !coalescedFollowers.count && !segs.count &&
-            !hasDirectCaptureWrite && !_hasEventWaits && !_hasTailSignalsAtCommit &&
-            !tailDeferredUboCopies.count && mergedTailShadowSyncs.count &&
-            !hasShadowedPresent && !hasAnyPresent) {
-            if (!_queue->_nmRetireLane) {
-                dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
-                    DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
-                _queue->_nmRetireLane = dispatch_queue_create("NativeMetal.shadow-retire", attr);
-                _queue->_nmRetiring = dispatch_group_create();
+ROUTE = r"""    const bool wsSubmitted = tailCommitOk && submittedFence && st && st->_dev &&
+        st->_devInfo.chip_id == NM_ADRENO_X185_CHIP_ID && nm_v2_is_window_server_proc();
+    const bool wsDirect = wsSubmitted && _yogaDirectAtCommit;
+    if (wsDirect) nm_surface::stats.count(nm_surface::Candidates);
+    if (wsSubmitted && nm_surface::stats.due()) {
+        // The queue reads current totals when it runs, in FIFO order.
+        // Never capture a CB, a device state, a shadow root or a lease.
+        static dispatch_queue_t const reporter =
+            dispatch_queue_create("NativeMetal.surface-stats", DISPATCH_QUEUE_SERIAL);
+        const auto port = st->_acceleratorPort;
+        if (reporter && port && IOObjectRetain(port) == KERN_SUCCESS) {
+            dispatch_async(reporter, ^{
+                nm_surface::stats.read([port](unsigned lane, uint32_t value) {
+                    yoga_ws_flow(port, lane, value);
+                });
+                IOObjectRelease(port);
+            });
+        }
+    }
+    const bool directTail = nm_surface::direct_tail(
+        wsDirect, _fenceValue == submittedFence, allSubmittedFencesRetired,
+        hasShadowedPresent || hasAnyPresent, hasDirectCaptureWrite, segs.count,
+        coalescedFollowers.count, tailDeferredUboCopies.count,
+        _hasEventWaits || waits.count, needSyncRetire || mergedTailShadowSyncs.count);
+    const bool shadowTail = needSyncRetire && tailCommitOk && submittedFence && st && st->_dev &&
+        st->_devInfo.chip_id == NM_ADRENO_X185_CHIP_ID &&
+        allSubmittedFencesRetired && !coalescedFollowers.count && !segs.count &&
+        !hasDirectCaptureWrite && !_hasEventWaits && !_hasTailSignalsAtCommit &&
+        !tailDeferredUboCopies.count && mergedTailShadowSyncs.count &&
+        !hasShadowedPresent && !hasAnyPresent;
+    bool retireOffQueue = false;
+    if ((directTail || shadowTail) && _queue && st->_completionQueue) {
+        if (!_queue->_nmRetireLane) {
+            dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
+                DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+            _queue->_nmRetireLane = dispatch_queue_create("NativeMetal.surface-retire", attr);
+            _queue->_nmRetiring = dispatch_group_create();
+        }
+        retireOffQueue = _queue->_nmRetireLane && _queue->_nmRetiring;
+    }
+    const bool directRetire = retireOffQueue && directTail;
+    if (needSyncRetire || directRetire) {
+"""
+
+ASYNC = r"""        if (retireOffQueue) {
+            auto &deps = _queue->_nmRetireRanges;
+            // Track CPU writebacks over the entire surface, including the
+            // alpha plane. Plain GPU-to-GPU uses stay ordered by the original
+            // queue, leases and fences, without a second CPU wait here.
+            for (NMV2ShadowSyncEntry *entry in mergedTailShadowSyncs) {
+                NMV2IoSurfaceShadowRoot *root = entry ? entry->_root : nil;
+                if (root && root->_iosurface)
+                    deps.add(root->_physRange, IOSurfaceGetAllocSize(root->_iosurface));
+                else
+                    deps.unknown = true;
             }
-            if (_queue->_nmRetireLane && _queue->_nmRetiring) {
-                auto &deps = _queue->_nmRetireRanges;
-                for (NMV2ShadowSyncEntry *entry in mergedTailShadowSyncs) {
-                    NMV2IoSurfaceShadowRoot *root = entry ? entry->_root : nil;
-                    if (root && root->_iosurface)
-                        deps.add(root->_physRange, IOSurfaceGetAllocSize(root->_iosurface));
-                    else
-                        deps.unknown = true;
-                }
-                dispatch_group_async(_queue->_nmRetiring, _queue->_nmRetireLane, retireShadow);
-                if (nm_v2_is_window_server_proc()) yoga_ws_once(st->_acceleratorPort, 33u);
-                return;
-            }
+            if (directRetire) nm_surface::stats.count(nm_surface::AsyncDirect);
+            dispatch_group_async(_queue->_nmRetiring, _queue->_nmRetireLane, retireShadow);
+            if (directRetire) yoga_ws_once(st->_acceleratorPort, 33u);
+            return;
         }
         retireShadow();
+"""
+
+# Private commit ordering waits only for an issued fence. Do not change
+# public waitUntilScheduled, capture IPC, or custom completion queues.
+SUBMIT_ONLY = r"""            const bool wsDirectSubmit = isWs && _deviceState &&
+                _deviceState->_devInfo.chip_id == NM_ADRENO_X185_CHIP_ID && _yogaDirectAtCommit;
+            const bool onlySubmit = nm_surface::submit_only(
+                wsDirectSubmit, _yogaDirectAtCommit, hasCapWrite, hasPresentAtCommit,
+                _hasShadowAtCommit, _waitFlagAtCommit, _hasSegmentsAtCommit,
+                [_queue completionQueue] != nil,
+                tNMV2ActiveSubmitQueue || tNMV2ActiveCallbackQueue || [_queue _isOnSubmitQueue]);
+            nm_surface::SubmitDelay delay(wsDirectSubmit && !_submitDoneAtomic.load(std::memory_order_acquire));
+            if (onlySubmit) {
+                if (!_submitDoneAtomic.load(std::memory_order_acquire)) {
+                    [_waitCond lock];
+                    while (!_submitDone) {
+                        _waitCondWaiters += 1u;
+                        [_waitCond wait];
+                        _waitCondWaiters -= 1u;
+                    }
+                    [_waitCond unlock];
+                }
+            } else
+                [self waitUntilScheduled];
 """
 
 def once(source, anchor, replacement):
@@ -194,7 +325,7 @@ def patch(nm):
     path = nm / "objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm"
     source = path.read_text()
     if HELPERS in source:
-        if any(block not in source for block in (GUARD, ASYNC, NOTIFY, ARM)):
+        if any(block not in source for block in (GUARD, ROUTE, ASYNC, NOTIFY, ARM, SUBMIT_ONLY)):
             raise ValueError("partial NativeMetal flow adapter")
         return
     marker = '#include "NativeMetalXR10.h"'
@@ -214,10 +345,6 @@ def patch(nm):
     source = once(source, marker, GUARD + "\n" + marker)
     marker = "        if (_scheduledHandlers.count == 0) {\n            _schedHandlersSealed = YES;"
     source = once(source, marker, ARM + marker)
-    marker = "    if (needSchedDrainer) {\n        [self _markSubmitDoneWithQueue:cbQ];"
-    source = once(source, marker, """    if (_nmNotification && nm_v2_is_window_server_proc())
-        yoga_ws_once(st->_acceleratorPort, 34u);
-""" + marker)
     # Preserve the pinned implementation for both routes. Capture the
     # submitted values by copy, including the original absolute timeout.
     begin = "    if (needSyncRetire) {\n"
@@ -225,10 +352,25 @@ def patch(nm):
     i = source.index(begin) + len(begin)
     j = source.index(end, i)
     original = source[i:j]
+    marker = "            const int32_t wrc = nm_v2_wait_fence(st->_dev, submittedFence, remainingWaitNs());"
+    original = once(original, marker, """            const int32_t wrc = self->_nmNotification
+                ? self->_nmNotification->observe(submittedFence, remainingWaitNs(), [&](uint64_t left) {
+                    return nm_v2_wait_fence(st->_dev, submittedFence, left);
+                })
+                : nm_v2_wait_fence(st->_dev, submittedFence, remainingWaitNs());""")
+    marker = "                      committedDirectWriteId:committedDirectWriteId];"
+    original = once(original, marker, marker + """
+            // The existing finish operation removes the committed writer
+            // and wakes IOSurface consumers on _shadowCond. Keep its fault
+            // and quarantine handling, and count only confirmed visibility.
+            if (directRetire && committedDirectWriteId && allRetired && finalRc == NM_V2_OK) {
+                nm_surface::stats.count(nm_surface::Notifications);
+                yoga_ws_once(st->_acceleratorPort, 34u);
+            }""")
     body = once(original, "            tailDirectLeaseId = 0ULL;\n", "")
     body = once(body, "            tailReservationsHeld = NO;\n", "")
     retire = "        dispatch_block_t retireShadow = ^{\n" + indent(body, "    ") + "        };\n"
-    source = source[:i] + retire + ASYNC + source[j:]
+    source = source[:i-len(begin)] + ROUTE + retire + ASYNC + source[j:]
     marker = "if (sDirectWaitEnabled && coalescedFollowers.count == 0"
     source = once(source, marker, "if (!pendingRetire && !_nmNotification && sDirectWaitEnabled && coalescedFollowers.count == 0")
     marker = "                const int32_t wrc = nm_v2_wait_fence(st->_dev, submittedFence, remainingWaitNs());\n                const BOOL tailRetired"
@@ -254,4 +396,11 @@ def patch(nm):
                 [st _dispatchCompletion:finishDirect];
             }
 """ + source[j+len("            }];\n"):]
+    marker = "            [self waitUntilScheduled];\n        } else if (isWs && hasExtIosWrite"
+    source = once(source, marker, SUBMIT_ONLY + "        } else if (isWs && hasExtIosWrite")
+    marker = "    if (!_submitDoneAtomic.load(std::memory_order_acquire)) {\n        [self _ensureSubmittedIfOnSubmitQueue];"
+    source = once(source, marker, """    if (!_submitDoneAtomic.load(std::memory_order_acquire)) {
+        nm_surface::SubmitDelay delay(isWs && _deviceState &&
+            _deviceState->_devInfo.chip_id == NM_ADRENO_X185_CHIP_ID && _yogaDirectAtCommit);
+        [self _ensureSubmittedIfOnSubmitQueue];""")
     path.write_bytes(source.encode())

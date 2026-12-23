@@ -24,6 +24,8 @@ CONFIG = DIRECTORY + '/yoga-wpa.conf'
 NOTICE = DIRECTORY + '/wpa_supplicant.LICENSE'
 JOB = 'Library/LaunchDaemons/' + LABEL + '.plist'
 BT = 'Wireless/BlueTool'
+BT_LABEL = 'org.unixnu.yoga.bluetool'
+BT_JOB = 'Library/LaunchDaemons/' + BT_LABEL + '.plist'
 SOURCE_SHA = '08e23937e16d0155e55cab2b51f51fbe10d80a1aa91c4e15442645059b737ef6'
 
 
@@ -36,6 +38,17 @@ def job():
         RunAtLoad=True, KeepAlive=True, ThrottleInterval=5,
         UserName='root', Umask=0o077, ProcessType='Interactive',
     ))
+
+
+def bt_job(path):
+    # A one-shot starter shares the exact signed helper. Only the system job
+    # owns the Mach service. No copied Apple job or extra executable.
+    data = path.read_bytes()
+    expected = dict(Label=BT_LABEL, ProgramArguments=['/private/var/ngpu/' + BT, '--start'],
+                    RunAtLoad=True, UserName='root', ProcessType='Background', Umask=0o077)
+    if plistlib.loads(data) != expected:
+        raise ValueError('Unexpected Yoga Bluetooth launcher contract')
+    return data
 
 
 def check(path, expected):
@@ -111,12 +124,14 @@ def build(sql, src, verify):
         bt_dir = work / 'bluetooth'
         bt_script = Path(__file__).resolve().parents[1] / 'yoga-wireless/build-bluetool.sh'
         subprocess.run(['sh', bt_script, bt_dir], check=True)
-        bt, bt_hash = signed(bt_dir / 'yoga-bluetool', 'arm64e', 'org.unixnu.yoga.bluetool', verify)
+        bt, bt_hash = signed(bt_dir / 'yoga-bluetool', 'arm64e', BT_LABEL, verify)
+        launcher = bt_job(bt_dir / (BT_LABEL + '.plist'))
         plist = job()
         (work / 'job.plist').write_bytes(plist)
         subprocess.run(['plutil', '-lint', work / 'job.plist'], check=True)
         # Explicit files only. No recursive staging of credentials, firmware,
         # temporary build logs, installers or system MachServices plists.
         return {WPA: (0o755, wifi), CONFIG: (0o600, b'ap_scan=1\n'),
-                NOTICE: (0o644, notice), JOB: (0o644, plist), BT: (0o755, bt)}, {
+                NOTICE: (0o644, notice), JOB: (0o644, plist), BT: (0o755, bt),
+                BT_JOB: (0o644, launcher)}, {
                     WPA: wifi_hash, BT: bt_hash}

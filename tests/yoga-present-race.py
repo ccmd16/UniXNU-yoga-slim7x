@@ -66,9 +66,19 @@ def predicates(metal, gop, tmp):
     one(m, r"_useRealtimeExecutors = nm_v2_use_realtime_executors\(\);")
     one(m, r"if \(st && st->_useRealtimeExecutors\) \{\s+q->_rtSubmitExecutor[^;]+;"
            r"\s+q->_rtCallbackExecutor = [^;]+;")
-    queue_gate = one(m, r"cbQ && cbQ == _queue->_callbackQueue &&\s+!_queue->_rtCallbackExecutor")
+    queue_gate = one(m, r"cbQ && cbQ == _queue->_callbackQueue &&\s+\(!_queue->_rtCallbackExecutor"
+                        r" \|\| \(st && st->_devInfo.chip_id == NM_ADRENO_X185_CHIP_ID &&\s+"
+                        r"nm_v2_is_window_server_proc\(\)\)\)")
+    queue_gate = queue_gate.replace("nm_v2_is_window_server_proc()", "nm_v2_is_compositor_name(program)")
+    one(m, r"if \(q && q->_rtCallbackExecutor && cbQ == q->_callbackQueue\) \{"
+           r"\s+q->_rtCallbackExecutor->enqueue\(runBlock\);")
+    one(m, r"tasks_\.push_back\(copied\);[^{}]*\}\s+wake_\.changed\(\);")
+    assert 'nm_make_error(rc, @"IOSurface producer fence failed")' in m
     (tmp / "callback.inc").write_text(compositor + "\n" + dispatch_mode + "\n"
-        + "bool eligibleCallbackQueue(const char *program, const char *preference, unsigned cbQ) {\n"
+        + "bool eligibleCallbackQueue(const char *program, const char *preference, unsigned cbQ, unsigned chip) {\n"
+        + "    constexpr unsigned NM_ADRENO_X185_CHIP_ID = 0x43050c01u;\n"
+        + "    struct Device { struct { unsigned chip_id; } _devInfo; } device{{chip}};\n"
+        + "    const Device *st = &device;\n"
         + "    struct Queue { unsigned _callbackQueue; bool _rtCallbackExecutor; };\n"
         + "    const Queue state{1, nm_v2_use_realtime_executors(program, preference)};\n"
         + "    const auto *_queue = &state;\n"
@@ -91,7 +101,10 @@ def predicates(metal, gop, tmp):
     one(m, r"if \(!runInline && !_submitExecuting && !_submitWorkerDispatched && "
            r"_readyToSubmit.count > 0\) \{\s*\[self _scheduleSubmitDrainLocked\];")
     one(m, r"\[_queue _commitBuffer:self preferInline:preferInline\];\s*"
-           r"if \(__builtin_expect\(\(hasCapWrite[^{}]+\{\s*\[self waitUntilScheduled\];")
+           r"if \(__builtin_expect\(\(hasCapWrite[^{}]+\{\s*const bool wsDirectSubmit =")
+    wait = one(m, r"if \(onlySubmit\) \{.*?\} else\s+\[self waitUntilScheduled\];")
+    assert "while (!_submitDone)" in wait and "_scheduledHandlersDone" not in wait
+    assert "waitUntilScheduled" not in wait[:wait.index("} else")]
     one(m, r"if \(anyExtIosWrite\) _hasExternalIosurfaceWrite = YES;")
     route = [
         one(m, r"if \(a.isWrite && \(a.range.iosurfaceId[^{}]+\{\s*anyExtIosWrite = YES;\s*\}"),

@@ -81,19 +81,24 @@ void checkHandoff() {
 }
 
 void checkCallbackRoutes() {
-    struct Case { const char *program, *preference; unsigned queue; bool waits; };
+    struct Case { const char *program, *preference; unsigned queue; bool waits; unsigned chip=0x43050c01u; };
     constexpr Case cases[] = {
-        {"WindowServer", nullptr, 1, false},
+        {"WindowServer", nullptr, 1, true},
+        {"WindowServer", nullptr, 2, false},
+        {"WindowServer", nullptr, 1, false, 0x43050a01u},
+        {"WindowServer", nullptr, 1, false, 0x43051401u},
+        {"WindowServer", "1", 1, true},
         {"WindowServer", "0", 1, true},
         {"WindowServer", "0", 2, false},
         {"WindowServer", "0", 0, false},
-        {"backboardd", nullptr, 1, false},
+        {"backboardd", nullptr, 1, true},
+        {"backboardd", nullptr, 1, false, 0x43050a01u},
         {"OtherApp", nullptr, 1, true},
         {"OtherApp", "1", 1, false},
     };
     for (const auto &test : cases) {
         yoga::metal::AdjacentWriter handoff{};
-        const bool eligible = eligibleCallbackQueue(test.program, test.preference, test.queue);
+        const bool eligible = eligibleCallbackQueue(test.program, test.preference, test.queue, test.chip);
         assert(!handoff.advance(1, 100, eligible, true, false, false));
         assert(handoff.advance(2, 100, eligible, false, true, true) == (test.waits ? 100u : 0u));
     }

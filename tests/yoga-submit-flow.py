@@ -95,7 +95,7 @@ def frontend(nm, tmp):
     start = text.index("static inline BOOL nm_v2_phys_range_is_unverified_host")
     end = text.index("\n}", text.index("static inline BOOL nm_v2_phys_ranges_may_overlap"))+2
     (tmp / "flow.inc").write_text(ranges + "\n" + text[start:end] + "\n" + flow["HELPERS"])
-    begin = text.index("    if (needSyncRetire) {")
+    begin = text.index(flow["ROUTE"])
     retire = text[begin:text.index("    } else if (submittedFence != 0 && st && st->_dev) {", begin)]
     assert retire.index("nm_v2_wait_fence(") < retire.index("_retireOrDeferDirectLease:") < retire.index(
         "_finalizeShadowEntriesAfterRetire:") < retire.index("_finishCommittedShadowWrites:") < retire.index(
@@ -105,7 +105,22 @@ def frontend(nm, tmp):
     end = text.index("\n        } else {", start)
     (tmp / "retire.inc").write_text(retire + "\n    }")
     (tmp / "direct.inc").write_text(text[start:end])
-    for block in ("GUARD", "ARM", "NOTIFY"):
+    assert retire.index("committedDirectWriteId:committedDirectWriteId]") < retire.index("nm_surface::Notifications")
+    assert "directRetire && committedDirectWriteId && allRetired && finalRc == NM_V2_OK" in retire
+    assert "_rtCallbackExecutor->enqueue(runBlock)" in text
+    assert text.index("    if (needSyncRetire || directRetire) {") > text.index("    const BOOL tailCommitOk =")
+    assert "nm_surface::SubmitDelay delay(isWs && _deviceState" in text
+    assert text.count(flow["SUBMIT_ONLY"]) == 1
+    assert retire.count("_finishCommittedShadowWrites:") == retire.count("_retireOrDeferDirectLease:") == 1
+    assert retire.index("tailDirectLeaseId") < retire.index("tailDirectLeaseId:0ULL")
+    assert retire.count("tailDirectLeaseId:0ULL") == 4
+    assert retire.index("_committedDirectWriteId = 0ULL;") < retire.index("_finishCommittedShadowWrites:")
+    assert retire.index("dispatch_group_async(") < retire.index("return;") < retire.index("retireShadow();")
+    assert retire.index("dispatch_async(reporter") < retire.index("yoga_ws_flow") < retire.index("IOObjectRelease(port)")
+    assert "st->" not in retire[retire.index("dispatch_async(reporter"):retire.index("IOObjectRelease(port)")]
+    assert "self->" not in retire[retire.index("dispatch_async(reporter"):retire.index("IOObjectRelease(port)")]
+    assert text.count("[self waitUntilScheduled];") == (nm / path).read_text().count("[self waitUntilScheduled];")
+    for block in ("GUARD", "ARM", "NOTIFY", "SUBMIT_ONLY"):
         (tmp / (block.lower()+".inc")).write_text(flow[block])
     run("clang++", "-std=c++20", "-x", "objective-c++", "-fblocks", "-fobjc-arc",
         "-fobjc-runtime=macosx-14.0", "-fsyntax-only", "-I", tmp, "-Wall", "-Wextra", "-Werror",

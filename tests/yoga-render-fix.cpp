@@ -12,9 +12,10 @@
 using vec = std::array<float, 4>;
 constexpr unsigned NM_AIR_CHIP_ADRENO_X185 = 0x43050c01u;
 constexpr unsigned NM_AIR_REFL_YOGA_FS_NORM = 1u << 29;
+constexpr unsigned NM_AIR_REFL_YOGA_FS_SPLIT_NORM = 1u << 27;
 enum { MESA_SHADER_FRAGMENT, MESA_SHADER_VERTEX, MESA_SHADER_COMPUTE };
 enum { nir_metadata_control_flow, nir_instr_type_alu };
-enum { nir_op_fdot2, nir_op_fdot3, nir_op_fdot4, nir_op_fsqrt, nir_op_frsq, nir_op_fadd };
+enum { nir_op_fdot2, nir_op_fdot3, nir_op_fdot4, nir_op_fsqrt, nir_op_frsq, nir_op_fadd, nir_op_fmul, nir_op_ffma };
 struct nir_instr { unsigned type=nir_instr_type_alu; };
 struct nir_def {
     vec v{};
@@ -29,7 +30,7 @@ struct nir_alu_instr {
     nir_instr instr{};
     unsigned op=nir_op_fsqrt;
     nir_def def{};
-    nir_alu_src src[2]{};
+    nir_alu_src src[3]{};
     bool exact=false;
 };
 struct nir_builder {
@@ -77,6 +78,16 @@ static nir_def *nir_fdot(nir_builder *b, nir_def *x, nir_def *y) {
 }
 static nir_def *nir_fsqrt(nir_builder *b,nir_def *x) { return b->make(std::sqrt(x->v[0])); }
 static nir_def *nir_frsq(nir_builder *b,nir_def *x) { return b->make(1.f/std::sqrt(x->v[0])); }
+static nir_def *nir_channel(nir_builder *b,nir_def *v,unsigned i){
+    assert(i<v->num_components);
+    return b->make(v->v[i],v->bit_size);
+}
+static nir_def *nir_vec2(nir_builder *b,nir_def *x,nir_def *y){
+    assert(x->bit_size==y->bit_size);
+    auto v=b->make(x->v[0],x->bit_size);
+    v->v[1]=y->v[0];v->num_components=2;
+    return v;
+}
 #include "widen.inc"
 
 struct Shader {
@@ -130,7 +141,38 @@ static float contracted(float value, bool positive=false) {
     return rep->v[0];
 }
 
+// Replay AIR which already expressed length as separate operations.
+static float expanded(float x, float y, bool fused, bool reciprocal=false) {
+    Shader q(x,y);
+    nir_alu_instr sq{};
+    sq.op=nir_op_fmul;
+    sq.def.instr=&sq.instr;
+    sq.def.num_components=2;
+    sq.src[0].src.ssa=sq.src[1].src.ssa=&q.input;
+    q.dot.op=fused ? nir_op_ffma : nir_op_fadd;
+    q.dot.src[fused?2:1].src.ssa=&sq.def;
+    q.dot.src[fused?2:1].swizzle[0]=1;
+    if (!fused) q.dot.src[0].src.ssa=&sq.def;
+    q.root.op=reciprocal ? nir_op_frsq : nir_op_fsqrt;
+    if (x==3 && y==4) {
+        sq.exact=true;assert(!run(&q));
+        sq.exact=false;
+        sq.src[1].swizzle[1]=0;assert(!run(&q));
+        sq.src[1].swizzle[1]=1;
+        assert(!run(&q,0x43050a01u));
+    }
+    const float old=q.dot.def.v[0];
+    assert(run(&q)==(NM_AIR_REFL_YOGA_FS_NORM|NM_AIR_REFL_YOGA_FS_SPLIT_NORM));
+    assert(q.dot.def.v[0]==old);
+    return q.root.def.v[0];
+}
 static void controls() {
+    for(bool fused:{true,false}) {
+        assert(expanded(3,4,fused)==5.f && expanded(3,4,fused,true)==half(.2f));
+        assert(expanded(2944,1840,fused)==half(std::hypot(2944.f,1840.f)));
+        assert(expanded(256,1,fused)==256.f);
+        assert(expanded(0x1p-11f,0,fused)==0x1p-11f);
+    }
     Shader g(3,4);
     for(unsigned chip:{0x43050a01u,0x43051401u}) assert(!run(&g,chip));
     for(unsigned stage:{MESA_SHADER_VERTEX,MESA_SHADER_COMPUTE}) {
@@ -195,9 +237,10 @@ int main() {
         partial+=(truth>0 && truth<1);
         ++total;
         assert(run(&g) && coverage(g.root.def.v[0])==truth);
+        for(bool fma:{true,false}) assert(coverage(expanded(dx,dy,fma))==truth);
     }
     assert(bad>0 && partial>0);
     std::printf("PASS staged X1-85 geometric lowering, %u mask pixels, %u partial, "
-                "%u half-FTZ mismatches before and 0 after, native sqrt edge cases and stage controls\n",
+                "%u half-FTZ mismatches before and 0 after, expanded MUL, FMA, native sqrt edge cases and stage controls\n",
                 total,partial,bad);
 }

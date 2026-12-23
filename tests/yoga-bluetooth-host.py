@@ -35,13 +35,13 @@ struct sysctl_req { void *oldptr; };
 #define SYSCTL_OID_MANUAL(p,no,key,kind,arg,which,fn,fmt,desc) \
     static struct sysctl_oid sysctl__kern_##key = {"kern." #key, which, no}
 #define SYSCTL_OUT(req,p,n) (memcpy((req)->oldptr,p,n),0)
-static struct sysctl_oid *nodes[4];
+static struct sysctl_oid *nodes[13];
 static unsigned registered;
-static int boot_error;
+static int boot_error,controller_open;
 static void sysctl_register_oid(struct sysctl_oid *oid)
-{ assert(registered < 4); oid->oid_number = 100 + registered; nodes[registered++] = oid; }
+{ assert(registered < 13); oid->oid_number = 100 + registered; nodes[registered++] = oid; }
 void yoga_bt_read_state(struct yoga_bt_state *s)
-{ *s = (struct yoga_bt_state){boot_error, 29, "fixture"}; }
+{ *s = (struct yoga_bt_state){boot_error, 29, "fixture",controller_open}; }
 struct selinfo { int unused; };
 struct proc { int unused; };
 typedef int lck_grp_t, lck_mtx_t;
@@ -66,9 +66,12 @@ static int msleep(void *channel, int *lock, int flags, const char *name, struct 
 """ + section(tty, '#define BT_TTY_NAME', 'static void tty_fifo_put') + \
     section(tty, 'static void tty_wake_readers_locked', 'static int bt_tty_read') + \
     section(tty, 'static int bt_tty_ioctl', 'static int bt_eno_stop') + r"""
+static int early,denied;
 static int sysctlbyname(const char *name, void *out, size_t *len, void *input, size_t bytes)
 {
     assert(!input && !bytes && *len == sizeof(struct yoga_bt_state));
+    if (early > 0) { --early; errno=ENOENT; return -1; }
+    if (denied) { errno=EPERM; return -1; }
     struct sysctl_req req = {out};
     for (unsigned i=0; i<registered; i++)
         if (!strcmp(nodes[i]->name, name)) return bt_query(nodes[i], NULL, nodes[i]->which, &req);
@@ -76,7 +79,26 @@ static int sysctlbyname(const char *name, void *out, size_t *len, void *input, s
     return -1;
 }
 static int registry(struct yoga_bt_state *s) { (void)s; assert(0); return EIO; }
-static void usleep(int n) { assert(n == 100000); }
+static int pauses,kicks,waits,spawn_error,exits[2],stall;
+static void usleep(int n) { assert(n == 100000); ++pauses; }
+static int posix_spawn(pid_t *child,const char *path,void *a,void *b,char *const argv[],char *const env[])
+{
+    assert(!a && !b && !strcmp(path,"/bin/launchctl") && !strcmp(argv[0],path));
+    assert(!strcmp(argv[1],"kickstart") && !argv[3] && env[0] && !env[1]);
+    assert(kicks<2 && !strcmp(argv[2],kicks?"system/com.apple.bluetoothd":"system/com.apple.BlueTool"));
+    *child=300+kicks++;
+    return spawn_error;
+}
+#include <sys/wait.h>
+static pid_t fake_wait(pid_t pid,int *status,int options)
+{
+    assert(options==WNOHANG && pid>=300 && pid<302);
+    ++waits;
+    if(stall)return 0;
+    *status=exits[pid-300]<<8;
+    return pid;
+}
+#define waitpid fake_wait
 typedef struct dictionary {
     const char *id, *script;
     int result, manufacturer;
@@ -108,7 +130,7 @@ static void xpc_dictionary_set_string(xpc_object_t d, const char *k, const char 
 }
 static void xpc_connection_send_message(xpc_connection_t c, xpc_object_t d)
 { assert(c == &msg && d == &reply); d->sent++; }
-""" + section(helper, 'static int query(', 'int main(void)') + r"""
+""" + section(helper, 'static int query(', 'int main(int argc,') + r"""
 static void request(const char *id, const char *script, int error)
 {
     msg = (struct dictionary){.id=id,.script=script};
@@ -125,7 +147,8 @@ int main(void)
     struct yoga_bt_state state;
     uint32_t v[8];
     yoga_bt_register();
-    assert(registered == 4 && !query(BT_STATE, &state));
+    assert(registered == 13 && !query(BT_STATE, &state));
+    assert(query(-1,&state)==EINVAL && query(11,&state)==EINVAL);
     boot_error = EAGAIN;
     request(id,"boot",1);
     boot_error = ENXIO;
@@ -160,6 +183,33 @@ int main(void)
     yoga_bt_host(v);
     assert(v[0] == 1023 && v[1] == (3u<<16 | EINVAL) && v[2] == BT_TIOCSETA);
     puts("PASS Yoga H4 bootstrap reply, read-only queries, bounded TTY open and ioctl failures");
+    pauses=0;
+    denied=1;
+    assert(start_jobs()==EPERM && !kicks && !pauses);
+    denied=0;
+    boot_error=EIO;
+    assert(start_jobs()==EIO && !kicks && !pauses);
+    boot_error=EAGAIN;
+    assert(start_jobs()==ETIMEDOUT && !kicks && pauses==299);
+    pauses=0;
+    boot_error=0;controller_open=1;
+    assert(!start_jobs() && !kicks && !pauses);
+    controller_open=0;early=3;
+    assert(!start_jobs() && kicks==2 && pauses==3 && waits==2);
+    yoga_bt_host(v);
+    assert(v[0] == (1023u|(1u<<15)|(1u<<16)|(1u<<17)|(1u<<21)|(1u<<23)));
+    kicks=waits=0;exits[0]=113;
+    assert(start_jobs()==113 && kicks==2 && waits==2);
+    kicks=waits=0;exits[0]=0;exits[1]=3;
+    assert(start_jobs()==3 && kicks==2 && waits==2);
+    kicks=waits=0;spawn_error=EACCES;
+    assert(start_jobs()==EACCES && kicks==2 && !waits);
+    kicks=pauses=waits=spawn_error=0;stall=1;
+    assert(start_jobs()==ETIMEDOUT && kicks==2 && pauses==100 && waits==100);
+    assert(!query(BT_LISTENER,&state) && !query(BT_XPC_PEER,&state));
+    yoga_bt_host(v);
+    assert(v[0] == (1023u|(511u<<15)));
+    puts("PASS Yoga launchd starter, hardware gate, no competing Mach service, TTY skip, two controlled starts and error paths");
 }
 """
 with tempfile.TemporaryDirectory() as work:

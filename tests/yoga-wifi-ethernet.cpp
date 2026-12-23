@@ -131,6 +131,16 @@ struct IOEthernetController:IONetworkController {
 };
 bool deriveBoardMac(uint8_t *out){out[0]=2;return true;}
 #include "adapter.inc"
+static unsigned refused, badPower, ioctlDenied, readPower, powerWritten;
+extern "C" void yoga_wifi_power_reject(bool via, uint32_t n, int err, bool denied) {
+    if (denied) {
+        assert(err==EPERM);
+        (via ? refused : ioctlDenied)++;
+    } else {
+        assert(via && err==EINVAL && n==8);
+        ++badPower;
+    }
+}
 extern "C" void x1e_set_interface_subtype(IONetworkInterface *,uint32_t s){subtype=s;}
 int main(){
     X1EEthernet net;
@@ -162,7 +172,18 @@ int main(){
             memset(p,0x5a,n);
             return 0;
         }
-        if(n==24) { assert(static_cast<uint32_t *>(p)[2]==1); return 0; }
+        if(n==12) {
+            assert(code==X1E_SIOCSA80211 && static_cast<uint32_t *>(p)[2]==1);
+            ++powerWritten;
+            return 0;
+        }
+        const auto *rq=static_cast<x1e_apple80211req_wire *>(header);
+        if(rq->req_type==19) {
+            assert(code==X1E_SIOCGA80211 && n==4);
+            ++readPower;
+            memset(p,0,4);
+            return 0;
+        }
         assert(n==4);memset(p,42,4);return 0;
     };
     assert(!attach() && !net.link);
@@ -183,6 +204,9 @@ int main(){
     ops.inputPacket(nullptr,64,[](void *,size_t,void *,size_t){return 1;});
     ops.inputFlush();assert(received==1 && flushed==1 && freed==3);
     assert(net.iface->performCommand(&net,X1E_SIOCSA80211,nullptr,rx)==EPERM);
+    x1e_apple80211req_wire blocked{};
+    blocked.req_type=19; blocked.req_len=24;
+    assert(net.iface->performCommand(&net,X1E_SIOCSA80211,nullptr,&blocked)==EPERM && ioctlDenied==1);
     for(bool privileged:{false,true}){
         admin=privileged;
         assert(!net.iface->newUserClient(nullptr,nullptr,0,&client));
@@ -217,11 +241,16 @@ int main(){
             written=12;
             memcpy(input.data()+4,&written,4);memcpy(input.data()+16,&power,4);
             assert(call(6)==(admin?kIOReturnSuccess:kIOReturnNotPrivileged));
+            code=X1E_SIOCGA80211; memcpy(input.data(), &code, 4);
+            written=0;memcpy(input.data()+4,&written,4);
+            args.structureOutputSize=4;memset(rx,0xff,4);
+            assert(!call(0) && !rx[0] && !rx[3] && args.structureOutputSize==4);
             assert(call(2)==kIOReturnUnsupported);
             --in.size;assert(call(0)==kIOReturnBadArgument);
         }
         client->clientClose();client->release();
     }
+    assert(badPower==4 && readPower==4 && refused==2 && powerWritten==2);
     ops.link(0);assert(!net.link);
     net.stop(nullptr);assert(!gEth && !gWifiOutput);
     std::puts("PASS en0 boot identity, attach, deferred MAC, link, TX/RX, Apple80211 GET/SET and cleanup");

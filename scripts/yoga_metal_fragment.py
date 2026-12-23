@@ -51,6 +51,9 @@ def patch(nm: Path):
             if (fsFn->_hasAirCompiled && fsFn->_airCompiled.reflection.stage == NM_AIR_STAGE_FRAGMENT &&
                 (fsFn->_airCompiled.reflection.flags & NM_AIR_REFL_YOGA_FS_NORM))
                 yoga_ws_once(port, 37u);
+            if (fsFn->_hasAirCompiled && fsFn->_airCompiled.reflection.stage == NM_AIR_STAGE_FRAGMENT &&
+                (fsFn->_airCompiled.reflection.flags & NM_AIR_REFL_YOGA_FS_SPLIT_NORM))
+                yoga_ws_once(port, 38u);
             for (uint32_t i = 0; i < pso->_fsInlineSamplerCount; ++i) {
                 const auto *w = pso->_fsInlineSamplers[i].dwords;
                 // A6XX_TEX_SAMP_0 WRAP_S/T, SAMP_2 FASTBORDERCOLOR.
@@ -69,3 +72,45 @@ def patch(nm: Path):
     }
 #endif
     return yogaPublished;"""))
+
+    # Record sampler axes from draw bundles that actually used a distance
+    # shader. Global publication markers cannot associate a sampler with
+    # geometry, and a border on T does not imply a transparent S border.
+    anchor = "    NMV2Function *_fragmentFunction;"
+    once(objc, anchor, anchor + "\n    bool _yogaGeometry;")
+    anchor = "    pso->_fragmentFunction = fsFn;"
+    once(objc, anchor, anchor + """
+#if TARGET_OS_OSX && NM_V2_HAS_AIR_COMPILER
+    pso->_yogaGeometry = st && st->_devInfo.chip_id == NM_ADRENO_X185_CHIP_ID &&
+        fsFn && !synthesizedEmptyDepthFs && fsFn->_hasAirCompiled &&
+        fsFn->_airCompiled.reflection.stage == NM_AIR_STAGE_FRAGMENT &&
+        (fsFn->_airCompiled.reflection.flags & NM_AIR_REFL_YOGA_FS_NORM) &&
+        nm_v2_is_window_server_proc();
+#endif""")
+    anchor = """        _cmdBuf->_hasGpuCommands = YES;
+    }
+    if (emittedFbBarrier) {"""
+    once(objc, anchor, """        _cmdBuf->_hasGpuCommands = YES;
+        if (drawTail && _pipeline->_yogaGeometry && _cmdBuf->_deviceState &&
+            (pipelineJustChanged || preparedFsBindless)) {
+            const auto port = _cmdBuf->_deviceState->_acceleratorPort;
+            yoga_ws_once(port, 39u);
+            auto observeAxes = [port](const uint32_t *w) {
+                const unsigned s = (w[0] >> 5) & 7u;
+                const unsigned t = (w[0] >> 8) & 7u;
+                const bool transparent = (w[2] & 0x1cu) == 0x10u;
+                if (s == 1u && t == 3u) yoga_ws_once(port, 40u);
+                if (s == 3u && t == 1u) yoga_ws_once(port, 41u);
+                if (s == 3u && t == 3u && transparent) yoga_ws_once(port, 42u);
+                if (s == 1u && t == 1u) yoga_ws_once(port, 43u);
+                if ((s == 3u || t == 3u) && !transparent) yoga_ws_once(port, 44u);
+            };
+            for (uint32_t i = 0; i < _pipeline->_fsInlineSamplerCount; ++i)
+                observeAxes(_pipeline->_fsInlineSamplers[i].dwords);
+            for (unsigned mask = (_fsSampMask & fsReflSampMask); mask; mask &= mask - 1u) {
+                auto *smp = _slots->fragmentSamplers[__builtin_ctz(mask)];
+                if (smp) observeAxes(smp->_a740Descriptor);
+            }
+        }
+    }
+    if (emittedFbBarrier) {""")

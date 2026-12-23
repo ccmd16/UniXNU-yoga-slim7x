@@ -9,4 +9,4 @@ trap 'rm -f "$output"' EXIT
 "$output"
 python3 -B ../../tests/yoga-bluetooth-host.py
 sh -n build-bluetool.sh
-python3 -B -c 'import plistlib; assert plistlib.load(open("org.unixnu.yoga.bluetool.plist", "rb"))["MachServices"] == {"com.apple.BlueTool":True}'
+python3 -B -c 'import plistlib; j=plistlib.load(open("org.unixnu.yoga.bluetool.plist","rb")); assert j["RunAtLoad"] and not j.get("KeepAlive") and "MachServices" not in j and j["ProgramArguments"]==["/private/var/ngpu/Wireless/BlueTool","--start"]'

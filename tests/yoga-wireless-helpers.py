@@ -61,7 +61,8 @@ def fixture_build(work):
             out = args[2]
             out.mkdir()
             (out / 'yoga-bluetool').write_bytes(struct.pack('<4I', 0xfeedfacf, 0x0100000c, 2, 2) + b'b')
-            (out / 'org.unixnu.yoga.bluetool.plist').write_bytes(b'com.apple.BlueTool')
+            (out / 'org.unixnu.yoga.bluetool.plist').write_bytes(
+                (ROOT / 'package/yoga-wireless/org.unixnu.yoga.bluetool.plist').read_bytes())
         elif args[0] == 'codesign':
             assert args[args.index('--pagesize')+1] == '4096'
             signed.append(args[-1].name)
@@ -80,10 +81,21 @@ def fixture_build(work):
             patch.object(subprocess, 'run', side_effect=sdk):
         files, expected = build(work, work, lambda path: identities[path.name])
     assert signed == list(identities)
-    assert set(files) == {wifi, bt, wpa['CONFIG'], wpa['JOB'], wpa['NOTICE']}
+    assert set(files) == {wifi, bt, wpa['BT_JOB'], wpa['CONFIG'], wpa['JOB'], wpa['NOTICE']}
     assert files[wpa['CONFIG']] == (0o600, b'ap_scan=1\n')
     assert files[wpa['JOB']] == (0o644, wpa['job']())
     assert files[bt][0] == files[wifi][0] == 0o755
+    path = wpa['BT_JOB']
+    mode, starter = files[path]
+    desc = plistlib.loads(starter)
+    assert path == 'Library/LaunchDaemons/org.unixnu.yoga.bluetool.plist' and mode == 0o644
+    assert desc['ProgramArguments'] == ['/private/var/ngpu/' + bt, '--start']
+    assert desc['RunAtLoad'] and not desc.get('KeepAlive') and 'MachServices' not in desc
+    for bad in ({'MachServices': {'com.apple.BlueTool':True}}, {'KeepAlive':True},
+                {'ProgramArguments':['/usr/sbin/BlueTool']}, {'Label':'com.apple.BlueTool'}):
+        invalid = work / 'bad-launcher.plist'
+        invalid.write_bytes(plistlib.dumps({**desc, **bad}))
+        rejected(wpa['bt_job'], invalid)
     return files, expected
 
 
@@ -117,7 +129,7 @@ def exercise(work):
         with patch.object(runpy, 'run_path', return_value={'build': lambda *args: (files, expected)}):
             assert package(addon) == (files, expected)
     data = addon.read_bytes()
-    assert struct.unpack_from('<8sIIQ', data) == (b'NGPUADD2', 6, 0, len(data))
+    assert struct.unpack_from('<8sIIQ', data) == (b'NGPUADD2', 7, 0, len(data))
     assert data[24:len(original)] == gpu
     assert b'com.apple.BlueTool' not in data and b'YogaFW/' not in data
     def verify(path):

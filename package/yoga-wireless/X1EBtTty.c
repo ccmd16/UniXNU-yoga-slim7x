@@ -23,7 +23,7 @@
 
 #define BT_TTY_NAME "cu.BLTH"
 
-// The four read-only queries share one snapshot. No hardware control, sysctl
+// The read-only queries share one snapshot. No hardware control, sysctl
 // writes or TTY opens from the bootstrap service. A read is not proof of the
 // caller's identity or of delivery to the XPC peer.
 static int bt_query(struct sysctl_oid *oid __unused, void *arg __unused,
@@ -42,19 +42,18 @@ static int bt_query(struct sysctl_oid *oid __unused, void *arg __unused,
     }
     return error;
 }
-#define BT_QUERY(name, which) \
+#define BT_QUERY(name, which, bit) \
     SYSCTL_OID_MANUAL(_kern, OID_AUTO, name, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, \
-                      NULL, which, bt_query, "S,yoga_bt_state", "Yoga H4 bootstrap status")
-BT_QUERY(yoga_bt_state, BT_STATE);
-BT_QUERY(yoga_bt_boot, BT_BOOT);
-BT_QUERY(yoga_bt_init, BT_INIT);
-BT_QUERY(yoga_bt_unsupported, BT_UNSUPPORTED);
+                      NULL, which, bt_query, "S,yoga_bt_state", "Yoga H4 bootstrap status");
+YOGA_BT_QUERIES(BT_QUERY)
+#undef BT_QUERY
 
 void yoga_bt_register(void)
 {
     struct sysctl_oid *nodes[] = {
-        &sysctl__kern_yoga_bt_state, &sysctl__kern_yoga_bt_boot,
-        &sysctl__kern_yoga_bt_init, &sysctl__kern_yoga_bt_unsupported
+#define BT_NODE(name, which, bit) &sysctl__kern_##name,
+        YOGA_BT_QUERIES(BT_NODE)
+#undef BT_NODE
     };
     for (size_t i = 0; i < sizeof(nodes)/sizeof(nodes[0]); ++i) {
         sysctl_register_oid(nodes[i]);

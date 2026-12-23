@@ -5,6 +5,8 @@
 #include "WifiScanResult.h"
 extern "C" void yoga_wifi_ui(uint32_t *);
 extern "C" void yoga_wifi_path(uint32_t *);
+extern "C" void yoga_wifi_link(uint32_t *);
+extern "C" void yoga_wifi_power_reject(bool, uint32_t, int, bool);
 
 struct nw_wifi_stats nw_wifi_stats;
 static nw_wifi_status state;
@@ -67,6 +69,7 @@ extern "C" int post(kev_msg *m) {
 void *IOMallocData(size_t n) { return calloc(1,n); }
 void IOFreeData(void *p, size_t) { free(p); }
 uint64_t mach_continuous_time() { return nowMs*1000000; }
+uint64_t mach_absolute_time() { return mach_continuous_time(); }
 void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns=t; }
 int copyin(user_addr_t addr, void *p, size_t n) {
     if (!addr) return EFAULT;
@@ -154,6 +157,14 @@ static void startup() {
     sheng_wifi_scan_result result{};
     assert(!request(true,10,cache,sizeof cache) && !request(true,86,cache,sizeof cache));
     assert(!air && !events && !deferred && request(false,11,&result,sizeof result)==EIO);
+    // Boot probes with a capacity but no radio must not queue an OFF.
+    uint32_t zero[6]{};
+    assert(request(true,19,zero,sizeof zero,true)==EINVAL);
+    zero[0]=1;
+    assert(request(true,19,zero,sizeof zero)==EINVAL);
+    zero[1]=4;
+    assert(request(true,19,zero,12)==EINVAL);
+    assert(power() && !disables);
     power(0); pending=false; step(33396);
     assert(detail[0]==2 && !power() && disables==1);
     uint8_t caps[23]{};
@@ -166,8 +177,21 @@ static void startup() {
     assert(detail[0]==10 && detail[1]==1 && detail[3]==1 && !probes && available==3);
     uint32_t path[4]; yoga_wifi_path(path);
     assert(path[0]==1 && path[1]==0 && path[2]==2 && path[3]==1);
+    // GET 19 includes scalar and pair callers as well as the macOS reply.
+    uint32_t scalar=99, pair[2]={};
+    assert(!request(false,19,&scalar,4,true) && !scalar);
+    assert(!request(false,19,pair,8) && pair[0]==1 && pair[1]==0);
+    uint32_t l[8]; yoga_wifi_link(l);
+    assert(l[0]==1 && l[1]==3 && !l[2] && l[3]==3 && l[4]==5);
+    assert(l[5]==(8u<<8|1) && l[6]==((1u<<24)|(24u<<8)|1));
+    assert((l[7]&255)==1 && (l[7]>>8)==powerEvents && powerEvents==3);
+    yoga_wifi_power_reject(true,8,EINVAL,false);
+    yoga_wifi_power_reject(false,24,EPERM,true);
+    yoga_wifi_link(l);
+    assert(l[0]==2 && l[1]==4 && l[2]==1 && l[3]==4 && l[6]==((24u<<8)|(EPERM+1)));
     uint32_t on[6]={1,1,1};
     assert(!request(true,19,on,sizeof on,true));
+    assert(pending && enables==2); // API posted ON without waiting for a worker tick
     step(220010);
     assert(enables==2 && pending && !power());
     power(1); // duplicate command while an actual enable is in flight
@@ -192,6 +216,17 @@ static void startup() {
     assert(result.ch.channel==1 && request(false,11,&result,sizeof result)==EIO);
     yoga_wifi_path(path);
     assert(path[0]==1 && path[1]==2 && path[2]==2 && path[3]==1);
+    assert(!request(false,19,&scalar,4,true) && scalar==1);
+    yoga_wifi_link(l);
+    assert(l[5]==((1u<<24)|(4u<<8)|1));
+    // A lost completion cannot block all subsequent refreshes.
+    step(267220);assert(probes==2);
+    assert(!wire(NW_CONTROL_SCAN_STARTED,0,9));
+    step(267221); step(307220);
+    assert(probes==2);
+    step(307221);assert(probes==3 && !yoga_wifi_ready(true));
+    assert(!wire(NW_CONTROL_SCAN_DONE,0,9));
+    step(307222);assert(!yoga_wifi_ready(true));
     assert(!controlDisconnect(nullptr,1,client));
 }
 

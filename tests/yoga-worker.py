@@ -179,6 +179,8 @@ extern "C" uint64_t yoga_key_irq_snapshot() {return 0x10002ffff0004ull;}
 extern "C" uint64_t yoga_key_tlmm_snapshot() {return (72000ull<<32)|69000ull;}
 extern "C" uint64_t yoga_key_latency_snapshot() {return 0x8000700060005ull;}
 extern "C" void yoga_gpu_flow(uint32_t *v) {for(int i=0;i<7;++i)v[i]=i<2?UINT32_MAX:1u;}
+extern "C" void yoga_gpu_ws(uint32_t *v) {for(int i=0;i<13;++i)v[i]=UINT32_MAX;}
+extern "C" void yoga_wifi_link(uint32_t *v) {for(int i=0;i<8;++i)v[i]=UINT32_MAX;}
 extern "C" void yoga_wifi_path(uint32_t *v) {for(int i=0;i<4;++i)v[i]=UINT32_MAX;}
 extern "C" void yoga_wifi_ui(uint32_t *v) {for(int i=0;i<8;++i)v[i]=UINT32_MAX;}
 extern "C" void yoga_bt_host(uint32_t *v) {for(int i=0;i<8;++i)v[i]=UINT32_MAX;}
@@ -215,13 +217,15 @@ extern "C" unsigned test_yoga_bootstrap_count() { return calls; }
     lines = subprocess.check_output([str(with_keyboard), "--budget"], timeout=15,
                                     env={**os.environ, "YOGA_TEST_RETIRED": "1", "YOGA_TEST_GPU_SAMPLE": "1"})
     wide, overflow, recovered = [line for line in lines.splitlines() if line]
-    assert 4096 < len(wide) <= 6144-2 and b"ykb_irq=4/65535/2/1" in wide and b"ykb_up=2 " in wide
+    assert 4096 < len(wide) <= 6656-2 and b"ykb_irq=4/65535/2/1" in wide and b"ykb_up=2 " in wide
     assert b" fb_cb_us=4294967295/" in wide and b" gpu_power=4294967295/" in wide
     assert wide.endswith(b" usb_ss1_ped=16") and recovered.endswith(b" usb_ss1_ped=16")
     assert overflow.endswith(b" tick=61 record_omitted=1") and b"report=" not in overflow
     summarize = runpy.run_path(str(root / "tools/yoga-native-io-summary.py"))["summarize"]
     assert summarize(wide+b"\n")["keyboard"]["up"] == 2
     decoded = summarize(wide+b"\n")
+    assert decoded["adreno"]["compositor"]["dock_last_error"]==2**32-1
+    assert decoded["wifi"]["link"]["power_events"]==0xffffff
     assert decoded["adreno"]["flow"]["manifest_ok"]==decoded["wifi"]["path"]["caps_reads"]==2**32-1
     assert decoded["adreno"]["flow"]["fragment_wide_geometry"]==1
     assert decoded["adreno"]["dcvs"]["changes"] == 2**32-1

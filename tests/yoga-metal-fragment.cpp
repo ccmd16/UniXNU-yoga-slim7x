@@ -132,7 +132,7 @@ static NmAirInlineSamplerInfo sampler(unsigned s,unsigned t,unsigned border,unsi
                   (lo<<24) | (hi<<40) | (uint64_t(border)<<56));
 }
 static NmAirCompiledShader cacheRoundTrip() {
-    assert(std::string_view(nm_air_compiler_revision()).ends_with("-yib6"));
+    assert(std::string_view(nm_air_compiler_revision()).ends_with("-yib7"));
     uint8_t sample[16]={42}; // synthetic payload, never submitted
     NmAirCompileRequest request{};
     request.function_name="rounded";
@@ -177,7 +177,7 @@ static NmAirCompiledShader cacheRoundTrip() {
     });
     for(auto &t:workers)t.join();
     assert(is.address_s==0);
-    puts("PASS real AIR yib6 cache miss/store/hit and 64 concurrent #96 deep clones with private reflection");
+    puts("PASS real AIR yib7 cache miss/store/hit and 64 concurrent #96 deep clones with private reflection");
     return loaded;
 }
 
@@ -219,7 +219,7 @@ static uint32_t packedBlend(Blend state){
 using io_service_t=unsigned;
 static uint64_t seen;
 static void yoga_plugin_progress(io_service_t port,unsigned m){
-    assert(port==42 && ((m>=27 && m<=31) || m==37) && !(seen & (1ULL<<(m-1))));
+    assert(port==42 && ((m>=27 && m<=31) || (m>=37 && m<=44)) && !(seen & (1ULL<<(m-1))));
     seen|=1ULL<<(m-1);
 }
 #include "progress.inc"
@@ -277,8 +277,54 @@ static void testPublication() {
     assert(seen==(31u<<26));
     for(int i=0;i<3;++i) publish(&control,shader,straight);
     assert(seen==((31u<<26)|(1ULL<<36)));
+    shader.reflection.flags=NM_AIR_REFL_CS_WGS_IDIV;
+    shader.reflection.stage=NM_AIR_STAGE_COMPUTE;
+    publish(&control,shader,straight);
+    assert(seen==((31u<<26)|(1ULL<<36)));
+    shader.reflection.stage=NM_AIR_STAGE_FRAGMENT;
+    shader.reflection.flags=NM_AIR_REFL_YOGA_FS_NORM|NM_AIR_REFL_YOGA_FS_SPLIT_NORM;
+    publish(&control,shader,straight);
+    assert(seen==((31u<<26)|(3ULL<<36)));
     nm_air_shader_free(&shader);
-    puts("PASS published X1-85 WindowServer pipeline markers 27-31/37, compute isolation and deduplication");
+    puts("PASS published X1-85 WindowServer pipeline markers 27-31/37/38, compute isolation and deduplication");
+}
+
+static void testAxes(){
+    auto base=seen;
+    // No mip levels implies a zero interval even for a positive min override.
+    auto one=pack(sampler(0,0,0,0,0x3c00,0x4300));
+    assert((one.dwords[1]&0xffffff40u)==0x40u);
+    struct Bound { uint32_t _a740Descriptor[16]; } dyn{};
+    struct Table { Bound *fragmentSamplers[16]; } bindings{}, *_slots=&bindings;
+    struct State { unsigned _acceleratorPort; } st{42};
+    struct CB { State *_deviceState; } cb{&st}, *_cmdBuf=&cb;
+    struct Pso { bool _yogaGeometry; unsigned _fsInlineSamplerCount;
+                 Slot _fsInlineSamplers[2]; } pso{false,1,{one}}, *_pipeline=&pso;
+    auto draw=[&](bool drawTail,bool pipelineJustChanged,bool preparedFsBindless,
+                  unsigned _fsSampMask,unsigned fsReflSampMask) {
+#include "axes.inc"
+    };
+    draw(true,true,true,0,0);
+    pso._yogaGeometry=true;
+    draw(false,true,true,0,0);
+    draw(true,false,false,0,0);
+    assert(seen==base);
+    draw(true,true,false,0,0);
+    assert(seen==(base|(1ULL<<38)|(1ULL<<41)));
+    pso._fsInlineSamplers[0]=pack(sampler(1,0,0));
+    auto reverse=pack(sampler(0,1,0));
+    std::memcpy(dyn._a740Descriptor,reverse.dwords,sizeof reverse.dwords);
+    bindings.fragmentSamplers[15]=&dyn;
+    draw(true,false,true,32768,0);
+    assert((seen&(1ULL<<39)) && !(seen&(1ULL<<40)));
+    draw(true,false,true,32768,32768);
+    assert(seen&(1ULL<<40));
+    pso._fsInlineSamplerCount=2;
+    pso._fsInlineSamplers[0]=pack(sampler(1,1,0));
+    pso._fsInlineSamplers[1]=pack(sampler(0,0,1));
+    draw(true,true,true,0,0);
+    assert(seen==(base|(63ULL<<38)));
+    puts("PASS no-mip clamps and committed geometry draw S/T controls");
 }
 
 static void testPixels(){
@@ -337,5 +383,5 @@ static void testPixels(){
 }
 int main(int argc,char**){
     testPolicy(argc>1);
-    if(argc==1) { testPublication(); testPixels(); }
+    if(argc==1) { testPublication(); testAxes(); testPixels(); }
 }

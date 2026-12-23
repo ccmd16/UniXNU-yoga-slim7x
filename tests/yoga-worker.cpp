@@ -303,9 +303,9 @@ static int testLineBudget() {
     assert(!total && checkpointBusy);
     checkpointBusy=0;
     checkpoint(60,UINT32_MAX,UINT64_MAX);
-    assert(total>2048 && total<6144 && !checkpointBusy);
+    assert(total>2048 && total<6656 && !checkpointBusy);
     uint64_t cursor=0;
-    uint8_t snapshot[6144];
+    uint8_t snapshot[6656];
     pendingWriters=1;
     assert(!yoga_bootlog_read(&cursor,snapshot,sizeof(snapshot)) && !cursor);
     assert(!yoga_bootlog_caught_up(total));

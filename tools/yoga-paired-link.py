@@ -189,7 +189,7 @@ def verify(data, record, audit, plan):
                           "_yoga_halting","_yoga_halt_event","_yoga_backlight_properties",
                           "_yoga_battery_start","_yoga_battery_status","_yoga_ss0_start","_yoga_ss0_sample",
                           "_yoga_battery_raw","_yoga_ss0_detail",
-                          "_yoga_ui_event","_yoga_wifi_ui","_yoga_wifi_path","_yoga_gpu_flow","_yoga_bt_host","_yoga_wifi_detail","_yoga_bt_detail","_yoga_cpu_snapshot","_yoga_wifi_start","_yoga_wifi_sample","_yoga_bluetooth_start","_yoga_bluetooth_sample",
+                          "_yoga_ui_event","_yoga_wifi_ui","_yoga_wifi_path","_yoga_wifi_link","_yoga_gpu_ws","_yoga_gpu_flow","_yoga_bt_host","_yoga_wifi_detail","_yoga_bt_detail","_yoga_cpu_snapshot","_yoga_wifi_start","_yoga_wifi_sample","_yoga_bluetooth_start","_yoga_bluetooth_sample",
                           "_yoga_wireless_import","_yoga_wireless_blob","_yoga_backlight_gated","_yoga_backlight_swap","_yoga_backlight_service",
                           "_yoga_mouse_open","_yoga_mouse_emit","_yoga_mouse_close"}
     producers={"_yoga_adreno_capture","_yoga_adreno_retirement","_yoga_gpu_live_is_active"}

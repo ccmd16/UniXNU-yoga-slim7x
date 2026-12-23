@@ -20,18 +20,26 @@ using dispatch_block_t = void (^)(void);
 using dispatch_queue_t = id;
 using dispatch_group_t = id;
 using dispatch_queue_attr_t = id;
-enum { DISPATCH_TIME_NOW=0, DISPATCH_QUEUE_SERIAL=0, QOS_CLASS_USER_INTERACTIVE=1 };
+enum { DISPATCH_TIME_NOW=0, QOS_CLASS_USER_INTERACTIVE=1 };
 int dispatch_group_wait(id,uint64_t);
 uint64_t dispatch_time(uint64_t,int64_t);
 void dispatch_group_async(id,id,dispatch_block_t);
 id dispatch_group_create();
-id dispatch_queue_attr_make_with_qos_class(int,int,int);
+#define DISPATCH_QUEUE_SERIAL nil
+id dispatch_queue_attr_make_with_qos_class(id,int,int);
 id dispatch_queue_create(const char *,id);
 int32_t nm_v2_wait_fence(void *, uint64_t, uint64_t);
 uint64_t nm_v2_fence_wait_timeout_ns();
 bool nm_v2_is_window_server_proc();
 void nm_v2_oslog_err(const char *, int);
 void yoga_ws_once(unsigned,unsigned);
+void yoga_ws_flow(unsigned,unsigned,uint32_t);
+enum { KERN_SUCCESS=0 };
+int IOObjectRetain(unsigned);
+int IOObjectRelease(unsigned);
+void dispatch_async(id,dispatch_block_t);
+enum { MTLCommandBufferStatusError=5 };
+thread_local const void *tNMV2ActiveSubmitQueue, *tNMV2ActiveCallbackQueue;
 size_t IOSurfaceGetAllocSize(void *);
 @interface NSObject
 + (Class)class;
@@ -69,7 +77,15 @@ NSError *nm_make_error(int,id);
 @public dispatch_queue_t _nmRetireLane, _callbackQueue;
     dispatch_group_t _nmRetiring;
     nm_surface::Pending _nmRetireRanges;
-} @end
+}
+- (id)completionQueue;
+- (BOOL)_isOnSubmitQueue;
+@end
+@interface Condition: NSObject
+- (void)lock;
+- (void)unlock;
+- (void)wait;
+@end
 @interface NMV2CommandBuffer: NSObject {
     Queue *_queue;
     NMV2DeviceState *_deviceState;
@@ -81,13 +97,23 @@ NSError *nm_make_error(int,id);
     NSArray *_scheduledHandlers;
     NSError *_error;
     std::atomic<uint8_t> _directWaitState;
+    BOOL _hasShadowAtCommit, _waitFlagAtCommit, _hasSegmentsAtCommit;
+    BOOL _finished, _submitDone;
+    std::atomic<bool> _submitDoneAtomic;
+    int _status, _waitCondWaiters;
+    Condition *_waitCond;
 }
 @end
 @interface NMV2CommandBuffer (Completion)
+- (void)waitUntilScheduled;
 - (void)_completeWithWaitCode:(int)code fenceRetired:(BOOL)retired deviceState:(id)st
     tailShadowSyncs:(id)sync tailReservationsHeld:(BOOL)held tailCommitOk:(BOOL)ok tailDirectLeaseId:(uint64_t)lease;
 @end
 @implementation NMV2CommandBuffer
+- (void)checkOrdinary:(BOOL)isWs {
+    BOOL hasCapWrite=NO,hasPresentAtCommit=NO;
+#include "submit_only.inc"
+}
 - (void)check {
     NSArray<NMV2CommandBuffer *> *coalescedFollowers=nil;
     NSArray<NMV2ShadowSyncEntry *> *mergedTailShadowSyncs=nil,*tailExplicitShadowSyncs=nil;

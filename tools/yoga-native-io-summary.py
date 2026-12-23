@@ -59,6 +59,7 @@ SIZES = {
     "ykb_recheck": (16, 16, 16, 8, 8), "ykb_cancel_stage": (16,)*3, "ykb_tail": (16,),
     "ykb_arm": (8, 8, 16, 16, 16),
     "ykb_lat": (16,)*4, "fb_blin": (32,)*6, "gpu_opp": (32,)*11,
+    "wlan_link": (32,)*8, "gpu_ws": (32,)*13,
     "wlan_ui": (32,)*8, "wlan_path": (32,)*4, "gpu_flow": (32,)*7, "bt_host": (32,)*8,
     "ykb_work": (32,)*8, "ui_us": (32,)*12, "wlan_ctl": (32,)*5, "bt_uart": (32,)*5,
     "cpu_opp": (32,)*10, "wlan": (32,)*10, "bt": (32,)*6,
@@ -140,7 +141,10 @@ def latest(payload, rows=None):
             continue
         # The old 2048-byte line reserves both a leading and trailing LF.
         # A saturated old heartbeat can end in a silently truncated decimal.
-        complete_size = (len(line)<6142 if b" fmt=3 " in body else len(line)<5118 if b" fmt=2 " in body else len(line)!=2046 and len(line)<4094)
+        complete_size = (len(line)<6654 if b" fmt=4 " in body else
+                         len(line)<6142 if b" fmt=3 " in body else
+                         len(line)<5118 if b" fmt=2 " in body else
+                         len(line)!=2046 and len(line)<4094)
         row = fields(body[len(WRITER):]) if (full and t is not None and
                 body.startswith(WRITER) and complete_size and
                 b" record_omitted=" not in body) else None
@@ -363,7 +367,7 @@ def display(row):
 
 
 def gpu(row):
-    if not any(k in row for k in ("gpu_reg", "gpu_addon", "gpu_power", "gpu_plugin", "gpu_flow", "gpu_dcvs", "gpu_tm")):
+    if not any(k in row for k in ("gpu_reg", "gpu_addon", "gpu_power", "gpu_plugin", "gpu_flow", "gpu_ws", "gpu_dcvs", "gpu_tm")):
         return None
     reg = named(row.get("gpu_reg"), "bringup_stage bringup_status service_state accelerator_stage "
                                     "accelerator_status family_status accelerator_state")
@@ -405,8 +409,17 @@ def gpu(row):
                       enabled_mask=((flags >> 16) & 255) << 5)
         if tm["age_ms"] == 0xffffffff:
             tm["age_ms"] = None
+    ws=named(row.get("gpu_ws"), "method19_ok method19_failed sample_mask direct_candidates "
+             "async_retired independent_notified blocked_commits wait_total_100us wait_peak_us "
+             "dock_init_mask dock_submits dock_refused dock_last_error")
+    if ws:
+        ws["sample_complete"]=(ws["sample_mask"]&63)==63
+        ws["geometry"]=[name for i,name in enumerate(("split_norm_pipeline norm_draw edge_s_border_t "
+            "border_s_edge_t transparent_both edge_both nontransparent_border").split(),6)
+            if ws["sample_mask"]&(1<<i)]
     return dict(registration=reg, addon=addon, plugin=plugin, hardware=hardware, fences=fences, tm=tm,
                 ack_ms=named(row.get("gpu_opp"),"300 390 550 687 744 800 925 1000 1100 1175 1250"),
+                compositor=ws,
                 flow=named(row.get("gpu_flow"), "manifest_ok manifest_failed async_retire direct_notify "
                             "ws_sysmem ws_draw_clear fragment_wide_geometry"),
                 dcvs=named(row.get("gpu_dcvs"),"flags busy_pct peak_dC cap_khz peak_ack_khz changes failures"),
@@ -637,6 +650,17 @@ def platform_state(row):
             ctl[name]=value-1 if value else None
         ctl["queue_errno"]=ctl["status"]>>24
         wifi["station"]=ctl
+    if wifi and "wlan_link" in row:
+        link=named(row["wlan_link"], "bsd_set19 client_set19 denied invalid get19_reads get_last set_last power_event")
+        for key in ("get_last","set_last","power_event"):
+            code=link[key]&255
+            link[key+"_errno"]=code-1 if code else None
+        for key in ("get_last","set_last"):
+            link[key+"_length"]=(link[key]>>8)&65535
+        link["reported_on"]=bool(link["get_last"]&(1<<24)) if link["get_last_errno"]==0 else None
+        link["via_client"]=bool(link["set_last"]&(1<<24)) if link["set_last"] else None
+        link["power_events"]=link["power_event"]>>8
+        wifi["link"]=link
     if wifi and "wlan_path" in row:
         path=named(row["wlan_path"],"power_off power_on caps_reads scan_status")
         path["scan_errno"]=path["scan_status"]-1 if path["scan_status"] else None
@@ -655,7 +679,8 @@ def platform_state(row):
         host=named(row["bt_host"],"flags last_error failed_ioctl opcode ack radio_error progress rejected_opcode")
         for word,label,names in [
             ("flags","observed","registered bootstrap boot init unsupported ready open_attempt open close "
-             "ioctl read write hci_command hci_event vendor_refused"),
+             "ioctl read write hci_command hci_event vendor_refused "
+             "launcher h4_ready tool_kicked tool_failed listener xpc_peer daemon_kicked daemon_failed tty_present"),
             ("progress","discovery","inquiry le_scan inquiry_result le_report connect connected pairing "
              "authenticated encrypted ssp_complete")]:
             host[label]=[name for i,name in enumerate(names.split()) if host[word]&(1<<i)]

@@ -61,11 +61,13 @@ sources = sorted(p for p in (ROOT / 'kits/ArmSmmu4K').glob('ArmSmmu4K*.c'))
 sources += [ROOT / 'kits/AdrenoPM4/AdrenoPM4.c']
 driver = ROOT / 'drivers/Adreno740'
 adapter = runpy.run_path(str(DEVICE / 'scripts/yoga_adreno_source.py'))
-manifest = runpy.run_path(str(DEVICE / 'scripts/yoga_submit_manifest.py'))
-staged = manifest['materialize'](driver, adapter['materialize'](driver))
-private = out / 'x185'
-manifest['stage'](driver, private, staged, ADRENO_CPP)
-sources += [private / name for name in ADRENO_CPP]
+staged = adapter['materialize'](driver)
+# Keep the pinned method 19 ABI and allocation bounds. Instrument only the publisher.
+observers = runpy.run_path(str(DEVICE / 'scripts/yoga_gpu_observers.py'))
+staged['NativeAdrenoPublish.cpp'] = observers['publisher'](staged['NativeAdrenoPublish.cpp'])
+for name, text in staged.items():
+    (out / name).write_bytes(text.encode())
+sources += [(out if name in staged else driver) / name for name in ADRENO_CPP]
 sources += [DEVICE / 'package/yoga-usb/YogaAdrenoRuntime.cpp']
 
 trace_hash = hashlib.sha256()
@@ -80,7 +82,7 @@ trace_id = trace_hash.hexdigest()[:16]
     'trace_source_id': trace_id,
     'adreno_revision': adapter['REVISION'],
     'retirement_sources': {
-        **adapter['PINS'], **manifest['PINS'],
+        **adapter['PINS'],
         **{p.name: hashlib.sha256(p.read_text().encode()).hexdigest()
            for p in (adapter['BRIDGE'], adapter['ISSUED'], adapter['SAMPLE'])},
         **{'staged/' + k: hashlib.sha256(v.encode()).hexdigest() for k, v in staged.items()},
@@ -115,8 +117,7 @@ for source in sources:
         '-I', str(ROOT / 'kits/AdrenoPM4'),
         '-I', str(ROOT / 'kits/Sm8550Platform'),
         '-I', str(ROOT / 'kits/AdrenoFirmware'),
-        '-I', str(private),
-        '-I', str(driver),
+        '-I', str(ROOT / 'drivers/Adreno740'),
         '-I', str(ROOT / 'build/adreno740/include'),
         '-I', str(ROOT / '.cache/xnu-work/osfmk'),
         '-I', str(DEVICE / 'package/yoga-usb'),
@@ -149,8 +150,7 @@ required = (
     '_yoga_adreno_retirement',
     '_yoga_adreno_capture',
     '_yoga_adreno_sample',
-    '_yoga_gpu_sample',
-    '_yoga_gpu_flow',
+    '_yoga_gpu_sample', '_yoga_gpu_flow', '_yoga_gpu_ws',
     '_yoga_gpu_live_bringup',
     '_yoga_gpu_live_status_report',
     '_yoga_gpu_live_is_active',

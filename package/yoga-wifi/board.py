@@ -86,7 +86,7 @@ void xlog(const char *, ...) {}
     s=span(s,'// The endpoint takes one client', 'struct ControlClient {',
            'uint32_t powerRequests, scanRequests, controlCodes;\n')
     s=replace(s,'struct ControlClient {','''struct ControlClient {
-    uint64_t nextProbe, scanGeneration, expires;
+    uint64_t nextProbe, scanGeneration, scanDeadline, expires;
     unsigned probes;
     bool info, announced, completed;''')
     s=replace(s,'IOMalloc(sizeof(ControlClient))', 'IOMallocZero(sizeof(ControlClient))')
@@ -188,6 +188,8 @@ extern "C" bool yoga_wifi_powered(void);
 extern "C" bool yoga_wifi_ready(bool snapshot = false);
 extern "C" void yoga_wifi_ui(uint32_t *);
 extern "C" void yoga_wifi_path(uint32_t *);
+extern "C" void yoga_wifi_link(uint32_t *);
+extern "C" void yoga_wifi_power_reject(bool, uint32_t, int, bool);
 extern "C" void yoga_wifi_scan_ack(void);
 extern "C" void x1e_a80211_driver_available(void);
 extern "C" void yoga_wifi_set_power(bool);
@@ -206,7 +208,14 @@ extern "C" void x1e_a80211_power_changed(void);''')
     // notify readers of the applied power without truncating a 27.x payload.
     if (post_event(kEvDriverAvailable, &ev, sizeof ev) == EMSGSIZE)
         x1e_a80211_power_changed();''')
-    s=replace(s,'extern "C" void x1e_a80211_init(void)\n{','''extern "C" void yoga_wifi_path(uint32_t *v) {
+    s=replace(s,'extern "C" void x1e_a80211_init(void)\n{','''extern "C" void yoga_wifi_power_reject(bool client, uint32_t length, int error, bool denied) {
+    powerResult(client,length,error,denied);
+}
+extern "C" void yoga_wifi_link(uint32_t *v) {
+    for (unsigned i=0; i<8; ++i) v[i]=__atomic_load_n(ui+PowerBsd+i,__ATOMIC_RELAXED);
+    v[7]=(v[7]&255u) | (__atomic_load_n(ui+PowerEvents,__ATOMIC_RELAXED)<<8);
+}
+extern "C" void yoga_wifi_path(uint32_t *v) {
     for (unsigned i=0; i<4; ++i) v[i]=__atomic_load_n(ui+SetOff+i,__ATOMIC_RELAXED);
 }
 extern "C" void yoga_wifi_scan_ack(void) {
@@ -236,10 +245,17 @@ extern "C" void x1e_a80211_power_changed(void) {
 }
 extern "C" void x1e_a80211_init(void)
 {''')
-    s=replace(s,'            const bool on = in[2] != 0;', '''            if (rq.req_len < 3 * sizeof(uint32_t)) return EINVAL;
+    s=span(s,'            uint32_t in[6];', '            log("a80211: power set', '''            // A SET must carry an actual radio state. A capacity-only
+            // request or a zero-radio probe contains no OFF instruction.
+            uint32_t in[6];
+            if (rq.req_len < 3 * sizeof(uint32_t)) return EINVAL;
+            if (copy_in(rq, in, sizeof in)) return EFAULT;
+            if (in[0] != 1 || !in[1] || in[1] > 4 || rq.req_len < (2+in[1])*sizeof(uint32_t) ||
+                in[2] > 1u) return EINVAL;
             const bool on = in[2] != 0;
             countUi(on ? SetOn : SetOff);
-            yoga_wifi_set_power(on);''')
+            yoga_wifi_set_power(on);
+''')
     s=replace(s,'                nw_wifi_disconnect();\n                post_link_down(false, 0);',
               '                post_link_down(false, 0);')
     s=replace(s,'            gPower = on;\n            nw_wifi_power(on);\n','')
@@ -247,6 +263,29 @@ extern "C" void x1e_a80211_init(void)
               '            if (!on || yoga_wifi_powered()) x1e_a80211_power_changed();')
     s=replace(s,'        st.state = NW_STA_IDLE;\n        st.ssid_len = 0;',
               '        if (st.state != NW_STA_OFF) st.state = NW_STA_IDLE;\n        st.ssid_len = 0;')
+    s=span(s, '    case kPower: w[0]', '    case kState:', '''    case kPower: {
+        // GET can request a scalar, a version/value pair or a power_data.
+        // A four-byte copy of the power_data header always reads as ON.
+        const bool on = yoga_wifi_powered() && st.state != NW_STA_OFF;
+        const uint32_t bytes = rq.req_len;
+        int e;
+        if (!bytes) {
+            rq.req_val = on ? 1 : 0;
+            e = 0;
+        } else if (bytes == 4 || bytes == 8) {
+            w[0] = bytes == 4 ? (on ? 1u : 0u) : 1u;
+            w[1] = on ? 1u : 0u;
+            e = copy_out(rq, w, bytes);
+        } else if (bytes >= 12) {
+            w[0] = 1; w[1] = 1; w[2] = on ? 1u : 0u;
+            if (rq.req_len > 24) rq.req_len = 24;
+            e = copy_out(rq, w, 24);
+        } else e = EINVAL;
+        countUi(PowerReads);
+        setUi(PowerReadStatus, powerStatus(bytes,e) | (on ? (1u<<24) : 0u));
+        return e;
+    }
+''')
     s=s.replace('gPower ', 'yoga_wifi_powered() ').replace('!gPower)', '!yoga_wifi_powered())')
     s=span(s,'// The Apple80211 lines','int post_event(','''void eventUi(unsigned, int);
 // Avoid a public ring containing network names and identifiers.
@@ -266,6 +305,7 @@ void log(const char *, ...) {}
     s=span(s,'    const uint32_t len = rq.req_len;', '    return e;\n}', '''    const bool set = cmd == X1E_SIOCSA80211;
     countUi(viaClient ? Client : Ioctl);
     const int e = apple80211(set, rq);
+    if (set && rq.req_type == kPower) powerResult(viaClient, rq.req_len, e, false);
     if (!set && rq.req_type == kCardCaps) countUi(CapsReads);
     if (set && (rq.req_type == kScanReq || rq.req_type == kScanReqMultiple)) {
         countUi(Scans);

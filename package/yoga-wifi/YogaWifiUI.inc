@@ -3,14 +3,33 @@
 // identifiers, request bodies, signal strength, addresses or key material.
 enum { Ioctl, Client, Scans, Reads, Records, Expired, Available, ScanDone,
        AssocDone, Posted, Joins, JoinError, JoinResult, ReadError,
-       SetOff, SetOn, CapsReads, ScanError, UiFields };
+       SetOff, SetOn, CapsReads, ScanError,
+       PowerBsd, PowerClient, PowerDenied, PowerInvalid, PowerReads, PowerReadStatus,
+       PowerWriteStatus, PowerEventStatus, PowerEvents, UiFields };
 uint32_t ui[UiFields];
 
 void countUi(unsigned i) { __atomic_fetch_add(ui+i, 1u, __ATOMIC_RELAXED); }
 void setUi(unsigned i, unsigned v) { __atomic_store_n(ui+i, v, __ATOMIC_RELAXED); }
 
+// Count both accepted requests and pre-dispatch refusals. Record only
+// transport, buffer length and errno. Never look inside denied input.
+uint32_t powerStatus(uint32_t bytes, int error) {
+    return ((bytes > 65535u ? 65535u : bytes) << 8) | ((uint32_t(error)+1u) & 255u);
+}
+
+void powerResult(bool client, uint32_t bytes, int error, bool denied) {
+    countUi(client ? PowerClient : PowerBsd);
+    if (denied) countUi(PowerDenied);
+    else if (error) countUi(PowerInvalid);
+    setUi(PowerWriteStatus, powerStatus(bytes,error) | (client ? (1u << 24) : 0u));
+}
+
 void eventUi(unsigned code, int error) {
     switch (code) {
+    case kEvPowerChanged:
+        setUi(PowerEventStatus, error+1);
+        if (!error) countUi(PowerEvents);
+        break;
     case kEvDriverAvailable: setUi(Available, error+1); break;
     case kEvScanDone:
         setUi(ScanDone, error+1);

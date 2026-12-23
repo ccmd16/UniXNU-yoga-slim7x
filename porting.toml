@@ -10,11 +10,12 @@ summary = "Lenovo Yoga Slim 7x (X1E-78-100, Adreno X1-85): Format 2 native ARM64
 id = "configuration"
 status = "planned"
 components = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot"]
-paths = ["docs/yoga-153-review.md", "docs/yoga-145-review.md", "docs/yoga-144-review.md", "docs/yoga-143-review.md", "README.md", "docs/yoga-130-review.md", "package/yoga-camera/**", "tests/yoga-camera-*", "patches/xnu/series", "patches/xnu/yoga-macos-startup.patch", "board.toml", "feeds.toml", "configs/**", ".github/**", ".gitignore", "scripts/build-yoga-stage1-stubs.py", "patches/xnu/macos-4k-stack-alignment.patch"]
+paths = ["docs/yoga-154-review.md", "docs/yoga-153-review.md", "docs/yoga-145-review.md", "docs/yoga-144-review.md", "docs/yoga-143-review.md", "README.md", "docs/yoga-130-review.md", "package/yoga-camera/**", "tests/yoga-camera-*", "patches/xnu/series", "patches/xnu/yoga-macos-startup.patch", "board.toml", "feeds.toml", "configs/**", ".github/**", ".gitignore", "scripts/build-yoga-stage1-stubs.py", "patches/xnu/macos-4k-stack-alignment.patch"]
 inputs = ["Lenovo Yoga Slim 7x (Qualcomm Snapdragon X Elite X1E-78-100, 12x Oryon, Adreno X1-85 0x43050c01, 32 GiB RAM, stock ARM64 UEFI + GOP)."]
 configuration = ["Format 2 board.toml targets macos-27.3-26C5035r with yoga_slim7x_macos_defconfig and the verified source storage runtime."]
 procedure = ["Validate configuration with ./unixnu defconfig yoga_slim7x_macos_defconfig -D ../UniXNU-yoga-slim7x and porting-record.py check."]
 findings = [
+  "Keep the 7b8620cb and board pins. Use the run 153 graphics baseline with new producer and wireless diagnostics. See docs/yoga-154-review.md.",
   "Run #153 used NativeMetal 7b8620cb. Retain that revision and isolate the compositor, compiler and compact submit changes in board staging. See docs/yoga-153-review.md.",
   "Pin NativeMetal main 7b8620cb, key the build cache by its overlays and keep the existing boot arguments and board pins.",
   "Select the native Apple compiler for the radio archive. Keep the 90 Hz display, input, CDC and USB root arguments unchanged. Add only the UART Bluetooth child to the DTS.",
@@ -94,7 +95,7 @@ findings = [
 ]
 completion = ["Source pins resolve cleanly, porting-record check passes, and Stage 1 macOS 27.3 kernel builds in CI."]
 limits = ["Run #137 reached the external-root desktop with TLMM input. Direct panel scanout remains unverified."]
-next_action = ["Compare against #153 with unchanged boot arguments."]
+next_action = ["Check the 153 fallback, native display and unchanged hardware profile."]
 evidence = [
   { kind = "device", revision = "015debfdbed4883a439781f7a372ca2b712e6d01", command = "python3 -B tools/yoga-native-io-summary.py --snapshot kernel-boot-log.bin", reference = "docs/yoga-140-review.md", result = "#140 seq 3585. The configured 60 Hz timer and the running 90.103 Hz panel differed." },
   { kind = "host", revision = "69f5b32fd6d041d7207c3f72615fff370871de20", command = "python3 -B tests/yoga-qup0-adt.py && python3 -B tests/yoga-native-adt.py \"$core\"", reference = "docs/yoga-native-drivers.md", result = "Uncommitted worktree on this base. The converted ADT is 18156 bytes with the GIC tuple unchanged and an explicit CB4 window. Conflicting GPIO grants were rejected. Hardware: NOT RUN." },
@@ -112,6 +113,7 @@ inputs = ["Stock Lenovo ARM64 UEFI firmware with GOP 2944x1840 eDP scanout and e
 configuration = ["Boot UniXNU.efi / Payloads/DarwinBoot.efi directly from external USB ESP without modifying internal NVMe."]
 procedure = ["Build DarwinBoot.efi and verify UEFI handoff to EL1 kernel entry."]
 findings = [
+  "The service starter reuses the signed BlueTool binary and an additional owner plist. The three signed modules and the five separately supplied firmware files retain their verification steps.",
   "The fileset check now also requires the GPU flow and Wi-Fi power observers. Keep the validated radio inputs and private firmware packaging unchanged.",
   "Require the WLAN UI and BT host telemetry providers in the final fileset. The private radio inputs and trust boundary are unchanged.",
   "Require the three strong diagnostic providers and the response bridge at final link. Keep the verified WCN7850 firmware inventory and the existing USB suffix.",
@@ -155,7 +157,7 @@ findings = [
 ]
 completion = ["DarwinBoot validates kernel/ADT/trustcache and hands off at EL1 with GOP framebuffer active."]
 limits = ["Consumption confirmed on 26C5035r only."]
-next_action = ["Check addon startup, firmware mask and both platform observers."]
+next_action = ["Check addon install and protection, then host, TTY and HCI stages."]
 evidence = [
   { kind = "host", revision = "69f5b32fd6d041d7207c3f72615fff370871de20", command = "python3 -B tests/yoga-lab-profile.py && python3 -B tests/yoga-native-adt.py \"$core\"", reference = "docs/yoga-native-drivers.md", result = "Uncommitted worktree on this base. The longest suffix fits in 1006 bytes and the optional live CDC form fits in 1004. Hardware: NOT RUN." },
   { kind = "host", revision = "8be15bea0b023269c17283ef3f7cb7fca3a84f52", command = "python3 -B tests/yoga-native-link.py --self-test", reference = "docs/yoga-133-review.md", result = "Paired overlay receipt accepted only with the strong primary recheck entry and the complete driver set. Hardware: NOT RUN." },
@@ -233,6 +235,7 @@ inputs = ["UEFI GOP framebuffer for 14.5-inch 2944x1840 OLED eDP panel."]
 configuration = ["Stage 1 uses macos-verbose-text-console (vc-text=1) on DarwinBoot GOP PE_state.video; GopFramebuffer is enabled for the IOBSD transition."]
 procedure = ["Confirm vc-text=1 kernel console renders on panel during Stage 1 boot."]
 findings = [
+  "Run 154 had 6855 direct latches at 90.033 Hz with zero GOP copies. Retain the linear b3a8 pair, CB4 mappings and hardware interrupt. Observe direct writers before changing display timing.",
   "Run #153 reached 3161 direct latches, 38 repeats and no GOP copies. Keep the b3a8 planes, native IRQ and linear CB4 mappings. The donor method 22 would require a different UBWC consumer.",
   "Run #152 recorded 51125 hardware VSync interrupts, 5610 CB4 latches and 249 repeats. Keep paired b3a8, CB4 and the IRQ owner while changing the Metal producer.",
   "Run #151 had 35987 real VSync interrupts, 7493 CB4 latches, 164 repeats, no GOP copies and 111 successful AUX updates. Observe only fresh latches after an accepted WindowServer submission. Preserve the physical panel and presentation paths.",
@@ -309,7 +312,7 @@ findings = [
 ]
 completion = ["Kernel console and macOS WindowServer scanout present cleanly."]
 limits = ["The last hardware control used GOP. CB4 ownership, producer coherency, actual latch cadence, colour and power transitions remain unverified on the panel."]
-next_action = ["Compare the same controls and 90 Hz active intervals without changing scanout."]
+next_action = ["Compare the same sustained drag exercise with the 42.32 fresh latches/s activity interval."]
 evidence = [
   { kind = "device", revision = "a721996373c6dda44db4aa90b504db4034b82f9d", command = "python3 -B tools/yoga-native-io-summary.py --snapshot kernel-boot-log.bin", reference = "docs/yoga-145-review.md", result = "CRC-valid seq 3968, panic 0, 6001 CB4 latches, 9730 TLMM IRQs, no GOP copies. Backlight unchanged. Owner confirmed normal power-off and icons." },
   { kind = "device", revision = "40897545bb38ebd5b252077b2a15adf2779f5c9a", command = "python3 -B tools/yoga-native-io-summary.py --snapshot kernel-boot-log.bin", reference = "docs/yoga-144-review.md", result = "CRC-valid seq 3889, 4159 CB4 latches, no GOP copies, platform restart timeout. Mouse DMA 4, battery 13, thermal validity absent." },
@@ -369,6 +372,7 @@ inputs = ["Yoga right-side USB 1 SS2, the 26C5035r IPSW System and cryptex volum
 configuration = ["Use the right xHCI controller with 512-byte logical USB sectors, the verified System and cryptex windows, and a packed APFS Data seed held in RAM."]
 procedure = ["Build and verify the root windows, confirm the physical external USB sector ranges, and publish the System and Data devices from the native USB transport."]
 findings = [
+  "Format 4 reserves 6656 bytes per in-memory heartbeat and uses the original CRC journal and USB extents. The full-width host test uses 6380 bytes.",
   "The #154 host fixture uses 6132 bytes including full-width counters and the new observations. Keep the 6144-byte bound, intact tail, truncation recovery and existing journal extents.",
   "Retain bounded CRC slots and the transport layout. Publish two more fixed-size numeric radio groups within the existing heartbeat budget.",
   "Keep the 6144 byte heartbeat buffer, bounded output and CRC slots. Use existing volume extents and unchanged DarwinBoot arguments. No new persistence for radio or input data.",
@@ -499,17 +503,18 @@ evidence = [
 ]
 completion = ["APFS System + Data volumes mount and launchd starts."]
 limits = ["Data replay across boots is seed-specific and needs hardware validation. The auxiliary ISC is volatile and has no SEP backing."]
-next_action = ["Check CRC and record_omitted before interpreting activity windows."]
+next_action = ["Verify a new complete segment and no change to the external root mapping."]
 
 [[area]]
 id = "gpu"
 status = "planned"
 components = ["Adreno740", "AdrenoMetal", "ArmSmmu4K", "AdrenoPM4", "AdrenoFirmware", "Sm8550Platform"]
-paths = ["scripts/yoga_metal_fragment.py", "scripts/yoga_compositor.py", "scripts/yoga_render_fix.py", "scripts/yoga_submit_manifest.py", "scripts/yoga_submit_flow.py", "tests/yoga-compositor-clear.py", "tests/yoga-submit-flow*", "tests/yoga-render-fix*", "docs/yoga-153-review.md", "tests/yoga-metal-fragment.cpp", "scripts/yoga_heap_hints.py", "scripts/yoga_texture_rules.py", "scripts/yoga_sampler_lod.py", "tests/yoga-sampler-lod.py", "package/yoga-usb/YogaGpuDcvs.h", "package/yoga-usb/YogaAdrenoDcvs.inc", "tests/yoga-gpu-dcvs.cpp", "tests/yoga-metal-blit.cpp", "patches/nativemetal/**", "scripts/yoga_import_views.py", "tests/yoga-import-views.py", "tests/yoga-metal-imageblock.cpp", "tests/yoga-metal-sampler.cpp", "package/yoga-usb/YogaGpuSample.h", "package/yoga-usb/YogaAdrenoRetirement.inc", "docs/yoga-metal-handoff.md", "tests/yoga-present-race.py", "tests/yoga-present-race.cpp", "package/yoga-display/YogaProducerEpoch.h", "package/yoga-display/YogaCapture.inc", "scripts/yoga_adreno_source.py", "tests/yoga-adreno-retire.py", "package/yoga-metal/**", "tests/yoga-metal-b3a8.cpp", "scripts/yoga-retirement.patch", "tests/yoga-metal-abi.py", "tools/build-yoga-gpu-addon-ci.py", "tests/yoga-pm4-sysmem.py", "tests/yoga-metal-heap.py", "patches/xnu/yoga-mmio-guard.patch", "package/yoga-usb/YogaAdrenoRuntime.cpp", "package/yoga-usb/YogaGpuBringup.h", "package/yoga-usb/YogaCxVote.h", "package/yoga-usb/YogaPlatform.h", "package/yoga-usb/YogaAdreno.h", "package/yoga-usb/YogaUsbTransport.cpp", "scripts/build-yoga-adreno.py", "tools/fetch-yoga-gpu-fw.py", "board.toml", "package/*Adreno*"]
+paths = ["scripts/yoga_metal_fragment.py", "scripts/yoga_gpu_observers.py", "scripts/yoga_render_fix.py", "scripts/yoga_submit_manifest.py", "scripts/yoga_submit_flow.py", "tests/yoga-gpu-observers.py", "tests/yoga-submit-flow*", "tests/yoga-render-fix*", "docs/yoga-154-review.md", "docs/yoga-153-review.md", "tests/yoga-metal-fragment.cpp", "scripts/yoga_heap_hints.py", "scripts/yoga_texture_rules.py", "scripts/yoga_sampler_lod.py", "tests/yoga-sampler-lod.py", "package/yoga-usb/YogaGpuDcvs.h", "package/yoga-usb/YogaAdrenoDcvs.inc", "tests/yoga-gpu-dcvs.cpp", "tests/yoga-metal-blit.cpp", "patches/nativemetal/**", "scripts/yoga_import_views.py", "tests/yoga-import-views.py", "tests/yoga-metal-imageblock.cpp", "tests/yoga-metal-sampler.cpp", "package/yoga-usb/YogaGpuSample.h", "package/yoga-usb/YogaAdrenoRetirement.inc", "docs/yoga-metal-handoff.md", "tests/yoga-present-race.py", "tests/yoga-present-race.cpp", "package/yoga-display/YogaProducerEpoch.h", "package/yoga-display/YogaCapture.inc", "scripts/yoga_adreno_source.py", "tests/yoga-adreno-retire.py", "package/yoga-metal/**", "tests/yoga-metal-b3a8.cpp", "scripts/yoga-retirement.patch", "tests/yoga-metal-abi.py", "tools/build-yoga-gpu-addon-ci.py", "tests/yoga-pm4-sysmem.py", "tests/yoga-metal-heap.py", "patches/xnu/yoga-mmio-guard.patch", "package/yoga-usb/YogaAdrenoRuntime.cpp", "package/yoga-usb/YogaGpuBringup.h", "package/yoga-usb/YogaCxVote.h", "package/yoga-usb/YogaPlatform.h", "package/yoga-usb/YogaAdreno.h", "package/yoga-usb/YogaUsbTransport.cpp", "scripts/build-yoga-adreno.py", "tools/fetch-yoga-gpu-fw.py", "board.toml", "package/*Adreno*"]
 inputs = ["Qualcomm Adreno X1-85 (chip_id 0x43050c01, A7xx architecture)."]
 configuration = ["Target UniXNU/Adreno740 + UniXNU/AdrenoMetal (ADRENO_7XX_GEN2 lineage) with live EL1 X1E GMU/SMMU/GX bring-up."]
 procedure = ["Keep X1-85 GPUCC/SMMU-CB1/GMU/HFI/OOB GX live from EL1, hand off to Adreno740 SMMU CB0 + NativeAdrenoRing + NativeAdrenoSubmit + native_adreno_publish + AGXAccelerator (IOAccelerator), and pair with macOS 27.3 AdrenoMetal/Turnip bundle."]
 findings = [
+  "Run 154 had 8455 successful compact submissions, no recorded CP error and no WS retirement or notification markers. Remove forced SYSMEM and draw clears. Restore fixed manifests, overlap direct retirement, observe Dock submits and widen expanded half norms in yib7. Hardware: NOT RUN.",
   "Run #153 showed clean fence retirement with visible bands. Use the mode 9 single-sample route and draw clears for eligible X1-85 WindowServer passes. Overlap independent shadow retirement, share fence observations and negotiate method 21. Widen half-vector fragment distances and preserve native sqrt. The host mask model improved from 1228 errors to zero. Hardware: NOT RUN.",
   "Track NativeMetal 7b8620cb including PRs 95 and 96. Share ten gen2 emitter gates, keep A750 gen3 paths isolated, restore upstream derivative and render policy and separate imported view write tracking from CPU cache maintenance. See docs/yoga-152-review.md.",
   "Use fine fragment derivatives on X1-85 as in f884d7ea plus v59. Skip the lane XOR derivative pass on this chip. Verify inline border, mip range and premultiplied blending at pipeline publication. Keep BLIT, scanout and Apple4 policy unchanged. A real key make or wheel event can pre-vote for the first frame under the existing bin, thermal and fault caps.",
@@ -575,8 +580,9 @@ findings = [
 "Prior hardware testing confirmed X1-85 requires A7xx sysmem buffers_location and disabled FS tex prefetch."]
 completion = ["Hardware-accelerated Metal WindowServer desktop on Adreno X1-85."]
 limits = ["Independent CPU writes outside the GPU submission tracker remain unobserved. A leak check of the upstream submission fixture fails identically on both sides. Hardware timing is unknown."]
-next_action = ["Inspect gpu_flow, recovery, UI geometry and active latches using a matched scrolling test."]
+next_action = ["Verify icons, Dock, rounded edges, gpu_flow, gpu_ws, fence prefixes and sustained fresh latches."]
 evidence = [
+  { kind = "device", revision = "c54f684525acd395f8d61bd0bff926a616591040", command = "python3 -B tools/yoga-native-io-summary.py --snapshot kernel-boot-log.bin", reference = "docs/yoga-154-review.md", result = "Sequence 4304. Method 21 accepted 8455, WS accepted 6977, both fence prefixes 8464. No recovery. Owner reported missing icons and Dock." },
   { kind = "device", revision = "ba80ce4668825e2d4e143cf2af6e5fcceab9bdfa", command = "python3 -B tools/yoga-native-io-summary.py --snapshot kernel-boot-log.bin", reference = "docs/yoga-153-review.md", result = "Sequence 4229. Accepted 8089, WindowServer 3229, HW and SW fence 8098, zero recovery, peak ACK 1250 MHz. Visible artifacts reported." },
   { kind = "host", revision = "bd6880e8d0d3222206b99a670358ae469168d389", command = "CXX=clang++ python3 -B tests/yoga-pm4-sysmem.py \"$n\"", reference = "docs/yoga-143-review.md", result = "Worktree on this base. 20 blit ordering comparisons plus 28 controls passed. Hardware: NOT RUN." },
   { kind = "device", revision = "e38f3c18e72164b2341ecdbf756e70781a169754", command = "python3 -B tools/yoga-native-io-summary.py --snapshot kernel-boot-log.bin", reference = "docs/yoga-142-review.md", result = "Snapshot 3720, panic 0. WindowServer mask 4111. Search stripes persisted. Fence 7737 retired without CP error or recovery." },
@@ -793,6 +799,7 @@ inputs = ["Qualcomm WCN7850 Wi-Fi 7 (17cb:1107) and Bluetooth."]
 configuration = ["WCN7850 PCIe4 and GENI UART14 over the Yoga USB-root profile."]
 procedure = ["Bring up X1E PCIe + SMMU, then integrate Ath12kWifi and QcaBluetooth."]
 findings = [
+  "After one accepted OFF, run 154 had no ON or scan. Fix power query widths, reject empty sets, preserve explicit OFF and retry idle scans. Start the signed Bluetooth helper after H4 and observe service, XPC and TTY progress.",
   "Run #153 reached INFO with power off and no driver notification. Publish availability independently, handle cached and timed-out scans, validate power lengths and preserve explicit OFF. The Bluetooth firmware loaded but no host opened the TTY.",
   "Run #152 completed one scan with 20 BSS and loaded 1112 patch and 40 NVM segments without a TTY open. Refresh the scan cache before expiry, signal cached and live scans, return GET 11 records and coordinate first BlueTool open with H4 readiness.",
   "Run #151 had mask 31, MSI 98, zero completed scans and a latched ENODEV. Wait for STA registration, channels, applied power and a current INFO client. Require matching scan completion. Preserve explicit off. UART14 failed with EBUSY before loopback. Report the refusing condition, support QUP v3 and only cancel a stable residual receive under verified board ownership with DMA and GSI inactive.",
@@ -801,8 +808,9 @@ findings = [
   "The QCA UART clock plan is an offline arithmetic check only. No controller access, power transition or Bluetooth attachment.","Upstream UniXNU already ships Ath12kWifi and QcaBluetooth for WCN7850."]
 completion = ["Native macOS Wi-Fi 7 and Bluetooth working."]
 limits = ["Hardware association, native Bluetooth compatibility and pairing are pending."]
-next_action = ["Inspect wlan_path, wlan_ui, cached and live results after 60 seconds, then association and traffic."]
+next_action = ["Toggle Wi-Fi, check a second scan and network traffic. Check BlueTool startup, TTY, HCI and pairing."]
 evidence = [
+  { kind = "device", revision = "c54f684525acd395f8d61bd0bff926a616591040", command = "python3 -B tools/yoga-native-io-summary.py --snapshot kernel-boot-log.bin", reference = "docs/yoga-154-review.md", result = "Sequence 4304. One accepted OFF, zero ON, 38 capability reads, zero scan requests. Bluetooth loaded firmware, TTY opens 0." },
   { kind = "device", revision = "ba80ce4668825e2d4e143cf2af6e5fcceab9bdfa", command = "python3 -B tools/yoga-native-io-summary.py --snapshot kernel-boot-log.bin", reference = "docs/yoga-153-review.md", result = "Sequence 4229. Flags 7 to 2 to 10. INFO OK while powered off, 208 ioctls, no scan sets or GET 11 records. Bluetooth stage 9, zero TTY opens." },
 ]
 
@@ -890,6 +898,7 @@ inputs = ["GOP vc-text=1 framebuffer console and USB CDC serial logging."]
 configuration = ["Add vc-text=1 when on-screen kernel text and serial mirroring are needed."]
 procedure = ["Capture early DarwinBoot and XNU console output on screen and serial."]
 findings = [
+  "Expose direct retirement counts, caller wait times, geometry sampler axes, Dock Metal activity, wireless power requests and Bluetooth launch progress. Preserve older format size checks.",
   "Expose method 21 counters, five WindowServer path markers and Apple80211 power, capability and scan observations. No names, addresses or key material are included.",
   "Add numeric wlan_ui and bt_host and a deduplicated AIR in-flight clone marker. No network identities or raw user input are logged.",
   "Track wlan_ctl, bt_uart, ykb_work and ui_us without input values or network identities. Use WindowServer milestones 27 through 31 for published pipeline state only. An adjacent submission and latch do not identify the content of a frame.",
@@ -982,8 +991,9 @@ findings = [
 ]
 completion = ["Early boot logs captured cleanly for every stage."]
 limits = ["XNU USB persistence depends on the controller and the external log extent becoming available. The writer preserves the first and last MiB if the log exceeds 2 MiB. CDC preserves console output from before enumeration once the native poller starts; failures before that startup point cannot be transmitted by the poller."]
-next_action = ["Check signal ordering on the last active samples before shutdown."]
+next_action = ["Confirm gpu_ws sample bits, wlan_link and bt_host in the last active sample."]
 evidence = [
+  { kind = "device", revision = "c54f684525acd395f8d61bd0bff926a616591040", command = "python3 -B tools/yoga-native-io-summary.py --snapshot kernel-boot-log.bin", reference = "docs/yoga-154-review.md", result = "Sequence 4304, panic 0. 74 samples, 27316 display interrupts and 6855 direct latches. No XR10 copies." },
   { kind = "device", revision = "ba80ce4668825e2d4e143cf2af6e5fcceab9bdfa", command = "python3 -B tools/yoga-native-io-summary.py --snapshot kernel-boot-log.bin", reference = "docs/yoga-153-review.md", result = "Sequence 4229, panic 0, 65 heartbeats, 55 CB4 intervals and zero XR10 copies. No final power-off receipt." },
   { kind = "device", revision = "a721996373c6dda44db4aa90b504db4034b82f9d", command = "python3 -B tools/yoga-native-io-summary.py --snapshot kernel-boot-log.bin", reference = "docs/yoga-145-review.md", result = "CRC-valid seq 3968, panic 0, 6001 CB4 latches, 9730 TLMM IRQs, no GOP copies. Backlight unchanged. Owner confirmed normal power-off and icons." },
   { kind = "device", revision = "40897545bb38ebd5b252077b2a15adf2779f5c9a", command = "python3 -B tools/yoga-native-io-summary.py --snapshot kernel-boot-log.bin", reference = "docs/yoga-144-review.md", result = "CRC-valid seq 3889, 4159 CB4 latches, no GOP copies, platform restart timeout. Mouse DMA 4, battery 13, thermal validity absent." },
@@ -1042,6 +1052,7 @@ inputs = ["UniXNU Format 2 packaging and macos-26 GitHub Actions CI."]
 configuration = ["stage1-kernel.yml validates the porting record, signs and validates the pinned IPSW windows, prelinks the native EL1 4 KiB kernel, and packages it with the EFI loaders, verified policy bundle and Data seed."]
 procedure = ["Run stage1-kernel.yml and porting-record.yml on every push to main."]
 findings = [
+  "Require both new telemetry providers in the production link. Validate signed wireless helpers and the additional launcher plist. Keep method 21 isolated to an offline fixture.",
   "Use the yib6 disk and seed namespace. Check all radio and GPU observers at link and package time. No changes to the system image or boot contract.",
   "Pin the new source and yib5 cache namespace, verify both radio status providers and retain separate local firmware injection.",
   "Switch both disk and seed AIR lookups to yib4. Exercise source reapplication and the signed radio helper path. Keep boot arguments unchanged.",
@@ -1135,7 +1146,7 @@ findings = [
 ]
 completion = ["CI produces verified DTB, DarwinBoot.efi, and macOS 27.3 kernelcache."]
 limits = ["A driver-only receipt cannot be deployed. A separate paired build must match the reviewed driver source, system image, kernel and plugin contracts."]
-next_action = ["Verify the artifact and keep #153 as the only menu fallback."]
+next_action = ["Retain the verified run 153 menu fallback and confirm the yib7 addon."]
 evidence = [
   { kind = "host", revision = "015debfdbed4883a439781f7a372ca2b712e6d01", command = "python3 -B tests/yoga-dpu-timing.py \"$G\" \"$U\" --qemu --link", reference = "docs/yoga-140-review.md", result = "Uncommitted on this base. Paired timer callback, refresh attributes and strong hook passed host checks and standalone arm64e Mach-O strict link with stubs. Hardware: NOT RUN." },
   { kind = "host", revision = "69f5b32fd6d041d7207c3f72615fff370871de20", command = "python3 -B tests/yoga-stock-pointer-workflow.py && python3 -B tests/yoga-native-link.py --self-test", reference = "docs/yoga-native-drivers.md", result = "Uncommitted worktree on this base. Passed 7680 workflow combinations and 29 negative link fixtures. No Actions run or ESP was created. Hardware: NOT RUN." },

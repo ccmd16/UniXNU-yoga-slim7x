@@ -119,8 +119,6 @@ static void testAir() {
     assert(seen==(want|(1u<<25)|(1u<<31)));
     puts("PASS WindowServer AIR cache results and single-flight clone marker");
 }
-static bool directSeen=false;
-static bool nm_pm4_x185_direct_pass_seen(){return directSeen;}
 static bool aliasSeen=false, lodSeen=false;
 static bool yoga_pm4_heap_alias_seen(){return aliasSeen;}
 static bool yoga_deferred_lod_seen(){return lodSeen;}
@@ -153,14 +151,7 @@ static void testPassReport() {
     passReport({});
     passReport({});
     assert(seen==(prior|(1u<<20)|(1u<<21)|(1u<<23)|(1u<<24)));
-    const uint64_t low=seen;
-    directSeen=true;
-    passReport({},"other");
-    assert(seen==low);
-    passReport({});
-    passReport({});
-    assert(seen==(low|(1ULL<<34)));
-    puts("PASS WindowServer PM4 markers 21/22/24/25/35, ignores demotions and duplicate observations");
+    puts("PASS WindowServer PM4 markers 21/22/24/25, ignores demotions and duplicate observations");
 }
 static bool nm_v2_is_window_server_proc(){return ws;}
 static void dispatch(unsigned llx,unsigned lly,bool rewritten,const char *name) {

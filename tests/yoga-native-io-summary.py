@@ -414,3 +414,17 @@ with TemporaryDirectory() as tmp:
     source.write_bytes(decoded)
     assert run("--decoded", source) == run(stdin=decoded)
 print("PASS native IO evidence, edge balance, TLMM IRQ, CB4/VIG, timing/flip/GOP, resets, redaction and CRC")
+
+# Format 4 extends the bounded line without accepting older truncated records.
+for fmt,limit in ((2,5118),(3,6142),(4,6654)):
+    prefix=beat(60,f"fmt={fmt} gpu_plugin=1/1/1 filler=")[:-1]
+    assert summary(prefix.ljust(limit-1,b"x")+b"\n")["tick"]==60
+    assert summary(prefix.ljust(limit,b"x")+b"\n")["tick"] is None
+    assert summary(prefix.ljust(limit-1,b"x"))["tick"] is None
+probe=summary(beat(60,"fmt=4 gpu_ws=41/0/63/22/19/17/9/80/1200/15/11/0/0 "
+                      "wlan=5/0/31/128/4/0/0/0/3/96 wlan_link=1/2/0/1/7/16783361/16780289/513"))
+assert probe["adreno"]["compositor"]["blocked_commits"]==9
+assert probe["adreno"]["compositor"]["independent_notified"]==17
+link=probe["wifi"]["link"]
+assert link["reported_on"] and link["via_client"] and link["get_last_length"]==24
+assert link["set_last_length"]==12 and link["power_events"]==2

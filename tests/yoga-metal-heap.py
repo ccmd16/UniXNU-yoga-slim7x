@@ -119,6 +119,8 @@ def exercise_fragment(root, patched):
     emit('decode', lower, 'si.address_s = static_cast<uint32_t>', '                si.raw_state[0]')
     emit('inline-map', patched, 'static uint32_t nm_v2_map_air_inline_addr(', 'static BOOL nm_v2_map_mtl_fc_type')
     emit('inline-params', patched, 'sp.min_filter = is.min_filter', '            NMV2InlineSamplerSlot &outSlot')
+    assert patched.count('if (sp.mip_filter == NM_A740_MIP_NONE) sp.lod_min_clamp = 0.0f;')==3
+    emit('axes', patched, 'if (drawTail && _pipeline->_yogaGeometry', '\n    }\n    if (emittedFbBarrier) {')
     emit('blend-map', patched, 'static inline uint32_t nm_v2_map_blend_factor(', 'static inline uint32_t nm_v2_map_vertex_format')
     emit('blend-params', patched, 'ms.blend_enable = (!synthesizedEmptyDepthFs', '        uint32_t regid = fsFn')
     emit('rb-map', rb, 'enum adreno_rb_blend_factor map_blend_factor(', 'enum adreno_stencil_op map_stencil_op(')
@@ -180,7 +182,7 @@ def exercise_imageblock(root, patched, upstream):
         (root/(name+'-txf.inc')).write_text(text[begin:end])
     first = ir.index('static bool yoga_keep_txf_add(')
     (root/'txf.inc').write_text(ir[first:ir.index('\n}',first)+2])
-    assert 'sRev + "-yib6"' in (root/air/'air_to_nir_cabi.cpp').read_text()
+    assert 'sRev + "-yib7"' in (root/air/'air_to_nir_cabi.cpp').read_text()
     assert 'put_lstr(buf, nm_air_compiler_revision());' in (source/air/'air_cache.cpp').read_text()
     assert 'fn->_shaderFlags |= 1u << 9;' in patched
     assert 'dpWords[5] = (uint32_t)nonUniformThreads.height;' in patched
@@ -244,6 +246,8 @@ def check_patches(root):
     patch(root)
     patched = (root/objc).read_text()
     assert 'yoga_pm4_blit_published' not in patched and 'yoga_ws_once(self->_acceleratorPort, 23u)' not in patched
+    assert 'yogaClearPipeline' not in patched and 'nm_pm4_enable_x185_compositor' not in patched
+    assert 'used_compositor_route' not in (root/'cpp/pm4-a740/src/emitter.cpp').read_text()
     assert "nm_air_shader_clone(&inFlight->result, &compiled)" in patched
     assert "yogaCloned = (ast == NM_AIR_OK);" in patched
     assert "yoga_ws_once(port, yogaCloned ? 32u : 16u);" in patched
@@ -261,9 +265,9 @@ def check_patches(root):
     assert (root/objc).read_text() == patched
     assert (root/'cpp/air-to-nir/src/ir3_pipeline.cpp').read_bytes() == compiler
     assert cabi.read_bytes() == revision
-    # An incremental build cannot use a pre-#154 compiler key.
-    for old in (b'-yib1', b'-yib2', b'-yib3', b'-yib4', b'-yib5'):
-        cabi.write_bytes(revision.replace(b'-yib6', old))
+    # An incremental build cannot use a pre-#155 compiler key.
+    for old in (b'-yib1', b'-yib2', b'-yib3', b'-yib4', b'-yib5', b'-yib6'):
+        cabi.write_bytes(revision.replace(b'-yib7', old))
         patch(root)
         assert (root/objc).read_text() == patched and cabi.read_bytes() == revision
         assert all(p.read_bytes() == data for p, data in lowering.items())

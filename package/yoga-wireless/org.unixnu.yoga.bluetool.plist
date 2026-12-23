@@ -6,12 +6,16 @@
     <string>org.unixnu.yoga.bluetool</string>
     <key>ProgramArguments</key>
     <array>
-        <string>/usr/local/libexec/yoga-bluetool</string>
+        <string>/private/var/ngpu/Wireless/BlueTool</string>
+        <string>--start</string>
     </array>
-    <key>MachServices</key>
-    <dict>
-        <key>com.apple.BlueTool</key>
-        <true/>
-    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>UserName</key>
+    <string>root</string>
+    <key>ProcessType</key>
+    <string>Background</string>
+    <key>Umask</key>
+    <integer>63</integer>
 </dict>
 </plist>

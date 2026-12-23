@@ -41,6 +41,7 @@ def generate(root, output):
     parts = [
         take((1, 21)), "// (native-wifi/X1EApple80211.cpp).\n",
         take((56, 58), (69, 79), (83, 85)), "}\n", take((97, 99)),
+        'extern "C" void yoga_wifi_power_reject(bool, uint32_t, int, bool);\n',
         # IOUserClient with both bounded request formats and admin-only SET.
         take((130, 137), (147, 147), (151, 157), (303, 304), (306, 308),
              (316, 376)), take((391, 391))[4:], take((408, 441)),
@@ -50,8 +51,11 @@ def generate(root, output):
         # process. Check SET privilege on the ioctl path as on the user client.
         take((462, 465), (468, 475)),
         """            if (cmd == X1E_SIOCSA80211 &&
-                IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeAdministrator) != kIOReturnSuccess)
+                IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeAdministrator) != kIOReturnSuccess) {
+                const auto *rq = static_cast<const x1e_apple80211req_wire *>(arg1);
+                if (rq->req_type == 19) yoga_wifi_power_reject(false, rq->req_len, EPERM, true);
                 return EPERM;
+            }
 """,
         take((509, 514)), "        if (!handler) return kIOReturnBadArgument;\n",
         # IOTimeSync needs en0 before the radio is ready. Advertise a
@@ -102,8 +106,20 @@ def generate(root, output):
         ("if ((set || code == X1E_SIOCGA80211) && length <= dataMax && sent <= dataMax) {",
          """int32_t type;
             memcpy(&type, input + requestAt + 16, sizeof type);
-            const bool shortPower = set && type == 19 && sent < 3 * sizeof(uint32_t);
-            if (!shortPower && (set || code == X1E_SIOCGA80211) && length <= dataMax && sent <= dataMax) {"""),
+            const bool setPower = set && type == 19;
+            // The descriptor and the SET input can have different sizes.
+            // Deliver the actual radio record only, never its zero padding.
+            if (setPower && (sent < 12 || length < 12 || sent > dataMax || length > dataMax)) {
+                yoga_wifi_power_reject(true, sent, EINVAL, false);
+            } else if ((set || code == X1E_SIOCGA80211) && length <= dataMax && sent <= dataMax) {
+                if (setPower) {
+                    if (length > sent) length = sent;
+                    memcpy(input + requestAt + 24, &length, sizeof length);
+                    if (!fAdministrator) yoga_wifi_power_reject(true, sent, EPERM, true);
+                } else if (!set && type == 19 && length > room) {
+                    length = room;
+                    memcpy(input + requestAt + 24, &length, sizeof length);
+                }"""),
         ("bool on = up != nullptr;", """if (up && self->fAddressPending)
         gatedAddress(self, self->fPendingAddress.bytes, nullptr, nullptr, nullptr);
     bool on = up != nullptr && self->fEnabled && !self->fAddressPending;"""),

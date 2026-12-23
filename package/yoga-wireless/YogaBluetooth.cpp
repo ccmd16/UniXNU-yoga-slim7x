@@ -431,6 +431,7 @@ extern "C" void yoga_bt_read_state(struct yoga_bt_state *state)
     if (state->error) return;
     if (!ready) { state->error = EAGAIN; return; }
     if (failed()) { state->error = EIO; return; }
+    state->tty_open = x1e_bt_tty_is_open() ? 1u : 0u;
     state->manufacturer = info.manufacturer;
     strlcpy(state->firmware, info.build_info[0] ? info.build_info : "hmtbtfw20.tlv",
             sizeof(state->firmware));

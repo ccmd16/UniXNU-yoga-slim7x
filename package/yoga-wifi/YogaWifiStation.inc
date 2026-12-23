@@ -23,11 +23,21 @@ void stationPublish(unsigned index, uint32_t value) {
 
 void resetDiscovery() {
     if (!gControlClient) return;
-    gControlClient->scanGeneration = 0;
+    gControlClient->scanGeneration = gControlClient->scanDeadline = 0;
     gControlClient->expires = 0;
     gControlClient->completed = false;
     gControlClient->probes = 0;
     gControlClient->nextProbe = 0;
+}
+
+// nw_wifi_power() only queues a request. Submit a real ON at the API
+// boundary when possible so the next nw_wifi_step() can apply it. A pending
+// teardown must drain first. GET 19 only reports the confirmed state.
+void queueEnable(uint64_t now) {
+    nw_wifi_power(1);
+    enableQueued = true;
+    ++powerRequests;
+    nextEnable = now + (1000u << enableTries++);
 }
 
 void stationPower(bool on) {
@@ -43,6 +53,9 @@ void stationPower(bool on) {
         if (!on) {
             __atomic_store_n(&powerApplied, false, __ATOMIC_RELEASE);
             nw_wifi_power(0); // cancels pending UI work too
+        } else if ((__atomic_load_n(&stationDetail[0], __ATOMIC_ACQUIRE) & 2u) &&
+                   !nw_wifi_teardown_pending()) {
+            queueEnable(pNowMs());
         }
     }
     IOLockUnlock(gControlLock);
@@ -74,7 +87,10 @@ int ctlSend(void *, uint64_t session, const void *bytes, size_t length) {
             shift = 8;
             break;
         case NW_CONTROL_SCAN_STARTED:
-            if (powerApplied && !h.status) c->scanGeneration = h.generation;
+            if (powerApplied && !h.status && h.generation) {
+                c->scanGeneration = h.generation;
+                c->scanDeadline = 0;
+            }
             break;
         case NW_CONTROL_JOIN_REQUEST:
         case NW_CONTROL_DISCONNECT_REQUEST:
@@ -119,14 +135,22 @@ void stationStep(uint64_t now, nw_wifi_status &st) {
         nextEnable = now + 1000;
     }
     if (primary && powerWanted && !applied && !pending && now >= nextEnable && enableTries < 6) {
-        nw_wifi_power(1);
-        enableQueued = pending = true;
+        queueEnable(now);
+        pending = true;
         wifiWake();
-        ++powerRequests;
-        nextEnable = now + (1000u << enableTries++);
     }
     auto *c = gControlClient;
     bool ready = c && c->info && applied;
+    // A failed/cancelled scan may supply only an Ath12k acknowledgement.
+    // Allow time for a late SCAN_DONE (normal six-GHz sweep >12s), but
+    // never let a missing completion permanently suppress further probes.
+    if (ready && c->scanGeneration) {
+        if (!c->scanDeadline) c->scanDeadline = now + 40000;
+        if (now >= c->scanDeadline && st.state == NW_STA_IDLE) {
+            c->scanGeneration = 0;
+            scanAck = true;
+        }
+    }
     const bool completed = ready && c->completed;
     const bool ack = scanAck;
     scanAck = false;
@@ -175,8 +199,10 @@ void stationStep(uint64_t now, nw_wifi_status &st) {
     publish(8, (c ? 1u : 0u) | (__atomic_load_n(&gMsiAttached, __ATOMIC_ACQUIRE) ? 2u : 0u));
     publish(0, ready && st.state == NW_STA_UP ? 7u : scanned ? 6u : 5u);
     IOLockUnlock(gControlLock);
-    if (wasOn != applied && gEthAttached) x1e_a80211_power_changed();
     if (first || newOwner) x1e_a80211_driver_available();
+    // Listeners which came up after initial OFF also need the actual
+    // radio state. Announce once per INFO owner, never synthesize ON.
+    if ((wasOn != applied || newOwner) && gEthAttached) x1e_a80211_power_changed();
     if (completed) x1e_a80211_scan_done();
     else if (ack) yoga_wifi_scan_ack();
 }

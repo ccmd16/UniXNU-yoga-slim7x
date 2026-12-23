@@ -21,10 +21,41 @@ static bool nm_v2_query_vm_object_identity(uint64_t base,uint64_t extent,uint64_
 
 int main() {
     using namespace nm_surface;
+    // 1x b3a8 without any MTLSharedEvent or CPU shadow qualifies. Fail
+    // closed on every independent reason to retain the fallback.
+    for (int bits=0; bits<1024; ++bits)
+        assert(direct_tail(bits&1,bits&2,bits&4,bits&8,bits&16,bits&32,bits&64,
+                           bits&128,bits&256,bits&512)==(bits==7));
+    for (int bits=0; bits<512; ++bits)
+        assert(submit_only(bits&1,bits&2,bits&4,bits&8,bits&16,bits&32,
+                           bits&64,bits&128,bits&256)==(bits==3));
+    Stats samples;
+    uint32_t snapshots=0, latest[LaneCount]={};
+    auto emit=[&](unsigned lane,uint32_t value) {
+        if(!lane)++snapshots;
+        latest[lane]=value;
+    };
+    if(samples.due()) samples.read(emit);
+    assert(snapshots==1 && latest[Candidates]==0);
+    for(int k=1;k<128;k++){
+        samples.count(Candidates);
+        if(k%2) samples.count(AsyncDirect);
+        if(k%4==1) samples.count(Notifications);
+        if(k<=2) samples.wait_us(k*250);
+        if(samples.due()) samples.read(emit);
+    }
+    assert(snapshots==3 && latest[Candidates]==127 && latest[AsyncDirect]==64);
+    assert(latest[Notifications]==32 && latest[Waits]==2 && latest[WaitUs]==750 && latest[PeakUs]==500);
     // A whole-surface dependency includes the alpha plane and CPU aliases.
     NMV2PhysRange r{10,1,0,0x2000,4096,4096,101,4096};
     Pending p;
+    assert(!p.drain_notification(true,false,false));
+    assert(!p.drain_notification(false,true,true));
+    assert(p.drain_notification(false,true,false));
     p.add(r,8192);
+    assert(p.drain_notification(false,true,true));
+    assert(p.drain_notification(true,false,false));
+    assert(!p.drain_notification(false,false,true));
     assert(p.intersects(r));
     r.relOffset=0;
     assert(p.intersects(r));
