@@ -41,6 +41,8 @@ def exercise_planes(root, patched, upstream):
     # Exercise upstream's actual XR10 predicates against both Yoga planes.
     # Only the SDK enum names and the platform macro are needed for this test.
     assert patched.count('if (xr10Panel) return nil;') == 1
+    assert patched.count('- (BOOL)supportsBGR10A2 { return YES; }') == 1
+    assert patched.count('mrt0Fmt == NM_FMT_BGR10A2_UNORM &&') == 1
     assert patched.count('- (BOOL)supportsExtendedXR10Formats { return NO; }') == 1
     assert 'nm_v2_xr10::private2D(desc.storageMode, desc.textureType)' in patched
     (root/'Metal').mkdir()
@@ -120,7 +122,7 @@ def exercise_fragment(root, patched):
     emit('inline-map', patched, 'static uint32_t nm_v2_map_air_inline_addr(', 'static BOOL nm_v2_map_mtl_fc_type')
     emit('inline-params', patched, 'sp.min_filter = is.min_filter', '            NMV2InlineSamplerSlot &outSlot')
     assert patched.count('if (sp.mip_filter == NM_A740_MIP_NONE) sp.lod_min_clamp = 0.0f;')==3
-    emit('axes', patched, 'if (drawTail && _pipeline->_yogaGeometry', '\n    }\n    if (emittedFbBarrier) {')
+    emit('axes', patched, 'if (drawTail && _pipeline->_yogaBgrTarget', '\n    }\n    if (emittedFbBarrier) {')
     emit('blend-map', patched, 'static inline uint32_t nm_v2_map_blend_factor(', 'static inline uint32_t nm_v2_map_vertex_format')
     emit('blend-params', patched, 'ms.blend_enable = (!synthesizedEmptyDepthFs', '        uint32_t regid = fsFn')
     emit('rb-map', rb, 'enum adreno_rb_blend_factor map_blend_factor(', 'enum adreno_stencil_op map_stencil_op(')
@@ -182,7 +184,11 @@ def exercise_imageblock(root, patched, upstream):
         (root/(name+'-txf.inc')).write_text(text[begin:end])
     first = ir.index('static bool yoga_keep_txf_add(')
     (root/'txf.inc').write_text(ir[first:ir.index('\n}',first)+2])
-    assert 'sRev + "-yib7"' in (root/air/'air_to_nir_cabi.cpp').read_text()
+    assert 'widen_half_vector_norm' not in ir and 'native_frag_sqrt' not in ir
+    assert 'NM_AIR_REFL_YOGA_FS_NORM' not in patched
+    for var in ('nir', 'fb_nir'):
+        assert sum(line.strip() == f'fold_sqrt_with_rsq({var});' for line in ir.splitlines()) == 1
+    assert 'sRev + "-yib8"' in (root/air/'air_to_nir_cabi.cpp').read_text()
     assert 'put_lstr(buf, nm_air_compiler_revision());' in (source/air/'air_cache.cpp').read_text()
     assert 'fn->_shaderFlags |= 1u << 9;' in patched
     assert 'dpWords[5] = (uint32_t)nonUniformThreads.height;' in patched
@@ -265,9 +271,9 @@ def check_patches(root):
     assert (root/objc).read_text() == patched
     assert (root/'cpp/air-to-nir/src/ir3_pipeline.cpp').read_bytes() == compiler
     assert cabi.read_bytes() == revision
-    # An incremental build cannot use a pre-#155 compiler key.
-    for old in (b'-yib1', b'-yib2', b'-yib3', b'-yib4', b'-yib5', b'-yib6'):
-        cabi.write_bytes(revision.replace(b'-yib7', old))
+    # An incremental build cannot use a pre-#156 compiler key.
+    for old in (b'-yib1', b'-yib2', b'-yib3', b'-yib4', b'-yib5', b'-yib6', b'-yib7'):
+        cabi.write_bytes(revision.replace(b'-yib8', old))
         patch(root)
         assert (root/objc).read_text() == patched and cabi.read_bytes() == revision
         assert all(p.read_bytes() == data for p, data in lowering.items())
@@ -480,7 +486,7 @@ fn yoga_device_and_xr_compat() {
     assert_eq!(info.chip_id, 0x43050c01);
     assert!(!native_metal_schema::is_supported_adreno_chip(0));
     assert_eq!(nm_v2_map_mtl_pixel_format(0), PixelFormat::None as u16);
-    for fmt in [550, 551] {
+    for fmt in [94, 550, 551] {
         assert_eq!(nm_v2_map_mtl_pixel_format(fmt), PixelFormat::Bgr10A2Unorm as u16);
         assert_eq!(nm_v2_required_linear_bytes_per_row(nm_v2_map_mtl_pixel_format(fmt), 2944), 11776);
     }

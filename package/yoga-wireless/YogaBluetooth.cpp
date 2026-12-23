@@ -227,6 +227,8 @@ bool publish()
     auto *dt = IORegistryEntry::fromPath("/arm-io/bluetooth", gIODTPlane);
     if (dt) {
         dt->setProperty("local-mac-address", address, sizeof(address));
+        dt->setProperty("transport-encoding", &encoding, sizeof(encoding));
+        dt->setProperty("transport-speed", &baud, sizeof(baud));
         dt->release();
     }
     radio = service;

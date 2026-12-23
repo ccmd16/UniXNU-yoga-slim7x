@@ -59,7 +59,7 @@ SIZES = {
     "ykb_recheck": (16, 16, 16, 8, 8), "ykb_cancel_stage": (16,)*3, "ykb_tail": (16,),
     "ykb_arm": (8, 8, 16, 16, 16),
     "ykb_lat": (16,)*4, "fb_blin": (32,)*6, "gpu_opp": (32,)*11,
-    "wlan_link": (32,)*8, "gpu_ws": (32,)*13,
+    "wlan_link": (32,)*8, "gpu_ws": (32,)*13, "wlan_access": (32,)*4,
     "wlan_ui": (32,)*8, "wlan_path": (32,)*4, "gpu_flow": (32,)*7, "bt_host": (32,)*8,
     "ykb_work": (32,)*8, "ui_us": (32,)*12, "wlan_ctl": (32,)*5, "bt_uart": (32,)*5,
     "cpu_opp": (32,)*10, "wlan": (32,)*10, "bt": (32,)*6,
@@ -417,6 +417,15 @@ def gpu(row):
         ws["geometry"]=[name for i,name in enumerate(("split_norm_pipeline norm_draw edge_s_border_t "
             "border_s_edge_t transparent_both edge_both nontransparent_border").split(),6)
             if ws["sample_mask"]&(1<<i)]
+        ws["routes"]=[name for i,name in enumerate(("capture_wait drawable_b3a8 present segments "
+            "deferred_ubo event_wait shadow coalesced overlap_wait async_shadow async_after_wait "
+            "inline_submit bgr10a2_draw").split(),13) if ws["sample_mask"]&(1<<i)]
+        # #155 used bit 6 for expanded norms and recorded the axes on
+        # those draws. #156 removed norm rewriting and scopes axes to MRT0.
+        if "wlan_access" in row or ws["sample_mask"]>>13:
+            ws["fs_round_away"]=bool(ws["sample_mask"]&(1<<6))
+            ws["bgr10a2_samplers"]=[v for v in ws.pop("geometry")
+                                    if v not in ("split_norm_pipeline","norm_draw")]
     return dict(registration=reg, addon=addon, plugin=plugin, hardware=hardware, fences=fences, tm=tm,
                 ack_ms=named(row.get("gpu_opp"),"300 390 550 687 744 800 925 1000 1100 1175 1250"),
                 compositor=ws,
@@ -650,6 +659,8 @@ def platform_state(row):
             ctl[name]=value-1 if value else None
         ctl["queue_errno"]=ctl["status"]>>24
         wifi["station"]=ctl
+    if wifi and "wlan_access" in row:
+        wifi["access"]=named(row["wlan_access"],"client_opens admin_opens early_opens scan_denied")
     if wifi and "wlan_link" in row:
         link=named(row["wlan_link"], "bsd_set19 client_set19 denied invalid get19_reads get_last set_last power_event")
         for key in ("get_last","set_last","power_event"):
@@ -680,7 +691,8 @@ def platform_state(row):
         for word,label,names in [
             ("flags","observed","registered bootstrap boot init unsupported ready open_attempt open close "
              "ioctl read write hci_command hci_event vendor_refused "
-             "launcher h4_ready tool_kicked tool_failed listener xpc_peer daemon_kicked daemon_failed tty_present"),
+             "launcher h4_ready tool_kicked tool_failed listener xpc_peer daemon_kicked daemon_failed tty_present "
+             "stock_released release_failed stock_restored restore_failed listener_error listener_timeout invalid_job"),
             ("progress","discovery","inquiry le_scan inquiry_result le_report connect connected pairing "
              "authenticated encrypted ssp_complete")]:
             host[label]=[name for i,name in enumerate(names.split()) if host[word]&(1<<i)]

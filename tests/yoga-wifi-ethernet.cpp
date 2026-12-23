@@ -52,15 +52,23 @@ int ifnet_set_lladdr(ifnet_t,const uint8_t *m,size_t n){assert(n==6);memcpy(mac,
 struct OSObject {virtual ~OSObject()=default;void release(){delete this;}};
 struct IOService:OSObject {
     bool builtin=false,registered=false;
-    std::string role;
+    std::string role, grants;
     bool setProperty(const char *k,bool b){if(!strcmp(k,"IOBuiltin")) builtin=b;return true;}
-    bool setProperty(const char *k,const char *s){if(!strcmp(k,"IO80211InterfaceRole")) role=s;return true;}
+    bool setProperty(const char *k,const char *s){
+        if(!strcmp(k,"IO80211InterfaceRole")) role=s;
+        if(!strcmp(k,"NativeSandboxGrantProcess")) grants=s;
+        return true;
+    }
     bool setProperty(const char *,void *,int){return true;}
     bool attach(IOService *){return true;}
     void detach(IOService *){}
     virtual bool start(IOService *){return true;}
     virtual void stop(IOService *){}
-    void registerService(){assert(builtin && role=="Infrastructure");registered=true;}
+    void registerService(){
+        assert(builtin && role=="Infrastructure");
+        assert(grants=="airportd,wifivelocityd,ControlCenter,SystemUIServer,WiFiAgent,System Settings,configd");
+        registered=true;
+    }
 };
 struct OSDictionary:OSObject {static auto withCapacity(int){return new OSDictionary;}};
 struct IONetworkMedium:OSObject {
@@ -148,7 +156,9 @@ int main(){
     IOEthernetAddress a{};
     assert(!net.getHardwareAddress(&a) && a.bytes[0]==2);
     IOUserClient *client=nullptr;
-    assert(net.iface->newUserClient(nullptr,nullptr,0,&client)==kIOReturnNotReady && !client);
+    assert(net.grants.empty());
+    assert(net.iface->newUserClient(nullptr,nullptr,1,&client)==kIOReturnUnsupported && !client);
+    assert(!net.iface->newUserClient(nullptr,nullptr,0,&client) && client);
     IOExternalMethodArguments early{};
     std::vector<uint8_t> raw(0x3c30);
     uint32_t cmd=X1E_SIOCGA80211, word=4, result=0;
@@ -156,6 +166,9 @@ int main(){
     early.structureInput=raw.data();early.structureInputSize=raw.size();
     early.structureOutput=&result;early.structureOutputSize=4;
     auto query=[&](){return client->externalMethod(0,&early,nullptr,nullptr,nullptr);};
+    assert(query()==kIOReturnNotReady);
+    assert(!client->externalMethod(1,&early,nullptr,nullptr,nullptr) && result==1);
+    early.structureOutputSize=4;
     assert(net.iface->performCommand(&net,cmd,nullptr,&result)==ENXIO);
     net.outputPacket(new Packet,nullptr);assert(freed==1);
     OSSymbol fn;
@@ -187,7 +200,7 @@ int main(){
         assert(n==4);memset(p,42,4);return 0;
     };
     assert(!attach() && !net.link);
-    assert(!net.iface->newUserClient(nullptr,nullptr,0,&client));
+    // Same client after DRIVER_AVAILABLE, no close/reopen required.
     assert(!query() && result==0x2a2a2a2au);
     cmd=X1E_SIOCSA80211;memcpy(raw.data(),&cmd,4);
     assert(query()==kIOReturnNotPrivileged);
@@ -207,6 +220,8 @@ int main(){
     x1e_apple80211req_wire blocked{};
     blocked.req_type=19; blocked.req_len=24;
     assert(net.iface->performCommand(&net,X1E_SIOCSA80211,nullptr,&blocked)==EPERM && ioctlDenied==1);
+    blocked.req_type=10;
+    assert(net.iface->performCommand(&net,X1E_SIOCSA80211,nullptr,&blocked)==EPERM);
     for(bool privileged:{false,true}){
         admin=privileged;
         assert(!net.iface->newUserClient(nullptr,nullptr,0,&client));
@@ -234,6 +249,11 @@ int main(){
             memcpy(input.data()+n-24,&type,4);memcpy(input.data()+n-16,&len,4);
             code=X1E_SIOCSA80211;memcpy(input.data(),&code,4);
             assert(call(6)==(admin?kIOReturnSuccess:kIOReturnNotPrivileged));
+            if(!admin) {
+                type=86;
+                memcpy(input.data()+n-24,&type,4);
+                assert(call(6)==kIOReturnNotPrivileged);
+            }
             type=19;len=24;
             memcpy(input.data()+n-24,&type,4);memcpy(input.data()+n-16,&len,4);
             memcpy(input.data()+4,&written,4);
@@ -251,6 +271,9 @@ int main(){
         client->clientClose();client->release();
     }
     assert(badPower==4 && readPower==4 && refused==2 && powerWritten==2);
+    uint32_t counts[4];
+    yoga_wifi_access(counts);
+    assert(counts[0]==3 && counts[1]==1 && counts[2]==1 && counts[3]==3);
     ops.link(0);assert(!net.link);
     net.stop(nullptr);assert(!gEth && !gWifiOutput);
     std::puts("PASS en0 boot identity, attach, deferred MAC, link, TX/RX, Apple80211 GET/SET and cleanup");

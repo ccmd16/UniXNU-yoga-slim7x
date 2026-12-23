@@ -33,6 +33,7 @@ def main():
     for dep in ("framework", "snapintosh", "sql_display", "gop", "metal"):
         cli.add_argument(dep, type=Path)
     cli.add_argument("--layout-git", default="git", help="git.exe for a Windows worktree viewed from WSL")
+    cli.add_argument("--mesa", type=Path, help="Pinned 85fda3b Mesa source for IR3 concurrency, rollback and NIR rounding checks")
     cli.add_argument("--kits", type=Path, help="Pinned AdrenoPM4 and ArmSmmu4K checkout parent")
     cli.add_argument("--owned-armcpu", type=Path, help="ArmCpu.cpp after Hamoa + QUP lease, before GPIO67")
     cli.add_argument("--arm-vm-init", type=Path, help="Pristine xnu-12377.121.6 arm_vm_init.c")
@@ -71,7 +72,6 @@ def main():
                 [*PY, "tests/yoga-sampler-lod.py", metal],
                 [*PY, "tests/yoga-import-views.py", metal],
                 [*PY, "tests/yoga-submit-flow.py", metal, core, kits],
-                [*PY, "tests/yoga-render-fix.py", metal],
                 [*PY, "tests/yoga-gpu-observers.py", core],
                 [*PY, "tests/yoga-metal-heap.py", metal],
                 [*PY, "tests/yoga-pm4-sysmem.py", metal]],
@@ -86,6 +86,12 @@ def main():
                 [*PY, "tests/yoga-launch-policy.py", core],
                 ["bash", "tests/yoga-114-host.sh", snap/"Snapintosh/drivers/snap-i2c-hid/src"]],
         }
+        if args.mesa:
+            mesa = args.mesa.resolve(strict=True)
+            suites["gpu"].extend([
+                [*PY, "tests/yoga-mesa-ir3.py", mesa],
+                [*PY, "tests/yoga-air-round.py", metal, mesa],
+            ])
         if args.owned_armcpu:
             suites["keyboard"].append([*PY, "tests/yoga-tlmm-pinned.py",
                                        args.owned_armcpu.resolve(strict=True), "--sanitize", "--qemu"])

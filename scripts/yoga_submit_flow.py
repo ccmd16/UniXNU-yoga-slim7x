@@ -2,8 +2,8 @@
 """Overlap X1-85 shadow writeback and order IOSurface producer notifications.
 
 The 7b8620cb cross-queue leases, committed writes, quarantine and public
-completion semantics stay in NativeMetal. The new lane only schedules the
-existing retirement body. Device identity and display policy remain external.
+completion semantics stay in NativeMetal. Only WindowServer may defer
+copyback. A private FIFO hands completions to the real device executor.
 """
 from textwrap import indent
 
@@ -12,8 +12,8 @@ from textwrap import indent
 # notification, shadow retirement and completion. See package/yoga-metal/LICENSE.sqlsec.
 HELPERS = r"""
 namespace nm_surface {
-// Process-wide metrics. Wait duration excludes encoding and inline
-// submission. Keep diagnostic opens off the submit and completion FIFOs.
+// Process-wide metrics. Count measured blocking sections, including
+// capture, mixed-submit, and segment fence waits. Exclude PM4 encoding.
 enum Lane : unsigned { Candidates, AsyncDirect, Notifications, Waits, WaitUs, PeakUs, LaneCount };
 struct Stats {
     std::atomic<uint32_t> totals[LaneCount]{};
@@ -53,14 +53,23 @@ struct SubmitDelay {
     }
 };
 
-// Direct GPU writes need no shadow encoder or MTLSharedEvent. Keep the
-// original synchronous path for explicit present/capture, unretired
-// segments, or work which may depend on the caller's own callback.
-inline bool direct_tail(bool candidate, bool currentFence, bool completedSegments,
-                        bool presentation, bool capture, bool segmented,
-                        bool coalesced, bool cpuCopy, bool waits, bool shadow) {
-    return candidate && currentFence && completedSegments && !presentation &&
-           !capture && !segmented && !coalesced && !cpuCopy && !waits && !shadow;
+// _hasEventWaits, segs, and deferred UBO copies describe work recorded
+// *before* tail issue. Their waits, staging and any synchronous split
+// writeback have already succeeded at this point. An actual tail fence
+// (not the previous segment's fallback fence) is still mandatory.
+inline bool async_tail(bool ws, bool issued, bool segmentsOk, bool capture,
+                       bool coalesced, bool shadowedPresent, bool writer,
+                       bool explicitShadow, bool known) {
+    return ws && issued && segmentsOk && !capture && !coalesced &&
+           !shadowedPresent && (writer || explicitShadow) && known;
+}
+inline bool compositor(const char *name) {
+    return name && !std::strcmp(name, "WindowServer");
+}
+inline bool drawable(bool ws, bool x185, uint32_t format, size_t w, size_t h,
+                     size_t planes, bool presented) {
+    return ws && x185 && presented && format == 0x62336138u &&
+           w == 2944 && h == 1840 && planes == 2;
 }
 inline bool submit_only(bool ws, bool direct, bool capture, bool present,
                         bool shadow, bool waits, bool segments, bool custom,
@@ -108,99 +117,140 @@ struct Observation {
     }
 };
 
-// Keep a conservative dependency set for one submission FIFO. Accessed
-// only with the queue's existing submit token. Cross-queue access remains
-// protected by NativeMetal's reservation and direct-access lease engine.
+// A shadow cache scope covers both b3a8 planes. A full allocation rather
+// than a per-plane range is required even if only one plane is modified.
 struct Pending {
-    std::vector<NMV2PhysRange> ranges;
-    bool unknown = false;
-
-    void reset() { ranges.clear(); unknown = false; }
+    std::vector<NMV2PhysRange> shadow, direct;
+    bool opaque = false;
 
     void add(NMV2PhysRange r, uint64_t alloc) {
         if (!r.byteExtent || r.relOffset > alloc || r.byteExtent > alloc - r.relOffset ||
-            ranges.size() >= 256 || (r.cpuBaseAddr && r.cpuBaseAddr < r.relOffset)) {
-            unknown = true;
+            (r.cpuBaseAddr && r.cpuBaseAddr < r.relOffset)) {
+            opaque = true;
             return;
         }
         if (r.cpuBaseAddr) r.cpuBaseAddr -= r.relOffset;
+        if (r.vmObjectId && r.vmObjectOffset >= r.relOffset)
+            r.vmObjectOffset -= r.relOffset;
+        else {
+            r.vmObjQueried = 0;
+            r.vmObjectId = r.vmObjectOffset = 0;
+        }
         r.relOffset = 0;
         r.byteExtent = alloc;
-        // The old identity covered a plane, not necessarily the allocation.
-        r.vmObjQueried = 0;
-        r.vmObjectId = r.vmObjectOffset = 0;
-        ranges.push_back(r);
+        shadow.push_back(r);
     }
-
-    // Writes with CPU-side effects must drain before an event or empty
-    // notification. A direct-only FIFO has its own GPU and completion order.
-    bool drain_notification(bool empty, bool signal, bool direct) const {
-        return unknown || ((signal || empty) && !ranges.empty()) ||
-               (signal && !direct);
-    }
-
     bool intersects(const NMV2PhysRange &r) const {
-        if (unknown || !r.byteExtent) return true;
-        for (const auto &written : ranges)
-            if (nm_v2_phys_ranges_may_overlap(written, r)) return true;
+        if (opaque || !r.byteExtent) return true;
+        for (const auto &a : shadow)
+            if (nm_v2_phys_ranges_may_overlap(a,r)) return true;
+        for (const auto &a : direct)
+            if (nm_v2_phys_ranges_may_overlap(a,r)) return true;
+        return false;
+    }
+    bool conflicts(const Pending &other) const {
+        // Direct GPU/GPU accesses alone stay ordered by the native leases
+        // and hardware. Never serialize every frame on the previous frame.
+        if ((opaque && !other.shadow.empty()) || (other.opaque && !shadow.empty())) return true;
+        for (const auto &a : shadow) if (other.intersects(a)) return true;
+        for (const auto &a : other.shadow) if (intersects(a)) return true;
         return false;
     }
 };
+
+// One instance per plugin process, shared across queues and device wrappers.
+// Check and register in the SAME critical section before taking a lease;
+// otherwise a second queue can pass the test while the first issues work.
+// Never wait with a CB lock, a device lock, or a native reservation held.
+struct Registry {
+    std::mutex lock;
+    std::condition_variable changed;
+    using Ticket = std::shared_ptr<Pending>;
+    std::vector<Ticket> active;
+
+    bool enter(Pending &&mine, bool drain, uint64_t budget, Ticket &ticket, bool &waited) {
+        std::unique_lock<std::mutex> hold(lock);
+        auto ready = [&] {
+            for (const auto &prev : active)
+                if ((drain && !prev->shadow.empty()) || prev->conflicts(mine)) return false;
+            return true;
+        };
+        if (!ready()) {
+            waited = true;
+            SubmitDelay blocked(true);
+            using namespace std::chrono;
+            if (!changed.wait_for(hold, nanoseconds(std::min<uint64_t>(budget,INT64_MAX)),ready))
+                return false;
+        }
+        if (!mine.shadow.empty() || !mine.direct.empty() || mine.opaque) {
+            ticket = std::make_shared<Pending>(std::move(mine));
+            active.push_back(ticket);
+        }
+        return true;
+    }
+    void leave(const Ticket &ticket) {
+        if (!ticket) return;
+        {
+            std::lock_guard<std::mutex> hold(lock);
+            auto i = std::find(active.begin(),active.end(),ticket);
+            if (i == active.end()) return;
+            active.erase(i);
+        }
+        changed.notify_all();
+    }
+};
+inline Registry idle;
 } // namespace nm_surface
 """
 
-GUARD = r"""    // Never hold a CB or reservation lock while draining. A submit with
-    // CPU work, a segmented/opaque source or an explicit presentation
-    // boundary conservatively waits. Disjoint GPU work can go to the CP.
-    bool pendingRetire = false;
-    if (_queue && _queue->_nmRetiring) {
-        auto &deps = _queue->_nmRetireRanges;
-        if (dispatch_group_wait(_queue->_nmRetiring, DISPATCH_TIME_NOW)) {
-            bool drain = deps.unknown || hasExistingError || segs.count ||
-                         tailDeferredUboCopies.count || hasAnyPresent ||
-                         hasDirectCaptureWrite || coalescedFollowers.count ||
-                         deps.drain_notification(!_hasGpuCommands, _hasTailSignalsAtCommit, _yogaDirectAtCommit);
-            for (const auto &direct : tailDirectAccesses) {
-                if (drain || deps.intersects(direct.range)) { drain = true; break; }
+GUARD = r"""    const bool wsX185 = st && st->_dev && st->_devInfo.chip_id == NM_ADRENO_X185_CHIP_ID &&
+        nm_v2_is_window_server_proc() && nm_surface::compositor(getprogname());
+    nm_surface::Registry::Ticket ticket;
+    const auto admit = [&](nm_surface::Pending &&work, bool drain) {
+        bool blocked = false;
+        if (!nm_surface::idle.enter(std::move(work), drain, remainingWaitNs(), ticket, blocked)) {
+            NMV2_LOCK(self) {
+                if (!_error) _error = nm_make_error(NM_V2_ERR_TIMEOUT, @"surface overlap timeout");
             }
-            for (NMV2ShadowSyncEntry *entry in tailExplicitShadowSyncs) {
-                if (drain || !entry || !entry->_root || deps.intersects(entry->_root->_physRange)) {
-                    drain = true;
-                    break;
-                }
-            }
-            if (drain) {
-                const auto until = dispatch_time(DISPATCH_TIME_NOW, (int64_t)remainingWaitNs());
-                if (dispatch_group_wait(_queue->_nmRetiring, until)) {
-                    NMV2_LOCK(self) {
-                        if (!_error) _error = nm_make_error(NM_V2_ERR_TIMEOUT, @"shadow retirement timeout");
-                    }
-                    hasExistingError = YES;
-                    commitRc = NM_V2_ERR_TIMEOUT;
-                } else {
-                    deps.reset();
-                }
-            } else {
-                pendingRetire = true;
-            }
-        } else {
-            deps.reset();
+            hasExistingError = YES;
+            commitRc = NM_V2_ERR_TIMEOUT;
         }
+        if (blocked) yoga_ws_once(st->_acceleratorPort, 53u);
+    };
+    // A segment may run arbitrary CPU blits or wait on an event. Drain
+    // earlier CPU writebacks, but do not register our tail until all these
+    // operations have returned. No event dependency can wait on our ticket.
+    if (wsX185 && !hasExistingError && segs.count) admit({}, true);
+"""
+REGISTER = r"""    if (wsX185 && !hasExistingError) {
+        nm_surface::Pending work;
+        for (const auto &d : tailDirectAccesses) {
+            if (d.range.byteExtent) work.direct.push_back(d.range);
+            else work.opaque = true;
+        }
+        for (NMV2ShadowSyncEntry *e in tailExplicitShadowSyncs) {
+            NMV2IoSurfaceShadowRoot *r = e ? e->_root : nil;
+            if (!r || !r->_iosurface) work.opaque = true;
+            else work.add(r->_physRange, IOSurfaceGetAllocSize(r->_iosurface));
+        }
+        // Never stage an opaque CPU read, publish an empty notification,
+        // or hand off a present across an unfinished shadow writeback.
+        admit(std::move(work), tailDeferredUboCopies.count || hasAnyPresent ||
+              !_hasGpuCommands || _hasTailSignalsAtCommit || coalescedFollowers.count);
     }
 """
 
 # Keep the built-in callback FIFO and completion independent. The compositor
 # has a private RT worker, so this path must never wait for a *callback*,
 # a CPU/shared-event signal or completion delivery. Only the issued CP fence.
-ARM = r"""        if (st && st->_dev && st->_devInfo.chip_id == NM_ADRENO_X185_CHIP_ID &&
+ARM = r"""        if (wsX185 &&
             _queue && cbQ && _queue->_callbackQueue == cbQ && !coalescedFollowers.count &&
             _yogaDirectAtCommit && _scheduledHandlers.count && _pendingEventSignals.count &&
             !hasAnyPresent && !hasExistingError && !_error && commitRc == NM_V2_OK &&
             submittedFence && submittedFence == _fenceValue && _deviceState == st &&
             !tailReservationsHeld && !mergedTailShadowSyncs.count && !tailExplicitShadowSyncs.count &&
             !hasShadowedPresent && !hasDirectCaptureWrite && allSubmittedFencesRetired &&
-            !segs.count && !_hasEventWaits && !waits.count &&
-            (!pendingRetire || _queue->_nmRetireRanges.ranges.empty())) {
+            !segs.count && !_hasEventWaits && !waits.count) {
             for (NMV2PendingEventOp *op in _pendingEventSignals) {
                 if (op && [op->_event isKindOfClass:[NMV2SharedEvent class]]) {
                     _nmNotification = std::make_shared<nm_surface::Observation>(submittedFence);
@@ -227,10 +277,18 @@ NOTIFY = r"""        if (self->_nmNotification) {
             }
         }
 """
-ROUTE = r"""    const bool wsSubmitted = tailCommitOk && submittedFence && st && st->_dev &&
-        st->_devInfo.chip_id == NM_ADRENO_X185_CHIP_ID && nm_v2_is_window_server_proc();
+ROUTE = r"""    const bool wsSubmitted = wsX185 && tailCommitOk && submittedFence;
     const bool wsDirect = wsSubmitted && _yogaDirectAtCommit;
-    if (wsDirect) nm_surface::stats.count(nm_surface::Candidates);
+    if (wsDirect) {
+        nm_surface::stats.count(nm_surface::Candidates);
+        const auto port = st->_acceleratorPort;
+        if (hasAnyPresent) yoga_ws_once(port, 47u);
+        if (segs.count) yoga_ws_once(port, 48u);
+        if (tailDeferredUboCopies.count) yoga_ws_once(port, 49u);
+        if (_hasEventWaits || waits.count) yoga_ws_once(port, 50u);
+        if (needSyncRetire) yoga_ws_once(port, 51u);
+        if (coalescedFollowers.count) yoga_ws_once(port, 52u);
+    }
     if (wsSubmitted && nm_surface::stats.due()) {
         // The queue reads current totals when it runs, in FIFO order.
         // Never capture a CB, a device state, a shadow root or a lease.
@@ -246,54 +304,81 @@ ROUTE = r"""    const bool wsSubmitted = tailCommitOk && submittedFence && st &&
             });
         }
     }
-    const bool directTail = nm_surface::direct_tail(
-        wsDirect, _fenceValue == submittedFence, allSubmittedFencesRetired,
-        hasShadowedPresent || hasAnyPresent, hasDirectCaptureWrite, segs.count,
-        coalescedFollowers.count, tailDeferredUboCopies.count,
-        _hasEventWaits || waits.count, needSyncRetire || mergedTailShadowSyncs.count);
-    const bool shadowTail = needSyncRetire && tailCommitOk && submittedFence && st && st->_dev &&
-        st->_devInfo.chip_id == NM_ADRENO_X185_CHIP_ID &&
-        allSubmittedFencesRetired && !coalescedFollowers.count && !segs.count &&
-        !hasDirectCaptureWrite && !_hasEventWaits && !_hasTailSignalsAtCommit &&
-        !tailDeferredUboCopies.count && mergedTailShadowSyncs.count &&
-        !hasShadowedPresent && !hasAnyPresent;
-    bool retireOffQueue = false;
-    if ((directTail || shadowTail) && _queue && st->_completionQueue) {
+    // Only WS has a private retire path. App commits keep 7b8620cb's
+    // synchronous shadow writeback and unmodified completion machinery.
+    // A direct access can acquire an unreported shadow root during submit.
+    // If that happened, do not release the submit token ahead of writeback.
+    const bool known = ticket && !ticket->opaque &&
+        (!needSyncRetire || (tailReservationsHeld && !ticket->shadow.empty() &&
+                             mergedTailShadowSyncs.count == tailExplicitShadowSyncs.count));
+    if (nm_surface::async_tail(wsSubmitted, submittedFence == _fenceValue,
+                               allSubmittedFencesRetired, hasDirectCaptureWrite,
+                               coalescedFollowers.count, hasShadowedPresent, wsDirect,
+                               needSyncRetire, known) && _queue && st->_completionQueue) {
         if (!_queue->_nmRetireLane) {
             dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
                 DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
-            _queue->_nmRetireLane = dispatch_queue_create("NativeMetal.surface-retire", attr);
-            _queue->_nmRetiring = dispatch_group_create();
+            _queue->_nmRetireLane = dispatch_queue_create("NativeMetal.surface-retire",attr);
+            _queue->_nmDeliveryLane = dispatch_queue_create("NativeMetal.surface-order",attr);
+            _queue->_nmDispatched = dispatch_group_create();
         }
-        retireOffQueue = _queue->_nmRetireLane && _queue->_nmRetiring;
-    }
-    const bool directRetire = retireOffQueue && directTail;
-    if (needSyncRetire || directRetire) {
-"""
-
-ASYNC = r"""        if (retireOffQueue) {
-            auto &deps = _queue->_nmRetireRanges;
-            // Track CPU writebacks over the entire surface, including the
-            // alpha plane. Plain GPU-to-GPU uses stay ordered by the original
-            // queue, leases and fences, without a second CPU wait here.
-            for (NMV2ShadowSyncEntry *entry in mergedTailShadowSyncs) {
-                NMV2IoSurfaceShadowRoot *root = entry ? entry->_root : nil;
-                if (root && root->_iosurface)
-                    deps.add(root->_physRange, IOSurfaceGetAllocSize(root->_iosurface));
-                else
-                    deps.unknown = true;
+        dispatch_semaphore_t ready = dispatch_semaphore_create(0);
+        if (ready && _queue->_nmRetireLane && _queue->_nmDeliveryLane && _queue->_nmDispatched) {
+            __block int32_t result = NM_V2_ERR_BACKEND;
+            __block BOOL retired = NO;
+            // Reserve FIFO position before dropping the submit token. The
+            // native completion executor may itself hold earlier leases
+            // needed by writeback, so only our private sender can wait.
+            dispatch_group_async(_queue->_nmDispatched, _queue->_nmDeliveryLane, ^{
+                dispatch_semaphore_wait(ready, DISPATCH_TIME_FOREVER);
+                [st _dispatchCompletion:^{
+                    [self _completeWithWaitCode:result
+                                   fenceRetired:retired
+                                    deviceState:st
+                                tailShadowSyncs:nil
+                           tailReservationsHeld:NO
+                                   tailCommitOk:tailCommitOk
+                              tailDirectLeaseId:0ULL];
+                }];
+            });
+            if (wsDirect) {
+                nm_surface::stats.count(nm_surface::AsyncDirect);
+                yoga_ws_once(st->_acceleratorPort, 33u);
             }
-            if (directRetire) nm_surface::stats.count(nm_surface::AsyncDirect);
-            dispatch_group_async(_queue->_nmRetiring, _queue->_nmRetireLane, retireShadow);
-            if (directRetire) yoga_ws_once(st->_acceleratorPort, 33u);
+            if (needSyncRetire) yoga_ws_once(st->_acceleratorPort, 54u);
+            if (_hasEventWaits || waits.count) yoga_ws_once(st->_acceleratorPort, 55u);
+            dispatch_async(_queue->_nmRetireLane, ^{
+"""
+ASYNC = r"""                // Publish only once the CPU writeback and native writer
+                // accounting are both finished. Keep the real error code.
+                if (wsDirect && committedDirectWriteId && allRetired && finalRc == NM_V2_OK) {
+                    nm_surface::stats.count(nm_surface::Notifications);
+                    yoga_ws_once(st->_acceleratorPort, 34u);
+                }
+                result = finalRc;
+                retired = allRetired;
+                nm_surface::idle.leave(ticket);
+                dispatch_semaphore_signal(ready);
+            });
             return;
         }
-        retireShadow();
+    }
+    // Hand ownership back to the original path. For synchronous writeback
+    // the ticket stays live through _finishCommittedShadowWrites below.
+    if (!needSyncRetire) nm_surface::idle.leave(ticket);
+    const bool pending = wsX185 && _queue && _queue->_nmDispatched &&
+                         dispatch_group_wait(_queue->_nmDispatched, DISPATCH_TIME_NOW);
+    if (pending && (needSyncRetire || !submittedFence || !st || !st->_dev || !st->_completionQueue)) {
+        // A fallback cannot overtake our FIFO sender. This waits only for
+        // the dispatch, never the public handler, event or present.
+        nm_surface::SubmitDelay orderWait(true);
+        dispatch_group_wait(_queue->_nmDispatched, DISPATCH_TIME_FOREVER);
+    }
 """
 
 # Private commit ordering waits only for an issued fence. Do not change
 # public waitUntilScheduled, capture IPC, or custom completion queues.
-SUBMIT_ONLY = r"""            const bool wsDirectSubmit = isWs && _deviceState &&
+SUBMIT_ONLY = r"""            const bool wsDirectSubmit = isWs && nm_surface::compositor(getprogname()) && _deviceState &&
                 _deviceState->_devInfo.chip_id == NM_ADRENO_X185_CHIP_ID && _yogaDirectAtCommit;
             const bool onlySubmit = nm_surface::submit_only(
                 wsDirectSubmit, _yogaDirectAtCommit, hasCapWrite, hasPresentAtCommit,
@@ -325,17 +410,16 @@ def patch(nm):
     path = nm / "objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm"
     source = path.read_text()
     if HELPERS in source:
-        if any(block not in source for block in (GUARD, ROUTE, ASYNC, NOTIFY, ARM, SUBMIT_ONLY)):
+        if any(block not in source for block in (GUARD, REGISTER, ROUTE, ASYNC, NOTIFY, ARM, SUBMIT_ONLY)):
             raise ValueError("partial NativeMetal flow adapter")
         return
     marker = '#include "NativeMetalXR10.h"'
-    source = once(source, marker, "#include <chrono>\n#include <condition_variable>\n" + marker)
+    source = once(source, marker, "#include <chrono>\n#include <condition_variable>\n#include <cstring>\n" + marker)
     marker = "@interface NMV2CommandQueue : NMV2Object <MTLCommandQueue> {"
     source = once(source, marker, HELPERS + "\n" + marker)
     marker = "    BOOL _submitExecuting;"
-    source = once(source, marker, """    dispatch_queue_t _nmRetireLane;
-    dispatch_group_t _nmRetiring;
-    nm_surface::Pending _nmRetireRanges;
+    source = once(source, marker, """    dispatch_queue_t _nmRetireLane, _nmDeliveryLane;
+    dispatch_group_t _nmDispatched;
 """ + marker)
     marker = "    BOOL _submitDone;"
     source = once(source, marker, "    std::shared_ptr<nm_surface::Observation> _nmNotification;\n" + marker)
@@ -343,53 +427,45 @@ def patch(nm):
     source = once(source, marker, marker + "\n" + NOTIFY)
     marker = "    // D2-P0.3 / D2-P0.4 / #510: Execute any earlier ordered segments"
     source = once(source, marker, GUARD + "\n" + marker)
+    marker = "    if (!hasExistingError && st && st->_dev && _batch &&\n        (tailExplicitShadowSyncs.count"
+    source = once(source, marker, REGISTER + "\n" + marker)
     marker = "        if (_scheduledHandlers.count == 0) {\n            _schedHandlersSealed = YES;"
     source = once(source, marker, ARM + marker)
-    # Preserve the pinned implementation for both routes. Capture the
-    # submitted values by copy, including the original absolute timeout.
+
+    # Reuse the upstream retirement body and existing absolute timeout. No
+    # ownership is transferred until both workers and the semaphore exist.
+    # Leave the sync path intact, including its local lease resets.
     begin = "    if (needSyncRetire) {\n"
-    end = "    } else if (submittedFence != 0 && st && st->_dev) {"
-    i = source.index(begin) + len(begin)
+    end = "        if (st && st->_completionQueue) {\n            [st _dispatchCompletion:^{"
+    i = source.index(begin)
     j = source.index(end, i)
-    original = source[i:j]
-    marker = "            const int32_t wrc = nm_v2_wait_fence(st->_dev, submittedFence, remainingWaitNs());"
-    original = once(original, marker, """            const int32_t wrc = self->_nmNotification
+    original = source[i+len(begin):j]
+    wait = "            const int32_t wrc = nm_v2_wait_fence(st->_dev, submittedFence, remainingWaitNs());"
+    body = once(original, wait, """            const int32_t wrc = self->_nmNotification
                 ? self->_nmNotification->observe(submittedFence, remainingWaitNs(), [&](uint64_t left) {
                     return nm_v2_wait_fence(st->_dev, submittedFence, left);
                 })
                 : nm_v2_wait_fence(st->_dev, submittedFence, remainingWaitNs());""")
-    marker = "                      committedDirectWriteId:committedDirectWriteId];"
-    original = once(original, marker, marker + """
-            // The existing finish operation removes the committed writer
-            // and wakes IOSurface consumers on _shadowCond. Keep its fault
-            // and quarantine handling, and count only confirmed visibility.
-            if (directRetire && committedDirectWriteId && allRetired && finalRc == NM_V2_OK) {
-                nm_surface::stats.count(nm_surface::Notifications);
-                yoga_ws_once(st->_acceleratorPort, 34u);
-            }""")
-    body = once(original, "            tailDirectLeaseId = 0ULL;\n", "")
+    body = once(body, "            tailDirectLeaseId = 0ULL;\n", "")
     body = once(body, "            tailReservationsHeld = NO;\n", "")
-    retire = "        dispatch_block_t retireShadow = ^{\n" + indent(body, "    ") + "        };\n"
-    source = source[:i-len(begin)] + ROUTE + retire + ASYNC + source[j:]
+    body = once(body, "        if (tailDirectLeaseId != 0ULL && st) {", """        if (!st->_dev) {
+            finalRc = NM_V2_ERR_BACKEND;
+            allRetired = NO;
+        }
+        if (tailDirectLeaseId != 0ULL && st) {""")
+    fallback = once(original, wait, "            nm_surface::SubmitDelay syncWait(wsX185);\n" + wait)
+    source = (source[:i] + ROUTE + indent(body, "        ") + ASYNC + begin + fallback +
+              "        nm_surface::idle.leave(ticket);\n" + source[j:])
     marker = "if (sDirectWaitEnabled && coalescedFollowers.count == 0"
-    source = once(source, marker, "if (!pendingRetire && !_nmNotification && sDirectWaitEnabled && coalescedFollowers.count == 0")
-    marker = "                const int32_t wrc = nm_v2_wait_fence(st->_dev, submittedFence, remainingWaitNs());\n                const BOOL tailRetired"
-    i = source.index("            const BOOL armedDirectWait = canDirectWait;")
-    start = "            [st _dispatchCompletion:^{"
-    i = source.index(start, i)
+    source = once(source, marker, "if (!pending && !_nmNotification && sDirectWaitEnabled && coalescedFollowers.count == 0")
+    # Read-only and opaque GPU tails behind a pending completion must not
+    # park rt-submit. Chain only the enqueue onto the same private sender.
+    marker = "            [st _dispatchCompletion:^{"
+    i = source.index(marker, source.index("            const BOOL armedDirectWait = canDirectWait;"))
     j = source.index("            }];\n        } else {", i)
-    body = once(source[i+len(start):j], marker, """                const int32_t wrc = self->_nmNotification
-                    ? self->_nmNotification->observe(submittedFence, remainingWaitNs(), [&](uint64_t left) {
-                        return nm_v2_wait_fence(st->_dev, submittedFence, left);
-                    })
-                    : nm_v2_wait_fence(st->_dev, submittedFence, remainingWaitNs());
-                const BOOL tailRetired""")
-    # Queue only the completion enqueue, never a blocking completion waiter.
-    # A following direct submit can issue immediately without overtaking a
-    # pending writeback on its own FIFO. No worker waits for a handler.
-    source = source[:i] + "            dispatch_block_t finishDirect = ^{" + body + """            };
-            if (pendingRetire) {
-                dispatch_group_async(_queue->_nmRetiring, _queue->_nmRetireLane, ^{
+    source = source[:i] + "            dispatch_block_t finishDirect = ^{" + source[i+len(marker):j] + """            };
+            if (pending) {
+                dispatch_group_async(_queue->_nmDispatched, _queue->_nmDeliveryLane, ^{
                     [st _dispatchCompletion:finishDirect];
                 });
             } else {
@@ -403,4 +479,53 @@ def patch(nm):
         nm_surface::SubmitDelay delay(isWs && _deviceState &&
             _deviceState->_devInfo.chip_id == NM_ADRENO_X185_CHIP_ID && _yogaDirectAtCommit);
         [self _ensureSubmittedIfOnSubmitQueue];""")
+
+    # Limit capture exemptions to an already-presented root, never a shape
+    # heuristic alone. Both views share this retained root, not a recycled ID.
+    marker = "    uint64_t _vmObjectOffset; // #510 F8: byte offset of _pageAlignedBase"
+    source = once(source, marker, "    std::atomic<bool> _yogaPresented;\n" + marker)
+    marker = """                    [p->_drawable present];
+                }
+            }
+        }
+    }
+    if (_countedDeferredPresent)"""
+    source = once(source, marker, marker.replace("            }\n        }\n    }\n    if", """                if (p->_texture && st && st->_devInfo.chip_id == NM_ADRENO_X185_CHIP_ID &&
+                    wrc == NM_V2_OK && fenceRetired && nm_surface::compositor(getprogname())) {
+                    NMV2Texture *base = p->_texture;
+                    while (base->_parentTexture) base = base->_parentTexture;
+                    if (base->_iosurfaceRoot && base->_iosurfaceRoot->_iosurface == base->_iosurface)
+                        base->_iosurfaceRoot->_yogaPresented.store(true, std::memory_order_release);
+                }
+            }
+        }
+    }
+    if"""))
+    marker = "    if (isWs && IOSurfaceIsInUse(base->_iosurface)) return NO;"
+    source = once(source, marker, marker + """
+    if (isWs && fourcc == 0x62336138u &&
+        base->_iosurfaceRoot->_iosurface == base->_iosurface &&
+        base->_iosurfaceRoot->_yogaPresented.load(std::memory_order_acquire)) {
+        NMV2DeviceState *st = nm_v2_state(base->_device);
+        if (nm_surface::drawable(nm_surface::compositor(getprogname()),
+                st && st->_devInfo.chip_id == NM_ADRENO_X185_CHIP_ID, fourcc,
+                IOSurfaceGetWidth(base->_iosurface), IOSurfaceGetHeight(base->_iosurface),
+                IOSurfaceGetPlaneCount(base->_iosurface), true)) {
+            yoga_ws_once(st->_acceleratorPort, 46u);
+            return NO;
+        }
+    }""")
+
+    # 155 timed only post-commit callbacks, missing fence waits on the
+    # submitter itself and the shadow/UBO handoff path.
+    marker = "            (void)nm_v2_wait_fence(st->_dev, capFence, nm_v2_fence_wait_timeout_ns());"
+    source = once(source, marker, """            if (wsX185) yoga_ws_once(st->_acceleratorPort, 45u);
+            nm_surface::SubmitDelay captureWait(wsX185);
+""" + marker)
+    marker = "                            segWaitRc = nm_v2_wait_fence(st->_dev, segFence, remainingWaitNs());"
+    source = once(source, marker, "                            nm_surface::SubmitDelay splitWait(wsX185);\n" + marker)
+    marker = "    if (runInline) {\n        NMV2DeviceState *st = commitSt;"
+    source = once(source, marker, marker + """
+        if (st && st->_devInfo.chip_id == NM_ADRENO_X185_CHIP_ID && nm_surface::compositor(getprogname()))
+            yoga_ws_once(st->_acceleratorPort, 56u);""")
     path.write_bytes(source.encode())

@@ -25,7 +25,9 @@ NOTICE = DIRECTORY + '/wpa_supplicant.LICENSE'
 JOB = 'Library/LaunchDaemons/' + LABEL + '.plist'
 BT = 'Wireless/BlueTool'
 BT_LABEL = 'org.unixnu.yoga.bluetool'
+# Reuse the old filename in LaunchDaemons, so Data never has two starters.
 BT_JOB = 'Library/LaunchDaemons/' + BT_LABEL + '.plist'
+BT_SERVICE = DIRECTORY + '/' + BT_LABEL + '.plist'
 SOURCE_SHA = '08e23937e16d0155e55cab2b51f51fbe10d80a1aa91c4e15442645059b737ef6'
 
 
@@ -40,14 +42,20 @@ def job():
     ))
 
 
-def bt_job(path):
-    # A one-shot starter shares the exact signed helper. Only the system job
-    # owns the Mach service. No copied Apple job or extra executable.
+def bt_job(path, *, starter=False):
+    # Only the starter goes in the automatic launchd search path. Bootstrap
+    # the signed implementation after H4, with exclusive Mach service ownership.
     data = path.read_bytes()
-    expected = dict(Label=BT_LABEL, ProgramArguments=['/private/var/ngpu/' + BT, '--start'],
+    expected = dict(Label=BT_LABEL, ProgramArguments=['/private/var/ngpu/' + BT],
                     RunAtLoad=True, UserName='root', ProcessType='Background', Umask=0o077)
+    if starter:
+        expected['Label'] += '.start'
+        expected['ProgramArguments'].append('--start')
+    else:
+        expected.update(KeepAlive=True, ThrottleInterval=15, EnableTransactions=True,
+                        EnablePressuredExit=False, MachServices={'com.apple.BlueTool': True})
     if plistlib.loads(data) != expected:
-        raise ValueError('Unexpected Yoga Bluetooth launcher contract')
+        raise ValueError('Unexpected Yoga Bluetooth job contract')
     return data
 
 
@@ -125,13 +133,14 @@ def build(sql, src, verify):
         bt_script = Path(__file__).resolve().parents[1] / 'yoga-wireless/build-bluetool.sh'
         subprocess.run(['sh', bt_script, bt_dir], check=True)
         bt, bt_hash = signed(bt_dir / 'yoga-bluetool', 'arm64e', BT_LABEL, verify)
-        launcher = bt_job(bt_dir / (BT_LABEL + '.plist'))
+        service = bt_job(bt_dir / (BT_LABEL + '.plist'))
+        launcher = bt_job(bt_dir / (BT_LABEL + '.start.plist'), starter=True)
         plist = job()
         (work / 'job.plist').write_bytes(plist)
         subprocess.run(['plutil', '-lint', work / 'job.plist'], check=True)
         # Explicit files only. No recursive staging of credentials, firmware,
-        # temporary build logs, installers or system MachServices plists.
+        # temporary build logs, installers or system files.
         return {WPA: (0o755, wifi), CONFIG: (0o600, b'ap_scan=1\n'),
                 NOTICE: (0o644, notice), JOB: (0o644, plist), BT: (0o755, bt),
-                BT_JOB: (0o644, launcher)}, {
+                BT_SERVICE: (0o644, service), BT_JOB: (0o644, launcher)}, {
                     WPA: wifi_hash, BT: bt_hash}

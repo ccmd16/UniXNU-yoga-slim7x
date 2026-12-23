@@ -9,4 +9,11 @@ trap 'rm -f "$output"' EXIT
 "$output"
 python3 -B ../../tests/yoga-bluetooth-host.py
 sh -n build-bluetool.sh
-python3 -B -c 'import plistlib; j=plistlib.load(open("org.unixnu.yoga.bluetool.plist","rb")); assert j["RunAtLoad"] and not j.get("KeepAlive") and "MachServices" not in j and j["ProgramArguments"]==["/private/var/ngpu/Wireless/BlueTool","--start"]'
+python3 -B - <<'PY'
+import runpy
+from pathlib import Path
+jobs = runpy.run_path('../yoga-wifi/supplicant.py')
+for starter in (False, True):
+    label = jobs['BT_LABEL'] + ('.start' if starter else '')
+    jobs['bt_job'](Path(label+'.plist'), starter=starter)
+PY

@@ -315,7 +315,7 @@ static void scripts(void)
 {
     const char *id = "RunBuiltinScript";
     assert(yoga_bt_script(id, "init") == BT_INIT && yoga_bt_script(id, "boot") == BT_BOOT);
-    sample = (struct yoga_bt_state){0, 29, "fixture", 0};
+    sample = (struct yoga_bt_state){0, 29, "fixture", 0, 0};
     pending = 2;
     assert(!bootstrap(id, "boot") && attempts == 3 && retries == 2 && !fallback);
     pending = 150;

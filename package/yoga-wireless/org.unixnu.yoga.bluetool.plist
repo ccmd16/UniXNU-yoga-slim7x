@@ -7,10 +7,22 @@
     <key>ProgramArguments</key>
     <array>
         <string>/private/var/ngpu/Wireless/BlueTool</string>
-        <string>--start</string>
     </array>
+    <key>MachServices</key>
+    <dict>
+        <key>com.apple.BlueTool</key>
+        <true/>
+    </dict>
     <key>RunAtLoad</key>
     <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>15</integer>
+    <key>EnableTransactions</key>
+    <true/>
+    <key>EnablePressuredExit</key>
+    <false/>
     <key>UserName</key>
     <string>root</string>
     <key>ProcessType</key>

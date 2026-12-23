@@ -79,7 +79,10 @@ bool X1EEthernet::start(IOService *provider)
     }
     setProperty("IOModel", "Qualcomm WCN7850 Wi-Fi");
     setProperty("IOClassNameOverride", "IO80211Controller");
-    if (!fInterface->setProperty("IOBuiltin", true) ||
+    // UniXNU arm64e series, zzw-native-adreno-sandbox-grant.patch.
+    // No wildcard and no grant on the controller or the generic stub.
+    if (!fInterface->setProperty("NativeSandboxGrantProcess", kYogaWifiClients) ||
+        !fInterface->setProperty("IOBuiltin", true) ||
         !fInterface->setProperty("IO80211InterfaceRole", "Infrastructure")) {
         stop(provider);
         return false;
@@ -99,7 +102,7 @@ void X1EEthernet::stop(IOService *provider)
         gEth = nullptr;
         gWifiOutput = nullptr;
         gWifiRequest = nullptr;
-        gWifiKernelRequest = nullptr;
+        __atomic_store_n(&gWifiKernelRequest,nullptr,__ATOMIC_RELEASE);
         gWifiAttached = false;
         gWifiLink = false;
     }

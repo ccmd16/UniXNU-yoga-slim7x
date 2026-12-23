@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstring>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -19,6 +20,12 @@ enum { NM_ADRENO_X185_CHIP_ID = 0x43050c01, NM_V2_OK=0, NM_V2_ERR_BACKEND=-2, NM
 using dispatch_block_t = void (^)(void);
 using dispatch_queue_t = id;
 using dispatch_group_t = id;
+using dispatch_semaphore_t = id;
+id dispatch_semaphore_create(long);
+long dispatch_semaphore_wait(id, uint64_t);
+long dispatch_semaphore_signal(id);
+constexpr uint64_t DISPATCH_TIME_FOREVER = UINT64_MAX;
+const char *getprogname();
 using dispatch_queue_attr_t = id;
 enum { DISPATCH_TIME_NOW=0, QOS_CLASS_USER_INTERACTIVE=1 };
 int dispatch_group_wait(id,uint64_t);
@@ -74,9 +81,8 @@ NSError *nm_make_error(int,id);
 - (void)_finishCommittedShadowWrites:(id)roots committedDirectWriteId:(uint64_t)i;
 @end
 @interface Queue: NSObject {
-@public dispatch_queue_t _nmRetireLane, _callbackQueue;
-    dispatch_group_t _nmRetiring;
-    nm_surface::Pending _nmRetireRanges;
+@public dispatch_queue_t _nmRetireLane, _nmDeliveryLane, _callbackQueue;
+    dispatch_group_t _nmDispatched;
 }
 - (id)completionQueue;
 - (BOOL)_isOnSubmitQueue;
@@ -130,6 +136,7 @@ NSError *nm_make_error(int,id);
     dispatch_queue_t cbQ=nil;
     const BOOL armedDirectWait=false;
 #include "guard.inc"
+#include "register.inc"
 #include "arm.inc"
     dispatch_block_t scheduled=^{
 #include "notify.inc"

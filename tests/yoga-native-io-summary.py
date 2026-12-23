@@ -422,9 +422,21 @@ for fmt,limit in ((2,5118),(3,6142),(4,6654)):
     assert summary(prefix.ljust(limit,b"x")+b"\n")["tick"] is None
     assert summary(prefix.ljust(limit-1,b"x"))["tick"] is None
 probe=summary(beat(60,"fmt=4 gpu_ws=41/0/63/22/19/17/9/80/1200/15/11/0/0 "
-                      "wlan=5/0/31/128/4/0/0/0/3/96 wlan_link=1/2/0/1/7/16783361/16780289/513"))
+                      "wlan=5/0/31/128/4/0/0/0/3/96 wlan_link=1/2/0/1/7/16783361/16780289/513 "
+                      "wlan_access=12/3/2/1 bt=9/0/517/1112/40/0 bt_host=16777216/0/0/0/0/0/0/0"))
+assert probe["wifi"]["access"]==dict(client_opens=12,admin_opens=3,early_opens=2,scan_denied=1)
+assert probe["bluetooth"]["host"]["observed"]==["stock_released"]
 assert probe["adreno"]["compositor"]["blocked_commits"]==9
 assert probe["adreno"]["compositor"]["independent_notified"]==17
 link=probe["wifi"]["link"]
 assert link["reported_on"] and link["via_client"] and link["get_last_length"]==24
 assert link["set_last_length"]==12 and link["power_events"]==2
+
+# Older snapshots used the S/T markers for geometry shaders only.
+for mask,scope in ((2239,"geometry"),((1<<25)|(1<<14)|2048|63,"bgr10a2_samplers")):
+    sample=summary(beat(70,f"fmt=4 gpu_ws=29/0/{mask}/21/7/6/1/300/2000/0/0/0/0"))["adreno"]["compositor"]
+    assert "edge_both" in sample[scope]
+    assert sample["routes"]==([] if scope=="geometry" else ["drawable_b3a8","bgr10a2_draw"])
+
+round_only=summary(beat(72,"fmt=4 gpu_ws=1/0/127/0/0/0/0/0/0/0/0/0/0 wlan_access=0/0/0/0"))["adreno"]["compositor"]
+assert round_only["fs_round_away"] and not round_only["bgr10a2_samplers"]

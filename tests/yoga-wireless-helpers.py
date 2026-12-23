@@ -61,8 +61,9 @@ def fixture_build(work):
             out = args[2]
             out.mkdir()
             (out / 'yoga-bluetool').write_bytes(struct.pack('<4I', 0xfeedfacf, 0x0100000c, 2, 2) + b'b')
-            (out / 'org.unixnu.yoga.bluetool.plist').write_bytes(
-                (ROOT / 'package/yoga-wireless/org.unixnu.yoga.bluetool.plist').read_bytes())
+            for suffix in ('', '.start'):
+                name = wpa['BT_LABEL'] + suffix + '.plist'
+                (out / name).write_bytes((ROOT / 'package/yoga-wireless' / name).read_bytes())
         elif args[0] == 'codesign':
             assert args[args.index('--pagesize')+1] == '4096'
             signed.append(args[-1].name)
@@ -81,7 +82,7 @@ def fixture_build(work):
             patch.object(subprocess, 'run', side_effect=sdk):
         files, expected = build(work, work, lambda path: identities[path.name])
     assert signed == list(identities)
-    assert set(files) == {wifi, bt, wpa['BT_JOB'], wpa['CONFIG'], wpa['JOB'], wpa['NOTICE']}
+    assert set(files) == {wifi, bt, wpa['BT_JOB'], wpa['BT_SERVICE'], wpa['CONFIG'], wpa['JOB'], wpa['NOTICE']}
     assert files[wpa['CONFIG']] == (0o600, b'ap_scan=1\n')
     assert files[wpa['JOB']] == (0o644, wpa['job']())
     assert files[bt][0] == files[wifi][0] == 0o755
@@ -89,12 +90,26 @@ def fixture_build(work):
     mode, starter = files[path]
     desc = plistlib.loads(starter)
     assert path == 'Library/LaunchDaemons/org.unixnu.yoga.bluetool.plist' and mode == 0o644
+    assert desc['Label'] == 'org.unixnu.yoga.bluetool.start'
     assert desc['ProgramArguments'] == ['/private/var/ngpu/' + bt, '--start']
     assert desc['RunAtLoad'] and not desc.get('KeepAlive') and 'MachServices' not in desc
     for bad in ({'MachServices': {'com.apple.BlueTool':True}}, {'KeepAlive':True},
                 {'ProgramArguments':['/usr/sbin/BlueTool']}, {'Label':'com.apple.BlueTool'}):
         invalid = work / 'bad-launcher.plist'
         invalid.write_bytes(plistlib.dumps({**desc, **bad}))
+        rejected(lambda p: wpa['bt_job'](p, starter=True), invalid)
+    mode, service = files[wpa['BT_SERVICE']]
+    owner = plistlib.loads(service)
+    assert mode == 0o644 and owner['Label'] == wpa['BT_LABEL']
+    assert owner['ProgramArguments'] == ['/private/var/ngpu/' + bt]
+    assert owner['KeepAlive'] and owner['RunAtLoad']
+    assert owner['MachServices'] == {'com.apple.BlueTool': True}
+    helper=(ROOT/'package/yoga-wireless/YogaBlueTool.c').read_text()
+    assert '#define BOARD_PLIST "/' + wpa['BT_SERVICE'] + '"' in helper
+    assert wpa['BT_SERVICE'].startswith('Library/UniXNUWireless/')
+    for bad in ({'MachServices': {}}, {'KeepAlive':False}, {'UserName':'nobody'},
+                {'ProgramArguments':desc['ProgramArguments']}, {'Label':'com.apple.BlueTool'}):
+        invalid.write_bytes(plistlib.dumps({**owner, **bad}))
         rejected(wpa['bt_job'], invalid)
     return files, expected
 
@@ -109,8 +124,7 @@ def exercise(work):
     assert wpa['JOB'] == 'Library/LaunchDaemons/' + job['Label'] + '.plist'
     assert bt == 'Wireless/BlueTool'
     xnu_patch=(ROOT/'patches/xnu/yoga-radio-firmware.patch').read_text()
-    assert '{"/private/var/ngpu/Wireless", "/usr/sbin"}' in xnu_patch
-    assert 'yoga_wireless_mask() & 24u' in xnu_patch
+    assert '"/usr/sbin"' not in xnu_patch
     flags = ' '.join(wpa['make_command'](work, 'test.sdk', 'clang'))
     assert flags.count('arm64-apple-macos15.0') == 2 and '-fuse-ld=lld' not in flags
     exe = struct.pack('<4I', 0xfeedfacf, 0x0100000c, 0, 2)
@@ -129,7 +143,7 @@ def exercise(work):
         with patch.object(runpy, 'run_path', return_value={'build': lambda *args: (files, expected)}):
             assert package(addon) == (files, expected)
     data = addon.read_bytes()
-    assert struct.unpack_from('<8sIIQ', data) == (b'NGPUADD2', 7, 0, len(data))
+    assert struct.unpack_from('<8sIIQ', data) == (b'NGPUADD2', 8, 0, len(data))
     assert data[24:len(original)] == gpu
     assert b'com.apple.BlueTool' not in data and b'YogaFW/' not in data
     def verify(path):

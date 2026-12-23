@@ -4,8 +4,10 @@
 #include <cassert>
 #include <chrono>
 #include <condition_variable>
+#include <cstring>
 #include <cstdint>
 #include <cstdio>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -23,9 +25,15 @@ int main() {
     using namespace nm_surface;
     // 1x b3a8 without any MTLSharedEvent or CPU shadow qualifies. Fail
     // closed on every independent reason to retain the fallback.
-    for (int bits=0; bits<1024; ++bits)
-        assert(direct_tail(bits&1,bits&2,bits&4,bits&8,bits&16,bits&32,bits&64,
-                           bits&128,bits&256,bits&512)==(bits==7));
+    assert(compositor("WindowServer") && !compositor("backboardd"));
+    for (const char *n : {"System Settings","Dock","Calendar","WindowServerHelper"})
+        assert(!async_tail(compositor(n),true,true,false,false,false,true,true,true));
+    for (int bits=0; bits<512; ++bits)
+        assert(async_tail(bits&1,bits&2,bits&4,bits&8,bits&16,bits&32,
+                          bits&64,bits&128,bits&256)==((bits&319)==263 && (bits&192)!=0));
+    for (int bits=0; bits<128; ++bits)
+        assert(drawable(bits&1,bits&2,bits&4?0x62336138u:0x42475241u,
+                        bits&8?2944:1024,bits&16?1840:1024,bits&32?2:1,bits&64)==(bits==127));
     for (int bits=0; bits<512; ++bits)
         assert(submit_only(bits&1,bits&2,bits&4,bits&8,bits&16,bits&32,
                            bits&64,bits&128,bits&256)==(bits==3));
@@ -49,13 +57,7 @@ int main() {
     // A whole-surface dependency includes the alpha plane and CPU aliases.
     NMV2PhysRange r{10,1,0,0x2000,4096,4096,101,4096};
     Pending p;
-    assert(!p.drain_notification(true,false,false));
-    assert(!p.drain_notification(false,true,true));
-    assert(p.drain_notification(false,true,false));
     p.add(r,8192);
-    assert(p.drain_notification(false,true,true));
-    assert(p.drain_notification(true,false,false));
-    assert(!p.drain_notification(false,false,true));
     assert(p.intersects(r));
     r.relOffset=0;
     assert(p.intersects(r));
@@ -69,12 +71,52 @@ int main() {
     assert(p.intersects(r));
     r={11,0,0,0x40000,4096,4096,0,0};
     p.add(r,4096);
-    assert(p.unknown);
-    p.reset();
-    for (unsigned i=0;i<257;++i) p.add(r,8192);
-    assert(p.unknown);
-    p.reset();
-    assert(p.ranges.empty() && !p.unknown);
+    assert(p.opaque);
+
+    // A second MTL queue may use the alpha plane of the same allocation,
+    // a different mapping of it, or a completely independent surface.
+    const NMV2PhysRange color{10,1,0,0x1000,0,4096,101,0};
+    const NMV2PhysRange alpha{10,1,0,0x2000,4096,4096,101,4096};
+    const NMV2PhysRange alias{0,1,0,0x40000,0,4096,101,0};
+    const NMV2PhysRange other{11,1,0,0x9000,0,4096,201,0};
+    auto access = [](NMV2PhysRange range, bool cpu=false) {
+        Pending item;
+        if(cpu) item.add(range,8192);
+        else item.direct.push_back(range);
+        return item;
+    };
+    Registry::Ticket write, read1, read2;
+    bool overlap=false;
+    assert(idle.enter(access(alpha,true),false,1000000,write,overlap) && !overlap);
+    assert(idle.enter(access(other),false,1000000,read1,overlap) && !overlap);
+    assert(idle.enter(access(other),false,1000000,read2,overlap) && !overlap);
+    idle.leave(read2);
+    for (auto mode : {0,1,2,3}) {
+        Registry::Ticket blocked;
+        overlap=false;
+        assert(!idle.enter(access(mode==0?color:mode==1?alias:other,mode==2),
+                           mode==3,100000,blocked,overlap));
+        assert(overlap && !blocked);
+    }
+    // A CPU producer publishes its pixels before waking the consumer. The
+    // wait must release the registry lock and a timeout must not unregister
+    // the writer. Seeing the sentinel instead of an empty image is required.
+    std::atomic<bool> entered{false};
+    uint32_t pixel=0;
+    std::thread reader([&] {
+        Registry::Ticket t;
+        bool blocked=false;
+        entered.store(true);
+        assert(idle.enter(access(alias),false,1000000000,t,blocked));
+        assert(pixel==0x00ff00ffu);
+        idle.leave(t);
+    });
+    while (!entered.load()) std::this_thread::yield();
+    pixel=0x00ff00ffu;
+    idle.leave(write);
+    reader.join();
+    idle.leave(read1);
+    assert(idle.active.empty());
 
     // Either worker may observe retirement first. A failed observation or
     // mismatched fence cannot give another worker permission to publish.

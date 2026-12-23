@@ -240,9 +240,9 @@ def patch_yoga_imageblock(nm: Path) -> None:
     # checkout at the same pin can already contain the #141 adapter.
     cabi = air / 'air_to_nir_cabi.cpp'
     old_rev = '    static const std::string yogaRev = sRev + "-yib1";\n    return yogaRev.c_str();'
-    versions = tuple(old_rev.replace('-yib1', f'-yib{i}') for i in (1, 2, 3, 4, 5, 6))
+    versions = tuple(old_rev.replace('-yib1', f'-yib{i}') for i in range(1, 8))
     prior = next((rev for rev in versions if rev in cabi.read_text()), '    return sRev.c_str();')
-    replace_once(cabi, prior, old_rev.replace('-yib1', '-yib7'))
+    replace_once(cabi, prior, old_rev.replace('-yib1', '-yib8'))
 
     objc = nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm'
     replace_once(objc, '        if (r.flags & NM_AIR_REFL_CS_WGS_IDIV) fn->_shaderFlags |= 1u << 7;',
@@ -511,6 +511,8 @@ def patch_yoga_handoff(objc: Path) -> None:
             const bool issued = _submitSeq != 0;
             [_queue->_queueCond unlock];
             if (issued) {
+                nm_surface::SubmitDelay shadowWait(_deviceState &&
+                    _deviceState->_devInfo.chip_id == NM_ADRENO_X185_CHIP_ID);
                 NSDate *until = [NSDate dateWithTimeIntervalSinceNow:0.050];
                 [_waitCond lock];
                 while (!_submitDone) {
@@ -590,7 +592,6 @@ def patch_yoga_planes(objc: Path) -> None:
 
 def patch_nativemetal_for_x185(nm: Path) -> None:
     """Layer the board's display and observation hooks on upstream chip support."""
-    import runpy
     patch_x185_chip(nm)
     emitter_path = nm / 'cpp/pm4-a740/src/emitter.cpp'
     rules = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'scripts/yoga_texture_rules.py'))
@@ -607,15 +608,15 @@ def patch_nativemetal_for_x185(nm: Path) -> None:
     rules['patch_txf'](nm)
     runpy.run_path(str(Path(__file__).resolve().parents[1] / 'scripts/yoga_metal_fragment.py'))['patch'](nm)
     runpy.run_path(str(Path(__file__).resolve().parents[1] / 'scripts/yoga_sampler_lod.py'))['patch'](nm)
-    runpy.run_path(str(Path(__file__).resolve().parents[1] / 'scripts/yoga_render_fix.py'))['patch'](nm)
     patch_yoga_air_progress(nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm')
-    # Keep extended XR disabled: our BGR10A2 compatibility target is UNORM.
+    # Format 94 supports ordinary BGR10A2 UNORM. The XR aliases below do
+    # not implement extended range or imply gamma support.
     # Select the A8 view only on the second plane of a verified b3a8 surface.
     replace_once(
         nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm',
         '- (BOOL)supportsBGR10A2 { return YES; }\n'
         '- (BOOL)supportsExtendedXR10Formats { return NM_V2_ADVERTISE_EXTENDED_XR10; }',
-        '- (BOOL)supportsBGR10A2 { return NO; }\n'
+        '- (BOOL)supportsBGR10A2 { return YES; }\n'
         '- (BOOL)supportsExtendedXR10Formats { return NO; }\n'
         '- (BOOL)isRGB10A2GammaSupported { return NO; }',
     )
@@ -826,7 +827,9 @@ def main():
     mesa_build = tree / 'build/mesa-tu-macos27'
     ninja_env = dict(os.environ)
     ninja_env['PATH'] = f'{tree / ".cache/mesa-tools/bin"}:{venv / "bin"}:{ninja_env["PATH"]}'
-    run('ninja', '-C', mesa_build, '-j6', *MESA_COMPILER_LIBS, env=ninja_env)
+    ir3_guard = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'scripts/yoga_mesa_ir3.py'))['parallel_ir3']
+    with ir3_guard(mesa_src):
+        run('ninja', '-C', mesa_build, '-j6', *MESA_COMPILER_LIBS, env=ninja_env)
     mesa_lib_paths = [mesa_build / lib for lib in MESA_COMPILER_LIBS]
     for lib in mesa_lib_paths:
         if not lib.is_file():
@@ -987,17 +990,19 @@ def main():
         'nativemetal_commit': NATIVEMETAL_PIN['commit'],
         'heap_color_policy': 'gpu-ordered-alias-init-and-texture-hints',
         'texture_markers': {'heap_color_alias': 24, 'deferred_sampler_lod': 25, 'texel_add_preserved': 26},
-        'imageblock': 'x185-active-lane-stride-yib7',
+        'imageblock': 'x185-active-lane-stride-yib8',
         'fragment_derivatives': 'upstream',
         'windowserver_render_pso_markers': {
             'fragment_fine_derivatives': 27, 'fragment_inline_transparent_border': 28,
             'fragment_inline_opaque_border': 29, 'fragment_inline_lod_clamped': 30,
-            'mrt0_premultiplied_over': 31,
+            'mrt0_premultiplied_over': 31, 'fs_round_away': 38,
         },
         'windowserver_apple4': 'upstream-windowserver-policy',
         'windowserver_cubic': 'x185-dynamic-linear-fallback-aniso1',
         'windowserver_air_markers': [14, 15, 16, 17, 18, 19, 32],
         'windowserver_pass_markers': {'gmem_encoded': 21, 'sysmem_encoded': 22},
+        'windowserver_bgr10a2_draw': 57,
+        'surface_retirement': 'x185-windowserver-ordered',
         'presentation': 'yoga-gop-linear-no-ca-hooks',
         'mesa_compiler_commit': pins['mesa']['commit'],
         'chip_id': '0x43050c01',

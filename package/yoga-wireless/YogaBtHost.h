@@ -7,7 +7,7 @@
 struct yoga_bt_state {
     uint32_t error, manufacturer;
     char firmware[96];
-    uint32_t tty_open;
+    uint32_t tty_open, observations;
 };
 // One source of truth for the read-only OIDs, their flags and the helper.
 // The flags are observations only and never grant access or drive hardware.
@@ -24,7 +24,14 @@ struct yoga_bt_state {
     X(yoga_bt_xpc_peer, BT_XPC_PEER, 20) \
     X(yoga_bt_daemon_kicked, BT_DAEMON_KICKED, 21) \
     X(yoga_bt_daemon_failed, BT_DAEMON_FAILED, 22) \
-    X(yoga_bt_tty_present, BT_TTY_PRESENT, 23)
+    X(yoga_bt_tty_present, BT_TTY_PRESENT, 23) \
+    X(yoga_bt_released, BT_RELEASED, 24) \
+    X(yoga_bt_release_error, BT_RELEASE_ERROR, 25) \
+    X(yoga_bt_restored, BT_RESTORED, 26) \
+    X(yoga_bt_restore_error, BT_RESTORE_ERROR, 27) \
+    X(yoga_bt_listener_error, BT_LISTENER_ERROR, 28) \
+    X(yoga_bt_listener_timeout, BT_LISTENER_TIMEOUT, 29) \
+    X(yoga_bt_service_invalid, BT_SERVICE_INVALID, 30)
 enum yoga_bt_query {
 #define YOGA_BT_ENUM(name, id, bit) id = bit,
     YOGA_BT_QUERIES(YOGA_BT_ENUM)
@@ -35,8 +42,8 @@ enum yoga_bt_query {
 // 0: bits 0..5 sysctl registration, state/boot/init/unsupported reads, ready
 //    boot/init read. 6..11 TTY open attempt, open, close, ioctl, read, write.
 //    12..14 accepted HCI command, delivered radio event, refused vendor command.
-//    15..23 as above. A kickstart exit of zero only confirms launchd accepted
-//    the request. Distinguish peer, boot/init, actual TTY open and HCI traffic.
+//    15..30 as above. 17/18 track custom service bootstrap as of run 156.
+//    Distinguish publication from peer, boot/init, actual TTY open and HCI traffic.
 // 1: last error, stage (query/open/ioctl/read/write = 1..5) << 16 | errno.
 // 2: last failed ioctl. 3: last command accepted by UART.
 // 4/5: last command acknowledgement / last radio error, event:8 status:8

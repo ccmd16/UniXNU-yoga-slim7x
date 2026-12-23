@@ -31,6 +31,9 @@ static int bt_query(struct sysctl_oid *oid __unused, void *arg __unused,
 {
     struct yoga_bt_state state = {0};
     yoga_bt_read_state(&state);
+    uint32_t host[8];
+    yoga_bt_host(host);
+    state.observations = host[0];
     if (which == BT_UNSUPPORTED) state.error = ENOTSUP;
     int error = SYSCTL_OUT(req, &state, sizeof(state));
     if (req->oldptr) {

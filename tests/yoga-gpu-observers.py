@@ -92,8 +92,8 @@ int main() {
     process="DockHelper";mark(0x5902,1);submit(5,0);
     yoga_gpu_ws(v);
     process="WindowServer";
-    mark(0x5926,1);mark(0x592c,1);yoga_gpu_ws(v);
-    assert(v[2]==(63u|64u|4096u));
+    mark(0x5926,1);mark(0x592c,1);mark(0x592d,1);mark(0x5939,1);yoga_gpu_ws(v);
+    assert(v[2]==(63u|64u|4096u|8192u|(1u<<25)));
     assert(v[0]==2 && v[1]==1 && v[6]==0x1fffff && v[9]==9 &&
            v[10]==1 && v[11]==1 && v[12]==17);
 }

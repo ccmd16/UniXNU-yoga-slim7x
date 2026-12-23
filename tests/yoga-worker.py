@@ -181,6 +181,7 @@ extern "C" uint64_t yoga_key_latency_snapshot() {return 0x8000700060005ull;}
 extern "C" void yoga_gpu_flow(uint32_t *v) {for(int i=0;i<7;++i)v[i]=i<2?UINT32_MAX:1u;}
 extern "C" void yoga_gpu_ws(uint32_t *v) {for(int i=0;i<13;++i)v[i]=UINT32_MAX;}
 extern "C" void yoga_wifi_link(uint32_t *v) {for(int i=0;i<8;++i)v[i]=UINT32_MAX;}
+extern "C" void yoga_wifi_access(uint32_t *v) {for(int i=0;i<4;++i)v[i]=UINT32_MAX;}
 extern "C" void yoga_wifi_path(uint32_t *v) {for(int i=0;i<4;++i)v[i]=UINT32_MAX;}
 extern "C" void yoga_wifi_ui(uint32_t *v) {for(int i=0;i<8;++i)v[i]=UINT32_MAX;}
 extern "C" void yoga_bt_host(uint32_t *v) {for(int i=0;i<8;++i)v[i]=UINT32_MAX;}
@@ -226,6 +227,7 @@ extern "C" unsigned test_yoga_bootstrap_count() { return calls; }
     decoded = summarize(wide+b"\n")
     assert decoded["adreno"]["compositor"]["dock_last_error"]==2**32-1
     assert decoded["wifi"]["link"]["power_events"]==0xffffff
+    assert decoded["wifi"]["access"]["scan_denied"]==2**32-1
     assert decoded["adreno"]["flow"]["manifest_ok"]==decoded["wifi"]["path"]["caps_reads"]==2**32-1
     assert decoded["adreno"]["flow"]["fragment_wide_geometry"]==1
     assert decoded["adreno"]["dcvs"]["changes"] == 2**32-1
