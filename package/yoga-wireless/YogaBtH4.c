@@ -32,6 +32,10 @@ static void progress(unsigned bit)
 {
     __atomic_fetch_or(&host[6], 1u << bit, __ATOMIC_RELAXED);
 }
+void yoga_bt_observe(uint32_t flags)
+{
+    __atomic_fetch_or(&host[6], flags & ~0x3ffu, __ATOMIC_RELAXED);
+}
 static unsigned le16(const uint8_t *p)
 {
     return p[0] | p[1] << 8;

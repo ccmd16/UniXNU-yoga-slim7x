@@ -268,7 +268,7 @@ id publish(Device *st,id cacheKey,Pipeline *pso,Function *fsFn,bool synthesizedE
     for malformed in ('wu','wt','wut','wsysmem','wwb','w','wbcx'):
         pref.write_text(malformed + '\n')
         subprocess.check_output([*runner, app, 'profile', '0'], cwd=root, env=env, text=True)
-    print(f"PASS Glass WS/app isolation, 60s snapshot, Apple4/Tier1/Metal3, Mesa bridge, {len(keys)} distinct AIR cache keys")
+    print(f"PASS Glass WS/app isolation, 300s snapshot, Apple4/Tier1/Metal3, Mesa bridge, {len(keys)} distinct AIR cache keys")
     subprocess.run([*runner, app, 'force'], cwd=root, env=dict(env, NM_AIR_FORCE_FINE_DERIV='1'), check=True)
 
 

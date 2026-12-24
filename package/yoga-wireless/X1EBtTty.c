@@ -83,6 +83,13 @@ static int bt_launch_result(struct sysctl_oid *oid __unused, void *arg __unused,
         __atomic_store_n(&last_diag, word & 0xffffffu, __ATOMIC_RELAXED);
         return 0;
     }
+    if (step == YOGA_BT_OBSERVE_STEP) {
+        // Userspace supplies only the upper 14 observation bits. Never
+        // permit an observation to mark hardware progress or job success.
+        if (word & 0xffc000u) return EINVAL;
+        yoga_bt_observe((word & 0x3fffu) << BtBeforeShift);
+        return 0;
+    }
     if (step >= ReportCount) return EINVAL;
     if (step == ListenerEvent || step == PeerEvent) {
         unsigned event = word & 0xffffffu;

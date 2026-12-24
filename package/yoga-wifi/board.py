@@ -83,6 +83,7 @@ void yoga_wifi_errors(uint32_t *);
 void yoga_wifi_set_summary(uint32_t *);
 void yoga_wifi_ignored_set(int32_t);
 void x1e_a80211_power_changed(void);
+void yoga_wifi_announce(bool, bool);
 bool yoga_wifi_powered(void);
 bool yoga_wifi_ready(bool);
 void yoga_wifi_scan_ack(void);
@@ -277,6 +278,8 @@ extern "C" void yoga_wifi_set_summary(uint32_t *);
 extern "C" void yoga_wifi_ignored_set(int32_t);
 extern "C" void yoga_wifi_requests(uint32_t *);
 extern "C" void yoga_wifi_menu(uint32_t *);
+extern "C" void yoga_wifi_notify(uint32_t *);
+extern "C" void yoga_wifi_announce(bool, bool);
 extern "C" void yoga_wifi_failure(bool, int32_t, int);
 extern "C" void yoga_wifi_power_reject(bool, uint32_t, int, bool);
 extern "C" void yoga_wifi_scan_ack(void);
@@ -292,12 +295,9 @@ static_assert(sizeof(nw_wifi_status)==68 && __builtin_offsetof(nw_wifi_status,ns
               __builtin_offsetof(nw_wifi_status,mcs)==59,
               "unexpected Ath12k rate snapshot");
 ''')
-    s=span(s,'        if (!__atomic_exchange_n(&gDriverAvailablePosted,', '        return answer_bytes(rq, out.raw, kCardCapsBytes);',
-           '''        // The handler exists as soon as en0 has attached. CoreWiFi
-        // needs driver presence before it can request radio power.
-        if (!__atomic_exchange_n(&gDriverAvailablePosted, true, __ATOMIC_ACQ_REL))
-            x1e_a80211_driver_available();
-''')
+    # Dedicated synchronous replies use fixed-size locals instead of the
+    # large scan-output allocation and station snapshot.
+    s=span(s,'    case kCardCaps:', '    case kPhyMode:')
     s=replace(s,'    __atomic_store_n(&gDriverAvailablePosted, true, __ATOMIC_RELEASE);',
               '    // A separate first-GET announcement covers a late listener.')
     s=replace(s,'    post_event(kEvDriverAvailable, &ev, sizeof ev);',
@@ -311,6 +311,19 @@ static_assert(sizeof(nw_wifi_status)==68 && __builtin_offsetof(nw_wifi_status,ns
 extern "C" void yoga_wifi_link(uint32_t *v) {
     for (unsigned i=0; i<8; ++i) v[i]=__atomic_load_n(ui+PowerBsd+i,__ATOMIC_RELAXED);
     v[7]=(v[7]&255u) | (__atomic_load_n(ui+PowerEvents,__ATOMIC_RELAXED)<<8);
+}
+extern "C" void yoga_wifi_notify(uint32_t *v) {
+    v[0] = __atomic_load_n(ui+NoticeRequests, __ATOMIC_RELAXED);
+    v[1] = __atomic_load_n(ui+NoticeBatches, __ATOMIC_RELAXED);
+    v[2] = activeRequests();
+    v[3] = __atomic_load_n(ui+MaxRequestUs, __ATOMIC_RELAXED);
+}
+extern "C" void yoga_wifi_announce(bool initial, bool replayable) {
+    const unsigned queued = __atomic_exchange_n(&pendingAnnouncements, 0u, __ATOMIC_ACQUIRE);
+    if (initial || (queued & AnnounceDriver)) x1e_a80211_driver_available();
+    if ((queued & ReplayCache) && replayable && yoga_wifi_powered())
+        post_event(kEvScanCacheUpdated, nullptr, 0);
+    if (queued) countUi(NoticeBatches);
 }
 extern "C" void yoga_wifi_menu(uint32_t *v) {
     const auto read = [](unsigned field) { return __atomic_load_n(ui+field, __ATOMIC_RELAXED); };
@@ -387,30 +400,7 @@ extern "C" void x1e_a80211_init(void)
         }
         return answer_bytes(rq, cc, sizeof cc);
     }''')
-    s=span(s, '    case kPower: w[0]', '    case kState:', '''    case kPower: {
-        // GET can request a scalar, a version/value pair or a power_data.
-        // A four-byte copy of the power_data header always reads as ON.
-        const bool on = yoga_wifi_powered() && st.state != NW_STA_OFF;
-        const uint32_t bytes = rq.req_len;
-        int e;
-        if (!bytes) {
-            rq.req_val = on ? 1 : 0;
-            e = 0;
-        } else if (bytes == 4 || bytes == 8) {
-            w[0] = bytes == 4 ? (on ? 1u : 0u) : 1u;
-            w[1] = on ? 1u : 0u;
-            e = copy_out(rq, w, bytes);
-        } else if (bytes >= 12) {
-            w[0] = 1; w[1] = 1; w[2] = on ? 1u : 0u;
-            if (rq.req_len > 24) rq.req_len = 24;
-            e = copy_out(rq, w, 24);
-        } else e = EINVAL;
-        countUi(PowerReads);
-        setUi(PowerReadStatus, powerStatus(bytes,e) | (on ? (1u<<24) : 0u));
-        if (!e) announceToAirportd();
-        return e;
-    }
-''')
+    s=span(s, '    case kPower: w[0]', '    case kState:')
     s=s.replace('gPower ', 'yoga_wifi_powered() ').replace('!gPower)', '!yoga_wifi_powered())')
     s=span(s,'// The Apple80211 lines','int post_event(','''void eventUi(unsigned, int);
 // Avoid a public ring containing network names and identifiers.
@@ -426,7 +416,7 @@ void log(const char *, ...) {}
     # debug ring. Avoid reading or formatting any bytes of their payloads.
     # The donor accepts unknown SETs for compatibility around association.
     # Preserve its return value, but make ignored commands visible independently.
-    s=span(s,'        case kAfterJoin450: case kAfterLeave560: {', '    switch (type) {\n    case kPower:',
+    s=span(s,'        case kAfterJoin450: case kAfterLeave560: {', '    switch (type) {\n    case kState:',
            '''        case kAfterJoin450: case kAfterLeave560: return 0;
         default:
             yoga_wifi_ignored_set(type);
@@ -434,11 +424,11 @@ void log(const char *, ...) {}
         }
     }
 ''')
-    s=replace(s, '    switch (type) {\n    case kPower: {',
+    s=replace(s, '    switch (type) {\n    case kState:',
               '''    switch (type) {
     case kVirtualRole: case kVirtualParent: case kPowerDebug: case kLocale: case kMcs: case kNss:
         return preScanReply(rq, st, out.raw, sizeof out.raw);
-    case kPower: {''')
+    case kState:''')
     s=span(s,'uint32_t gLogged[', 'uint64_t continuous_ms()')
     # Use the very same visible state to answer the request and classify
     # "not associated". A later poll can race a join or a disconnect.
@@ -447,16 +437,22 @@ void log(const char *, ...) {}
 {
 ''')
     s=span(s,'    const uint32_t len = rq.req_len;', '    return e;\n}', '''    const bool set = cmd == X1E_SIOCSA80211;
+    RequestSample sample(set, rq.req_type);
     countUi(viaClient ? Client : Ioctl);
-    nw_wifi_status st;
-    visible_status(st);
+    nw_wifi_status st{};
+    const bool presence = !set && (rq.req_type == kPower || rq.req_type == kCardCaps);
+    if (!presence) visible_status(st);
     if (set) observeSet(rq.req_type);
-    const int e = apple80211(set, rq, st);
+    const int e = presence ? presenceReply(rq) : apple80211(set, rq, st);
     const bool unassociated = !set && e == ENOENT && st.state < NW_STA_ASSOC &&
         (rq.req_type == kSsid || rq.req_type == kChannel || rq.req_type == kCurrentNetwork);
     if (e && !unassociated) yoga_wifi_failure(set,rq.req_type,e);
     if (set && rq.req_type == kPower) powerResult(viaClient, rq.req_len, e, false);
-    if (!set && rq.req_type == kCardCaps) countUi(CapsReads);
+    if (!set && rq.req_type == kCardCaps) {
+        countUi(CapsReads);
+        if (!e && !__atomic_exchange_n(&gDriverAvailablePosted, true, __ATOMIC_ACQ_REL))
+            queueAnnouncement(AnnounceDriver);
+    }
     if (set && (rq.req_type == kScanReq || rq.req_type == kScanReqMultiple)) {
         countUi(Scans);
         setUi(ScanError, e+1);

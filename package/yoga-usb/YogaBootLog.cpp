@@ -43,6 +43,7 @@ extern "C" __attribute__((weak,noinline)) void yoga_bt_xpc(uint32_t *) {}
 extern "C" __attribute__((weak,noinline)) void yoga_wifi_errors(uint32_t *) {}
 extern "C" __attribute__((weak,noinline)) void yoga_wifi_country(uint32_t *) {}
 extern "C" __attribute__((weak,noinline)) void yoga_wifi_requests(uint32_t *) {}
+extern "C" __attribute__((weak,noinline)) void yoga_wifi_notify(uint32_t *) {}
 extern "C" __attribute__((weak,noinline)) void yoga_wifi_menu(uint32_t *) {}
 extern "C" __attribute__((weak,noinline)) void yoga_wifi_iouc(uint32_t *) {}
 extern "C" __attribute__((weak,noinline)) void yoga_wifi_ui(uint32_t *) {}
@@ -597,6 +598,9 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
     uint32_t menu[3]{};
     yoga_wifi_menu(menu);
     words(" wlan_menu=",menu);
+    uint32_t notify[4]{};
+    yoga_wifi_notify(notify);
+    words(" wlan_notify=",notify);
     words(" gpu_flow=",gpuFlow);
     words(" wlan_path=",wifiPath);
     words(" wlan_ui=",wifiUI);

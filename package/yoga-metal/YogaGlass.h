@@ -25,11 +25,15 @@ enum Event : unsigned {
     CapsSelected = 8, EarlySelected, FineSelected, Tier1Reported,
     FamilySuppressed, EarlyEnabled, FineEmitted, AppDenied,
 };
+constexpr unsigned launchSeconds = 300;
 struct Preference {
     unsigned mode = Automatic;
     time_t stamp = 0;
     ino_t file = 0;
     long nanos = 0;
+    bool sameRequest(const Preference &other) const {
+        return mode == other.mode && file == other.file && stamp == other.stamp && nanos == other.nanos;
+    }
     bool fresh(unsigned seconds) const {
         return uint64_t(std::time(nullptr)) - uint64_t(stamp) < seconds;
     }
@@ -115,8 +119,7 @@ inline void refresh(const Preference &p) {
         prev = {};
         return;
     }
-    if (prev.mode == p.mode && prev.file == p.file &&
-        prev.stamp == p.stamp && prev.nanos == p.nanos) return;
+    if (prev.sameRequest(p)) return;
     prev = p;
     session.store((uint64_t(p.stamp) << 32) | (++generation << 4) | p.mode,
                   std::memory_order_relaxed);
@@ -145,23 +148,68 @@ inline void converted(uint64_t token, unsigned flag) {
 // Metal families and compiler options are sampled once before the first
 // X1-85 MTLDevice is published. Never toggle capabilities on a live device.
 inline std::atomic<unsigned> profile{0};
-inline unsigned select(const char *name) {
-    if (!name) return 0;
+inline Preference select(const char *name) {
+    if (!name) return {};
     const bool ws = !std::strcmp(name, "WindowServer");
     if (!ws && std::strcmp(name, "System Settings") && std::strcmp(name, "KeyboardSetupAssistant") &&
-        std::strcmp(name, "Calculator") && std::strcmp(name, "TextEdit")) return 0;
+        std::strcmp(name, "Calculator") && std::strcmp(name, "TextEdit")) return {};
     const Preference p = readPreference();
     if (p.mode == Denied) mark(AppDenied);
-    if (!(p.mode & Launch) || bool(p.mode & Window) != ws || !p.fresh(60)) return 0;
+    if (!(p.mode & Launch) || bool(p.mode & Window) != ws || !p.fresh(launchSeconds)) return {};
     if (p.mode & Caps) mark(CapsSelected);
     if (p.mode & Early) mark(EarlySelected);
     if (p.mode & Fine) mark(FineSelected);
     if (p.mode & Mesa) mark(MesaSelected);
-    return p.mode; // Keep Window in the AIR cache revision, even for identical options.
+    return p; // Keep Window in the AIR cache revision, even for identical options.
 }
-inline void start(const char *name) {
-    static const auto choice = select(name);
-    profile.store(choice, std::memory_order_release);
+
+using Sender = void (*)(unsigned, unsigned);
+inline Preference consumedWindow{};
+inline void start(const char *name, unsigned port, Sender send) {
+    // Device recreation in this process must not consume a later request,
+    // reset telemetry or touch the immutable AIR cache namespace.
+    static std::once_flag once;
+    std::call_once(once, [&] {
+        const Preference selected = select(name);
+        if (name && !std::strcmp(name, "WindowServer")) {
+            consumedWindow = selected;
+            send(port, 0x68u); // new WS, clear previous WS startup and pending bits
+        }
+        profile.store(selected.mode, std::memory_order_release);
+        publish(port, send);
+    });
 }
 inline unsigned app() { return profile.load(std::memory_order_acquire); }
+
+// The same file written again is a new request, even within one second.
+// A consumed file never re-arms the WindowServer that selected it.
+inline unsigned waiting(const Preference &p) {
+    if (!(p.mode & Window) || p.sameRequest(consumedWindow) || !p.fresh(launchSeconds)) return 0;
+    switch (p.mode & Launch) {
+        case Caps:                return 1; // wb
+        case Early:               return 2; // we
+        case Fine:                return 3; // wf
+        case Early | Fine:        return 4; // wc
+        case Caps | Early | Fine: return 5; // wbc
+        case Mesa:                return 6; // wm
+        case Launch:              return 7; // wbcm
+        default:                  return 0;
+    }
+}
+
+// One read per tick. Serialize across Metal devices so an older poll cannot
+// overwrite the result from a more recent request. This is timer-only work.
+inline unsigned pollWindow(unsigned port, Sender send, unsigned (*poll)()) {
+    static std::mutex lock;
+    static unsigned reported = 0;
+    std::lock_guard<std::mutex> hold(lock);
+    const unsigned status = poll();
+    const unsigned pending = (status >> 5) & 7u;
+    if (port && reported != pending) {
+        send(port, 0x60u + pending);
+        reported = pending;
+    }
+    publish(port, send);
+    return status & 31u;
+}
 } // namespace yoga_glass

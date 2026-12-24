@@ -4,6 +4,7 @@
 // Its listener owns the bluetoothd watchdog. Only bluetoothd opens the TTY.
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
+#include <Security/SecCode.h>
 #include <dispatch/dispatch.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -67,6 +68,68 @@ static int report(unsigned step, uint32_t result)
 {
     uint32_t word = (step << 24) | result;
     return sysctlbyname(YOGA_BT_JOB_OID, NULL, NULL, &word, sizeof(word)) ? errno : 0;
+}
+
+// IOService matching does not open a controller or create a user client.
+// A successful empty iterator differs from a failed query. An existing
+// child alone cannot identify which process opened it.
+static unsigned hci_snapshot(void)
+{
+    unsigned bits = BtHciChecked;
+    io_iterator_t controllers = IO_OBJECT_NULL;
+    CFMutableDictionaryRef match = IOServiceMatching("IOBluetoothHCIController");
+    if (!match || IOServiceGetMatchingServices(kIOMainPortDefault, match, &controllers)
+                  != KERN_SUCCESS) return bits;
+    bits |= BtHciMatchOk;
+    if (!controllers) return bits;
+    io_service_t controller;
+    while ((controller = IOIteratorNext(controllers))) {
+        bits |= BtHciController;
+        io_iterator_t children = IO_OBJECT_NULL;
+        if (IORegistryEntryGetChildIterator(controller, kIOServicePlane, &children) == KERN_SUCCESS) {
+            bits |= BtHciChildrenOk;
+            if (children) {
+                io_object_t child;
+                while ((child = IOIteratorNext(children))) {
+                    if (IOObjectConformsTo(child, "IOBluetoothHCIUserClient"))
+                        bits |= BtHciClient;
+                    IOObjectRelease(child);
+                }
+                IOObjectRelease(children);
+            }
+        }
+        IOObjectRelease(controller);
+    }
+    IOObjectRelease(controllers);
+    return bits;
+}
+
+// Observe the first request on each peer after replying. The public
+// SecCode API takes the XPC sender's audit token, avoiding PID reuse.
+// No path, PID or message is logged. This is never an authorization test.
+static unsigned sender_class(xpc_object_t message)
+{
+    SecCodeRef code = NULL;
+    if (SecCodeCreateWithXPCMessage(message, kSecCSDefaultFlags, &code) != 0)
+        return BtUnknownSender;
+    CFURLRef url = NULL;
+    unsigned kind = BtUnknownSender;
+    if (SecCodeCopyPath((SecStaticCodeRef)code, kSecCSDefaultFlags, &url) == 0) {
+        CFStringRef path = CFURLCopyFileSystemPath(url, kCFURLPOSIXPathStyle);
+        if (path) {
+            kind = CFEqual(path, CFSTR("/usr/sbin/bluetoothd")) ? BtBluetoothd : BtOtherSender;
+            CFRelease(path);
+        }
+        CFRelease(url);
+    }
+    CFRelease(code);
+    return kind;
+}
+
+static void observe_bits(unsigned shift, unsigned bits)
+{
+    int rc = report(YOGA_BT_OBSERVE_STEP, bits << (shift - BtBeforeShift));
+    if (rc) os_log(OS_LOG_DEFAULT, "Yoga Bluetooth observation shift=%{public}u error=%{public}d", shift, rc);
 }
 
 static unsigned xpc_issue(xpc_object_t object)
@@ -275,14 +338,17 @@ static int handoff(void)
 
 // Like the 83ED watchdog, measure the grace period from listener startup.
 // Do not block the XPC request queue while waiting for launchctl.
-static int restart_if_missed(void)
+static int restart_if_missed(bool *kicked)
 {
+    *kicked = false;
     struct yoga_bt_state state;
     int rc = query(BT_STATE, &state);
     if (rc || state.error) return rc ? rc : (int)state.error;
     if (host_ready(&state) || __atomic_load_n(&script_handled, __ATOMIC_ACQUIRE)) return 0;
     if (__atomic_load_n(&listener_invalid, __ATOMIC_ACQUIRE)) return EIO;
+    observe_bits(BtBeforeShift, hci_snapshot());
     rc = request_service(RestartHost);
+    *kicked = !rc;
     (void)query(rc ? BT_DAEMON_FAILED : BT_DAEMON_KICKED, &state);
     return rc;
 }
@@ -341,9 +407,18 @@ int main(int argc, char **argv)
             (void)observe(BT_XPC_PEER, &state);
         });
         xpc_connection_set_target_queue(peer, queue);
+        __block bool observed = false;
         xpc_connection_set_event_handler(peer, ^(xpc_object_t event) {
             if (xpc_get_type(event) == XPC_TYPE_DICTIONARY) {
                 handle(event);
+                if (!observed) {
+                    observed = true;
+                    xpc_object_t first = xpc_retain(event);
+                    dispatch_async(audit, ^{
+                        observe_bits(BtSenderShift, BtDictionary | sender_class(first));
+                        xpc_release(first);
+                    });
+                }
             } else {
                 const unsigned reason = xpc_issue(event);
                 dispatch_async(audit, ^{ (void)record_issue(PeerEvent, reason); });
@@ -357,7 +432,11 @@ int main(int argc, char **argv)
         (void)observe(BT_LISTENER, &state);
     });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), audit, ^{
-        int rc = restart_if_missed();
+        bool kicked;
+        int rc = restart_if_missed(&kicked);
+        if (kicked) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), audit, ^{
+            observe_bits(BtAfterShift, hci_snapshot());
+        });
         os_log(OS_LOG_DEFAULT, "Yoga bluetoothd watchdog=%{public}d", rc);
         (void)rc;
     });

@@ -198,6 +198,51 @@ void chooseAddress()
         address[0] = (address[0] & 0xfcu) | 2u;
     }
 }
+
+bool matchesData(IORegistryEntry *node, const char *key, const void *bytes, unsigned length)
+{
+    auto *object = node->copyProperty(key);
+    auto *data = OSDynamicCast(OSData, object);
+    const bool same = data && data->getLength() == length &&
+                      !memcmp(data->getBytesNoCopy(), bytes, length);
+    if (object) object->release();
+    return same;
+}
+
+// Check the properties against the same identity that QCA already
+// acknowledged via Read BD_ADDR. Missing DT nodes must not hide H4.
+void recordTransport(IOService *service, uint32_t encoding, uint32_t baud)
+{
+    uint32_t flags = BtRegistryChecked;
+    auto *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
+    if (chosen) {
+        flags |= BtChosenFound;
+        if (chosen->setProperty("mac-address-bluetooth0", address, sizeof(address)) &&
+            matchesData(chosen, "mac-address-bluetooth0", address, sizeof(address)))
+            flags |= BtChosenAddress;
+        chosen->release();
+    }
+    auto *dt = IORegistryEntry::fromPath("/arm-io/bluetooth", gIODTPlane);
+    if (dt) {
+        flags |= BtDtFound;
+        if (dt->setProperty("local-mac-address", address, sizeof(address)) &&
+            matchesData(dt, "local-mac-address", address, sizeof(address)))
+            flags |= BtDtAddress;
+        if (dt->setProperty("transport-encoding", &encoding, sizeof(encoding)) &&
+            matchesData(dt, "transport-encoding", &encoding, sizeof(encoding)))
+            flags |= BtDtEncoding;
+        if (dt->setProperty("transport-speed", &baud, sizeof(baud)) &&
+            matchesData(dt, "transport-speed", &baud, sizeof(baud)))
+            flags |= BtDtSpeed;
+        dt->release();
+    }
+    if (matchesData(service, "local-mac-address", address, sizeof(address)) &&
+        matchesData(service, "transport-encoding", &encoding, sizeof(encoding)) &&
+        matchesData(service, "transport-speed", &baud, sizeof(baud)))
+        flags |= BtServiceTransport;
+    yoga_bt_observe(flags);
+}
+
 bool publish()
 {
     auto *service = new IOService;
@@ -219,18 +264,7 @@ bool publish()
         service->release();
         return false;
     }
-    auto *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
-    if (chosen) {
-        chosen->setProperty("mac-address-bluetooth0", address, sizeof(address));
-        chosen->release();
-    }
-    auto *dt = IORegistryEntry::fromPath("/arm-io/bluetooth", gIODTPlane);
-    if (dt) {
-        dt->setProperty("local-mac-address", address, sizeof(address));
-        dt->setProperty("transport-encoding", &encoding, sizeof(encoding));
-        dt->setProperty("transport-speed", &baud, sizeof(baud));
-        dt->release();
-    }
+    recordTransport(service, encoding, baud);
     radio = service;
     // No subsequent setup can fail. Release waiting opens before a registry
     // match can trigger the first client request.

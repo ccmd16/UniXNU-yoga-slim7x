@@ -34,7 +34,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert before == (emitter.read_text(), (d / objc).read_text())
     cpp, mm = before
     assert "if (_yogaRouteTimer)" in mm and "dispatch_source_cancel(_yogaRouteTimer)" in mm
-    assert "yoga_poll_ws_route()" in mm and mm.count(probe["TIMER"]) == 1
+    assert "yoga_plugin_progress, yoga_poll_ws_route);" in mm and mm.count(probe["TIMER"]) == 1
     assert mm.index("_ioSurfaceMaintQueue = dispatch_queue_create") < mm.index(probe["TIMER"])
     prefs = d / "YogaGlass.h"
     hdr = prefs.read_text()
@@ -63,7 +63,7 @@ extern void dispatch_source_set_event_handler(void *, void (^)(void));
 extern void dispatch_resume(void *);
 extern void yoga_ws_once(unsigned,unsigned);
 extern void yoga_plugin_progress(unsigned,unsigned);
-namespace yoga_glass { void publish(unsigned, void(*)(unsigned,unsigned)); }
+namespace yoga_glass { unsigned pollWindow(unsigned, void(*)(unsigned,unsigned), unsigned(*)()); }
 extern "C" unsigned yoga_poll_ws_route(void);
 __attribute__((objc_root_class))
 @interface NMV2DeviceState {
@@ -92,3 +92,94 @@ __attribute__((objc_root_class))
     env = {k: v for k, v in os.environ.items() if not k.startswith(("NATIVE_METAL_", "NM_"))}
     subprocess.run([*shlex.split(os.environ.get("YOGA_QEMU", "")), "./probe"],
                    env=env, cwd=d, check=True, timeout=40)
+
+    # Link to the same staged PM4 objects. Exercise startup and timer code in
+    # distinct translation units, as in the real bundle, without a device.
+    (d / "armed.cpp").write_text(r"""
+#include <cassert>
+#include <cstdio>
+#include <thread>
+#include <vector>
+#include <unistd.h>
+unsigned probeOwner = getuid();
+long probeClock = 1000;
+#include "YogaGlass.h"
+extern "C" unsigned yoga_poll_ws_route(void);
+static std::vector<unsigned> events;
+static void record(unsigned port, unsigned step) {
+    assert(port == 42);
+    events.push_back(step);
+}
+static void expect(std::initializer_list<unsigned> steps) {
+    assert(events == std::vector<unsigned>(steps));
+    events.clear();
+}
+static void install(const char *code, long nanos = 1) {
+    auto *f = fopen("next", "w");
+    assert(f && fputs(code, f) >= 0 && fclose(f) == 0);
+    const timespec times[] = {{1000,nanos},{1000,nanos}};
+    assert(!utimensat(AT_FDCWD, "next", times, 0));
+    assert(!rename("next", "mode"));
+}
+static unsigned tick() {
+    return yoga_glass::pollWindow(42, record, yoga_poll_ws_route);
+}
+int main(int argc, char **) {
+    using namespace yoga_glass;
+    // Each invocation represents a new WS. Only the fresh one consumes it.
+    if (argc > 1) install("wbcm");
+    probeClock = argc == 2 ? 1299 : 1300;
+    start("WindowServer", 42, record);
+    const unsigned profileAtStart = argc == 2 ? Window | Launch : 0u;
+    assert(app() == profileAtStart);
+    if (argc == 2) expect({0x68,0x56,0x58,0x59,0x5a});
+    else expect({0x68});
+    assert(!tick() && !tick());
+    expect({});
+    if (argc == 2) {
+        install("wbcm"); // same mode and timestamp, different inode
+        assert(!tick() && !tick());
+        expect({0x67});
+        start("WindowServer", 42, record);
+        assert(!tick());
+        expect({});
+        ++probeClock;
+        assert(!tick() && !tick());
+        expect({0x60});
+    }
+    probeClock = 1000;
+    unsigned code = 0x61;
+    for (const char *mode : {"wb","we","wf","wc","wbc","wm","wbcm"}) {
+        install(mode, code);
+        std::thread a([] { assert(!tick()); });
+        std::thread b([] { assert(!tick()); });
+        a.join(); b.join();
+        expect({code++});
+        assert(!tick() && !active(Live) && app() == profileAtStart);
+        expect({});
+    }
+    assert(!unlink("mode") && !tick() && !tick());
+    expect({0x60});
+    install("wb");
+    assert(!tick());
+    install("b");
+    assert(!tick());
+    expect({0x61,0x60});
+    install("wf");
+    assert(!tick());
+    install("sysmem");
+    assert(tick() == Sysmem);
+    expect({0x63,0x60});
+    probeClock += 30;
+    assert(!tick() && app() == profileAtStart);
+    expect({});
+}
+""")
+    subprocess.run([*cxx, "-I.", *d.glob("*.o"), "armed.cpp", "-pthread", "-o", "armed"],
+                   cwd=d, check=True)
+    for i in range(3):
+        work = d / f"startup-{i}"
+        work.mkdir()
+        subprocess.run([*shlex.split(os.environ.get("YOGA_QEMU", "")), d/"armed", *(["arg"]*i)],
+                       env=env, cwd=work, check=True, timeout=20)
+    print("PASS WS pending 1..7, fresh/stale/missing startup, one reset, atomic rewrite, 300s expiry and clear")

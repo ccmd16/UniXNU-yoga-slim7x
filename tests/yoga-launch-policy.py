@@ -101,17 +101,34 @@ def exercise(directory):
     target = directory / 'route'
     ref = '/Library/Preferences/org.unixnu.yoga.ws-route'
     assert source.count(ref) == 1 and ref in (root / 'package/yoga-metal/YogaGlass.h').read_text()
-    local = source.replace(ref, './route')
+    # Never query or restart any real login session.
+    launch = directory / 'mock-launchctl'
+    launch.write_text('#!/bin/sh\necho "$*" >> invocations\necho "pid = 42"\n')
+    launch.chmod(0o755)
+    ps = directory / 'mock-ps'
+    ps.write_text('#!/bin/sh\necho /System/Library/WindowServer\n')
+    ps.chmod(0o755)
+    local = source.replace(ref, './route').replace('/bin/launchctl print "$job"', './mock-launchctl print "$job"')
+    local = local.replace('/bin/ps -p', './mock-ps -p')
     modes = [(m,m) for m in 'u t ut b e f c bc m bcm wb we wf wc wbc wm wbcm'.split()]
     for arg, expected in [*modes, ('s', 'sysmem'), ('g', 'gmem'), ('typo', 'gmem')]:
         attempt = subprocess.run(['/bin/sh', '-c', local, 'ab', arg], cwd=directory, capture_output=True)
         assert attempt.returncode == (2 if arg == 'typo' else 0)
         if arg.startswith("w"):
-            assert b"new WindowServer within 60 s" in attempt.stdout
+            assert b"new WindowServer within 300 s" in attempt.stdout
+            assert b"sudo /bin/launchctl kickstart -kp system/com.apple.WindowServer" in attempt.stdout
+            assert b"Save all work" in attempt.stdout
+        elif arg != 'typo':
+            assert b"kickstart" not in attempt.stdout
+            assert (b'30 s' if arg in ('s','g','u','t','ut') else b'300 s') in attempt.stdout
         assert target.read_text() == expected + '\n' and target.stat().st_mode & 0o777 == 0o644
         assert not list(directory.glob('route.*'))
     subprocess.run(['/bin/sh', '-c', local, 'ab', 'a'], check=True, capture_output=True)
     assert not target.exists()
+    assert (directory/'invocations').read_text().splitlines() == ['print system/com.apple.WindowServer']*7
+    ps.write_text('#!/bin/sh\necho /some/other/daemon\n')
+    mismatch = subprocess.run(['/bin/sh','-c',local,'ab','wbcm'],cwd=directory,capture_output=True,check=True)
+    assert b'kickstart' not in mismatch.stdout and b'Log out' in mismatch.stdout
 
 
 def check_seal_boot_args():

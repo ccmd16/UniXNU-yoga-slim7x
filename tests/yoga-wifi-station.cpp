@@ -10,6 +10,7 @@ extern "C" void yoga_wifi_path(uint32_t *);
 extern "C" void yoga_wifi_link(uint32_t *);
 extern "C" void yoga_wifi_requests(uint32_t *);
 extern "C" void yoga_wifi_menu(uint32_t *);
+extern "C" void yoga_wifi_notify(uint32_t *);
 extern "C" void yoga_wifi_power_reject(bool, uint32_t, int, bool);
 
 struct nw_wifi_stats nw_wifi_stats;
@@ -30,10 +31,13 @@ static void (*callback)(void *,void *);
 static nw_bss_info held[20];
 static int heldCount;
 static uint64_t nowMs;
+static bool fixedReply;
+static void (*onPost)();
+static void (*onCopy)();
 
 void IOLockLock(IOLock *p) { assert(p && !locked); locked = true; }
 void IOLockUnlock(IOLock *p) { assert(p && locked); locked = false; }
-void nw_wifi_status_get(nw_wifi_status *out) { *out = state; }
+void nw_wifi_status_get(nw_wifi_status *out) { assert(!fixedReply); *out = state; }
 int nw_wifi_teardown_pending() { return pending; }
 void nw_wifi_power(int on) {
     assert(locked);
@@ -72,6 +76,7 @@ extern "C" int post(kev_msg *m) {
         return cacheError;
     }
     if (m->event_code == 55) {
+        if (onPost) onPost();
         assert(m->dv[1].data_length==248 && ((uint32_t *)m->dv[1].data_ptr)[2]==1);
         ++available;
         return availableError;
@@ -93,7 +98,7 @@ extern "C" int post(kev_msg *m) {
     }
     return 0;
 }
-void *IOMallocData(size_t n) { return calloc(1,n); }
+void *IOMallocData(size_t n) { assert(!fixedReply); return calloc(1,n); }
 void IOFreeData(void *p, size_t) { free(p); }
 uint64_t mach_continuous_time() { return nowMs*1000000; }
 uint64_t mach_absolute_time() { return mach_continuous_time(); }
@@ -104,6 +109,7 @@ int copyin(user_addr_t addr, void *p, size_t n) {
     return 0;
 }
 int copyout(const void *p, user_addr_t addr, size_t n) {
+    if (onCopy) onCopy();
     if (!copyError) memcpy((void *)addr,p,n);
     return copyError;
 }
@@ -200,7 +206,8 @@ static void startup() {
     power(0); pending=false; step(33396);
     assert(detail[0]==2 && !power() && disables==1);
     uint8_t caps[23]{};
-    assert(!request(false,12,caps,sizeof caps,true) && available==2);
+    assert(!request(false,12,caps,sizeof caps,true) && available==1);
+    step(33397);
     assert(!request(false,12,caps,sizeof caps) && available==2 && (caps[5]&64));
     sockaddr_ctl address{1};
     void *client;
@@ -275,7 +282,9 @@ static void menu() {
     uint8_t caps[23]{};
     availableError=EMSGSIZE;
     assert(!request(false,12,caps,sizeof caps) && (caps[5]&64));
-    assert(!request(false,12,caps,sizeof caps) && available==2 && powerEvents==2);
+    assert(!request(false,12,caps,sizeof caps) && available==1 && powerEvents==1);
+    step(3);
+    assert(available==2 && powerEvents==2);
     heldCount=0;
     nw_wifi_stats.bss_seen=20;
     for (int i=0;i<20;++i) {
@@ -591,7 +600,8 @@ static void adoption() {
     assert(!controlConnect(nullptr,&address,&client) && !wire(NW_CONTROL_INFO));
     step(2);
     uint8_t caps[23]{};
-    assert(!request(false,12,caps,sizeof caps) && power() && available==2);
+    assert(!request(false,12,caps,sizeof caps) && power() && available==1);
+    step(3); assert(available==2);
     heldCount=20;
     assert(!wire(NW_CONTROL_SCAN_STARTED) && !wire(NW_CONTROL_SCAN_DONE));
     step(23000);
@@ -602,6 +612,8 @@ static void adoption() {
     uint32_t out[6]{};
     assert(request(false,19,out,2)==EINVAL && available==2);
     assert(!request(false,19,out,sizeof out,true) && out[2]==1);
+    assert(available==2 && cachePosts==1);
+    step(23001);
     assert(beforeLast==55 && lastEvent==15 && available==3 && cachePosts==2);
     for(int i=1;i<39;++i) assert(power()==1);
     yoga_wifi_menu(m);
@@ -612,13 +624,16 @@ static void adoption() {
     assert(power() && available==3);
     caller="airportd"; callerPid=92;
     cacheError=ENOBUFS;
-    assert(power() && available==4 && cachePosts==3 && !events);
+    assert(power() && available==3 && cachePosts==2);
+    step(23002);
+    assert(available==4 && cachePosts==3 && !events);
     yoga_wifi_menu(m);
     assert(m[0]==(2u<<16|40u) && m[1]==(2u<<8|unsigned(ENOBUFS+1)) && m[2]==65537);
     cacheError=0;
     step(83001);
     callerPid=93;
-    assert(power() && available==5 && cachePosts==3); // stale cache is not replayed
+    assert(power() && available==4);
+    step(83002); assert(available==5 && cachePosts==3); // stale cache is not replayed
     assert(!wire(NW_CONTROL_SCAN_STARTED) && !wire(NW_CONTROL_SCAN_DONE));
     step(84001);
     assert(cachePosts==4 && !events);
@@ -634,6 +649,87 @@ static void adoption() {
     assert(cachePosts==5 && !events && deferred);
     deliver();
     assert(events==1 && beforeLast==15 && lastEvent==10);
+    assert(!controlDisconnect(nullptr,1,client));
+}
+
+static void notifications() {
+    x1e_a80211_init();
+    state.state=NW_STA_IDLE; state.channels=4; nw_wifi_stats.stage=4;
+    step(1); pending=false;
+    sockaddr_ctl address{1};
+    void *client;
+    assert(!controlConnect(nullptr,&address,&client) && !wire(NW_CONTROL_INFO));
+    step(2); assert(available==1);
+    heldCount=15;
+    assert(!wire(NW_CONTROL_SCAN_STARTED) && !wire(NW_CONTROL_SCAN_DONE));
+    step(5000); assert(cachePosts==1);
+    caller="airportd"; callerPid=130;
+    uint8_t caps[23]{};
+    uint32_t v[4]{};
+    // Synchronous paths cannot allocate or take either the control lock
+    // or the status lock. A failed reply must leave the first retry armed.
+    locked=fixedReply=true;
+    copyError=EFAULT;
+    assert(request(false,12,caps,sizeof caps,true)==EFAULT);
+    uint32_t out[6]{};
+    assert(request(false,19,out,sizeof out,true)==EFAULT);
+    yoga_wifi_notify(v);
+    assert(!v[0] && !v[1] && !v[2] && !v[3]);
+    copyError=0;
+    assert(!request(false,12,caps,sizeof caps,true));
+    for(unsigned i=0;i<76;++i) assert(power()==1);
+    locked=fixedReply=false;
+    yoga_wifi_notify(v);
+    assert(v[0]==2 && !v[1] && !v[2] && !v[3]);
+    assert(available==1 && cachePosts==1 && !air && !events);
+    // Simulate a listener querying power again on receiving event 55.
+    onPost=[](){
+        uint32_t observed[4];
+        yoga_wifi_notify(observed);
+        assert(!observed[2]);
+        assert(power()==1 && !locked);
+    };
+    step(5001); step(5002);
+    onPost=nullptr;
+    yoga_wifi_notify(v);
+    assert(v[0]==2 && v[1]==1 && !v[2] && !v[3]);
+    assert(available==2 && cachePosts==2 && !air && !events);
+    // Nested BSD reads must not hide or prematurely retire the oldest.
+    onCopy=[](){
+        uint32_t trace[4];
+        yoga_wifi_notify(trace); assert(trace[2]==(19u<<16|1));
+        onCopy=[](){
+            uint32_t nested[4];
+            yoga_wifi_notify(nested); assert(nested[2]==(19u<<16|2));
+            nowMs+=3;
+        };
+        uint8_t buffer[23]{};
+        assert(!request(false,12,buffer,sizeof buffer,true));
+        yoga_wifi_notify(trace); assert(trace[2]==(19u<<16|1));
+        nowMs+=4;
+    };
+    assert(!request(false,19,out,sizeof out,true));
+    onCopy=nullptr;
+    yoga_wifi_notify(v);
+    assert(!v[2] && v[3]==7000);
+    // wm1 recorded 88/16/8 bytes for diagnostic TX_CHAIN_POWER,
+    // DESENSE and DESENSE_LEVEL. No matching radio records on WCN7850.
+    for(auto item : {std::pair<int,unsigned>{108,88},{175,16},{194,8}}) {
+        uint8_t data[88]; memset(data,0xa5,sizeof data);
+        for(int ioctl=0;ioctl<2;++ioctl)
+            assert(request(false,item.first,data,item.second,ioctl)==EOPNOTSUPP);
+        for(auto byte:data) assert(byte==0xa5);
+    }
+    // Re-adoption in the same turn as a publication must not duplicate 15.
+    ++callerPid;
+    assert(power()==1);
+    step(40000);
+    assert(available==3 && cachePosts==3);
+    assert(!wire(NW_CONTROL_SCAN_STARTED) && !wire(NW_CONTROL_SCAN_DONE));
+    ++callerPid;
+    assert(power()==1);
+    step(40100);
+    assert(available==4 && cachePosts==4 && !events);
     assert(!controlDisconnect(nullptr,1,client));
 }
 
@@ -658,6 +754,7 @@ int main(int argc, char **) {
     IOLock lock;
     gControlLock=&lock;
     gEthAttached=true;
+    if (argc==8) { notifications(); return 0; }
     if (argc==7) { adoption(); return 0; }
     if (argc==6) { preScan(); return 0; }
     if (argc==4) { diagnostics(); return 0; }

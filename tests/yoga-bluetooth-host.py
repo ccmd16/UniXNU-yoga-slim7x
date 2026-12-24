@@ -207,7 +207,62 @@ static xpc_object_t xpc_dictionary_create_reply(xpc_object_t d)
 #define xpc_dictionary_get_remote_connection(d) (d)
 #define xpc_dictionary_get_value(d,k) (!strcmp(k,"kMsgArgs") ? (d) : NULL)
 #define xpc_release(d) ((void)(d))
+#define xpc_retain(d) (d)
 #define os_log(...) ((void)0)
+typedef unsigned io_iterator_t, io_object_t, io_service_t;
+typedef const char *CFMutableDictionaryRef, *CFStringRef, *CFURLRef;
+typedef struct dictionary *SecCodeRef, *SecStaticCodeRef;
+#define IO_OBJECT_NULL 0
+#define kIOMainPortDefault 0
+#define kIOServicePlane "IOService"
+#define KERN_SUCCESS 0
+#define kCFURLPOSIXPathStyle 0
+#define kSecCSDefaultFlags 0
+#define CFSTR(s) (s)
+#define CFEqual(a,b) (strcmp(a,b)==0)
+static int hci_case, ctl_next, child_next, live;
+static CFMutableDictionaryRef IOServiceMatching(const char *name) {
+    assert(!strcmp(name,"IOBluetoothHCIController"));
+    return name;
+}
+static int IOServiceGetMatchingServices(int port, CFMutableDictionaryRef match, io_iterator_t *it) {
+    assert(!port && match && !live);
+    ctl_next=child_next=0;
+    if (!hci_case) return 1;
+    *it=1; ++live; return 0;
+}
+static io_object_t IOIteratorNext(io_iterator_t it) {
+    assert(it==1 || it==2);
+    if (it==1 && hci_case>1 && ctl_next++==0) { ++live; return 3; }
+    if (it==2 && child_next++ < (hci_case==4 ? 2 : 1)) { ++live; return 3+child_next; }
+    return 0;
+}
+static int IORegistryEntryGetChildIterator(io_service_t s, const char *plane, io_iterator_t *it) {
+    assert(s==3 && !strcmp(plane,"IOService"));
+    if (hci_case==2) return 1;
+    *it=2; ++live; return 0;
+}
+static int IOObjectConformsTo(io_object_t child,const char *name) {
+    assert(!strcmp(name,"IOBluetoothHCIUserClient"));
+    return child==5;
+}
+static void IOObjectRelease(io_object_t obj) { assert(obj && live>0); --live; }
+static int sender;
+static int SecCodeCreateWithXPCMessage(xpc_object_t m, unsigned flags, SecCodeRef *code) {
+    assert(!flags && m==&msg);
+    if (!sender) return 1;
+    *code=m; ++live; return 0;
+}
+static int SecCodeCopyPath(SecStaticCodeRef code,unsigned flags,CFURLRef *url) {
+    assert(!flags && code==&msg);
+    if (sender==1) return 1;
+    *url=sender==3 ? "/usr/sbin/bluetoothd" : "/tmp/bluetoothd";
+    ++live; return 0;
+}
+static CFStringRef CFURLCopyFileSystemPath(CFURLRef url, int style) {
+    assert(!style && url); ++live; return url;
+}
+static void CFRelease(const void *obj) { assert(obj && live>0); --live; }
 static const char *xpc_dictionary_get_string(xpc_object_t d, const char *key)
 {
     if (!strcmp(key,"kMsgId")) return d->id;
@@ -293,6 +348,15 @@ int main(void)
     assert(start_jobs()==EPERM && !kicks);
     identity=0;early=3;listener_wait=5;
     uint32_t results[JobCount], trace[4];
+    bool kicked;
+    for (hci_case=0;hci_case<=4;hci_case++) {
+        assert(hci_snapshot()==((2u<<hci_case)-1u) && !live);
+    }
+    hci_case=3;
+    for (sender=0;sender<=3;sender++) {
+        unsigned expected=sender==3 ? BtBluetoothd : sender==2 ? BtOtherSender : BtUnknownSender;
+        assert(sender_class(&msg)==expected && !live);
+    }
     script_handled=false; // new listener process after the script fixture
     // Invalid Data files must not cause the serving job to be removed.
     path_error=ENOENT;
@@ -335,14 +399,27 @@ int main(void)
     yoga_bt_launch(results);
     assert(results[EnableBoard]==(JobExit<<16) && results[BootstrapBoard]==(JobExit<<16));
     assert(!results[RestartHost] && !results[5] && !results[6] && !results[7]);
-    assert(!restart_if_missed() && kicks==6 && actions[5]==RestartHost);
+    assert(!restart_if_missed(&kicked) && kicked && kicks==6 && actions[5]==RestartHost);
+    yoga_bt_host(v);
+    assert(v[6]==(15u<<18));
+    hci_case=4;
+    observe_bits(BtAfterShift,hci_snapshot());
+    sender=3;
+    observe_bits(BtSenderShift,BtDictionary|sender_class(&msg));
+    yoga_bt_host(v);
+    assert(v[6]==((15u<<18)|(31u<<23)|(3u<<28)) && !live);
+    assert(report(YOGA_BT_OBSERVE_STEP,1u<<14)==EINVAL);
+    yoga_bt_observe(0x3ffu|BtRegistryChecked);
+    yoga_bt_host(v);
+    assert(v[6]==((15u<<18)|(31u<<23)|(3u<<28)|(1u<<10)) && !yoga_diag_status());
+    puts("PASS before/after HCI snapshots and XPC sender flags isolated from HCI progress");
     assert(!launch_results[5]);
     // The common stock loaded case: wait for disappearance, then register.
     const int sequence[]={ProbeStock,DisableStock,ReleaseStock,ProbeStock,ProbeStock,
                           ProbeBoard,EnableBoard,BootstrapBoard,ProbeBoard};
     kicks=waits=0;exits[0]=exits[1]=0;exits[4]=exits[5]=113;
     assert(!start_jobs() && kicks==9 && waits==9 && !memcmp(actions,sequence,sizeof sequence));
-    assert(!restart_if_missed() && kicks==10 && actions[9]==RestartHost);
+    assert(!restart_if_missed(&kicked) && kicked && kicks==10 && actions[9]==RestartHost);
     yoga_bt_launch(results);
     assert(results[ReleaseStock]==(JobExit<<16) && results[RestartHost]==(JobExit<<16));
     yoga_bt_xpc(trace);
@@ -368,14 +445,14 @@ int main(void)
     kicks=0;exits[1]=0;listener_wait=0;
     assert(!start_jobs() && kicks==2 && actions[1]==ProbeBoard);
     kicks=0;script_after=1;
-    assert(!restart_if_missed() && !kicks);
+    assert(!restart_if_missed(&kicked) && !kicked && !kicks);
     assert(!start_jobs() && !kicks); // script already handled
     script_done=0;script_handled=true;
-    assert(!restart_if_missed() && !kicks);
+    assert(!restart_if_missed(&kicked) && !kicked && !kicks);
     script_handled=false;controller_open=1;
-    assert(!restart_if_missed() && !kicks);
+    assert(!restart_if_missed(&kicked) && !kicked && !kicks);
     controller_open=0;listener_invalid=true;
-    assert(restart_if_missed()==EIO && !kicks);
+    assert(restart_if_missed(&kicked)==EIO && !kicked && !kicks);
     listener_invalid=false;
     // Distinguish client invalidation from a terminal listener error.
     early=4;
@@ -409,11 +486,11 @@ int main(void)
     // A fresh resident after KeepAlive is not invalidated by historical
     // errors. Preserve the exact protected-host denial independently.
     kicks=waits=0;exits[0]=150;
-    assert(restart_if_missed()==150 && kicks==1 && actions[0]==RestartHost);
+    assert(restart_if_missed(&kicked)==150 && !kicked && kicks==1 && actions[0]==RestartHost);
     yoga_bt_launch(results);
     assert(results[RestartHost]==(JobExit<<16|150));
     kicks=waits=0;spawn_error=EACCES;
-    assert(restart_if_missed()==EACCES && kicks==1 && !waits);
+    assert(restart_if_missed(&kicked)==EACCES && !kicked && kicks==1 && !waits);
     yoga_bt_launch(results);
     assert(results[RestartHost]==(JobErrno<<16|EACCES));
     kicks=pauses=waits=spawn_error=0;stall=1;
@@ -479,3 +556,67 @@ with tempfile.TemporaryDirectory() as work:
                     '-Werror', '-I', radio, radio/'YogaBtH4.c',
                     '-x', 'c', '-', '-o', output], input=source, text=True, check=True)
     subprocess.run([output], check=True)
+
+    # Exercise the same kernel writes and OSData comparisons without a live
+    # registry. A failed or stale property must affect only its own evidence.
+    transport = (radio / 'YogaBluetooth.cpp').read_text()
+    snapshot = r"""
+#include "YogaBtHost.h"
+#include <cassert>
+#include <cstring>
+#include <map>
+#include <string>
+uint8_t address[6]={2,3,4,5,6,7};
+uint32_t observed;
+void yoga_bt_observe(uint32_t flags) { observed=flags; }
+struct OSData {
+    std::string value;
+    unsigned getLength() const {return value.size();}
+    const void *getBytesNoCopy() const {return value.data();}
+    void release() {}
+};
+#define OSDynamicCast(type,o) (o)
+constexpr int gIODTPlane=1;
+struct IORegistryEntry {
+    std::map<std::string,OSData> data;
+    std::string fail,stale;
+    bool present=true;
+    static IORegistryEntry *fromPath(const char *path,int plane);
+    bool setProperty(const char *key,const void *p,unsigned n) {
+        if (fail==key) return false;
+        data[key].value.assign((const char*)p,n);
+        if (stale==key) data[key].value[0]^=1;
+        return true;
+    }
+    OSData *copyProperty(const char *key) {return data.count(key)?&data.at(key):nullptr;}
+    void release() {}
+} chosen,dt,service;
+using IOService=IORegistryEntry;
+IORegistryEntry *IORegistryEntry::fromPath(const char *path,int plane) {
+    assert(plane==gIODTPlane);
+    assert(!strcmp(path,"/chosen") || !strcmp(path,"/arm-io/bluetooth"));
+    auto &node=!strcmp(path,"/chosen")?chosen:dt;
+    return node.present?&node:nullptr;
+}
+""" + section(transport, 'bool matchesData(', 'bool publish()') + r"""
+int main() {
+    uint32_t enc=1,baud=3200000;
+    service.setProperty("transport-encoding",&enc,4);
+    service.setProperty("transport-speed",&baud,4);
+    service.setProperty("local-mac-address",address,6);
+    recordTransport(&service,enc,baud);
+    assert(observed==(0xffu<<10));
+    chosen.fail="mac-address-bluetooth0";
+    dt.stale="transport-speed";
+    recordTransport(&service,enc,baud);
+    assert(observed==((0xffu<<10) & ~(BtChosenAddress|BtDtSpeed)));
+    dt.present=chosen.present=false;
+    service.data["local-mac-address"].value.pop_back();
+    recordTransport(&service,enc,baud);
+    assert(observed==BtRegistryChecked);
+}
+"""
+    subprocess.run(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-I', radio,
+                    '-x', 'c++', '-', '-o', output], input=snapshot, text=True, check=True)
+    subprocess.run([output], check=True)
+    print("PASS H4 registry transport readback, missing nodes, failed and stale properties")

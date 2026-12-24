@@ -16,6 +16,11 @@ args = parser.parse_args()
 adapter = runpy.run_path(str(root / "package/yoga-wifi/ethernet.py"))
 abi = json.loads(args.fixture.read_text())
 adapter["verify_fixture"](abi)
+# The override reuses slot 272 of IONetworkingFamily-188.
+assert abi["interface_slots"][272] == [
+    abi["bindings"]["__ZNK18IONetworkInterface18isPrimaryInterfaceEv"], "0x8f39"]
+assert abi["interface_slots"][289] == [
+    abi["bindings"]["__ZNK18IONetworkInterface13getUnitNumberEv"], "0xf2e7"]
 for key, bad in (("slots", []), ("interface_slots", []), ("interface_instance_size", "0x140")):
     try:
         adapter["verify_fixture"]({**abi, key: bad})

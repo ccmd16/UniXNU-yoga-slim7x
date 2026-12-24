@@ -70,8 +70,13 @@ Words NMV2Texture::copy(Words cached) {
     return cached;
 }
 
-static unsigned messages;
+static unsigned messages, resets;
 static void send(unsigned port, unsigned step) {
+    if (step == 0x68) {
+        assert(port == 42 && !messages && !resets);
+        ++resets;
+        return;
+    }
     assert(port == 42 && step >= 0x50 && step <= 0x5f);
     unsigned bit = 1u << (step - 0x50);
     assert(!(messages & bit));
@@ -211,21 +216,32 @@ void testLaunch(unsigned expected) {
     auto p = readPreference();
     const bool ws = expected & Window;
     const char *owner = ws ? "WindowServer" : "System Settings";
-    glassClock = p.stamp + 59;
+    glassClock = p.stamp + 299;
     assert(p.mode == expected);
     for (auto name : {"WindowServer Helper", "Dock", "Finder", "airportd", "Terminal", "System Settings Helper"})
-        assert(!select(name));
-    assert(!select(ws ? "System Settings" : "WindowServer"));
+        assert(!select(name).mode);
+    assert(!select(ws ? "System Settings" : "WindowServer").mode);
     assert(!observed.load());
     for (auto name : {"System Settings", "KeyboardSetupAssistant", "TextEdit", "Calculator"})
-        assert(select(name) == (ws ? 0u : expected));
-    start(owner);
+        assert(select(name).mode == (ws ? 0u : expected));
+    start(owner, 42, send);
+    assert(resets == unsigned(ws));
     assert(app() == expected);
+    assert(!waiting(p));
+    if (ws) {
+        auto replacement = p;
+        ++replacement.file;
+        assert(waiting(replacement));
+        replacement = p;
+        ++replacement.nanos;
+        assert(waiting(replacement));
+    }
     refresh(p);
     assert(!active(Live));
     glassClock++;
-    assert(!select(owner));
-    start(owner);
+    assert(!select(owner).mode);
+    start(owner, 42, send);
+    assert(resets == unsigned(ws));
     assert(app() == expected);
     // A later live request cannot reconfigure the compiler or caps.
     refresh({Live, glassClock});

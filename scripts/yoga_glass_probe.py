@@ -122,8 +122,7 @@ def patch(nm: Path):
         (device, device + '''
 #if TARGET_OS_OSX && !defined(NM_V2_HOST_TEST)
     if (_devInfo.chip_id == NM_ADRENO_X185_CHIP_ID) {
-        yoga_glass::start(getprogname());
-        yoga_glass::publish(_acceleratorPort, yoga_plugin_progress);
+        yoga_glass::start(getprogname(), _acceleratorPort, yoga_plugin_progress);
     }
 #endif'''),
         (pack, PRIVATE + TILE_COPY + pack),

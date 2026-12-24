@@ -9,24 +9,29 @@ volume=/Volumes/UNIXNU_DATA
 tmp=$(mktemp /private/var/yoga-diag.XXXXXX)
 dest=
 detail=
+photo=
+trace=
 cleanup() {
     if [ -n "$tmp" ]; then rm -f "$tmp"; fi
+    if [ -n "$photo" ]; then rm -f "$photo"; fi
+    if [ -n "$trace" ]; then rm -f "$trace"; fi
     if [ -n "$detail" ]; then rm -f "$detail"; fi
     if [ -n "$dest" ]; then rm -f "$dest"; fi
 }
 trap cleanup EXIT
 
 detail=$(mktemp /private/var/yoga-diag.XXXXXX)
+photo=$(mktemp /private/var/yoga-diag.XXXXXX)
 # Keep original messages separate from the counters so message text cannot set bits.
 # Never copy launchd environment blocks or raw IORegistry properties.
 probe() {
     section=$1
     shift
     case "$section" in
-        csr|launchctl-150|job-*|recent-3m) printf '\n[%s output]\n' "$section" >> "$detail" ;;
+        csr|launchctl-150|job-*) printf '\n[%s output]\n' "$section" >> "$detail" ;;
     esac
     printf '\n[%s]\n' "$section"
-    { "$@" 2>&1 || printf '\n__probe_failed=%d\n' "$?"; } | awk -v tag="$section" -v report="$detail" '
+    { "$@" 2>&1 || printf '\n__probe_failed=%d\n' "$?"; } | awk -v tag="$section" -v report="$detail" -v photo="$photo" '
     # Handle quoted values (including spaces and escapes), JSON and repeated
     # assignments without deleting surrounding error codes or message text.
     function redact(s,    out,q,n) {
@@ -46,7 +51,40 @@ probe() {
         }
         return out s
     }
-    BEGIN { rc=0 }
+    BEGIN {
+        rc=0
+        split("WiFiAgent BlueTool YogaBlueTool bluetoothd airportd", names, " ")
+    }
+    # One file ring and one error selection per producer. Preserve the
+    # first two errors even when the last four are thousands of lines later.
+    function retain(p, msg, bad, ipc, hung,    k) {
+        if (length(msg)>4096) msg=substr(msg,1,3060) " ... " substr(msg,length(msg)-1023)
+        ring[p,lines[p]++ % 24]=msg
+        if (bad) {
+            k=++errors[p]
+            if (k<=2) first[p,k]=msg
+            tail[p,k%4]=msg
+            if (ipc) ipcLine[p]=msg
+        }
+        if (hung) stalled=msg
+    }
+    function show(p,msg,screen) {
+        if (!length(msg) || shown[p,msg]++) return
+        print msg >> report
+        if (screen) print msg >> photo
+    }
+    function dump(p,    n,i,h) {
+        n=errors[p]+0
+        h="[" p "] errors=" n " matched=" (lines[p]+0)
+        print h >> report
+        print h >> photo
+        for (i=1;i<=2 && i<=n;i++) show(p,first[p,i],1)
+        for (i=(n>6?n-3:3);i<=n;i++) show(p,tail[p,i%4],1)
+        show(p,ipcLine[p],1)
+        if (p=="airportd") show(p,stalled,1)
+        for (i=(lines[p]>24?lines[p]-24:0);i<lines[p];i++)
+            show(p,ring[p,i%24],!n && i==lines[p]-1)
+    }
     /^__probe_failed=[0-9]+$/ {rc=substr($0,16)+0; next}
     tag=="csr" || tag=="launchctl-150" {print redact($0) >> report}
     tag=="csr" {
@@ -79,33 +117,38 @@ probe() {
     }
     tag~/^io-/ {
         if (/\+-o /) found["node"]=1
+        # Report presence and numeric transport state only. Never print
+        # addresses, device names or the rest of the chosen properties.
+        if (tag=="io-chosen" && /"mac-address-bluetooth0" = <[0-9a-fA-F]+>/) found["bt_address"]=1
+        if (tag=="io-bt-dt" && /"local-mac-address" = <[0-9a-fA-F]+>/) found["bt_address"]=1
+        if (tag=="io-bt-dt" && /"transport-encoding" = <01000000>/) found["h4_encoding"]=1
+        if (tag=="io-controller" && /"power" = [0-9]+[[:space:]]*$/) power=$NF+0
         if (/"IOClassNameOverride" = "IO80211Controller"/) found["controller"]=1
         if (/"IOClassNameOverride" = "IO80211Interface"/) found["interface"]=1
-        if (/"IOPrimaryInterface" = (Yes|true|1)$/) found["primary"]=1
+        if (tag=="io-en0" && /"IOPrimaryInterface"[[:space:]]*=/) {
+            found["primary_present"]=1
+            if (/[=][[:space:]]*(Yes|true|1)[[:space:]]*$/) found["primary"]=1
+            else if (/[=][[:space:]]*(No|false|0)[[:space:]]*$/) found["primary_false"]=1
+        }
         if (/"IOInterfaceNamePrefix" = "en"/) found["prefix_en"]=1
         if (/"IOUserClientClass" = "X1EWifiUserClient"/) found["client"]=1
         if (/"BSD Name" = "en0"/) found["en0"]=1
         if (/"YogaH4Ready" = (Yes|true|1)$/) found["h4_ready"]=1
     }
     tag=="airport-key" && /<dictionary>/ {found["present"]=1}
+    tag=="airport-setup" && /Setup:\/Network\/Service\/[^/ ]+\/AirPort/ {services++}
     tag=="wdutil" && /Interface Name[ \t]*:[ \t]*en0([ \t]|$)/ {found["en0"]=1}
-    tag=="recent-3m" {
-        p=""
-        if (/ airportd\[/) p="airportd"
-        else if (/ WiFiAgent\[/) p="WiFiAgent"
-        else if (/ bluetoothd\[/) p="bluetoothd"
-        else if (/ YogaBlueTool\[/) p="YogaBlueTool"
-        else if (/ BlueTool\[/) p="BlueTool"
+    tag=="since-boot" {
+        if (!match($0,/(^|[[:space:]])(airportd|WiFiAgent|bluetoothd|YogaBlueTool|BlueTool)\[/)) next
+        p=substr($0,RSTART,RLENGTH-1)
+        sub(/^[[:space:]]/,"",p)
         m=tolower($0)
-        # The process predicate is enforced by log show. The original prefix
-        # can vary across releases, so preserve matches even without a tag.
-        if (m~/error|fail|denied|invalid|scan|80211|bluetool|mach|xpc|not permitted|not privileged|timed? ?out|not found|refused|interrupt|unavailable|fault/) {
-            msg=redact($0)
-            if (length(msg)>4096) msg=substr(msg,1,3060) " ... " substr(msg,length(msg)-1023)
-            ring[total % 150]=msg
-            total++
-        }
-        if (!length(p)) next
+        hung=(p=="airportd" && m~/grunloop health check not alive/)
+        if (hung) counts["airportd.stalled"]++
+        ipc=(m~/mach|xpc|bootstrap/)
+        bad=(hung || m~/error|fail|denied|invalid|not permitted|not privileged|not authorized|timed? ?out|not found|refused|interrupt|unavailable|fault|did not find|not a valid|could not|cannot|not allowed/)
+        if (bad || ipc || m~/scan|80211|bluetool|wifi network interface added/)
+            retain(p,redact($0),bad,ipc,hung)
         if (m~/successfully created cwfapple80211/) counts[p ".created"]++
         if (m~/wifi network interface added/) counts[p ".added"]++
         if (m~/did not find matching wifi interface/) counts[p ".no_match"]++
@@ -119,15 +162,67 @@ probe() {
         }
     }
     END {
-        for (i=(total>150 ? total-150 : 0); i<total; i++) print ring[i % 150] >> report
+        if (tag=="since-boot") for (i=1;i<=5;i++) dump(names[i])
+        if (tag=="io-en0" && !found["primary_present"]) print "primary_missing=1"
+        if (tag=="airport-setup") print "airport_services=" (services+0)
+        if (tag=="io-controller" || tag=="io-hci-client") print "hci_node=" (found["node"]+0)
+        if (tag=="io-bt-dt" || tag=="io-chosen") print "bt_address_present=" (found["bt_address"]+0)
+        if (tag=="io-controller" && length(power)) print "hci_power=" power
         print "rc=" rc
         if (length(last)) print "last_exit=" last
         for(k in found) print k "=1"
         for(k in counts) print k "=" counts[k]
     }'
 }
+sample_main() {
+    # sample writes a complete report to a private RAM file. Keep only
+    # the first main-thread branch, never the binary image list or paths.
+    trace=$(mktemp /private/var/yoga-diag.XXXXXX)
+    rc=0
+    sample airportd 1 -file "$trace" >/dev/null 2>&1 || rc=$?
+    awk -v rc="$rc" '
+        BEGIN {print "[airportd main thread] sample_rc=" rc}
+        /^Call graph:/ {graph=1; next}
+        /^(Total number|Sort by|Binary Images|Analysis of sampling)/ {graph=0}
+        graph && /Thread_[^[:space:]]+/ {
+            if (main) exit
+            main=tolower($0)~/com\.apple\.main-thread|main thread|thread_0([[:space:]]|$)/
+            next
+        }
+        graph && main && match($0, /[0-9]+[[:space:]]+[^[:space:]].* \(in /) {
+            frame=substr($0,RSTART)
+            sub(/[[:space:]]+\(in .*/, "", frame)
+            sub(/^[0-9]+[[:space:]]+/, "", frame)
+            if (frame~/\/|password|passphrase|secret|0x[0-9a-fA-F]+/) next
+            if (!seen[frame]++) frames[++n]=substr(frame,1,120)
+        }
+        END {
+            if (!n) print "No symbolized main-thread frames available"
+            for (i=1;i<=n;i++)
+                if (i<=2 || i>n-10 || (i<=n-10 && frames[i]~/80211|[Ww]i[Ff]i|RunLoop|[Xx][Pp][Cc]|IOConnect|[Ll]ock|[Ww]ait/ && extra++<4))
+                    print i,frames[i]
+        }' "$trace" >> "$photo"
+    rm -f "$trace"
+    trace=
+}
+# Do not let an unresponsive Wi-Fi daemon hold up the rest of the report.
+wifi_info() {
+    wdutil info &
+    child=$!
+    for tick in 1 2 3 4 5; do
+        if ! kill -0 "$child" 2>/dev/null; then wait "$child"; return $?; fi
+        sleep 1
+    done
+    if kill -0 "$child" 2>/dev/null; then
+        kill -KILL "$child" 2>/dev/null || :
+        wait "$child" 2>/dev/null || :
+        return 124
+    fi
+    wait "$child"
+}
+
 {
-    echo 'Yoga wireless summary v1'
+    echo 'Yoga wireless summary v2'
     probe csr csrutil status
     probe launchctl-150 launchctl error 150
     probe overrides launchctl print-disabled system
@@ -137,12 +232,20 @@ probe() {
     probe io-wifi ioreg -r -l -w0 -d 1 -c X1EEthernet
     probe io-en0 ioreg -r -l -w0 -d 1 -c X1EWifiInterface
     probe io-bt ioreg -r -l -w0 -d 1 -n bluetooth
+    probe io-chosen ioreg -p IODeviceTree -r -l -w0 -d 1 -n chosen
+    probe io-bt-dt ioreg -p IODeviceTree -r -l -w0 -d 1 -n bluetooth
+    probe io-controller ioreg -r -l -w0 -d 1 -c IOBluetoothHCIController
+    probe io-hci-client ioreg -r -l -w0 -d 1 -c IOBluetoothHCIUserClient
     if [ -c /dev/cu.BLTH ]; then echo 'tty_present=1'; else echo 'tty_present=0'; fi
     printf 'show State:/Network/Interface/en0/AirPort\n' | probe airport-key scutil
-    probe wdutil wdutil info
-    probe recent-3m /usr/bin/log show --last 3m --style compact --info --predicate \
+    printf 'list Setup:/Network/Service/.*/AirPort\n' | probe airport-setup scutil
+    probe since-boot /usr/bin/log show --last boot --style compact --info --predicate \
         'process IN {"airportd", "WiFiAgent", "bluetoothd", "BlueTool", "YogaBlueTool"}'
 } > "$tmp"
+if grep -q '^airportd\.stalled=' "$tmp"; then
+    sample_main
+fi
+probe wdutil wifi_info >> "$tmp"
 # Persist only a 24-bit allowlist through the existing root-only diagnostic
 # endpoint. The next ordinary heartbeat carries the latest sample.
 bits=$(awk '
@@ -162,7 +265,7 @@ bits=$(awk '
     /^h4_ready=1$/ {mark(11)}
     section=="[wdutil]" && /^en0=1$/ {mark(12)}
     /^present=1$/ {mark(13)}
-    section=="[recent-3m]" {
+    section=="[since-boot]" {
         if (/\.created=/) mark(14)
         if (/\.added=/) mark(15)
         if (/\.no_match=/) mark(16)
@@ -185,6 +288,7 @@ fi
 # Never create a lookalike mountpoint or mount a raw boot device.
 printf '\ndiag_bits=%s\n' "$bits" >> "$tmp"
 cat "$detail" >> "$tmp"
+awk '/^\[airportd main thread\]/ {keep=1} keep' "$photo" >> "$tmp"
 out=$volume/yoga-diag.txt
 if mount | grep -Fq " on $volume (exfat," &&
    [ -f "$volume/UniXNU/macos-27.3-26C5035r/kernel-boot-log.bin" ] &&
@@ -195,17 +299,12 @@ if mount | grep -Fq " on $volume (exfat," &&
     echo "$out"
 else
     echo 'UNIXNU_DATA unavailable. RAM only. Photograph before shutdown.' >&2
-    # Keep the full local report in RAM. Show only key observations and
-    # one recent diagnostic per process in the terminal.
     awk '
-        /^\[.* output\]$/ {raw=1; logs=($0=="[recent-3m output]"); next}
-        !raw && /^(diag_bits=|state_|fs_|h4_ready=|tty_present=|board_program=|mach_name_listed=|last_exit=|stock_disabled=|interface=|primary=|en0=|rc=[1-9])/ {print section, $0}
-        !raw && /^\[/ {section=$0}
-        logs && match($0, /(airportd|WiFiAgent|bluetoothd|YogaBlueTool|BlueTool)\[/) {
-            last[substr($0,RSTART,RLENGTH)] = substr($0,1,240)
-        }
-        END {for (p in last) print last[p]}
+        /^\[.* output\]$/ {exit}
+        /^\[/ {section=$0}
+        /^(state_|fs_|h4_ready=|h4_encoding=|bt_address_present=|hci_node=|hci_power=|tty_present=|board_program=|mach_name_listed=|last_exit=|stock_disabled=|interface=|primary[_=]|airport_services=|controller=|en0=|rc=[1-9])/ {print section, $0}
     ' "$tmp"
+    cat "$photo"
     echo "$tmp"
     tmp=
 fi

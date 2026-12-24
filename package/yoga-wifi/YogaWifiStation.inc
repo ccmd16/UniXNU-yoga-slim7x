@@ -198,7 +198,9 @@ void stationStep(uint64_t now, nw_wifi_status &st) {
     publish(8, (c ? 1u : 0u) | (__atomic_load_n(&gMsiAttached, __ATOMIC_ACQUIRE) ? 2u : 0u));
     publish(0, ready && st.state == NW_STA_UP ? 7u : scanned ? 6u : 5u);
     IOLockUnlock(gControlLock);
-    if (first || newOwner) x1e_a80211_driver_available();
+    // Coalesce an adoption retry with this tick's own availability and
+    // cache notifications. No KEV or re-entry into the user client under lock.
+    if (gEthAttached) yoga_wifi_announce(first || newOwner, scanned && !completed);
     // Listeners which came up after initial OFF also need the actual
     // radio state. Announce once per INFO owner, never synthesize ON.
     if ((wasOn != applied || newOwner) && gEthAttached) x1e_a80211_power_changed();

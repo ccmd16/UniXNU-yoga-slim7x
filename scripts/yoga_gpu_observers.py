@@ -51,6 +51,26 @@ extern "C" void yoga_gpu_ws(uint32_t *out) {
             }
             return kIOReturnUnsupported;
         }
+        // 26..28 = pending WS restart, 29..31 = last request noticed
+        // by the previous or current WS timer, even after a timeout.
+        if (owningTask != kernel_task && value >= 0x5960u && value <= 0x5968u) {
+            char name[32] = {};
+            proc_selfname(name,sizeof name);
+            if (isRenderServer(name,sizeof name)) {
+                const unsigned mode = value - 0x5960u;
+                uint32_t prior = __atomic_load_n(&yogaAB, __ATOMIC_RELAXED);
+                uint32_t next;
+                do {
+                    // A fresh WS drops the old WS profile only. Keep the
+                    // live layout, ordinary app and last request evidence.
+                    next = mode == 8 ? (prior & 0xe000ffffu) :
+                        mode == 0 ? (prior & ~(7u << 26)) :
+                        ((prior & 0x03ffffffu) | (mode << 26) | (mode << 29));
+                } while (!__atomic_compare_exchange_n(&yogaAB, &prior, next, false,
+                                                      __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+            }
+            return kIOReturnUnsupported;
+        }
         // Sticky experiment evidence only. No layout or command changes here.
         if (owningTask != kernel_task && value >= 0x5950u && value <= 0x595fu) {
             char name[32] = {};

@@ -10,6 +10,7 @@
 #include <vector>
 using UInt64=uint64_t;
 using UInt32=uint32_t;
+using UInt16=uint16_t;
 using SInt32=int32_t;
 using IOOptionBits=unsigned;
 using user_addr_t=uint64_t;
@@ -118,7 +119,13 @@ struct IONetworkInterface:IOService {
     virtual int performCommand(IONetworkController *,unsigned long,void *,void *){return ENOTTY;}
     virtual int newUserClient(task_t,void *,UInt32,IOUserClient **){return kIOReturnUnsupported;}
     virtual int attachToDataLinkLayer(IOOptionBits,void *){ready=true;return 0;}
-    unsigned getUnitNumber(){return 0;}
+    UInt16 unit=0;
+    virtual UInt16 getUnitNumber() const {return unit;}
+    virtual bool isPrimaryInterface() const {return false;} // IOResources has no built-in property
+    virtual bool setUnitNumber(UInt16 value) {
+        unit=value;
+        return setProperty("IOPrimaryInterface",isPrimaryInterface());
+    }
     ifnet_t getIfnet(){return ready?this:nullptr;}
     void inputPacket(mbuf_t p,unsigned n,unsigned){assert(p->offset==2 && n==p->size);++received;delete p;}
     void flushInputQueue(){++flushed;}
@@ -180,6 +187,8 @@ extern "C" void x1e_set_interface_subtype(IONetworkInterface *,uint32_t s){subty
 int main(){
     X1EEthernet net;
     assert(net.start(nullptr) && net.builtin && net.link && net.iface->registered);
+    assert(net.iface->setUnitNumber(1) && !net.iface->primary);
+    assert(net.iface->setUnitNumber(0) && net.iface->primary);
     IOEthernetAddress a{};
     assert(!net.getHardwareAddress(&a) && a.bytes[0]==2);
     IOUserClient *client=nullptr;

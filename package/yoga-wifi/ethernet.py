@@ -115,7 +115,13 @@ extern "C" void yoga_wifi_access(uint32_t *out) {
         if (client->isAdministrator()) en0Count(AdminOpened);
         if (!__atomic_load_n(&gWifiKernelRequest,__ATOMIC_ACQUIRE)) en0Count(EarlyOpened);
 """,
-        take((537, 549), (561, 571)),
+        take((537, 539)),
+        """    // IONetworkInterface::setUnitNumber republishes the primary bit.
+    // Its default checks the controller's provider (IOResources here), not
+    // the IOBuiltin value on the Wi-Fi interface. Own only the en0 answer.
+    bool isPrimaryInterface() const override { return getUnitNumber() == 0; }
+""",
+        take((540, 549), (561, 571)),
         "    IOEthernetAddress fAddress{}, fPendingAddress{};\n    bool fAddressPending = false;\n",
         take((574, 577), (579, 583), (589, 589), (594, 603), (605, 622),
              (624, 624), (626, 627), (629, 630)), "}\n",

@@ -60,7 +60,7 @@ SIZES = {
     "ykb_arm": (8, 8, 16, 16, 16),
     "ykb_lat": (16,)*4, "fb_blin": (32,)*6, "gpu_opp": (32,)*11,
     "wlan_link": (32,)*8, "gpu_ws": (32,)*13, "wlan_access": (32,)*4, "wlan_errors": (32,)*8,
-    "wlan_cc": (32,)*2, "wlan_req": (32,)*12, "wlan_iouc": (32,)*8, "wlan_menu": (32,)*3, "bt_xpc": (32,)*4,
+    "wlan_cc": (32,)*2, "wlan_req": (32,)*12, "wlan_iouc": (32,)*8, "wlan_menu": (32,)*3, "wlan_notify": (32,)*4, "bt_xpc": (32,)*4,
     "wlan_ui": (32,)*8, "wlan_path": (32,)*4, "gpu_flow": (32,)*7, "bt_host": (32,)*8,
     "ykb_work": (32,)*8, "ui_us": (32,)*12, "wlan_ctl": (32,)*5, "bt_uart": (32,)*5,
     "cpu_opp": (32,)*10, "wlan": (32,)*10, "bt": (32,)*6,
@@ -72,7 +72,7 @@ SIZES = {
     "fb_timing": (32,)*13,
     "fb_intf5": (32,)*9, "fb_vig": (32,)*6, "fb_src": (32, 32), "fb_import": (32, 32), "fb_repeat": (32,),
     "fb_gate": (32,), "fb_clk": (32, 32), "xr10_retry": (32,)*3,
-    "gpu_move": (32,)*3, "gpu_ab": (26,), "diag_bits": (24,),
+    "gpu_move": (32,)*3, "gpu_ab": (32,), "diag_bits": (24,),
     "fb_native": (64,)*6, "gpu_guard": (32,)*5, "gpu_power": (32,)*4,
     "fb_irq": (32,)*8, "fb_bl": (32,)*5, "gpu_dcvs": (32,)*7, "gpu_tm": (32,)*6,
     "fb_pace": (32,)*5,
@@ -442,7 +442,10 @@ def gpu(row):
     ab = observed_bits(row.get("gpu_ab"),
         "u_requested t_requested ut_requested ubwc_skipped tile_all_cleared ut_both_hit "
         + startup + " app_denied " + " ".join("ws_" + name for name in ws_startup.split()) + " ws_denied")
-    return dict(experiments=ab, registration=reg, addon=addon, plugin=plugin, hardware=hardware, fences=fences, tm=tm,
+    modes = (None, "wb", "we", "wf", "wc", "wbc", "wm", "wbcm")
+    ab_word = row.get("gpu_ab", 0)
+    return dict(experiments=ab, ws_pending=modes[(ab_word >> 26) & 7],
+                ws_last_armed=modes[(ab_word >> 29) & 7], registration=reg, addon=addon, plugin=plugin, hardware=hardware, fences=fences, tm=tm,
                 ack_ms=named(row.get("gpu_opp"),"300 390 550 687 744 800 925 1000 1100 1175 1250"),
                 compositor=ws,
                 flow=named(row.get("gpu_flow"), "manifest_ok manifest_failed async_retire direct_notify "
@@ -644,8 +647,13 @@ def interval(a, b):
 
 
 def request_records(words):
-    return [dict(is_set=bool(w >> 31), req_type=(w >> 16) & 32767, errno=(w >> 8) & 255,
-                 count=w & 255) for w in words if w]
+    queries = {108:"TX_CHAIN_POWER", 175:"DESENSE", 194:"DESENSE_LEVEL"}
+    records = [dict(is_set=bool(w >> 31), req_type=(w >> 16) & 32767, errno=(w >> 8) & 255,
+                    count=w & 255) for w in words if w]
+    for record in records:
+        if not record["is_set"] and record["req_type"] in queries:
+            record["name"] = queries[record["req_type"]]
+    return records
 
 
 def wifi_requests(words):
@@ -745,6 +753,14 @@ def platform_state(row):
                                oversize=bool(status & (1 << 13)), null_data=bool(status & (1 << 14)),
                                descriptor_error=bool(status & (1 << 15)),
                                calls_mod256=(status >> 16) & 255, scalar_ok_mod256=status >> 24)
+    if wifi and "wlan_notify" in row:
+        requested, batches, pending, peak = row["wlan_notify"]
+        count = pending & 65535
+        oldest = (pending >> 16) & 32767 if count else 0
+        wifi["notify"] = dict(requested=requested, batches=batches, in_flight=count,
+                              oldest_request=oldest or None,
+                              oldest_is_set=bool(pending >> 31) if oldest else None,
+                              max_handler_us=peak)
     if wifi and "wlan_menu" in row:
         reads, cache, nss = row["wlan_menu"]
         wifi["menu"] = dict(
@@ -787,6 +803,22 @@ def platform_state(row):
             ("progress","discovery","inquiry le_scan inquiry_result le_report connect connected pairing "
              "authenticated encrypted ssp_complete")]:
             host[category]=[name for i,name in enumerate(names.split()) if host[word]&(1<<i)]
+        # Keep discovery distinct from service publication and the client
+        # route. A failed or unattempted query cannot prove absence.
+        progress = host["progress"]
+        if progress >> 10:
+            registry = ("registry_checked chosen_found chosen_address_ok dt_found dt_address_ok "
+                        "dt_encoding_ok dt_speed_ok service_transport_ok")
+            host["registry"] = observed_bits((progress >> 10) & 255, registry)
+            for key, shift in (("pre", 18), ("post", 23)):
+                bits = progress >> shift
+                match_ok = bool(bits & 2)
+                child_ok = bool(bits & 8)
+                host[key] = dict(checked=bool(bits & 1), match_ok=match_ok,
+                                 controller=bool(bits & 4) if match_ok else None,
+                                 children_ok=child_ok, client=bool(bits & 16) if child_ok else None)
+            host["messages"] = observed_bits(progress >> 28,
+                "dictionary peer_name_bluetoothd peer_name_other peer_name_unknown")
         stage=host["last_error"]>>16
         host["error_stage"]={0:None,1:"query",2:"open",3:"ioctl",4:"read",5:"write"}.get(stage,"unknown")
         host["errno"]=host["last_error"]&65535

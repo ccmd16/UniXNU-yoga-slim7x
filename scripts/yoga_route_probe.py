@@ -32,7 +32,9 @@ static unsigned refresh() {
         ? (uint64_t(pref.stamp) << 2) | mode : 0;
     const unsigned live = active(token);
     request.store(live ? token : 0, std::memory_order_relaxed);
-    return mode == Denied ? Denied : live;
+    // Bits 0..4 are the existing route/denial status. Bits 5..7 are
+    // the pending WS startup profile, independent of PM4 routing.
+    return (yoga_glass::waiting(pref) << 5u) | (mode == Denied ? Denied : live);
 }
 } // namespace yoga_route
 
@@ -51,8 +53,8 @@ TIMER = r'''#if TARGET_OS_OSX && !defined(NM_V2_HOST_TEST)
                 dispatch_source_set_event_handler(_yogaRouteTimer, ^{
                     NMV2DeviceState *device = owner;
                     if (!device) return;
-                    const unsigned status = yoga_poll_ws_route();
-                    yoga_glass::publish(device->_acceleratorPort, yoga_plugin_progress);
+                    const unsigned status = yoga_glass::pollWindow(
+                        device->_acceleratorPort, yoga_plugin_progress, yoga_poll_ws_route);
                     if (status & 16u) yoga_ws_once(device->_acceleratorPort, 39u);
                     for (unsigned i = 0; i < 4; ++i)
                         if (status & (1u << i)) yoga_ws_once(device->_acceleratorPort, 58u + i);

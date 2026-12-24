@@ -432,6 +432,12 @@ assert ab["adreno"]["experiments"] == ("u_requested t_requested ut_requested ubw
     "tile_all_cleared ut_both_hit mesa_selected mesa_entered b_selected e_selected f_selected tier1_reported "
     "family_suppressed early_enabled fine_emitted app_denied").split()
 assert ab["diagnostic"] == ["collected", "fs_disabled", "log_ok"]
+for code, name in enumerate([None,"wb","we","wf","wc","wbc","wm","wbcm"]):
+    for pending in (0, code):
+        word = (code<<29) | (pending<<26) | 60
+        obs = summary(beat(62, f"fmt=5 gpu_ab={word}"))["adreno"]
+        assert obs["ws_pending"] == (name if pending else None)
+        assert obs["ws_last_armed"] == name and "ut_both_hit" in obs["experiments"]
 ws=summary(beat(61, f"fmt=5 gpu_ab={0x3ff0000}"))["adreno"]["experiments"]
 assert ws == ("ws_mesa_selected ws_mesa_entered ws_b_selected ws_e_selected ws_f_selected "
               "ws_tier1_reported ws_apple4_suppressed ws_early_enabled ws_fine_emitted ws_denied").split()
@@ -495,7 +501,15 @@ sample=summary(beat(102, f"fmt=5 wlan=5/0/31/128/4/0/16/1/2/17775 wlan_errors={b
     f"wlan_req={err}/0/0/{ignored}/0/0/{role}/0/{debug}/0/0/{set_flags} wlan_iouc=2147483713/1/2/3/4/5/12/{caps} bt=9/0/517/1112/40/0 "
     f"bt_host=302743555/458757/0/0/0/0/0/0/65536/65541/65536/65536/0/0/0/0 "
     f"bt_xpc=65649/65536/{listener}/{peer}"))
-assert "menu" not in sample["wifi"]
+assert "menu" not in sample["wifi"] and "notify" not in sample["wifi"]
+for typ, is_set in ((19,False),(10,True),(None,None)):
+    raw = ((typ or 0) << 16) | (int(bool(is_set)) << 31) | (2 if typ else 0)
+    trace = summary(beat(205, "fmt=5 wlan=5/0/31/128/4/0/16/1/2/17775 "
+        "wlan_errors=12740097/11494913/7104001/0/0/0/0/0 "
+        f"wlan_notify=4/3/{raw}/609"))["wifi"]
+    assert trace["notify"] == dict(requested=4, batches=3, in_flight=2 if typ else 0,
+                                   oldest_request=typ, oldest_is_set=is_set, max_handler_us=609)
+    assert [v["name"] for v in trace["errors"]["recent"]] == ["DESENSE_LEVEL","DESENSE","TX_CHAIN_POWER"]
 menu=summary(beat(201,"fmt=5 wlan=5/0/31/128/4/0/16/1/2/17775 wlan_menu=65575/769/65537"))["wifi"]["menu"]
 assert menu==dict(airportd_get19_mod65536=39, airportd_nodes_mod65536=1,
                   cache_posts_mod16777216=3,cache_errno=0,get353_mod65536=1,get353_errno=0,link_nss=0)
@@ -513,6 +527,16 @@ assert sets["gets"]=={"96":dict(requested=0,reply="scalar",errno=0,calls_mod256=
                       "115":dict(requested=2600,reply="empty_stats",errno=0,calls_mod256=2)}
 assert sample["wifi"]["errors"]["recent"][0]["req_type"]==96
 assert "kickstart_board" in sample["bluetooth"]["host"]["launch"] and "bootout_board" in h["launch"]
+assert "registry" not in sample["bluetooth"]["host"]
+progress = (255<<10) | (1<<18) | (31<<23) | (3<<28) | 8
+io = summary(beat(206, f"fmt=5 bt=9/0/517/1112/40/0 bt_host=1/0/0/0/0/0/{progress}/0"))["bluetooth"]["host"]
+assert io["discovery"] == ["le_report"] and len(io["registry"]) == 8
+assert io["messages"] == ["dictionary","peer_name_bluetoothd"]
+assert io["pre"]["checked"] and io["pre"]["controller"] is None and io["pre"]["client"] is None
+assert io["post"] == dict(checked=True,match_ok=True,controller=True,children_ok=True,client=True)
+io = summary(beat(207, f"fmt=5 bt=9/0/517/1112/40/0 bt_host=1/0/0/0/0/0/{(3<<18)|(15<<23)}/0"))["bluetooth"]["host"]
+assert io["pre"]["controller"] is False and io["pre"]["client"] is None
+assert io["post"]["controller"] and io["post"]["client"] is False
 xpc=sample["bluetooth"]["host"]["xpc"]
 assert xpc["stock_print"]==dict(kind="exit",code=113) and xpc["board_print"]==dict(kind="exit",code=0)
 assert xpc["listener"]==dict(last="connection_invalid", count=3, seen=["connection_invalid","connection_interrupted"])

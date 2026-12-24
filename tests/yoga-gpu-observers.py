@@ -112,6 +112,20 @@ int main() {
         mark(0x5950+i,1);
         assert(yoga_gpu_ab()==(1u<<(i+11))-1);
     }
+    process="Dock";mark(0x5967,1);mark(0x5968,1);
+    process="WindowServerHelper";mark(0x5967,1);
+    process="WindowServer";mark(0x5967,0);
+    assert(yoga_gpu_ab()==0x03ffffffu);
+    for (unsigned i=1;i<=7;++i) {
+        mark(0x5960+i,1);
+        assert(yoga_gpu_ab()==(0x03ffffffu|(i<<26)|(i<<29)));
+        mark(0x5960,1);
+        assert(yoga_gpu_ab()==(0x03ffffffu|(i<<29)));
+    }
+    mark(0x5967,1);mark(0x5968,1);
+    assert(yoga_gpu_ab()==0xe000ffffu);
+    mark(0x5958,1);
+    assert(yoga_gpu_ab()==0xe004ffffu);
     yoga_gpu_ws(v);assert((v[2]&0xc4000000u)==0xc4000000u);
     assert(v[0]==2 && v[1]==1 && v[6]==0x1fffff && v[9]==9 &&
            v[10]==1 && v[11]==1 && v[12]==17);

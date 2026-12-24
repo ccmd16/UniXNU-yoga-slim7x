@@ -53,6 +53,23 @@ enum job_result { JobExit = 1, JobErrno, JobSignal };
 // into a launchctl result or an XPC event word.
 #define YOGA_DIAG_STEP 64u
 
+// bt_host[6] keeps the original HCI progress bits. The additional facts
+// never publish identifiers or change controller, launchd or XPC policy.
+// The registry snapshot comes from the kernel. Two 5-bit IOKit snapshots
+// come from the resident, followed by the observed dictionary sender class.
+#define YOGA_BT_OBSERVE_STEP 66u
+enum {
+    BtRegistryChecked = 1u << 10, BtChosenFound = 1u << 11, BtChosenAddress = 1u << 12,
+    BtDtFound = 1u << 13, BtDtAddress = 1u << 14, BtDtEncoding = 1u << 15,
+    BtDtSpeed = 1u << 16, BtServiceTransport = 1u << 17,
+    BtBeforeShift = 18, BtAfterShift = 23, BtSenderShift = 28
+};
+enum {
+    BtHciChecked = 1u, BtHciMatchOk = 2u, BtHciController = 4u,
+    BtHciChildrenOk = 8u, BtHciClient = 16u
+};
+enum { BtDictionary = 1u, BtBluetoothd = 2u, BtOtherSender = 4u, BtUnknownSender = 8u };
+
 // First eight words of the cumulative log ABI. Only protocol fields, never peer identity.
 // 0: bits 0..5 sysctl registration, state/boot/init/unsupported reads, ready
 //    boot/init read. 6..11 TTY open attempt, open, close, ioctl, read, write.
@@ -76,6 +93,7 @@ void yoga_bt_launch(uint32_t *);
 void yoga_bt_xpc(uint32_t *);
 uint32_t yoga_diag_status(void);
 void yoga_bt_mark(unsigned bit);
+void yoga_bt_observe(uint32_t flags);
 void yoga_bt_error(unsigned stage, int error, uint32_t ioctl);
 void yoga_bt_frame(const uint8_t *p, size_t n, int local);
 #ifdef __cplusplus

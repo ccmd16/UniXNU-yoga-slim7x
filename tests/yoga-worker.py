@@ -179,13 +179,14 @@ extern "C" uint64_t yoga_key_irq_snapshot() {return 0x10002ffff0004ull;}
 extern "C" uint64_t yoga_key_tlmm_snapshot() {return (72000ull<<32)|69000ull;}
 extern "C" uint64_t yoga_key_latency_snapshot() {return 0x8000700060005ull;}
 extern "C" void yoga_gpu_flow(uint32_t *v) {for(int i=0;i<7;++i)v[i]=i<2?UINT32_MAX:1u;}
-extern "C" uint32_t yoga_gpu_ab(void) {return 67108863;}
+extern "C" uint32_t yoga_gpu_ab(void) {return UINT32_MAX;}
 extern "C" uint32_t yoga_diag_status(void) {return 16777215;}
 extern "C" void yoga_gpu_ws(uint32_t *v) {for(int i=0;i<13;++i)v[i]=UINT32_MAX;}
 extern "C" void yoga_wifi_link(uint32_t *v) {for(int i=0;i<8;++i)v[i]=UINT32_MAX;}
 extern "C" void yoga_wifi_country(uint32_t *v) {v[0]=v[1]=UINT32_MAX;}
 extern "C" void yoga_wifi_iouc(uint32_t *v) {for(int i=0;i<8;++i)v[i]=UINT32_MAX;}
 extern "C" void yoga_wifi_requests(uint32_t *v) {for(int i=0;i<12;++i)v[i]=UINT32_MAX;}
+extern "C" void yoga_wifi_notify(uint32_t *v) {for(int i=0;i<4;++i)v[i]=UINT32_MAX;}
 extern "C" void yoga_wifi_menu(uint32_t *v) {for(int i=0;i<3;++i)v[i]=UINT32_MAX;}
 extern "C" void yoga_bt_xpc(uint32_t *v) {for(int i=0;i<4;++i)v[i]=UINT32_MAX;}
 extern "C" void yoga_wifi_access(uint32_t *v) {for(int i=0;i<4;++i)v[i]=UINT32_MAX;}
@@ -227,7 +228,8 @@ extern "C" unsigned test_yoga_bootstrap_count() { return calls; }
     lines = subprocess.check_output([str(with_keyboard), "--budget"], timeout=15,
                                     env={**os.environ, "YOGA_TEST_RETIRED": "1", "YOGA_TEST_GPU_SAMPLE": "1"})
     wide, overflow, recovered = [line for line in lines.splitlines() if line]
-    assert b" gpu_ab=67108863 diag_bits=16777215 " in wide
+    assert b" wlan_notify=4294967295/4294967295/4294967295/4294967295 " in wide
+    assert b" gpu_ab=4294967295 diag_bits=16777215 " in wide
     assert 4096 < len(wide) < 7168-2 and b"ykb_irq=4/65535/2/1" in wide and b"ykb_up=2 " in wide
     assert b" fb_cb_us=4294967295/" in wide and b" gpu_power=4294967295/" in wide
     assert b" tick=18446744073709551615 " in wide and b" fmt=5 " in wide

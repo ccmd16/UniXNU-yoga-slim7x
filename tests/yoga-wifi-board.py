@@ -347,7 +347,7 @@ enum {EACCES=13,EFAULT=14,EINVAL=22,EMSGSIZE=40,ENETDOWN=50,ENOBUFS=55,ENOENT=2,
     have = symbols("-gU", objects)
     need = symbols("-u", objects) - have
     assert {"_yoga_wifi_start","_yoga_wifi_sample","_yoga_wifi_detail","_yoga_wifi_ui","_yoga_wifi_path","_yoga_wifi_link","_yoga_wifi_power_reject","_nw_board_bhie","_nw_board_bhie_quiet",
-            "_yoga_wifi_failure","_yoga_wifi_errors","_yoga_wifi_requests","_yoga_wifi_menu",
+            "_yoga_wifi_failure","_yoga_wifi_errors","_yoga_wifi_requests","_yoga_wifi_menu","_yoga_wifi_notify",
             "_nw_board_debug_mask_sink","_x1e_a80211_kernel","_x1e_a80211_ioctl"} <= have
     assert not any(s.startswith("_x1e_") for s in need), need
     assert not any(s.startswith(("_yoga_wifi_power", "_yoga_wifi_set_power")) for s in need), need
@@ -482,6 +482,8 @@ def main():
         print("PASS GET 96/97/115/28/57/353 replies, isolation of ignored and failed SETs, scan hints")
         subprocess.run([work/"station", "160", "airportd", "adoption", "and", "cache", "events"], timeout=10, check=True)
         print("PASS #160 late airportd adoption, KEV 55 and 15 replay, scan publication before solicited KEV 10")
+        subprocess.run([work/"station", "161", "GET12", "GET19", "queued", "merge", "reentry", "trace"], timeout=10, check=True)
+        print("PASS #161 GET12/19 lock isolation, worker KEV coalescing, re-entry and nested request timing")
 
 
 if __name__ == "__main__":
