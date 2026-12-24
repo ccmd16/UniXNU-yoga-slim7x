@@ -24,6 +24,12 @@
 #define BT_TTY_NAME "cu.BLTH"
 
 static uint32_t launch_results[ReportCount];
+static uint32_t last_diag;
+
+uint32_t yoga_diag_status(void)
+{
+    return __atomic_load_n(&last_diag, __ATOMIC_RELAXED);
+}
 
 // The read-only queries share one snapshot. They cannot control hardware
 // or open the TTY. A read proves neither identity nor XPC reply delivery.
@@ -53,7 +59,7 @@ static int bt_query(struct sysctl_oid *oid __unused, void *arg __unused,
 YOGA_BT_QUERIES(BT_QUERY)
 #undef BT_QUERY
 
-// A single root-only numeric report from the signed starter or service.
+// A root-only numeric report from the signed helper or /var/diag.
 // Neither UART nor launchd commands can be issued through this OID.
 void yoga_bt_xpc(uint32_t *out)
 {
@@ -73,6 +79,10 @@ static int bt_launch_result(struct sysctl_oid *oid __unused, void *arg __unused,
     int rc = SYSCTL_IN(req, &word, sizeof(word));
     if (rc) return rc;
     unsigned step = word >> 24;
+    if (step == YOGA_DIAG_STEP) {
+        __atomic_store_n(&last_diag, word & 0xffffffu, __ATOMIC_RELAXED);
+        return 0;
+    }
     if (step >= ReportCount) return EINVAL;
     if (step == ListenerEvent || step == PeerEvent) {
         unsigned event = word & 0xffffffu;

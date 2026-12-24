@@ -5,7 +5,8 @@ enum { Ioctl, Client, Scans, Reads, Records, Expired, Available, ScanDone,
        AssocDone, Posted, Joins, JoinError, JoinResult, ReadError,
        SetOff, SetOn, CapsReads, ScanError,
        PowerBsd, PowerClient, PowerDenied, PowerInvalid, PowerReads, PowerReadStatus,
-       PowerWriteStatus, PowerEventStatus, PowerEvents, UiFields };
+       PowerWriteStatus, PowerEventStatus, PowerEvents,
+       AirportReads, AirportNodes, CacheStatus, CachePosts, NssReads, NssValue, UiFields };
 uint32_t ui[UiFields];
 
 void countUi(unsigned i) { __atomic_fetch_add(ui+i, 1u, __ATOMIC_RELAXED); }
@@ -31,6 +32,10 @@ void eventUi(unsigned code, int error) {
         if (!error) countUi(PowerEvents);
         break;
     case kEvDriverAvailable: setUi(Available, error+1); break;
+    case kEvScanCacheUpdated:
+        setUi(CacheStatus, error+1);
+        if (!error) countUi(CachePosts);
+        break;
     case kEvScanDone:
         setUi(ScanDone, error+1);
         if (!error) countUi(Posted);
@@ -82,7 +87,11 @@ unsigned stationLocale() {
 int preScanReply(apple80211req &rq, const nw_wifi_status &st, uint8_t *zeroed, uint32_t capacity) {
     const unsigned bytes = rq.req_len;
     const int type = rq.req_type;
+    // GET 353 is the current link's stream count, not MAX_NSS_FOR_AP
+    // or a capability. apple80211_nss_data is version, u8 nss, padding.
+    // Writing the second LE word zero-extends the measured byte.
     const uint32_t value = type == kMcs ? (st.state == NW_STA_UP ? st.mcs : 0u) :
+                           type == kNss ? (st.state == NW_STA_UP ? st.nss : 0u) :
                            type == kLocale ? stationLocale() : 0u;
     // en0 is the physical station. It has role zero and no parent.
     // In particular do not report the donor's awdl0 role 6 or parent en0.
@@ -118,7 +127,12 @@ int preScanReply(apple80211req &rq, const nw_wifi_status &st, uint8_t *zeroed, u
         if (length < rq.req_len) rq.req_len = length;
         error = copy_out(rq, src, rq.req_len);
     }
-    observeGet(index, bytes, kind, error);
+    if (type == kNss) {
+        countUi(NssReads);
+        setUi(NssValue, (value << 8) | uint8_t(error+1));
+    } else {
+        observeGet(index, bytes, kind, error);
+    }
     return error;
 }
 
@@ -126,6 +140,28 @@ int preScanReply(apple80211req &rq, const nw_wifi_status &st, uint8_t *zeroed, u
 // a live request is being answered from cache to protect an ongoing join.
 enum : unsigned { Idle, Cached, OnAir };
 void resetCursor() { __atomic_store_n(&gScanCursor, 0u, __ATOMIC_RELEASE); }
+
+// 26C5035r creates an initially unavailable device for each airportd.
+// A capabilities read by some other client can precede that device.
+// Replay only on the first successful GET19 of the new daemon, not on
+// every poll. Neither the PID nor the process name goes into the log.
+void announceToAirportd() {
+    static int lastPid;
+    const int pid = proc_selfpid();
+    if (pid <= 0) return;
+    if (__atomic_load_n(&lastPid, __ATOMIC_ACQUIRE) != pid) {
+        char name[32] = {};
+        proc_selfname(name, sizeof name);
+        if (strcmp(name, "airportd")) return;
+        if (__atomic_exchange_n(&lastPid, pid, __ATOMIC_ACQ_REL) != pid) {
+            countUi(AirportNodes);
+            x1e_a80211_driver_available();
+            if (yoga_wifi_ready(true))
+                post_event(kEvScanCacheUpdated, nullptr, 0);
+        }
+    }
+    countUi(AirportReads);
+}
 
 void cached_scan_done(thread_call_param_t, thread_call_param_t) {
     unsigned cached = Cached;

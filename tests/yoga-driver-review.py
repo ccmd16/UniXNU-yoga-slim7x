@@ -85,6 +85,7 @@ def main():
                 [*PY, "tests/yoga-stock-pointer-workflow.py"],
                 [*PY, "tests/yoga-peripherals.py"],
                 [*PY, "tests/yoga-launch-policy.py", core],
+                [*PY, "tests/yoga-diag.py"],
                 ["bash", "tests/yoga-114-host.sh", snap/"Snapintosh/drivers/snap-i2c-hid/src"]],
         }
         if args.mesa:

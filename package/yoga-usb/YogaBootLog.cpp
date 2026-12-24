@@ -43,11 +43,14 @@ extern "C" __attribute__((weak,noinline)) void yoga_bt_xpc(uint32_t *) {}
 extern "C" __attribute__((weak,noinline)) void yoga_wifi_errors(uint32_t *) {}
 extern "C" __attribute__((weak,noinline)) void yoga_wifi_country(uint32_t *) {}
 extern "C" __attribute__((weak,noinline)) void yoga_wifi_requests(uint32_t *) {}
+extern "C" __attribute__((weak,noinline)) void yoga_wifi_menu(uint32_t *) {}
 extern "C" __attribute__((weak,noinline)) void yoga_wifi_iouc(uint32_t *) {}
 extern "C" __attribute__((weak,noinline)) void yoga_wifi_ui(uint32_t *) {}
 extern "C" __attribute__((weak,noinline)) void yoga_wifi_path(uint32_t *) {}
 extern "C" __attribute__((weak,noinline)) void yoga_wifi_link(uint32_t *) {}
 extern "C" __attribute__((weak,noinline)) void yoga_wifi_access(uint32_t *) {}
+extern "C" __attribute__((weak,noinline)) uint32_t yoga_gpu_ab(void) {return 0;}
+extern "C" __attribute__((weak,noinline)) uint32_t yoga_diag_status(void) {return 0;}
 extern "C" __attribute__((weak,noinline)) void yoga_gpu_ws(uint32_t *) {}
 extern "C" __attribute__((weak,noinline)) void yoga_gpu_flow(uint32_t *) {}
 extern "C" __attribute__((weak,noinline)) void yoga_bluetooth_sample(uint32_t *) {}
@@ -575,6 +578,8 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
     yoga_wifi_link(link);
     yoga_gpu_ws(ws);
     words(" gpu_ws=",ws);
+    literal(" gpu_ab="); decimal(yoga_gpu_ab());
+    literal(" diag_bits="); decimal(yoga_diag_status());
     words(" wlan_link=",link);
     uint32_t access[4]{};
     yoga_wifi_access(access);
@@ -589,6 +594,9 @@ void checkpoint(uint64_t tick, unsigned failures, uint64_t elapsed)
     yoga_bt_xpc(xpc);
     words(" wlan_req=",requests);
     words(" wlan_iouc=",iouc);
+    uint32_t menu[3]{};
+    yoga_wifi_menu(menu);
+    words(" wlan_menu=",menu);
     words(" gpu_flow=",gpuFlow);
     words(" wlan_path=",wifiPath);
     words(" wlan_ui=",wifiUI);

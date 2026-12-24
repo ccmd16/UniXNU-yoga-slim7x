@@ -1,14 +1,21 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Compare both X1-85 device IDs with the pinned Mesa device table and IR3 initializer."""
+"""Compare X1-85 device IDs and optionally compile the board's IR3 A/B passes."""
+import argparse
 import os
 from pathlib import Path
+import runpy
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
 
-mesa = Path(sys.argv[1]).resolve()
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('mesa', type=Path)
+parser.add_argument('--sql', type=Path, help='Pinned sqlsec c0d3d987 checkout for the IR3 comparison')
+args = parser.parse_args()
+mesa = args.mesa.resolve()
 cc = shlex.split(os.environ.get("CC", "clang"))
 src = mesa / "src"
 nir = src / "compiler/nir"
@@ -57,3 +64,35 @@ with tempfile.TemporaryDirectory() as td:
                     src / "util/ralloc.c", root / "nir_intrinsics.c", Path(__file__).with_suffix(".c").resolve(),
                     "-Wl,--gc-sections", "-o", "device", "-lm", "-lpthread"], cwd=root, check=True)
     subprocess.run(["./device"], cwd=root, check=True)
+
+    if args.sql:
+        # The build overlay edits source files in place. Exercise it only
+        # on private copies, including the compiler-failure exit path.
+        overlay = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'scripts/yoga_mesa_ir3.py'))
+        patch = overlay['parallel_ir3']
+        sql = args.sql.resolve()
+        scratch = root / 'mesa'
+        sources = scratch / 'src/freedreno/ir3'
+        sources.mkdir(parents=True)
+        inputs = {}
+        for name in ('ir3_lower_subgroups.c', 'ir3_nir.c', 'ir3_nir_lower_io_offsets.c',
+                     'ir3_nir_opt_preamble.c'):
+            target = sources / name
+            shutil.copyfile(fd / 'ir3' / name, target)
+            inputs[target] = target.read_bytes()
+        try:
+            with patch(scratch, sql):
+                raise InterruptedError
+        except InterruptedError:
+            pass
+        assert all(source.read_bytes() == original for source, original in inputs.items())
+        nm = shlex.split(os.environ.get('NM', 'nm'))
+        with patch(scratch, sql):
+            for source, original in inputs.items():
+                assert source.read_bytes() != original
+                obj = source.with_suffix('.o')
+                subprocess.run([*cc, '-std=gnu11', *flags, '-c', source, '-o', obj], cwd=root, check=True)
+                imports = subprocess.check_output([*nm, '-u', obj], cwd=root, text=True).split()
+                assert 'yoga_mesa_ab' in imports or '_yoga_mesa_ab' in imports, source
+        assert all(source.read_bytes() == original for source, original in inputs.items())
+        print('PASS four complete Mesa IR3 units, process selector, interrupted and normal source restoration')

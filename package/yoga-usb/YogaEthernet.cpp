@@ -26,6 +26,7 @@
 #ifdef YOGA_EN0_WIFI
 #include <kern/task.h>
 #include <net/ethernet.h>
+#include <net/if.h>
 #include <IOKit/IOCommandGate.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOMemoryDescriptor.h>
@@ -79,6 +80,17 @@ bool X1EEthernet::start(IOService *provider)
     }
     setProperty("IOModel", "Qualcomm WCN7850 Wi-Fi");
     setProperty("IOClassNameOverride", "IO80211Controller");
+    // 26C5035r reads the child's class and the BSD attachment flags during
+    // discovery (PianoWifi80211::configureInterface / applyInterfaceBinding).
+    // Keep the en0 client on the interface, never shadow it with the parent.
+    // IFF_UP is the initial admin preference only. Do not set IFF_RUNNING,
+    // force association or override a subsequent user OFF.
+    fInterface->setProperty("IOClassNameOverride", "IO80211Interface");
+    fInterface->setProperty("IOPrimaryInterface", true);
+    fInterface->setProperty("IOInterfaceNamePrefix", "en");
+    fInterface->setProperty("IOUserClientClass", "X1EWifiUserClient");
+    if (!yoga_netif_flags(fInterface, IFF_UP, 0))
+        IOLog("Yoga Wi-Fi: en0 initial IFF_UP not accepted\n");
     // UniXNU arm64e series, zzw-native-adreno-sandbox-grant.patch.
     // No wildcard and no grant on the controller or the generic stub.
     if (!fInterface->setProperty("NativeSandboxGrantProcess", kYogaWifiClients) ||

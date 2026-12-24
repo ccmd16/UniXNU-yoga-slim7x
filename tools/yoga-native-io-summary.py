@@ -60,7 +60,7 @@ SIZES = {
     "ykb_arm": (8, 8, 16, 16, 16),
     "ykb_lat": (16,)*4, "fb_blin": (32,)*6, "gpu_opp": (32,)*11,
     "wlan_link": (32,)*8, "gpu_ws": (32,)*13, "wlan_access": (32,)*4, "wlan_errors": (32,)*8,
-    "wlan_cc": (32,)*2, "wlan_req": (32,)*12, "wlan_iouc": (32,)*8, "bt_xpc": (32,)*4,
+    "wlan_cc": (32,)*2, "wlan_req": (32,)*12, "wlan_iouc": (32,)*8, "wlan_menu": (32,)*3, "bt_xpc": (32,)*4,
     "wlan_ui": (32,)*8, "wlan_path": (32,)*4, "gpu_flow": (32,)*7, "bt_host": (32,)*8,
     "ykb_work": (32,)*8, "ui_us": (32,)*12, "wlan_ctl": (32,)*5, "bt_uart": (32,)*5,
     "cpu_opp": (32,)*10, "wlan": (32,)*10, "bt": (32,)*6,
@@ -72,7 +72,7 @@ SIZES = {
     "fb_timing": (32,)*13,
     "fb_intf5": (32,)*9, "fb_vig": (32,)*6, "fb_src": (32, 32), "fb_import": (32, 32), "fb_repeat": (32,),
     "fb_gate": (32,), "fb_clk": (32, 32), "xr10_retry": (32,)*3,
-    "gpu_move": (32,)*3,
+    "gpu_move": (32,)*3, "gpu_ab": (26,), "diag_bits": (24,),
     "fb_native": (64,)*6, "gpu_guard": (32,)*5, "gpu_power": (32,)*4,
     "fb_irq": (32,)*8, "fb_bl": (32,)*5, "gpu_dcvs": (32,)*7, "gpu_tm": (32,)*6,
     "fb_pace": (32,)*5,
@@ -371,7 +371,7 @@ def display(row):
 
 
 def gpu(row):
-    if not any(k in row for k in ("gpu_reg", "gpu_addon", "gpu_power", "gpu_plugin", "gpu_flow", "gpu_ws", "gpu_dcvs", "gpu_tm")):
+    if not any(k in row for k in ("gpu_reg", "gpu_addon", "gpu_power", "gpu_plugin", "gpu_flow", "gpu_ws", "gpu_ab", "gpu_dcvs", "gpu_tm")):
         return None
     reg = named(row.get("gpu_reg"), "bringup_stage bringup_status service_state accelerator_stage "
                                     "accelerator_status family_status accelerator_state")
@@ -436,7 +436,13 @@ def gpu(row):
                 ws["fs_round_away"]=bool(ws["sample_mask"]&(1<<6))
             ws["bgr10a2_samplers"]=[v for v in ws.pop("geometry")
                                     if v not in ("split_norm_pipeline","norm_draw")]
-    return dict(registration=reg, addon=addon, plugin=plugin, hardware=hardware, fences=fences, tm=tm,
+    startup = ("mesa_selected mesa_entered b_selected e_selected f_selected tier1_reported "
+               "family_suppressed early_enabled fine_emitted")
+    ws_startup = startup.replace("family_suppressed", "apple4_suppressed")
+    ab = observed_bits(row.get("gpu_ab"),
+        "u_requested t_requested ut_requested ubwc_skipped tile_all_cleared ut_both_hit "
+        + startup + " app_denied " + " ".join("ws_" + name for name in ws_startup.split()) + " ws_denied")
+    return dict(experiments=ab, registration=reg, addon=addon, plugin=plugin, hardware=hardware, fences=fences, tm=tm,
                 ack_ms=named(row.get("gpu_opp"),"300 390 550 687 744 800 925 1000 1100 1175 1250"),
                 compositor=ws,
                 flow=named(row.get("gpu_flow"), "manifest_ok manifest_failed async_retire direct_notify "
@@ -739,6 +745,13 @@ def platform_state(row):
                                oversize=bool(status & (1 << 13)), null_data=bool(status & (1 << 14)),
                                descriptor_error=bool(status & (1 << 15)),
                                calls_mod256=(status >> 16) & 255, scalar_ok_mod256=status >> 24)
+    if wifi and "wlan_menu" in row:
+        reads, cache, nss = row["wlan_menu"]
+        wifi["menu"] = dict(
+            airportd_get19_mod65536=reads & 65535, airportd_nodes_mod65536=reads >> 16,
+            cache_posts_mod16777216=cache >> 8, cache_errno=(cache & 255)-1 if cache & 255 else None,
+            get353_mod65536=nss >> 16, get353_errno=(nss & 255)-1 if nss & 255 else None,
+            link_nss=(nss >> 8) & 255 if (nss & 255)==1 else None)
     if wifi and "wlan_link" in row:
         link=named(row["wlan_link"], "bsd_set19 client_set19 denied invalid get19_reads get_last set_last power_event")
         for key in ("get_last","set_last","power_event"):
@@ -888,6 +901,12 @@ def shutdown(payload):
                 outstanding=list(pending.values()),completed=done)
 
 
+def observed_bits(word, names):
+    if word is None:
+        return None
+    return [name for i, name in enumerate(names.split()) if name != "-" and word & (1 << i)]
+
+
 def summarize(payload):
     rows = []
     before, row, early, boundary = latest(payload, rows)
@@ -902,6 +921,11 @@ def summarize(payload):
     ).split() if key in row}
     return dict(us=row.get("us"), tick=row.get("tick"), boundary=boundary,
                 **platform_state(row),shutdown=shutdown(payload),
+                diagnostic=observed_bits(row.get("diag_bits") or None,
+                    "collected csr_custom fs_disabled stock_visible board_visible board_running "
+                    "host_running tty_present controller interface primary h4_ready wd_en0 airport_key "
+                    "cwf_created wifi_added no_match cache_miss invalid_interface wifi_scan_issue "
+                    "bt_ipc_issue bt_transport_issue denied log_ok"),
                 battery=battery(row),
                 mouse=mouse(row),
                 segment=segment(rows), mdss_log=early, keyboard=keyboard(row), display=display(row), adreno=gpu(row),

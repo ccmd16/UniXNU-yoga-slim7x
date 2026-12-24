@@ -124,8 +124,9 @@ def yoga_seed_policy(volume, verify, desktop):
     for parent in path.relative_to(volume).parents:
         if (volume / parent).is_symlink():
             raise SystemExit('Unexpected Data policy directory symlink')
-    route = volume / 'private/var/ab'
-    for item in ((path, marker, route) if desktop else (path, marker)):
+    helpers = {volume / 'private/var/ab': YOGA_ROUTE_SCRIPT,
+               volume / 'private/var/diag': YOGA_DIAG_SCRIPT} if desktop else {}
+    for item in (path, marker, *helpers):
         if item.is_symlink() or (item.exists() and (not item.is_file() or item.stat().st_nlink != 1)):
             raise SystemExit('Unexpected Data policy target')
     if marker.exists() and marker.stat().st_size:
@@ -137,12 +138,11 @@ def yoga_seed_policy(volume, verify, desktop):
     # board before system launchd can publish the stock Mach service.
     board = {'com.apple.BlueTool': True, 'org.unixnu.yoga.bluetool': False,
              'org.unixnu.yoga.bluetool.start': False} if desktop else {}
-    wrapper = YOGA_ROUTE_SCRIPT
     if not verify:
         policy.pop('com.apple.watchdogd', None)
         policy.update(board)
-        if desktop:
-            write_root(route, wrapper, 0o755)
+        for item, contents in helpers.items():
+            write_root(item, contents, 0o755)
         write_root(path, plistlib.dumps(policy, fmt=plistlib.FMT_XML), 0o644)
         if not marker.exists():
             write_root(marker, b'', 0o644)
@@ -156,14 +156,15 @@ def yoga_seed_policy(volume, verify, desktop):
     if marker.stat().st_size or 'com.apple.watchdogd' in actual or any(
             actual.get(label) is not value for label, value in board.items()):
         raise SystemExit('Development launch policy readback failed')
-    if desktop:
-        info = route.stat()
-        if info.st_uid or info.st_gid or info.st_mode & 0o7777 != 0o755 or route.read_bytes() != wrapper:
-            raise SystemExit('Route helper readback failed')
+    for item, contents in helpers.items():
+        info = item.stat()
+        if info.st_uid or info.st_gid or info.st_mode & 0o7777 != 0o755 or item.read_bytes() != contents:
+            raise SystemExit('Desktop helper readback failed: ' + item.name)
     print('Yoga development Data: launch policy and migration marker checked', verify)
 """
-    wrapper = Path(__file__).with_name('yoga-route.sh').read_text(encoding='utf-8').encode()
-    helper = helper.replace('YOGA_ROUTE_SCRIPT', repr(wrapper))
+    for name in ('route', 'diag'):
+        script_bytes = Path(__file__).with_name(f'yoga-{name}.sh').read_text(encoding='utf-8').encode()
+        helper = helper.replace(f'YOGA_{name.upper()}_SCRIPT', repr(script_bytes))
     desktop = 'args.user and args.skip_setup and args.auto_login'
     for volume, indent, verify in [('scratch', 12, False), ('mount', 16, True)]:
         anchor = ' ' * indent + f'remove_volume_logs({volume})'

@@ -21,31 +21,34 @@ def span(s,a,b,x=""):
     return s[:start]+x+s[s.index(b,start):]
 
 def prepare_rate_cache(src):
-    """Backport the worker's TX MCS handoff to pinned Ath12kWifi + sqlsec overlay."""
-    # Byte 59 is padding between mac and channels in the original status ABI.
+    """Backport the worker's TX MCS and spatial stream handoff to pinned Ath12kWifi + sqlsec overlay."""
+    # Reuse padding at bytes 47 and 59 without moving any existing fields.
     # Keep the original two-argument entry for the Ath12k host fixtures.
     changes = {
         "include/nw_abi.h": [
+            ("uint8_t ssid[32]; uint32_t freq_mhz; int8_t signal_dbm; uint8_t mac[6];",
+             "uint8_t ssid[32]; uint8_t nss; uint32_t freq_mhz; int8_t signal_dbm; uint8_t mac[6];"),
             ("uint8_t mac[6]; uint32_t channels, tx_rate_100kbps;",
              "uint8_t mac[6]; uint8_t mcs; uint32_t channels, tx_rate_100kbps;")],
         "src/nw_mainline.h": [
             ("void nw_mainline_rate_update(const unsigned char *bssid, unsigned rate);",
-             "void nw_mainline_rate_update_mcs(const unsigned char *bssid, unsigned rate, unsigned char mcs);\n"
+             "void nw_mainline_rate_update_mcs(const unsigned char *bssid, unsigned rate, unsigned char mcs, unsigned char nss);\n"
              "static inline void nw_mainline_rate_update(const unsigned char *bssid, unsigned rate) {\n"
-             "  nw_mainline_rate_update_mcs(bssid, rate, 0);\n}")],
+             "  nw_mainline_rate_update_mcs(bssid, rate, 0, 0);\n}")],
         "src/nw_mainline.c": [
-            ("  status.tx_rate_100kbps = 0;", "  status.tx_rate_100kbps = 0; status.mcs = 0;"),
+            ("  status.tx_rate_100kbps = 0;", "  status.tx_rate_100kbps = 0; status.mcs = status.nss = 0;"),
             ("void nw_mainline_rate_update(const u8 *bssid, unsigned rate) {",
-             "void nw_mainline_rate_update_mcs(const u8 *bssid, unsigned rate, u8 mcs) {"),
+             "void nw_mainline_rate_update_mcs(const u8 *bssid, unsigned rate, u8 mcs, u8 nss) {"),
             ("if (status.state == NW_STA_UP && ether_addr_equal(status.bssid, bssid)) status.tx_rate_100kbps = rate;",
              "if (status.state == NW_STA_UP && ether_addr_equal(status.bssid, bssid)) {\n"
-             "    status.tx_rate_100kbps = rate; status.mcs = mcs;\n  }")],
+             "    status.tx_rate_100kbps = rate; status.mcs = mcs; status.nss = nss;\n  }")],
         "src/nw_wifi.c": [
             ("  nw_mainline_rate_update(state.bssid, rate);",
              "  const unsigned indexed = RATE_INFO_FLAGS_MCS | RATE_INFO_FLAGS_VHT_MCS |\n"
              "                           RATE_INFO_FLAGS_HE_MCS | RATE_INFO_FLAGS_EHT_MCS;\n"
              "  nw_mainline_rate_update_mcs(state.bssid, rate,\n"
-             "      rate && (info.txrate.flags & indexed) ? info.txrate.mcs : 0);")],
+             "      rate && (info.txrate.flags & indexed) ? info.txrate.mcs : 0,\n"
+             "      rate ? info.txrate.nss : 0);")],
     }
     for rel, edits in changes.items():
         path = src/rel
@@ -263,7 +266,8 @@ extern "C" void yoga_wifi_set_power(bool on) { stationPower(on); }
     return s
 
 def apple(s):
-    s=replace(s,'extern "C" void x1e_wifi_wake(void);','''extern "C" void x1e_wifi_wake(void);
+    s=replace(s,'extern "C" void x1e_wifi_wake(void);','''#include <sys/proc.h>
+extern "C" void x1e_wifi_wake(void);
 extern "C" bool yoga_wifi_powered(void);
 extern "C" bool yoga_wifi_ready(bool snapshot = false);
 extern "C" void yoga_wifi_ui(uint32_t *);
@@ -272,17 +276,20 @@ extern "C" void yoga_wifi_link(uint32_t *);
 extern "C" void yoga_wifi_set_summary(uint32_t *);
 extern "C" void yoga_wifi_ignored_set(int32_t);
 extern "C" void yoga_wifi_requests(uint32_t *);
+extern "C" void yoga_wifi_menu(uint32_t *);
 extern "C" void yoga_wifi_failure(bool, int32_t, int);
 extern "C" void yoga_wifi_power_reject(bool, uint32_t, int, bool);
 extern "C" void yoga_wifi_scan_ack(void);
 extern "C" void x1e_a80211_driver_available(void);
 extern "C" void yoga_wifi_set_power(bool);
 extern "C" void x1e_a80211_power_changed(void);''')
+    s=replace(s, 'kEvDriverAvailable = 55', 'kEvScanCacheUpdated = 15, kEvDriverAvailable = 55')
     s=replace(s, 'kRadioInfo = 54, kScanReqMultiple = 86,', 'kRadioInfo = 54, kMcs = 57, kScanReqMultiple = 86,')
     s=replace(s, 'kCurrentNetwork = 103, kChannelsInfo = 207,',
-              'kVirtualRole = 96, kVirtualParent = 97, kCurrentNetwork = 103, kPowerDebug = 115, kChannelsInfo = 207,')
-    s=span(s,'bool gPower = true;', '\n', '''// Use the alignment byte before channels in the pinned status ABI.
-static_assert(sizeof(nw_wifi_status)==68 && __builtin_offsetof(nw_wifi_status,mcs)==59,
+              'kVirtualRole = 96, kVirtualParent = 97, kCurrentNetwork = 103, kPowerDebug = 115, kChannelsInfo = 207, kNss = 353,')
+    s=span(s,'bool gPower = true;', '\n', '''// Use both alignment bytes in the pinned status ABI.
+static_assert(sizeof(nw_wifi_status)==68 && __builtin_offsetof(nw_wifi_status,nss)==47 &&
+              __builtin_offsetof(nw_wifi_status,mcs)==59,
               "unexpected Ath12k rate snapshot");
 ''')
     s=span(s,'        if (!__atomic_exchange_n(&gDriverAvailablePosted,', '        return answer_bytes(rq, out.raw, kCardCapsBytes);',
@@ -304,6 +311,12 @@ static_assert(sizeof(nw_wifi_status)==68 && __builtin_offsetof(nw_wifi_status,mc
 extern "C" void yoga_wifi_link(uint32_t *v) {
     for (unsigned i=0; i<8; ++i) v[i]=__atomic_load_n(ui+PowerBsd+i,__ATOMIC_RELAXED);
     v[7]=(v[7]&255u) | (__atomic_load_n(ui+PowerEvents,__ATOMIC_RELAXED)<<8);
+}
+extern "C" void yoga_wifi_menu(uint32_t *v) {
+    const auto read = [](unsigned field) { return __atomic_load_n(ui+field, __ATOMIC_RELAXED); };
+    v[0] = (read(AirportReads) & 0xffffu) | (read(AirportNodes) << 16);
+    v[1] = (read(CacheStatus) & 255u) | (read(CachePosts) << 8);
+    v[2] = (read(NssValue) & 0xffffu) | (read(NssReads) << 16);
 }
 extern "C" void yoga_wifi_requests(uint32_t *v) {
     yoga_wifi_set_summary(v);
@@ -338,7 +351,8 @@ extern "C" void x1e_a80211_power_changed(void) {
         __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
         resetCursor();
     }
-    post_event(kEvPowerChanged, nullptr, 0);
+    const uint32_t record[6] = {1, 1, yoga_wifi_powered() ? 1u : 0u, 0, 0, 0};
+    post_event(kEvPowerChanged, record, sizeof record);
 }
 extern "C" void x1e_a80211_init(void)
 {''')
@@ -393,6 +407,7 @@ extern "C" void x1e_a80211_init(void)
         } else e = EINVAL;
         countUi(PowerReads);
         setUi(PowerReadStatus, powerStatus(bytes,e) | (on ? (1u<<24) : 0u));
+        if (!e) announceToAirportd();
         return e;
     }
 ''')
@@ -421,7 +436,7 @@ void log(const char *, ...) {}
 ''')
     s=replace(s, '    switch (type) {\n    case kPower: {',
               '''    switch (type) {
-    case kVirtualRole: case kVirtualParent: case kPowerDebug: case kLocale: case kMcs:
+    case kVirtualRole: case kVirtualParent: case kPowerDebug: case kLocale: case kMcs: case kNss:
         return preScanReply(rq, st, out.raw, sizeof out.raw);
     case kPower: {''')
     s=span(s,'uint32_t gLogged[', 'uint64_t continuous_ms()')
@@ -494,9 +509,22 @@ void log(const char *, ...) {}
 ''')
     s=span(s,'    case kScanResult: {', '    case kCurrentNetwork:',
            '    case kScanResult: return scanResult(rq, out.res, out.hw_chans);\n')
-    s=replace(s,'    gScanCursor = 0;\n    post_event(kEvScanDone, nullptr, 0);',
-              '''    resetCursor();
-    if (yoga_wifi_ready(true)) post_event(kEvScanDone, nullptr, 0);''')
+    s=span(s, 'extern "C" void x1e_a80211_scan_done(void)', 'extern "C" void x1e_a80211_connect_done',
+           '''extern "C" void x1e_a80211_scan_done(void)
+{
+    // An unsolicited firmware sweep publishes a cache, not an answer to
+    // SET10/86. On 26C5035r event 15 precedes a solicited completion (10).
+    // A cached request retains its own delayed notification.
+    unsigned expected = OnAir;
+    const bool solicited = __atomic_compare_exchange_n(&gScanning, &expected, Idle, false,
+                                                       __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+    if (!yoga_wifi_ready(true)) return;
+    resetCursor();
+    post_event(kEvScanCacheUpdated, nullptr, 0);
+    if (solicited) post_event(kEvScanDone, nullptr, 0);
+}
+
+''')
     return replace(s,'            x1e_wifi_awdl_radio_power(on ? 1 : 0);\n','')
 
 def stage(root,out):

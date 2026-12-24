@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Bootstrap XPC API from UniXNU/QcaBluetooth a4740937 and sqlsec c0d3d98.
-// System launchd registers the resident Mach service. The separate one-shot
-// job covers a missed daemon startup. Only bluetoothd opens the TTY.
+// The one-shot job registers the resident Mach service after stock release.
+// Its listener owns the bluetoothd watchdog. Only bluetoothd opens the TTY.
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <dispatch/dispatch.h>
@@ -10,6 +10,7 @@
 #include <os/log.h>
 #include <stdbool.h>
 #include <spawn.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <stdint.h>
 #include <string.h>
@@ -113,6 +114,10 @@ static bool record_issue(unsigned step, unsigned reason)
            (reason == ConnectionInvalid || reason == ListenerCreateFailed);
 }
 
+// Per resident process. Cumulative telemetry also includes past KeepAlive
+// attempts, and must not suppress a new listener's watchdog.
+static bool listener_invalid, script_handled;
+
 static void handle(xpc_object_t message)
 {
     if (xpc_get_type(message) != XPC_TYPE_DICTIONARY) return;
@@ -133,19 +138,28 @@ static void handle(xpc_object_t message)
     } else if (id && !strcmp(id, "RunCommand"))
         xpc_dictionary_set_string(reply, "output", "Unsupported controller command");
     xpc_connection_t remote = xpc_dictionary_get_remote_connection(message);
-    if (remote) xpc_connection_send_message(remote, reply);
+    if (remote) {
+        xpc_connection_send_message(remote, reply);
+        if (!error) __atomic_store_n(&script_handled, true, __ATOMIC_RELEASE);
+    }
     xpc_release(reply);
 }
 
-// No bootstrap of a second copy. A print exit status only describes
-// whether a job label was observable, not who owns a particular port.
+#define BOARD_DIR "/Library/UniXNUWireless"
+#define BOARD_PLIST BOARD_DIR "/org.unixnu.yoga.bluetool.plist"
+
+// A print exit status describes a job label, not Mach port ownership.
+// Only a child exit of 113 denotes an absent service. Preserve the raw
+// status in bt_xpc, and do not mistake spawn errors or signals for absence.
+enum { JobAbsent = -1 };
 static int request_service(enum job_action action)
 {
     static char *const commands[][5] = {
         [DisableStock] = {"/bin/launchctl", "disable", "system/com.apple.BlueTool"},
         [ReleaseStock] = {"/bin/launchctl", "bootout", "system/com.apple.BlueTool"},
+        [EnableBoard] = {"/bin/launchctl", "enable", "system/org.unixnu.yoga.bluetool"},
+        [BootstrapBoard] = {"/bin/launchctl", "bootstrap", "system", BOARD_PLIST},
         [RestartHost]  = {"/bin/launchctl", "kickstart", "-k", "system/com.apple.bluetoothd"},
-        [KickBoard] = {"/bin/launchctl", "kickstart", "system/org.unixnu.yoga.bluetool"},
         [ProbeStock]   = {"/bin/launchctl", "print", "system/com.apple.BlueTool"},
         [ProbeBoard]   = {"/bin/launchctl", "print", "system/org.unixnu.yoga.bluetool"},
     };
@@ -185,7 +199,7 @@ static int request_service(enum job_action action)
     os_log(OS_LOG_DEFAULT, "Yoga launch step=%{public}u kind=%{public}u code=%{public}d report=%{public}d",
            (unsigned)action, kind, rc, saved);
     (void)saved;
-    return rc;
+    return probe && kind == JobExit && rc == 113 ? JobAbsent : rc;
 }
 
 static bool host_ready(struct yoga_bt_state *state)
@@ -197,41 +211,79 @@ static bool host_ready(struct yoga_bt_state *state)
     return (state->observations & (1u << 5)) != 0; // boot/init returned a ready controller
 }
 
+// launchctl bootstrap reads a root job from the temporary Data volume.
+// Check the packaged files before asking launchd to release any service.
+static int trusted_path(const char *path, bool directory)
+{
+    struct stat st;
+    if (lstat(path, &st)) return errno;
+    if (st.st_uid || (st.st_mode & (S_IWGRP | S_IWOTH))) return EPERM;
+    return (directory ? S_ISDIR(st.st_mode) : S_ISREG(st.st_mode)) ? 0 : EINVAL;
+}
+
 static int handoff(void)
 {
-    // The seed disables the stock job. Check for a surviving label before
-    // trying to release it, without assuming a failed plist bootout means
-    // anyone owns the endpoint.
-    if (!request_service(ProbeStock)) {
-        request_service(DisableStock);
-        int stop = request_service(ReleaseStock);
-        struct yoga_bt_state state;
-        (void)query(stop ? BT_RELEASE_ERROR : BT_RELEASED, &state);
-        request_service(ProbeStock);
+    struct yoga_bt_state state;
+    int rc = trusted_path(BOARD_DIR, true);
+    if (!rc) rc = trusted_path(BOARD_PLIST, false);
+    if (!rc) rc = trusted_path("/private/var/ngpu", true);
+    if (!rc) rc = trusted_path("/private/var/ngpu/Wireless", true);
+    if (!rc) rc = trusted_path("/private/var/ngpu/Wireless/BlueTool", false);
+    if (rc) {
+        (void)query(BT_SERVICE_INVALID, &state);
+        return rc;
     }
-    request_service(ProbeBoard);
 
-    // Match the 83ED watchdog grace period. The normal resident can service
-    // a request immediately while this separate process waits.
-    struct yoga_bt_state s;
-    bool nudged = false;
-    for (unsigned i = 0; i <= 30; ++i) {
-        int rc = query(BT_STATE, &s);
-        if (rc || s.error) return rc ? rc : (int)s.error;
-        if (host_ready(&s)) return 0;
-        if (i == 30) break;
-        if (!nudged && !(s.observations & (1u << BT_XPC_PEER)) &&
-            (listener_failed(&s) || (i == 10 && !(s.observations & (1u << BT_LISTENER))))) {
-            // No -k: never kill a running or already recovered service.
-            request_service(KickBoard);
-            nudged = true;
+    // A disabled job may still be loaded. Never register a second owner
+    // while the first remains present. Preserve a denied bootout (150)
+    // instead of hiding it behind a later failed kickstart.
+    int stock = request_service(ProbeStock);
+    if (!stock) {
+        (void)request_service(DisableStock);
+        int stop = request_service(ReleaseStock);
+        stock = request_service(ProbeStock);
+        for (unsigned i = 0; !stop && !stock && i < 10; ++i) {
+            pause_retry();
+            stock = request_service(ProbeStock);
         }
-        pause_retry();
+        (void)query(stock == JobAbsent ? BT_RELEASED : BT_RELEASE_ERROR, &state);
+        if (stop && stock != JobAbsent) return stop;
     }
-    if (!(s.observations & (1u << BT_LISTENER))) (void)query(BT_LISTENER_TIMEOUT, &s);
-    int rc = request_service(RestartHost);
-    (void)query(rc ? BT_DAEMON_FAILED : BT_DAEMON_KICKED, &s);
-    os_log(OS_LOG_DEFAULT, "Yoga bluetoothd restart=%{public}d", rc);
+    if (stock != JobAbsent) return stock ? stock : EBUSY;
+
+    // MachServices is registered on bootstrap, not on kickstart. An
+    // already loaded board service must not be bootstrapped twice.
+    int board = request_service(ProbeBoard);
+    if (board == JobAbsent) {
+        rc = request_service(EnableBoard);
+        if (!rc) rc = request_service(BootstrapBoard);
+        (void)query(rc ? BT_TOOL_FAILED : BT_TOOL_KICKED, &state);
+        if (rc) return rc;
+        (void)request_service(ProbeBoard);
+    } else if (board) {
+        return board;
+    }
+    for (unsigned i = 0; i <= 30; ++i) {
+        rc = query(BT_STATE, &state);
+        if (rc || state.error) return rc ? rc : (int)state.error;
+        if (host_ready(&state) || (state.observations & (1u << BT_LISTENER))) return 0;
+        if (i < 30) pause_retry();
+    }
+    (void)query(BT_LISTENER_TIMEOUT, &state);
+    return ETIMEDOUT;
+}
+
+// Like the 83ED watchdog, measure the grace period from listener startup.
+// Do not block the XPC request queue while waiting for launchctl.
+static int restart_if_missed(void)
+{
+    struct yoga_bt_state state;
+    int rc = query(BT_STATE, &state);
+    if (rc || state.error) return rc ? rc : (int)state.error;
+    if (host_ready(&state) || __atomic_load_n(&script_handled, __ATOMIC_ACQUIRE)) return 0;
+    if (__atomic_load_n(&listener_invalid, __ATOMIC_ACQUIRE)) return EIO;
+    rc = request_service(RestartHost);
+    (void)query(rc ? BT_DAEMON_FAILED : BT_DAEMON_KICKED, &state);
     return rc;
 }
 
@@ -275,6 +327,8 @@ int main(int argc, char **argv)
     xpc_connection_set_event_handler(listener, ^(xpc_object_t peer) {
         if (xpc_get_type(peer) != XPC_TYPE_CONNECTION) {
             const unsigned reason = xpc_issue(peer);
+            if (reason == ConnectionInvalid || reason == TerminationImminent)
+                __atomic_store_n(&listener_invalid, true, __ATOMIC_RELEASE);
             dispatch_async(audit, ^{
                 if (record_issue(ListenerEvent, reason) && !__atomic_load_n(&accepted, __ATOMIC_ACQUIRE))
                     _exit(1); // one fresh listener via KeepAlive, never a bootout
@@ -301,6 +355,11 @@ int main(int argc, char **argv)
     dispatch_async(audit, ^{
         struct yoga_bt_state state;
         (void)observe(BT_LISTENER, &state);
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), audit, ^{
+        int rc = restart_if_missed();
+        os_log(OS_LOG_DEFAULT, "Yoga bluetoothd watchdog=%{public}d", rc);
+        (void)rc;
     });
     dispatch_main();
 }

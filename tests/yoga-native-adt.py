@@ -17,12 +17,21 @@ def main():
     ap.add_argument("unixnu", type=Path, help="pinned UniXNU framework checkout")
     args = ap.parse_args()
     sys.path.insert(0, str(args.unixnu.resolve() / "scripts"))
-    from unixnu import devicetree
+    from unixnu import devicetree, profiles
 
     overlay = run_path(str(DEVICE / "tools/prepare-yoga-qup0-resource-adt.py"))
     parser = overlay["parse"]
     tools = run_path(str(DEVICE / "tools/pack-stage1-esp.py"))
     board = tomllib.loads((DEVICE / "board.toml").read_text())
+    os_profile = args.unixnu / 'profiles/os' / board['board']['os_profile'] / 'profile.toml'
+    merged = profiles.merge(tomllib.loads(os_profile.read_text()), board)
+    policy = tools["desktop_policy"]
+    receipt = dict(paired=True, native=True, persistence="ram-only")
+    for other in (None, dict(receipt, paired=False), dict(receipt, native=False),
+                  dict(receipt, persistence="disk")):
+        assert policy(merged, other) is merged
+    desktop = policy(merged, receipt)
+    assert merged["adt"]["chosen"]["asmb"]["u64"]["lp-sip0"] == 0
     dts = DEVICE / "dts/yoga_slim7x.dts"
     with tempfile.TemporaryDirectory() as folder:
         dtb = Path(folder) / "yoga.dtb"
@@ -31,6 +40,24 @@ def main():
         # Test-only synthetic identifier. The generated ADT stays in memory.
         initial = devicetree.generate(dtb, board, unique_chip_id="1", root_policies=True,
                                       data=True, trust=True, addon=True)
+        def generate(config):
+            return devicetree.generate(dtb, config, unique_chip_id="1", root_policies=True,
+                                       data=True, trust=True, addon=True)
+        stock, lab = generate(merged), generate(desktop)
+        # Generate normally, then ignore only the independent per-boot entropy
+        # when comparing the two in-memory images.
+        def without_seed(blob):
+            seed = parser(blob).child(b"chosen").props["random-seed"].data
+            assert len(seed) == 256 and blob.count(seed) == 1
+            return blob.replace(seed, bytes(len(seed)))
+        assert len(stock) == len(lab)
+        assert sum(a != b for a, b in zip(without_seed(stock), without_seed(lab))) == 1
+        boot = overlay["plan"](lab, relative_pointer=True, mdss=True, native_irq=True)
+        for image, mask in ((stock, 0), (lab, 2), (boot, 2)):
+            asmb = parser(image).child(b"chosen").child(b"asmb").props
+            assert asmb["lp-sip0"].data == struct.pack("<Q", mask)
+            assert asmb["lp-sip1"].data == struct.pack("<I", 1)
+            tools["check_trust_mapping"](image, expect_addon=True)
     paired = overlay["plan"](initial, relative_pointer=True, mdss=True, native_irq=True)
     basic = overlay["plan"](initial)
     # The VM reservation and display PM checks run before the first flip.

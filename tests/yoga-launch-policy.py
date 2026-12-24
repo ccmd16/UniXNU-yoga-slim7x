@@ -53,6 +53,7 @@ def exercise(directory):
     path = mount / relative / 'disabled.plist'
     assert plistlib.loads(path.read_bytes()) == {'test.preserved': False}
     assert not (mount / 'private/var/ab').exists()
+    assert not (mount / 'private/var/diag').exists()
     marker = path.with_name('disabled.migrated')
     assert marker.read_bytes() == b''
     marker.chmod(0o600)
@@ -86,6 +87,12 @@ def exercise(directory):
     policy(desktop, True, True)
     copied = desktop / relative / 'disabled.plist'
     assert plistlib.loads(copied.read_bytes()) == {'test.preserved': True, **selected}
+    diag = desktop / 'private/var/diag'
+    original = (root / 'tools/yoga-diag.sh').read_bytes()
+    assert diag.read_bytes() == original
+    diag.write_bytes(original + b'# accidental change')
+    must_fail(lambda volume, verify: policy(volume, verify, True), desktop)
+    diag.write_bytes(original)
     copied.write_bytes(plistlib.dumps({**selected, 'com.apple.BlueTool': False}))
     must_fail(lambda volume, verify: policy(volume, verify, True), desktop)
     wrapper = desktop / 'private/var/ab'
@@ -93,13 +100,18 @@ def exercise(directory):
     assert source == (root / 'tools/yoga-route.sh').read_text()
     target = directory / 'route'
     ref = '/Library/Preferences/org.unixnu.yoga.ws-route'
-    assert source.count(ref) == 1 and ref in (root / 'scripts/yoga_route_probe.py').read_text()
+    assert source.count(ref) == 1 and ref in (root / 'package/yoga-metal/YogaGlass.h').read_text()
     local = source.replace(ref, './route')
-    for arg, expected in [('s', 'sysmem'), ('g', 'gmem'), ('typo', 'gmem')]:
+    modes = [(m,m) for m in 'u t ut b e f c bc m bcm wb we wf wc wbc wm wbcm'.split()]
+    for arg, expected in [*modes, ('s', 'sysmem'), ('g', 'gmem'), ('typo', 'gmem')]:
         attempt = subprocess.run(['/bin/sh', '-c', local, 'ab', arg], cwd=directory, capture_output=True)
         assert attempt.returncode == (2 if arg == 'typo' else 0)
+        if arg.startswith("w"):
+            assert b"new WindowServer within 60 s" in attempt.stdout
         assert target.read_text() == expected + '\n' and target.stat().st_mode & 0o777 == 0o644
         assert not list(directory.glob('route.*'))
+    subprocess.run(['/bin/sh', '-c', local, 'ab', 'a'], check=True, capture_output=True)
+    assert not target.exists()
 
 
 def check_seal_boot_args():
@@ -124,7 +136,7 @@ if __name__ == '__main__':
                 return os.stat_result((*result[:4], 0, 0, *result[6:]))
             with patch('os.chown') as owner, patch.object(Path, 'stat', as_root):
                 exercise(Path(tmp))
-                assert len(owner.call_args_list) == 4
+                assert len(owner.call_args_list) == 5
                 assert all(call.args[1:] == (0, 0) for call in owner.call_args_list)
         finally:
             os.chdir(previous)

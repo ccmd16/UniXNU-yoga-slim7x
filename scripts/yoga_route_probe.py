@@ -1,17 +1,18 @@
 # SPDX-License-Identifier: MIT
 """Temporary WindowServer comparison of two legal single-sample PM4 routes."""
 from pathlib import Path
+import shutil
 
 # sqlsec c0d3d987 v59 uses a file to select both routing and sync policy.
 # Isolate the route here. Keep native CLEAR, flushes, blend and shaders intact.
 PROBE = r'''
-#include <cerrno>
-#include <ctime>
-#include <fcntl.h>
-#include <sys/stat.h>
+#include "../../../YogaGlass.h"
 
 namespace yoga_route {
-enum : unsigned { Auto = 0, Sysmem = 1, Gmem = 2, Denied = 16 };
+using yoga_glass::Sysmem;
+using yoga_glass::Gmem;
+using yoga_glass::Denied;
+constexpr unsigned Auto = yoga_glass::Automatic;
 static std::atomic<uint64_t> request{0};
 static std::atomic<unsigned> emitted{0};
 
@@ -24,31 +25,11 @@ static unsigned active(uint64_t token) {
 }
 
 static unsigned refresh() {
-    // The board profile protects /Library/GPUBundles. Read a root-owned
-    // data file instead. Never follow a link or block on a pipe.
-    const int fd = open("/Library/Preferences/org.unixnu.yoga.ws-route",
-                        O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-    unsigned mode = Auto;
-    struct stat info{};
-    if (fd < 0) {
-        if (errno == EACCES || errno == EPERM || errno == ELOOP) mode = Denied;
-    } else {
-        if (fstat(fd, &info) || !S_ISREG(info.st_mode) || info.st_uid != 0 ||
-            (info.st_mode & (S_IWGRP | S_IWOTH))) {
-            mode = Denied;
-        } else {
-            char buf[8];
-            const ssize_t n = read(fd, buf, sizeof(buf));
-            if (n == info.st_size && n > 0) {
-                const ssize_t len = n - (buf[n - 1] == '\n');
-                if (len == 6 && !std::memcmp(buf, "sysmem", 6)) mode = Sysmem;
-                if (len == 4 && !std::memcmp(buf, "gmem", 4)) mode = Gmem;
-            }
-        }
-        close(fd);
-    }
+    const auto pref = yoga_glass::readPreference();
+    yoga_glass::refresh(pref);
+    const unsigned mode = pref.mode;
     const uint64_t token = mode == Sysmem || mode == Gmem
-        ? (uint64_t(info.st_mtime) << 2) | mode : 0;
+        ? (uint64_t(pref.stamp) << 2) | mode : 0;
     const unsigned live = active(token);
     request.store(live ? token : 0, std::memory_order_relaxed);
     return mode == Denied ? Denied : live;
@@ -71,6 +52,7 @@ TIMER = r'''#if TARGET_OS_OSX && !defined(NM_V2_HOST_TEST)
                     NMV2DeviceState *device = owner;
                     if (!device) return;
                     const unsigned status = yoga_poll_ws_route();
+                    yoga_glass::publish(device->_acceleratorPort, yoga_plugin_progress);
                     if (status & 16u) yoga_ws_once(device->_acceleratorPort, 39u);
                     for (unsigned i = 0; i < 4; ++i)
                         if (status & (1u << i)) yoga_ws_once(device->_acceleratorPort, 58u + i);
@@ -106,6 +88,7 @@ def edit(path, replacements):
 
 
 def patch(nm: Path):
+    shutil.copyfile(Path(__file__).resolve().parents[1] / "package/yoga-metal/YogaGlass.h", nm / "YogaGlass.h")
     emitter = nm / 'cpp/pm4-a740/src/emitter.cpp'
     objc = nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm'
     decl = '    dispatch_source_t _ioSurfaceSweepTimer;'

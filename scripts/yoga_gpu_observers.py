@@ -14,7 +14,10 @@ def publisher(source):
     source = insert(source, 'extern "C" unsigned yoga_ui_event(unsigned);', """
 // Keep gpu_flow [0:2] reserved for the compact ABI. A zero mask in gpu_ws[2]
 // means no compositor sample arrived. Counters are independent observations.
-static uint32_t yogaFlow[7], yogaWs[9], yogaDock[4];
+static uint32_t yogaFlow[7], yogaWs[9], yogaDock[4], yogaAB;
+extern "C" uint32_t yoga_gpu_ab(void) {
+    return __atomic_load_n(&yogaAB,__ATOMIC_RELAXED);
+}
 extern "C" void yoga_gpu_flow(uint32_t *out) {
     for(unsigned i=0;i<7;++i)out[i]=__atomic_load_n(yogaFlow+i,__ATOMIC_RELAXED);
 }
@@ -45,6 +48,22 @@ extern "C" void yoga_gpu_ws(uint32_t *out) {
             if(isRenderServer(caller,sizeof caller)) {
                 if(value>=0x5926u) __atomic_fetch_or(yogaWs+2,1u<<(6u+value-0x5926u),__ATOMIC_RELAXED);
                 else __atomic_store_n(yogaFlow+2+(value-0x5921u),1u,__ATOMIC_RELAXED);
+            }
+            return kIOReturnUnsupported;
+        }
+        // Sticky experiment evidence only. No layout or command changes here.
+        if (owningTask != kernel_task && value >= 0x5950u && value <= 0x595fu) {
+            char name[32] = {};
+            proc_selfname(name,sizeof name);
+            const unsigned bit = value - 0x5950u;
+            const bool app = !strcmp(name,"System Settings") || !strcmp(name,"TextEdit") ||
+                !strcmp(name,"Calculator") || !strncmp(name,"KeyboardSetupAs",15);
+            // Preserve 0..5 live layout and 6..15 app results. A new
+            // WindowServer publishes its own startup results in 16..25.
+            const bool ws = isRenderServer(name,sizeof name);
+            if (ws || (bit >= 6 && app)) {
+                const unsigned index = ws && bit >= 6 ? bit + 10 : bit;
+                __atomic_fetch_or(&yogaAB,1u<<index,__ATOMIC_RELAXED);
             }
             return kIOReturnUnsupported;
         }

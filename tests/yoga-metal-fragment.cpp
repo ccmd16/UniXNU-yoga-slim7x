@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Host evaluation of the staged AIR expressions, descriptor and MRT packers.
 // No device instructions are executed. Model a reference 2x2 quad explicitly.
+#include "YogaGlass.h"
 #include <algorithm>
 #include <array>
 #include <cassert>
@@ -363,7 +364,16 @@ static void testPixels(){
     printf("PASS packed border/edge row model, premultiplied MRT, %u partial rounded pixels, %u shared-width differences\n",
            partial,differing);
 }
-int main(int argc,char**){
+void testGlass();
+void testLaunch(unsigned);
+int main(int argc,char** argv){
+    if(argc==3) {
+        unsigned profile = std::strtoul(argv[2], nullptr, 10);
+        testLaunch(profile);
+        testPolicy(profile & yoga_glass::Fine);
+        return 0;
+    }
+    if(argc==1) testGlass();
     testPolicy(argc>1);
     if(argc==1) { testPublication(); testAxes(); testPixels(); }
 }

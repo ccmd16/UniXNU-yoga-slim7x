@@ -110,6 +110,86 @@ def exercise_fragment(root, patched):
         pos = text.index(start)
         (root/(name+'.inc')).write_text(text[pos:text.index(end, pos)] + '\n')
 
+    # Compile the exact staged allocation and post-pack branches with the
+    # real A740 layout/descriptor functions and test-owned data only.
+    glass = runpy.run_path(str(Path(__file__).resolve().parents[1]/'scripts/yoga_glass_probe.py'))
+    for key, name in (('PRIVATE','private'), ('SUBSTITUTE','substitute'), ('TILE_COPY','tile'), ('HEAP','heap'), ('OWNED','owned')):
+        block = glass[key]
+        assert patched.count(block) == 1, key
+        if key == 'OWNED':
+            block = block.split('    if (yogaUbwcFits && !yogaOwned)')[0]
+        (root / (name+'.inc')).write_text(block.replace('desc.', 'desc->').replace('__unsafe_unretained ', ''))
+    assert patched.count('yoga_tile_copy(tex,') == 3
+    tex = patched.split('@interface NMV2Texture :', 1)[1].split('@end', 1)[0]
+    for field in set(re.findall('tex->(_[A-Za-z0-9]+)', glass['TILE_COPY'])):
+        assert field in tex, field
+    assert 'yoga_tile_copy' not in patched.split('- (MTLResourceID)gpuResourceID {', 1)[1].split('\n}', 1)[0]
+    assert patched.count('yoga_glass::converted(yoga') == 2
+    selected = patched.index('yoga_glass::start(')
+    assert patched.index('_acceleratorPort = _backendBox->_acceleratorPort;') < selected
+    assert patched.index('nm_v2_device_get_info(_dev, &_devInfo);') < selected
+    assert selected < patched.index('nm_air_compiler_create(')
+    assert selected < patched.index('nm_air_cache_compute_key(')
+    assert patched.index('yoga_glass::start(') < patched.index('nm_v2_fill_base_limits(deviceObj);')
+    # Check ARC, selector syntax and ivar access on the real target ABI.
+    tier = patched.split('- (MTLArgumentBuffersTier)argumentBuffersSupport {', 1)[1].split('\n}', 1)[0]
+    (root/'tier.inc').write_text(tier)
+    (root/'metal3.inc').write_text(glass['FAMILY'])
+    (root/'wsapple4.inc').write_text(glass['APPLE4'])
+    probe = root / 'glass.mm'
+    probe.write_text('''
+#include <stdint.h>
+#define NO false
+enum { MTLStorageModePrivate, MTLTextureType2D, MTLTextureUsageRenderTarget = 4,
+       NM_LAYOUT_TILED_6_3, MTLArgumentBuffersTier1, MTLArgumentBuffersTier2 };
+namespace yoga_glass {
+enum { Tile, Caps, Tier1Reported, FamilySuppressed, Window = 512 };
+unsigned app();
+uint64_t active(unsigned);
+void converted(uint64_t,unsigned);
+void mark(unsigned);
+void publish(unsigned,void(*)(unsigned,unsigned));
+}
+void yoga_plugin_progress(unsigned,unsigned);
+struct State { unsigned _acceleratorPort; };
+State *nm_v2_state(id);
+bool nm_v2_is_depth_stencil_format(unsigned);
+unsigned nm_v2_is_bc_format(unsigned);
+@interface MTLTextureDescriptor
+@property(readonly) unsigned storageMode,textureType,usage,mipmapLevelCount,sampleCount,width,height;
+@end
+__attribute__((objc_root_class))
+@interface NMV2Texture {
+@public
+    MTLTextureDescriptor *_desc;
+    id _parentTexture,_parentBuffer,_iosurfaceRoot,_iosurfaceShadowRoot;
+    void *_iosurface;
+    unsigned _layout,_nmPixelFormat,_hasMipLayout,_hwDescMips,_hwDescWidth,_hwDescHeight;
+    struct { unsigned token_id; } _rootRes;
+}
+@end
+@implementation NMV2Texture
+''' + glass['PRIVATE'] + glass['TILE_COPY'] + '''
+- (void)encode:(uint32_t *)outWords { yoga_tile_copy(self,outWords); }
+- (unsigned)argumentBuffersSupport {''' + tier + '''
+}
+- (bool)apple4 {
+''' + glass['APPLE4'] + '''
+    return true;
+}
+- (bool)metal3 {
+''' + glass['FAMILY'] + '''
+    return true;
+}
+@end
+''')
+    subprocess.run(['clang++', '-std=c++20', '-target', 'arm64e-apple-macos27.0', '-fobjc-arc',
+                    '-Wall', '-Wextra', '-Werror', '-ffreestanding', '-c', probe, '-o', root/'glass.o'], check=True)
+    header = root/'YogaGlass.h'
+    original = header.read_text()
+    text = original.replace('"/Library/Preferences/org.unixnu.yoga.ws-route"', '"pref"')
+    text = text.replace('info.st_uid != 0', 'info.st_uid != getuid()')
+    header.write_text('extern long glassClock;\n' + text.replace('std::time(nullptr)', 'glassClock'))
     emit('deriv', lower, 'const bool derivative_x = starts_with(name,', '        // Workgroup / SIMD barriers:')
     emit('shfl', ir, 'bool lower_fs_deriv_to_shfl_xor(', '    unsigned deriv_cnt = 0;')
     emit('reflect', ir, 'if (chip_id == NM_AIR_CHIP_ADRENO_X185 && res.meta.yoga_used_fine_fs)', '    if (yoga_txf)')
@@ -161,10 +241,34 @@ id publish(Device *st,id cacheKey,Pipeline *pso,Function *fsFn,bool synthesizedE
              '-I', pm/'include', '-I', root/'schema/include', '-I', pm/'third_party/mesa-registers/generated']
     if os.environ.get('SANITIZE'):
         flags += ['-fsanitize=address,undefined', '-fno-sanitize-recover=all']
-    subprocess.run([*cxx, *flags, Path(__file__).with_name('yoga-metal-fragment.cpp'), *files,
+    subprocess.run([*cxx, *flags, Path(__file__).with_name('yoga-metal-fragment.cpp'),
+                    Path(__file__).with_name('yoga-metal-glass.cpp'), *files,
                     pm/'src/descriptors_a740.cpp', pm/'src/ubwc_a740.cpp', '-o', app], check=True)
+    header.write_text(original)
     env = {k:v for k,v in os.environ.items() if not k.startswith('NM_AIR_')}
+    pref = root/'pref'
+    pref.write_text('ut\n')
+    pref.chmod(0o644)
     subprocess.run([*runner, app], cwd=root, env=env, check=True)
+    keys = set()
+    choices = [('b', 32), ('e', 64), ('f', 128), ('c', 192), ('bc', 224), ('m', 256), ('bcm', 480)]
+    for mode, mask in [('', 0), *choices, *(('w'+m, 512 | v) for m, v in choices)]:
+        if mode:
+            pref.write_text(mode + '\n')
+        else:
+            pref.unlink()  # absent file must use the stable policy
+        result = subprocess.check_output([*runner, app, 'profile', str(mask)], cwd=root, env=env, text=True)
+        key = result.split(' key=',1)[1].splitlines()[0]
+        assert key not in keys
+        keys.add(key)
+        if mask:
+            legacy = subprocess.check_output([*runner, app, 'profile', str(mask)], cwd=root,
+                                             env=dict(env, NM_AIR_LEGACY_V34='1'), text=True)
+            assert legacy.split(' key=',1)[1].splitlines()[0] == key
+    for malformed in ('wu','wt','wut','wsysmem','wwb','w','wbcx'):
+        pref.write_text(malformed + '\n')
+        subprocess.check_output([*runner, app, 'profile', '0'], cwd=root, env=env, text=True)
+    print(f"PASS Glass WS/app isolation, 60s snapshot, Apple4/Tier1/Metal3, Mesa bridge, {len(keys)} distinct AIR cache keys")
     subprocess.run([*runner, app, 'force'], cwd=root, env=dict(env, NM_AIR_FORCE_FINE_DERIV='1'), check=True)
 
 
@@ -230,15 +334,18 @@ def exercise_imageblock(root, patched, upstream):
     start = patched.index('if (_pipeline->_imageblockSampleBytes && nm_v2_is_window_server_proc())')
     assert patched.rindex('if (drc != NM_V2_OK)', 0, start) > patched.index('const int32_t drc = nm_v2_batch_commit_compute_bundle(')
     (root/'dispatch.inc').write_text(patched[start:patched.index('        if (needCsBindless)', start)])
-    # The only change in supportsFamily: must follow the upstream WindowServer
-    # and opt-out checks. Compile that one block for macOS and mobile below.
+    # Removing only the two opt-in branches must recover upstream family
+    # policy including the Apple3 watchdog and both stock opt-out checks.
     def family(text):
         start = text.index('- (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily {')
         return text[start:text.index('\n}', start)]
     original = family(upstream)
     start = original.index('            return sWsApple4;')
     end = original.index('\n', start)
-    current = family(patched)
+    glass = runpy.run_path(str(Path(__file__).resolve().parents[1]/'scripts/yoga_glass_probe.py'))
+    assert family(patched).count(glass['FAMILY']) == 1
+    assert family(patched).count(glass['APPLE4']) == 1
+    current = family(patched).replace(glass['FAMILY'], '').replace(glass['APPLE4'], '')
     assert current.startswith(original[:start]) and current.endswith(original[end:])
     (root/'apple4.inc').write_text(current[start:-len(original[end:])] + '\n')
     app = root/'imageblock'

@@ -610,6 +610,7 @@ def patch_nativemetal_for_x185(nm: Path) -> None:
     runpy.run_path(str(Path(__file__).resolve().parents[1] / 'scripts/yoga_metal_fragment.py'))['patch'](nm)
     runpy.run_path(str(Path(__file__).resolve().parents[1] / 'scripts/yoga_sampler_lod.py'))['patch'](nm)
     patch_yoga_air_progress(nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm')
+    runpy.run_path(str(Path(__file__).resolve().parents[1] / 'scripts/yoga_glass_probe.py'))['patch'](nm)
     # Format 94 supports ordinary BGR10A2 UNORM. The XR aliases below do
     # not implement extended range or imply gamma support.
     # Select the A8 view only on the second plane of a verified b3a8 surface.
@@ -829,7 +830,8 @@ def main():
     ninja_env = dict(os.environ)
     ninja_env['PATH'] = f'{tree / ".cache/mesa-tools/bin"}:{venv / "bin"}:{ninja_env["PATH"]}'
     ir3_guard = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'scripts/yoga_mesa_ir3.py'))['parallel_ir3']
-    with ir3_guard(mesa_src):
+    comparison = os.environ.get("YOGA_SQLSEC_ROOT")
+    with ir3_guard(mesa_src, Path(comparison) if comparison else None):
         run('ninja', '-C', mesa_build, '-j6', *MESA_COMPILER_LIBS, env=ninja_env)
     mesa_lib_paths = [mesa_build / lib for lib in MESA_COMPILER_LIBS]
     for lib in mesa_lib_paths:

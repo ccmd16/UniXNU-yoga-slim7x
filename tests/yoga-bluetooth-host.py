@@ -25,6 +25,7 @@ source = r"""
 #include <stdio.h>
 #include <stdarg.h>
 #include <sys/types.h>
+#include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <time.h>
@@ -73,13 +74,15 @@ static int msleep(void *channel, int *lock, int flags, const char *name, struct 
 """ + section(tty, '#define BT_TTY_NAME', 'static void tty_fifo_put') + \
     section(tty, 'static void tty_wake_readers_locked', 'static int bt_tty_read') + \
     section(tty, 'static int bt_tty_ioctl', 'static int bt_eno_stop') + r"""
-static int early,denied,simulate,listener_wait,script_done,late_error,peer,script_after;
+static int early,denied,simulate,listener_wait,script_done,peer,script_after;
 static int sysctlbyname(const char *name, void *out, size_t *len, void *input, size_t bytes)
 {
     if (!strcmp(name,YOGA_BT_JOB_OID)) {
         assert(!out && !len && input && bytes == 4);
         struct sysctl_req payload = { NULL, input, bytes };
-        return bt_launch_result(NULL,NULL,0,&payload);
+        int rc=bt_launch_result(NULL,NULL,0,&payload);
+        if (rc) {errno=rc;return -1;}
+        return 0;
     }
     assert(!input && !bytes && *len == sizeof(struct yoga_bt_state));
     if (early > 0) { --early; errno=ENOENT; return -1; }
@@ -95,7 +98,6 @@ static int sysctlbyname(const char *name, void *out, size_t *len, void *input, s
                     if(listener_wait) --listener_wait;
                     else s->observations|=1u<<BT_LISTENER;
                 }
-                if(late_error && --late_error==0) s->observations|=1u<<BT_LISTENER_ERROR;
                 if(peer) s->observations|=1u<<BT_XPC_PEER;
                 if(script_after && --script_after==0) script_done=1;
                 if(script_done) s->observations|=1u<<5;
@@ -106,7 +108,25 @@ static int sysctlbyname(const char *name, void *out, size_t *len, void *input, s
     return -1;
 }
 static int registry(struct yoga_bt_state *s) { (void)s; assert(0); return EIO; }
-static int pauses,kicks,waits,spawn_error,exits[JobCount],stall,actions[JobCount],identity;
+enum { MaxCommands=24 };
+static int pauses,kicks,waits,spawn_error,exits[MaxCommands],stall,actions[MaxCommands],identity;
+static int path_error;
+#define lstat fake_stat
+static int fake_stat(const char *path,struct stat *st) {
+    memset(st,0,sizeof(*st));
+    if (!strcmp(path,"/Library/UniXNUWireless/org.unixnu.yoga.bluetool.plist")) {
+        if (path_error==ENOENT) {errno=ENOENT;return -1;}
+        st->st_mode = path_error==EINVAL ? S_IFLNK : S_IFREG|0644;
+        if (path_error==EPERM) st->st_uid=501;
+    } else if (!strcmp(path,"/private/var/ngpu/Wireless/BlueTool")) {
+        st->st_mode=S_IFREG|0755;
+    } else {
+        assert(!strcmp(path,"/Library/UniXNUWireless") || !strcmp(path,"/private/var/ngpu") ||
+               !strcmp(path,"/private/var/ngpu/Wireless"));
+        st->st_mode=S_IFDIR|0755;
+    }
+    return 0;
+}
 #define getuid() identity
 #define geteuid() identity
 typedef int posix_spawn_file_actions_t;
@@ -128,22 +148,24 @@ static void usleep(int n) { assert(n == 100000); ++pauses; }
 static int posix_spawn(pid_t *child,const char *path,void *a,void *b,char *const argv[],char *const env[])
 {
     assert(!b && !strcmp(path,"/bin/launchctl") && !strcmp(argv[0],path));
-    assert(kicks<JobCount && env[0] && !env[1]);
+    assert(kicks<MaxCommands && env[0] && !env[1]);
     const char *stock="system/com.apple.BlueTool";
     const char *board="system/org.unixnu.yoga.bluetool";
     if (!strcmp(argv[1],"print")) {
         assert(a && *(int *)a==2 && !argv[3]);
         assert(!strcmp(argv[2],board) || !strcmp(argv[2],stock));
         actions[kicks]=!strcmp(argv[2],board)?ProbeBoard:ProbeStock;
+    } else if (!strcmp(argv[1],"enable")) {
+        assert(!a && !strcmp(argv[2],board) && !argv[3]);
+        actions[kicks]=EnableBoard;
+    } else if (!strcmp(argv[1],"bootstrap")) {
+        assert(!a && !strcmp(argv[2],"system") && !argv[4]);
+        assert(!strcmp(argv[3],"/Library/UniXNUWireless/org.unixnu.yoga.bluetool.plist"));
+        actions[kicks]=BootstrapBoard;
     } else if (!strcmp(argv[1],"kickstart")) {
-        assert(!a);
-        if (!strcmp(argv[2],"-k")) {
-            assert(!strcmp(argv[3],"system/com.apple.bluetoothd") && !argv[4]);
-            actions[kicks]=RestartHost;
-        } else {
-            assert(!strcmp(argv[2],board) && !argv[3]);
-            actions[kicks]=KickBoard;
-        }
+        assert(!a && !strcmp(argv[2],"-k"));
+        assert(!strcmp(argv[3],"system/com.apple.bluetoothd") && !argv[4]);
+        actions[kicks]=RestartHost;
     } else {
         assert(!a && !strcmp(argv[2],stock) && !argv[3]);
         assert(!strcmp(argv[1],"disable") || !strcmp(argv[1],"bootout"));
@@ -155,7 +177,7 @@ static int posix_spawn(pid_t *child,const char *path,void *a,void *b,char *const
 #include <sys/wait.h>
 static pid_t fake_wait(pid_t pid,int *status,int options)
 {
-    assert(options==WNOHANG && pid>=300 && pid<300+JobCount);
+    assert(options==WNOHANG && pid>=300 && pid<300+MaxCommands);
     ++waits;
     if(stall)return 0;
     *status=exits[pid-300]<0 ? -exits[pid-300] : exits[pid-300]<<8;
@@ -270,38 +292,91 @@ int main(void)
     controller_open=0;simulate=1;identity=501;
     assert(start_jobs()==EPERM && !kicks);
     identity=0;early=3;listener_wait=5;
-    yoga_bt_host(v);
-    uint32_t previous_error=v[1];
     uint32_t results[JobCount], trace[4];
-    // The seed already disabled the stock label. Automatic board registration
-    // requires no bootstrap or enable, including after a failed probe.
-    exits[0]=113;
-    assert(!start_jobs() && kicks==3 && waits==3 && pauses==33);
-    assert(actions[0]==ProbeStock && actions[1]==ProbeBoard && actions[2]==RestartHost);
+    script_handled=false; // new listener process after the script fixture
+    // Invalid Data files must not cause the serving job to be removed.
+    path_error=ENOENT;
+    assert(start_jobs()==ENOENT && !kicks);
+    path_error=EINVAL;
+    assert(start_jobs()==EINVAL && !kicks);
+    path_error=EPERM;
+    assert(start_jobs()==EPERM && !kicks);
+    path_error=0;
+    // #160: a protected stock owner survives. Preserve 150 and do not
+    // bootstrap the board, spin up a broken listener or restart the host.
+    const int blocked[]={ProbeStock, DisableStock, ReleaseStock, ProbeStock};
+    exits[2]=150;
+    assert(start_jobs()==150 && kicks==4 && !memcmp(actions,blocked,sizeof blocked));
+    yoga_bt_launch(results);
+    assert(results[ReleaseStock]==(JobExit<<16|150));
+    assert(!results[EnableBoard] && !results[BootstrapBoard] && !results[RestartHost]);
+    yoga_bt_xpc(trace);
+    assert(trace[0]==(JobExit<<16) && !trace[1] && !trace[2] && !trace[3]);
+    yoga_bt_host(v);
+    assert(v[1]==(7u<<16|150));
+    uint32_t previous_error=v[1];
+    // A spawn error, even with the same numeric value as the missing-label
+    // exit status, never means that the job is absent.
+    kicks=waits=0;spawn_error=113;
+    assert(start_jobs()==113 && kicks==1 && !waits);
+    yoga_bt_xpc(trace);
+    assert(trace[0]==(JobErrno<<16|113));
+    kicks=waits=spawn_error=0;exits[0]=150;
+    assert(start_jobs()==150 && kicks==1 && waits==1);
+    // Seed suppressed the stock service. Exactly one bootstrap; the
+    // starter never restarts bluetoothd. Watchdog belongs to the listener.
+    const int cold[]={ProbeStock,ProbeBoard,EnableBoard,BootstrapBoard,ProbeBoard};
+    kicks=waits=0;exits[0]=exits[1]=113;exits[2]=0;listener_wait=5;
+    assert(!start_jobs() && kicks==5 && waits==5 && !memcmp(actions,cold,sizeof cold));
     yoga_bt_xpc(trace);
     assert(trace[0]==(JobExit<<16|113) && trace[1]==(JobExit<<16) && !trace[2] && !trace[3]);
     yoga_bt_host(v);
     assert(v[1]==previous_error); // diagnostic print 113 left real error intact
     yoga_bt_launch(results);
-    assert(!results[DisableStock] && !results[ReleaseStock] && !results[KickBoard]);
-    assert(results[RestartHost]==(JobExit<<16) && !results[2] && !results[3] && !results[6] && !results[7]);
-    // A surviving stock label is released exactly once and rechecked. Exit
-    // five no longer uninstalls the resident or cancels the host watchdog.
-    kicks=waits=0;exits[0]=0;exits[2]=5;exits[3]=113;late_error=5;
-    const int sequence[]={ProbeStock,DisableStock,ReleaseStock,ProbeStock,ProbeBoard,RestartHost};
-    assert(!start_jobs() && kicks==6 && waits==6 && !memcmp(actions,sequence,sizeof sequence));
+    assert(results[EnableBoard]==(JobExit<<16) && results[BootstrapBoard]==(JobExit<<16));
+    assert(!results[RestartHost] && !results[5] && !results[6] && !results[7]);
+    assert(!restart_if_missed() && kicks==6 && actions[5]==RestartHost);
+    assert(!launch_results[5]);
+    // The common stock loaded case: wait for disappearance, then register.
+    const int sequence[]={ProbeStock,DisableStock,ReleaseStock,ProbeStock,ProbeStock,
+                          ProbeBoard,EnableBoard,BootstrapBoard,ProbeBoard};
+    kicks=waits=0;exits[0]=exits[1]=0;exits[4]=exits[5]=113;
+    assert(!start_jobs() && kicks==9 && waits==9 && !memcmp(actions,sequence,sizeof sequence));
+    assert(!restart_if_missed() && kicks==10 && actions[9]==RestartHost);
     yoga_bt_launch(results);
-    assert(results[ReleaseStock]==(JobExit<<16|5));
+    assert(results[ReleaseStock]==(JobExit<<16) && results[RestartHost]==(JobExit<<16));
     yoga_bt_xpc(trace);
     assert(trace[0]==(JobExit<<16|113) && trace[1]==(JobExit<<16));
-    memset(exits,0,sizeof exits);
-    exits[0]=exits[1]=113;
-    kicks=waits=0;script_after=6;
+    // A failed bootout concurrent with removal leaves no owner.
+    kicks=0;exits[2]=5;exits[3]=113;exits[5]=0;
+    assert(!start_jobs() && kicks==8 && actions[6]==BootstrapBoard && actions[7]==ProbeBoard);
+    yoga_bt_launch(results);
+    assert(results[ReleaseStock]==(JobExit<<16|5));
+    kicks=0;memset(exits,0,sizeof exits);
+    assert(start_jobs()==EBUSY && kicks==14 && actions[13]==ProbeStock);
+    // Failed registration, or no observed listener, does not trigger a
+    // destructive host restart. Keep the exact bootstrap status.
+    kicks=0;exits[0]=exits[1]=113;exits[2]=1;
+    assert(start_jobs()==1 && kicks==3 && actions[2]==EnableBoard);
+    kicks=0;exits[2]=0;exits[3]=5;
+    assert(start_jobs()==5 && kicks==4 && actions[3]==BootstrapBoard);
+    yoga_bt_launch(results);
+    assert(results[BootstrapBoard]==(JobExit<<16|5));
+    kicks=0;exits[3]=0;listener_wait=-1;
+    assert(start_jobs()==ETIMEDOUT && kicks==5);
+    // Re-running the starter is idempotent for an existing owner.
+    kicks=0;exits[1]=0;listener_wait=0;
     assert(!start_jobs() && kicks==2 && actions[1]==ProbeBoard);
-    kicks=0;
+    kicks=0;script_after=1;
+    assert(!restart_if_missed() && !kicks);
     assert(!start_jobs() && !kicks); // script already handled
-    script_done=0;
-    assert(!start_jobs() && kicks==3 && actions[2]==RestartHost);
+    script_done=0;script_handled=true;
+    assert(!restart_if_missed() && !kicks);
+    script_handled=false;controller_open=1;
+    assert(!restart_if_missed() && !kicks);
+    controller_open=0;listener_invalid=true;
+    assert(restart_if_missed()==EIO && !kicks);
+    listener_invalid=false;
     // Distinguish client invalidation from a terminal listener error.
     early=4;
     assert(!record_issue(PeerEvent,xpc_issue(XPC_ERROR_CONNECTION_INVALID)) && !early);
@@ -331,14 +406,14 @@ int main(void)
     peer=0;
     launch_results[ListenerEvent]=0;
     assert(record_issue(ListenerEvent,xpc_issue(NULL)));
-    kicks=waits=0;
-    assert(!start_jobs() && kicks==4 && actions[2]==KickBoard && actions[3]==RestartHost);
-    kicks=waits=0;peer=1;exits[2]=3;
-    assert(start_jobs()==3 && kicks==3 && actions[2]==RestartHost);
-    kicks=waits=0;peer=0;exits[2]=0;listener_wait=-1;
-    assert(!start_jobs() && kicks==4 && actions[2]==KickBoard && actions[3]==RestartHost);
+    // A fresh resident after KeepAlive is not invalidated by historical
+    // errors. Preserve the exact protected-host denial independently.
+    kicks=waits=0;exits[0]=150;
+    assert(restart_if_missed()==150 && kicks==1 && actions[0]==RestartHost);
+    yoga_bt_launch(results);
+    assert(results[RestartHost]==(JobExit<<16|150));
     kicks=waits=0;spawn_error=EACCES;
-    assert(start_jobs()==EACCES && kicks==4 && !waits);
+    assert(restart_if_missed()==EACCES && kicks==1 && !waits);
     yoga_bt_launch(results);
     assert(results[RestartHost]==(JobErrno<<16|EACCES));
     kicks=pauses=waits=spawn_error=0;stall=1;
@@ -361,7 +436,19 @@ int main(void)
     assert(v[0]&(1u<<BT_LISTENER_ERROR));
     assert(v[0]&(1u<<BT_LISTENER_TIMEOUT));
     assert(v[1]==(7u<<16 | 9));
-    puts("PASS standard launchd jobs, stock probe and release, one-shot watchdog, typed listener and peer errors");
+    puts("PASS H4 stock release ordering, protected exit 150, board bootstrap, per-listener watchdog and XPC errors");
+    uint32_t before[ReportCount], host_after[8];
+    memcpy(before,launch_results,sizeof before);
+    assert(YOGA_DIAG_STEP==64u && !yoga_diag_status());
+    assert(!report(64,0x812345) && yoga_diag_status()==0x812345);
+    assert(!report(64,0xffffff) && yoga_diag_status()==0xffffff);
+    assert(report(63,1)==EINVAL && report(65,1)==EINVAL && yoga_diag_status()==0xffffff);
+    invalid=64u<<24;
+    assert(bt_launch_result(NULL,NULL,0,&bad)==EINVAL && yoga_diag_status()==0xffffff);
+    assert(!report(64,0) && !yoga_diag_status());
+    yoga_bt_host(host_after);
+    assert(!memcmp(before,launch_results,sizeof before) && !memcmp(v,host_after,sizeof v));
+    puts("PASS /var/diag 24-bit result isolated from Bluetooth telemetry");
 }
 """
 # Compile the actual listener blocks as well as exercising the extracted
@@ -369,6 +456,10 @@ int main(void)
 listener = r"""
 typedef void *dispatch_queue_t;
 #define DISPATCH_QUEUE_SERIAL NULL
+#define DISPATCH_TIME_NOW 0
+#define NSEC_PER_SEC 1000000000ull
+extern uint64_t dispatch_time(uint64_t, int64_t);
+extern void dispatch_after(uint64_t, dispatch_queue_t, void (^)(void));
 #define XPC_CONNECTION_MACH_SERVICE_LISTENER 1
 #define XPC_TYPE_CONNECTION 4
 extern dispatch_queue_t dispatch_queue_create(const char *, void *);

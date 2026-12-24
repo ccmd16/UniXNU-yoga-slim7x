@@ -25,9 +25,9 @@ NOTICE = DIRECTORY + '/wpa_supplicant.LICENSE'
 JOB = 'Library/LaunchDaemons/' + LABEL + '.plist'
 BT = 'Wireless/BlueTool'
 BT_LABEL = 'org.unixnu.yoga.bluetool'
-# Let system launchd register the resident Mach service during initial
-# discovery. The separate watchdog never declares a second endpoint.
-BT_SERVICE = 'Library/LaunchDaemons/' + BT_LABEL + '.plist'
+# Only the starter is discovered at boot. Register MachServices once,
+# after the H4 device is ready and the stock label has gone away.
+BT_SERVICE = DIRECTORY + '/' + BT_LABEL + '.plist'
 BT_JOB = 'Library/LaunchDaemons/' + BT_LABEL + '.start.plist'
 SOURCE_SHA = '08e23937e16d0155e55cab2b51f51fbe10d80a1aa91c4e15442645059b737ef6'
 

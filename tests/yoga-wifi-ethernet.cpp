@@ -52,12 +52,20 @@ int ifnet_set_lladdr(ifnet_t,const uint8_t *m,size_t n){assert(n==6);memcpy(mac,
 struct OSObject {virtual ~OSObject()=default;void release(){delete this;}};
 struct IOService:OSObject {
     bool builtin=false,registered=false;
-    std::string role, grants, name, overrideClass;
-    bool setProperty(const char *k,bool b){if(!strcmp(k,"IOBuiltin")) builtin=b;return true;}
+    std::string role, grants, name, overrideClass, prefix, clientClass;
+    bool primary=false;
+    unsigned flagSets=0;
+    bool setProperty(const char *k,bool b){
+        if(!strcmp(k,"IOBuiltin")) builtin=b;
+        if(!strcmp(k,"IOPrimaryInterface")) primary=b;
+        return true;
+    }
     bool setProperty(const char *k,const char *s){
         if(!strcmp(k,"IO80211InterfaceRole")) role=s;
         if(!strcmp(k,"NativeSandboxGrantProcess")) grants=s;
         if(!strcmp(k,"IOInterfaceName")) name=s;
+        if(!strcmp(k,"IOInterfaceNamePrefix")) prefix=s;
+        if(!strcmp(k,"IOUserClientClass")) clientClass=s;
         if(!strcmp(k,"IOClassNameOverride")) overrideClass=s;
         return true;
     }
@@ -69,6 +77,8 @@ struct IOService:OSObject {
     void registerService(IOOptionBits options){
         assert(options==kIOServiceSynchronous && builtin && role=="Infrastructure");
         assert(grants=="airportd,sharingd,wifivelocityd,wifip2pd,rapportd,ControlCenter,SystemUIServer,WiFiAgent,System Settings,configd,symptomsd,nesessionmanager,UserEventAgent");
+        assert(overrideClass=="IO80211Interface" && primary && prefix=="en");
+        assert(clientClass=="X1EWifiUserClient" && flagSets==1);
         registered=true;
     }
 };
@@ -140,7 +150,15 @@ struct IOEthernetController:IONetworkController {
     void freePacket(mbuf_t p){delete p;++freed;}
 };
 bool deriveBoardMac(uint8_t *out){out[0]=2;return true;}
+#ifndef IFF_UP
+#define IFF_UP 0x1
+#endif
 #include "adapter.inc"
+extern "C" bool yoga_netif_flags(IONetworkInterface *i,uint16_t set,uint16_t clear){
+    assert(!i->registered && !i->ready && set==IFF_UP && !clear);
+    ++i->flagSets;
+    return true;
+}
 static unsigned refused, badPower, ioctlDenied, readPower, powerWritten;
 static unsigned rejectedScan, rejectedPower;
 extern "C" void yoga_wifi_failure(bool set, int32_t type, int error) {

@@ -426,6 +426,15 @@ probe=summary(beat(60,"fmt=4 gpu_ws=41/0/63/22/19/17/9/80/1200/15/11/0/0 "
                       "wlan_access=12/3/2/1 bt=9/0/517/1112/40/0 bt_host=16777216/0/0/0/0/0/0/0"))
 assert probe["wifi"]["access"]==dict(client_opens=12,admin_opens=3,early_opens=2,scan_denied=1)
 assert probe["bluetooth"]["host"]["observed"]==["stock_released"]
+assert probe["adreno"]["experiments"] is None and probe["diagnostic"] is None
+ab=summary(beat(60,"fmt=5 gpu_ab=65535 diag_bits=8388613"))
+assert ab["adreno"]["experiments"] == ("u_requested t_requested ut_requested ubwc_skipped "
+    "tile_all_cleared ut_both_hit mesa_selected mesa_entered b_selected e_selected f_selected tier1_reported "
+    "family_suppressed early_enabled fine_emitted app_denied").split()
+assert ab["diagnostic"] == ["collected", "fs_disabled", "log_ok"]
+ws=summary(beat(61, f"fmt=5 gpu_ab={0x3ff0000}"))["adreno"]["experiments"]
+assert ws == ("ws_mesa_selected ws_mesa_entered ws_b_selected ws_e_selected ws_f_selected "
+              "ws_tier1_reported ws_apple4_suppressed ws_early_enabled ws_fine_emitted ws_denied").split()
 assert probe["adreno"]["compositor"]["blocked_commits"]==9
 assert probe["adreno"]["compositor"]["independent_notified"]==17
 link=probe["wifi"]["link"]
@@ -486,6 +495,13 @@ sample=summary(beat(102, f"fmt=5 wlan=5/0/31/128/4/0/16/1/2/17775 wlan_errors={b
     f"wlan_req={err}/0/0/{ignored}/0/0/{role}/0/{debug}/0/0/{set_flags} wlan_iouc=2147483713/1/2/3/4/5/12/{caps} bt=9/0/517/1112/40/0 "
     f"bt_host=302743555/458757/0/0/0/0/0/0/65536/65541/65536/65536/0/0/0/0 "
     f"bt_xpc=65649/65536/{listener}/{peer}"))
+assert "menu" not in sample["wifi"]
+menu=summary(beat(201,"fmt=5 wlan=5/0/31/128/4/0/16/1/2/17775 wlan_menu=65575/769/65537"))["wifi"]["menu"]
+assert menu==dict(airportd_get19_mod65536=39, airportd_nodes_mod65536=1,
+                  cache_posts_mod16777216=3,cache_errno=0,get353_mod65536=1,get353_errno=0,link_nss=0)
+menu=summary(beat(202,"fmt=5 wlan=5/0/31/128/4/0/16/1/2/17775 wlan_menu=0/56/131585"))["wifi"]["menu"]
+assert menu["link_nss"]==2 and menu["get353_mod65536"]==2 and menu["cache_errno"]==55
+assert summary(beat(203,"fmt=5 wlan_menu=0/0"))["tick"] is None
 sets=sample["wifi"]["requests"]
 wire=sample["wifi"]["transport"]
 assert wire["selectors"]==[0,6] and wire["selector_ge31"] and wire["wire_sets"]==12

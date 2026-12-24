@@ -22,7 +22,8 @@ def verify_fixture(abi):
             or abi["base_slots"] != 272 or len(abi["slots"]) != 400
             or len(abi["interface_slots"]) != 346 or int(abi["instance_size"], 16) != 0x118
             or int(abi["interface_instance_size"], 16) != 0x148
-            or not abi["bindings"].get("__ZN18IONetworkInterface19setInterfaceSubTypeEj")):
+            or not abi["bindings"].get("__ZN18IONetworkInterface19setInterfaceSubTypeEj")
+            or not abi["bindings"].get("__ZN18IONetworkInterface8setFlagsEtt")):
         raise ValueError("Review en0 controller/interface ABI for 26C5035r")
 
 
@@ -42,6 +43,8 @@ def generate(root, output):
     parts = [
         take((1, 21)), "// (native-wifi/X1EApple80211.cpp).\n",
         take((56, 58), (69, 79), (83, 85)), "}\n", take((97, 99)),
+        'extern "C" bool yoga_netif_flags(IONetworkInterface *, uint16_t, uint16_t)\n'
+        '    __asm__("__ZN18IONetworkInterface8setFlagsEtt");\n',
         'extern "C" void yoga_wifi_power_reject(bool, uint32_t, int, bool);\n',
         'extern "C" void yoga_wifi_failure(bool, int32_t, int);\n',
         '''namespace {

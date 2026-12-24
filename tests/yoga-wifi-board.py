@@ -26,6 +26,8 @@ STUBS = r'''
 #include <stdlib.h>
 #include <assert.h>
 #include <errno.h>
+extern "C" int proc_selfpid(void);
+extern "C" void proc_selfname(char *, int);
 using user_addr_t=uint64_t;
 using IOOptionBits=unsigned;
 using IOByteCount=uint64_t;
@@ -345,7 +347,7 @@ enum {EACCES=13,EFAULT=14,EINVAL=22,EMSGSIZE=40,ENETDOWN=50,ENOBUFS=55,ENOENT=2,
     have = symbols("-gU", objects)
     need = symbols("-u", objects) - have
     assert {"_yoga_wifi_start","_yoga_wifi_sample","_yoga_wifi_detail","_yoga_wifi_ui","_yoga_wifi_path","_yoga_wifi_link","_yoga_wifi_power_reject","_nw_board_bhie","_nw_board_bhie_quiet",
-            "_yoga_wifi_failure","_yoga_wifi_errors","_yoga_wifi_requests",
+            "_yoga_wifi_failure","_yoga_wifi_errors","_yoga_wifi_requests","_yoga_wifi_menu",
             "_nw_board_debug_mask_sink","_x1e_a80211_kernel","_x1e_a80211_ioctl"} <= have
     assert not any(s.startswith("_x1e_") for s in need), need
     assert not any(s.startswith(("_yoga_wifi_power", "_yoga_wifi_set_power")) for s in need), need
@@ -374,8 +376,8 @@ def rate_cache(work,ath):
         pos=text.index(start)
         return text[pos:text.index(end,pos)+len(end)]
     setter=body(source,'void nw_mainline_rate_update_mcs(', '\n}')
-    clear=body(source,'status.tx_rate_100kbps = 0;', 'status.mcs = 0;')
-    sample=body(worker,'const unsigned indexed =', 'info.txrate.mcs : 0);')
+    clear=body(source,'status.tx_rate_100kbps = 0;', 'status.mcs = status.nss = 0;')
+    sample=body(worker,'const unsigned indexed =', 'rate ? info.txrate.nss : 0);')
     assert 'char link[128]; nw_wifi_link_state(link, sizeof(link));' in worker
     fixture=r'''
 #include <assert.h>
@@ -394,7 +396,7 @@ enum { RATE_INFO_FLAGS_MCS=1, RATE_INFO_FLAGS_VHT_MCS=2, RATE_INFO_FLAGS_HE_MCS=
 static void sample(unsigned flags, unsigned rate, unsigned mcs, uint8_t peer) {
     struct nw_wifi_status state={0};
     state.bssid[0]=peer;
-    struct { struct {unsigned flags,mcs;} txrate; } info={{flags,mcs}};
+    struct { struct {unsigned flags,mcs,nss;} txrate; } info={{flags,mcs,peer==23 ? 2u : 1u}};
 ''' + sample + r'''
 }
 int main(void) {
@@ -402,19 +404,19 @@ int main(void) {
     status.state=NW_STA_UP;
     for (unsigned f=1;f<=128;f*=2) {
         sample(f,100,9,23);
-        assert(!boundary_lock && status.tx_rate_100kbps==100);
+        assert(!boundary_lock && status.tx_rate_100kbps==100 && status.nss==2);
         assert(status.mcs==((f==1 || f==2 || f==16 || f==128) ? 9 : 0));
     }
     sample(1,200,4,18);
-    assert(status.mcs==9 && status.tx_rate_100kbps==100);
+    assert(status.mcs==9 && status.nss==2 && status.tx_rate_100kbps==100);
     sample(1,0,9,23);
-    assert(!status.mcs);
+    assert(!status.mcs && !status.nss);
     sample(1,100,4,23);
     assert(status.mcs==4);
 ''' + clear + r'''
     status.state=NW_STA_IDLE;
     sample(1,200,8,23);
-    assert(!status.mcs && !status.tx_rate_100kbps && !boundary_lock);
+    assert(!status.mcs && !status.nss && !status.tx_rate_100kbps && !boundary_lock);
 }
 '''
     subprocess.run(["clang","-std=c11","-I",work,"-I",ath/"include","-x","c","-",
@@ -436,7 +438,7 @@ def main():
                    "libkern/libkern.h mach/kmod.h pexpert/pexpert.h sys/kern_control.h sys/kpi_mbuf.h "
                    "sys/sysctl.h libkern/c++/OSString.h IOKit/IODeviceTreeSupport.h libkern/c++/OSData.h "
                    "kern/task.h libkern/c++/OSSymbol.h libkern/c++/OSIterator.h net/kpi_interface.h "
-                   "kern/thread_call.h mach/mach_time.h sys/kern_event.h")
+                   "kern/thread_call.h mach/mach_time.h sys/kern_event.h sys/proc.h")
         for name in headers.split():
             path = work/name
             path.parent.mkdir(exist_ok=True, parents=True)
@@ -477,7 +479,9 @@ def main():
         subprocess.run([work/"station", "early", "no", "control", "lock"], timeout=10, check=True)
         print("PASS held results, pre-scan GETs, scalar and byte GET 51, prioritized errors, control close status")
         subprocess.run([work/"station", "pre", "scan", "gets", "and", "sets"], timeout=10, check=True)
-        print("PASS GET 96/97/115/28/57 replies, isolation of ignored and failed SETs, scan hints")
+        print("PASS GET 96/97/115/28/57/353 replies, isolation of ignored and failed SETs, scan hints")
+        subprocess.run([work/"station", "160", "airportd", "adoption", "and", "cache", "events"], timeout=10, check=True)
+        print("PASS #160 late airportd adoption, KEV 55 and 15 replay, scan publication before solicited KEV 10")
 
 
 if __name__ == "__main__":

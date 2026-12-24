@@ -36,12 +36,15 @@ with tempfile.TemporaryDirectory() as tmp:
     assert "if (_yogaRouteTimer)" in mm and "dispatch_source_cancel(_yogaRouteTimer)" in mm
     assert "yoga_poll_ws_route()" in mm and mm.count(probe["TIMER"]) == 1
     assert mm.index("_ioSurfaceMaintQueue = dispatch_queue_create") < mm.index(probe["TIMER"])
-    assert cpp.count('"/Library/Preferences/org.unixnu.yoga.ws-route"') == 1
-    assert cpp.count("O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC") == 1
+    prefs = d / "YogaGlass.h"
+    hdr = prefs.read_text()
+    assert hdr.count('"/Library/Preferences/org.unixnu.yoga.ws-route"') == 1
+    assert hdr.count("O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC") == 1
     assert cpp.index("st = writer.finish(out);") < cpp.index("yoga_route::emitted.fetch_or")
     # Keep the installed path and any real GPU out of this host test.
-    cpp = cpp.replace('"/Library/Preferences/org.unixnu.yoga.ws-route"', '"mode"')
-    cpp = cpp.replace("info.st_uid != 0", "info.st_uid != probeOwner")
+    hdr = hdr.replace('"/Library/Preferences/org.unixnu.yoga.ws-route"', '"mode"')
+    hdr = hdr.replace("info.st_uid != 0", "info.st_uid != probeOwner")
+    prefs.write_text(hdr.replace("std::time(nullptr)", "probeClock"))
     cpp = cpp.replace("std::time(nullptr)", "probeClock")
     emitter.write_text("extern unsigned probeOwner;\nextern long probeClock;\n" + cpp)
 
@@ -59,6 +62,8 @@ extern void dispatch_source_set_timer(void *, unsigned long long, unsigned long 
 extern void dispatch_source_set_event_handler(void *, void (^)(void));
 extern void dispatch_resume(void *);
 extern void yoga_ws_once(unsigned,unsigned);
+extern void yoga_plugin_progress(unsigned,unsigned);
+namespace yoga_glass { void publish(unsigned, void(*)(unsigned,unsigned)); }
 extern "C" unsigned yoga_poll_ws_route(void);
 __attribute__((objc_root_class))
 @interface NMV2DeviceState {

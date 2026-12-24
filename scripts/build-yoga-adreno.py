@@ -150,7 +150,7 @@ required = (
     '_yoga_adreno_retirement',
     '_yoga_adreno_capture',
     '_yoga_adreno_sample',
-    '_yoga_gpu_sample', '_yoga_gpu_flow', '_yoga_gpu_ws',
+    '_yoga_gpu_sample', '_yoga_gpu_flow', '_yoga_gpu_ws', '_yoga_gpu_ab',
     '_yoga_gpu_live_bringup',
     '_yoga_gpu_live_status_report',
     '_yoga_gpu_live_is_active',

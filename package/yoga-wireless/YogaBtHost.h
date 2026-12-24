@@ -40,8 +40,8 @@ enum yoga_bt_query {
 
 // bt_host words 8..15 follow these launchctl steps. Each result is
 // kind:16 + exit status, errno or signal:16. Zero means not attempted.
-// Preserve historical step numbers. Slot 5 now requests board startup without -k.
-enum job_action { DisableStock, ReleaseStock, RestartHost = 4, KickBoard, JobCount = 8,
+// Preserve historical step numbers. No board kickstart or rollback (5..7).
+enum job_action { DisableStock, ReleaseStock, EnableBoard, BootstrapBoard, RestartHost, JobCount = 8,
                   ProbeStock = JobCount, ProbeBoard, ListenerEvent, PeerEvent, ReportCount };
 // bt_xpc[0..1] are launchctl print results, separate from operational errors.
 // [2..3] pack a saturated 16-bit count, seen mask and most recent event.
@@ -49,6 +49,9 @@ enum bt_xpc_event { ListenerCreateFailed = 1, ConnectionInvalid, ConnectionInter
                     TerminationImminent, OtherXpcError, UnexpectedObject };
 enum job_result { JobExit = 1, JobErrno, JobSignal };
 #define YOGA_BT_JOB_OID "kern.yoga_bt_launch_result"
+// /var/diag shares the numeric write transport only. Never fold status
+// into a launchctl result or an XPC event word.
+#define YOGA_DIAG_STEP 64u
 
 // First eight words of the cumulative log ABI. Only protocol fields, never peer identity.
 // 0: bits 0..5 sysctl registration, state/boot/init/unsupported reads, ready
@@ -71,6 +74,7 @@ void yoga_bt_register(void);
 void yoga_bt_host(uint32_t *);
 void yoga_bt_launch(uint32_t *);
 void yoga_bt_xpc(uint32_t *);
+uint32_t yoga_diag_status(void);
 void yoga_bt_mark(unsigned bit);
 void yoga_bt_error(unsigned stage, int error, uint32_t ioctl);
 void yoga_bt_frame(const uint8_t *p, size_t n, int local);

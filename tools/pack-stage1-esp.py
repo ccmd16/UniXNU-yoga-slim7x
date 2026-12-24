@@ -244,6 +244,17 @@ def compose_kernel_args(payload, usb_root, profile):
 
 
 
+def desktop_policy(board, receipt):
+    """Match the 83ED test desktop LocalPolicy only for the paired RAM boot."""
+    if not (receipt and receipt["paired"] and receipt["native"] and receipt["persistence"] == "ram-only"):
+        return board
+    # ARM csr_bootstrap takes authenticated-root from the existing lp-sip1.
+    # The only extra permission vs the 26C5035r OS profile is unrestricted
+    # filesystem access for this boot. Test launchd separately on hardware.
+    from unixnu.profiles import merge
+    return merge(board, {"adt": {"chosen": {"asmb": {"u64": {"lp-sip0": 0x2}}}}})
+
+
 def native_driver_receipt(linked):
     """Never select the board overlay from partial or unrelated driver evidence."""
     if "native_driver_entries" not in linked and "gpio67_imports" not in linked:
@@ -257,8 +268,8 @@ def native_driver_receipt(linked):
                      "_yoga_halting","_yoga_halt_event","_yoga_backlight_properties",
                      "_yoga_battery_start","_yoga_battery_status","_yoga_ss0_start","_yoga_ss0_sample",
                      "_yoga_battery_raw","_yoga_ss0_detail",
-                          "_yoga_ui_event","_yoga_wifi_ui","_yoga_wifi_path","_yoga_wifi_link","_yoga_wifi_access","_yoga_wifi_errors","_yoga_wifi_country","_yoga_wifi_requests","_yoga_wifi_iouc",
-                          "_yoga_bt_launch","_yoga_bt_xpc","_yoga_gpu_ws","_yoga_gpu_flow","_yoga_bt_host","_yoga_wifi_detail","_yoga_bt_detail","_yoga_cpu_snapshot","_yoga_wifi_start","_yoga_wifi_sample","_yoga_bluetooth_start","_yoga_bluetooth_sample",
+                          "_yoga_ui_event","_yoga_wifi_ui","_yoga_wifi_path","_yoga_wifi_link","_yoga_wifi_access","_yoga_wifi_errors","_yoga_wifi_country","_yoga_wifi_requests","_yoga_wifi_iouc","_yoga_wifi_menu",
+                          "_yoga_bt_launch","_yoga_bt_xpc","_yoga_gpu_ws","_yoga_gpu_ab","_yoga_diag_status","_yoga_gpu_flow","_yoga_bt_host","_yoga_wifi_detail","_yoga_bt_detail","_yoga_cpu_snapshot","_yoga_wifi_start","_yoga_wifi_sample","_yoga_bluetooth_start","_yoga_bluetooth_sample",
                           "_yoga_wireless_import","_yoga_wireless_blob","_yoga_backlight_gated","_yoga_backlight_swap","_yoga_backlight_service",
                      "_yoga_mouse_open","_yoga_mouse_emit","_yoga_mouse_close"}
     if (linked.get("paired_dispatch_verified") is not True or
@@ -389,6 +400,7 @@ def main():
     sys.path.insert(0, str(unixnu_root / 'scripts'))
     from unixnu import devicetree  # noqa: E402
 
+    board_config = desktop_policy(board_config, keyboard_lab)
     adt_bytes = devicetree.generate(dtb_path, board_config, unique_chip_id=args.unique_chip_id,
                                    root_policies=usb_root, data=usb_root, trust=usb_root,
                                    addon=args.gpu_addon is not None)
@@ -489,6 +501,7 @@ def main():
     manifest = {
         'boot_args': kernel_args,
         'boot_profile': args.boot_profile,
+        'local_policy': board_config['adt']['chosen'].get('asmb', {}),
         'usb_root_extent_required': usb_root,
         'unique_chip_id': args.unique_chip_id,
         'files': {p.relative_to(out_dir).as_posix(): p.stat().st_size for p in files},
